@@ -2162,6 +2162,40 @@ MarshMesh MakeHorseshoe()
     return m;
 }
 
+// A pond that runs out to the west in a point at (30, 20), with five dry polygons round the point: a way round it comes
+// to the point in one of them and leaves it in another, up to four steps on. With `spit` land and water change over: a
+// spit of land in a lake.
+//
+//   z=40 +-------------------+
+//        | \      p3      /  |  p4
+//        |   \          / ~~~+ z=30
+//        | p2  >  (30,20) ~w~|
+//        |   /          \ ~~~+ z=10
+//        | /      p1      \  |  p0
+//   z=0  +-------------------+
+//       x=0                  60
+struct TipMesh
+{
+    std::unique_ptr<BuiltMesh> mesh;
+    int p[5];
+    int w;
+};
+
+TipMesh MakeTip(bool spit)
+{
+    MeshPlan plan(spit ? "spit" : "tip", 64, 0.0f, 0.0f, 0.0f);
+    unsigned char const land = spit ? WATER : GROUND;
+    TipMesh m;
+    m.p[0] = plan.Poly({{30, 20, 0}, {60, 10, 0}, {60, 0, 0}}, land);
+    m.p[1] = plan.Poly({{30, 20, 0}, {60, 0, 0}, {0, 0, 0}}, land);
+    m.p[2] = plan.Poly({{30, 20, 0}, {0, 0, 0}, {0, 40, 0}}, land);
+    m.p[3] = plan.Poly({{30, 20, 0}, {0, 40, 0}, {60, 40, 0}}, land);
+    m.p[4] = plan.Poly({{30, 20, 0}, {60, 40, 0}, {60, 30, 0}}, land);
+    m.w = plan.Poly({{30, 20, 0}, {60, 30, 0}, {60, 10, 0}}, spit ? GROUND : WATER);
+    m.mesh = plan.Build();
+    return m;
+}
+
 // Two floors of the wall mesh's plan, one at h = 0 and one at h = 10 right over it, joined at their east side: the
 // landing a, the ramp r1 up to the turn t (h = 5), the ramp r2 back up to b, and a2 beside b (both h = 10). a2 lies
 // over a. Every corner of the room is there twice on the map.
@@ -3417,6 +3451,8 @@ int Run(Options const& options)
     LedgeMesh const ledge = MakeLedge();
     MarshMesh const strips = MakeStrips();
     MarshMesh const horseshoe = MakeHorseshoe();
+    TipMesh const tip = MakeTip(false);
+    TipMesh const spit = MakeTip(true);
     // the east tile a step to the east or west, and half a step to the north or south
     std::vector<TwinsMesh> twinsMeshes;
     twinsMeshes.push_back(MakeTwins("twins east north", TWIN_STEP, 0.5f * TWIN_STEP));
@@ -3477,6 +3513,17 @@ int Run(Options const& options)
         Check(PieceCount(m, FilterKind::BOTS) == 1, "wall: one piece");
         Check(Linked(m, r(wall.wl), r(wall.wu)) && Linked(m, r(wall.wu), r(wall.mid)), "wall: wl, wu, mid in a row");
         Check(!Linked(m, r(wall.wl), r(wall.mid)), "wall: wl and mid share a vertex and no link");
+    }
+    for (TipMesh const* made : {&tip, &spit})
+    {
+        BuiltMesh const& m = *made->mesh;
+        auto const r = [&m](int poly) { return m.polys[static_cast<std::size_t>(poly)]; };
+        bool ring = Linked(m, r(made->p[0]), r(made->w)) && Linked(m, r(made->w), r(made->p[4]));
+        for (int i = 0; i < 4; ++i)
+            ring = ring && Linked(m, r(made->p[i]), r(made->p[i + 1]));
+        Check(PieceCount(m, FilterKind::BOTS) == 1 && ring, m.name + ": six polygons in a ring round the point");
+        Check(Wet(m, r(made->w)) == (made == &tip) && Wet(m, r(made->p[2])) == (made == &spit),
+              m.name + ": the point is water and the land round it dry, or the other way round");
     }
     {
         BuiltMesh const& m = *pond.mesh;
@@ -3681,6 +3728,47 @@ int Run(Options const& options)
                 .Turns({}));
         add(Way("pond/along the shore is dry", m, At(m, cell(0, 2), 20, 30), At(m, cell(3, 2), 40, 30))
                 .Costs(20.0)
+                .Turns({}));
+    }
+
+    // tip: round a pond's point. The way comes to the point in one polygon, goes round it through up to four more and
+    // leaves in the last dry one; it may come and go along the shore. spit: the same in the water round a spit of
+    // land, where walking over the spit would be an entry on the far side
+    {
+        BuiltMesh const& m = *tip.mesh;
+        // hand-computed length 9: (55,5) -> (30,20) is 25 by 15, and the same on to (55,35): 58.31, against 70
+        // straight through the water (30 yd and the entry)
+        add(Way("tip/round the point", m, At(m, tip.p[0], 55, 5), At(m, tip.p[4], 55, 35))
+                .Costs(2.0 * std::sqrt(850.0))
+                .Turns({{30, 20}}));
+        add(Way("tip/round the point, the other way", m, At(m, tip.p[4], 55, 35), At(m, tip.p[0], 55, 5))
+                .Costs(2.0 * std::sqrt(850.0))
+                .Turns({{30, 20}}));
+        // into the land north of the point: three polygons on, 51.05 against 34.99 and the entry
+        add(Way("tip/round the point into the north", m, At(m, tip.p[0], 58, 8), At(m, tip.p[3], 40, 38))
+                .Costs(std::sqrt(928.0) + std::sqrt(424.0))
+                .Turns({{30, 20}}));
+        // both ends on the shore, named dry: along it to the point and along it back, 31.62 against 10 and the entry
+        add(Way("tip/along both shores", m, At(m, tip.p[0], 45, 15), At(m, tip.p[4], 45, 25))
+                .Costs(2.0 * std::sqrt(250.0))
+                .Turns({{30, 20}}));
+        // from the water nothing is saved: straight out of it
+        add(Way("tip/out of the water in one line", m, At(m, tip.w, 55, 20), At(m, tip.p[2], 5, 20))
+                .Costs(50.0)
+                .Turns({}));
+    }
+    {
+        BuiltMesh const& m = *spit.mesh;
+        // in the water all the way: over the spit and in again would be an entry
+        add(Way("spit/round the spit", m, At(m, spit.p[0], 55, 5), At(m, spit.p[4], 55, 35))
+                .Costs(2.0 * std::sqrt(850.0))
+                .Turns({{30, 20}}));
+        add(Way("spit/round the spit, the other way", m, At(m, spit.p[4], 55, 35), At(m, spit.p[1], 30, 5))
+                .Costs(std::sqrt(850.0) + 15.0)
+                .Turns({{30, 20}}));
+        // from the spit into the water: one entry wherever, so straight
+        add(Way("spit/off the spit in one line", m, At(m, spit.w, 55, 20), At(m, spit.p[2], 5, 20))
+                .Costs(50.0 + PENALTY, 1)
                 .Turns({}));
     }
 
@@ -4032,6 +4120,15 @@ int Run(Options const& options)
                        {r(0, 1), r(0, 2), r(1, 2), r(2, 2), r(3, 2), r(3, 1)}, {});
         Check(Judge(c, hand).empty(), "hand answer, pond: " + Judge(c, hand));
         handLengths.push_back({c.name, hand.cost});
+
+        Case const& point = caseNamed("tip/round the point");
+        BuiltMesh const& t = *tip.mesh;
+        std::vector<dtPolyRef> row;
+        for (int poly : tip.p)
+            row.push_back(t.polys[static_cast<std::size_t>(poly)]);
+        Answer const rounded = HandAnswer(point, {{{30, 20}, 0.0f, PointKind::CORNER, 4, 4}}, row, {});
+        Check(Judge(point, rounded).empty(), "hand answer, tip: " + Judge(point, rounded));
+        handLengths.push_back({point.name, rounded.cost});
 
         Case const& wet = caseNamed("pond/goal in the water");
         Answer const swum = HandAnswer(wet, {}, {r(0, 1), r(1, 1)}, {{{20, 20}, 0, 0, 1}});

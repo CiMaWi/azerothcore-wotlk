@@ -33,6 +33,13 @@
 //     moving: that is rule 4, the row of polygons round a vertex. A root that turned left goes on round its vertex
 //     to the left only, one that turned right to the right: the polygons on the other hand lie in the half plane it
 //     has come from, where every way through it could be pulled straight.
+//   - A ring is a fan that goes once round its vertex with floor all round. A way turns at its vertex only to save
+//     entries into water: it comes in through one polygon, goes round the vertex on one hand and leaves in another,
+//     and it could cut the bend short on the other hand, through the polygons that lie there. That is shorter, so
+//     the turn is worth it only while the row on the other hand makes more entries. The entries round the hand it
+//     turns to only grow from polygon to polygon and those round the other hand only fall, so a root that turns at
+//     a ring goes on round it up to one last polygon (Reach), and is not made where the first step is not worth it.
+//     On open ground beside a shore that bends a little at every vertex, nearly no vertex is a root then.
 //   - A fold: an edge on a tile's border may be linked to two floors that lie over each other. A way from one of
 //     them to the other touches that edge in a point both doorways hold and goes back; the point is no vertex. Seen
 //     from the mirror image of its root across the edge, that way is a straight line through the second doorway: so
@@ -88,6 +95,7 @@ constexpr std::uint64_t KEY_AT_ROOT = 2ull << 56;
 constexpr std::uint64_t KEY_NARROW = 3ull << 56;
 constexpr std::uint64_t KEY_RAY = 4ull << 56;
 constexpr std::uint64_t KEY_FAN = 5ull << 56;
+constexpr std::uint64_t KEY_RING = 6ull << 56;
 constexpr std::uint64_t KEY_MIRROR = 7ull << 56;
 
 struct Vec
@@ -432,6 +440,18 @@ struct Sector
     bool corner = false;  // a way may turn at the vertex (the same for every run of the fan)
 };
 
+// A polygon's place in a ring: a fan that goes once round its vertex, with floor all round, and holds a shore at which
+// a way may turn. The polygons of one ring stand in a row, each the next to the right of the one before it, and the
+// first of the last.
+struct Seat
+{
+    dtPolyRef ref = 0;
+    std::uint32_t first = 0;  // the ring's first seat
+    std::uint16_t count = 0;  // how many seats it has
+    std::uint16_t at = 0;     // which of them this one is
+    bool wet = false;
+};
+
 // The vertices of a tile that lie on its border.
 struct Rim
 {
@@ -459,6 +479,9 @@ struct Root
     std::uint32_t on = NONE;    // a connection's far end: the root where the way stepped onto it
     std::uint32_t had = 0;      // its layer: the entries into water of the way up to here, counted up to _most
     Side side = Side::ALL;
+    // A root that has turned at a ring's vertex: the last polygon round the vertex in which the way may leave it
+    // (Reach). 0: none.
+    dtPolyRef last = 0;
     // The image of a root across an edge the way has touched (Fold): no place of the mesh. vertexPoly and vertexIndex
     // then name that polygon and its edge.
     bool mirror = false;
@@ -622,7 +645,8 @@ public:
         answer.counters.nodesMade = _nodes.size();
         answer.counters.bytes = _nodes.capacity() * sizeof(Node) + _open.capacity() * sizeof(Open) +
                                 _roots.capacity() * sizeof(Root) + _states.capacity() * sizeof(State) +
-                                _sectors.capacity() * sizeof(Sector) + _table.Bytes();
+                                _sectors.capacity() * sizeof(Sector) + _seats.capacity() * sizeof(Seat) +
+                                _table.Bytes();
         answer.counters.polysTouched = _touched;
         return answer;
     }
@@ -1145,6 +1169,15 @@ private:
                 corner = false;
             else if (once && shores == 2)
                 corner = Cross(shore[0], shore[1]) != 0.0 || Dot(shore[0], shore[1]) >= 0.0;
+            // a ring where a way may turn: its polygons in their row, for Reach
+            for (std::size_t i = 0; once && corner && i < count; ++i)
+            {
+                std::uint32_t const seat = static_cast<std::uint32_t>(_seats.size());
+                _seats.push_back({_spokes[i].ref, seat - static_cast<std::uint32_t>(i),
+                                  static_cast<std::uint16_t>(count), static_cast<std::uint16_t>(i), _spokes[i].wet});
+                _table.At(Key{{KEY_RING, _spokes[i].ref, static_cast<std::uint64_t>(_spokes[i].index), 0}}, seat,
+                          fresh);
+            }
         }
         else if (!unsure)
         {
@@ -1204,6 +1237,57 @@ private:
         return index < 0 ? door.to : _sectors[Fan(door.to, tile, poly, index)].first;
     }
 
+    // How far a root that turns at this vertex of the polygon, behind the doorway, goes on round the vertex: `last`
+    // is the last polygon in which the way may leave it. False when the turn is not worth its first step: no root.
+    //
+    // Only a ring is asked (Seat). The way comes to the vertex in the polygon, goes round it to the hand it turns
+    // to, polygon by polygon, and leaves in one of them. The line it leaves on lies less than a half turn from the
+    // line it came on, on the other hand: there the way can be cut short beside the vertex, through the polygons
+    // that lie round that hand. The cut is shorter, and it is a way: so the turn is of the lowest cost only where
+    // the row round the other hand makes more entries into water than the row the way takes (fewer entries never
+    // cost more, under any water rule). Step by step the entries of the row it takes only grow and those round the
+    // other hand only fall: behind the first polygon that is not worth it, none is. A way that goes straight on
+    // through the vertex needs no root: it is the side of the wedge that has come to the vertex.
+    bool Reach(View const& view, End const& end, Door const& door, bool left, dtPolyRef& last)
+    {
+        last = 0;
+        std::uint32_t const* known = _table.Find(Key{{KEY_RING, view.ref, static_cast<std::uint64_t>(end.index), 0}});
+        if (!known)
+            return true;
+        Seat const from = _seats[*known];
+        std::uint32_t const count = from.count;
+        // the ring from the polygon on: hand[k] after k steps to the hand the way turns to, other[k] to the other
+        Seat hand[FAN_MOST + 1];
+        Seat other[FAN_MOST + 1];
+        for (std::uint32_t k = 0; k <= count; ++k)
+        {
+            std::uint32_t const right = (from.at + k) % count;
+            std::uint32_t const leftward = (from.at + count - k % count) % count;
+            hand[k] = _seats[from.first + (left ? leftward : right)];
+            other[k] = _seats[from.first + (left ? right : leftward)];
+        }
+        if (hand[1].ref != door.to)
+            return true;  // not the ring's own doorway: no bound
+        for (std::uint32_t i = 0; i < count; ++i)
+            for (std::uint32_t j = i + 1; j < count; ++j)
+                if (hand[i].ref == hand[j].ref)
+                    return true;  // a polygon stands in it twice: no bound
+        // back[k]: the entries of the row round the other hand, from the polygon to the one k steps away
+        std::uint32_t back[FAN_MOST + 1];
+        back[0] = 0;
+        for (std::uint32_t k = 1; k <= count; ++k)
+            back[k] = back[k - 1] + (!other[k - 1].wet && other[k].wet ? 1u : 0u);
+        std::uint32_t made = 0;
+        for (std::uint32_t k = 1; k < count; ++k)
+        {
+            made += !hand[k - 1].wet && hand[k].wet ? 1u : 0u;
+            if (back[count - k] <= made)
+                break;
+            last = hand[k].ref;
+        }
+        return last != 0;
+    }
+
     double Ahead(Vec at) const { return _estimate ? Dist(at, _goal) : 0.0; }
 
     std::uint32_t Push(Node const& node, double key)
@@ -1260,8 +1344,8 @@ private:
     }
 
     // The way turns at a doorway's own end, behind the doorway: it sees the half plane on that end's side.
-    void Turn(std::uint32_t through, Door const& door, End const& end, bool left, Root const& from, double cost,
-              std::uint32_t had)
+    void Turn(std::uint32_t through, View const& view, Door const& door, End const& end, bool left, Root const& from,
+              double cost, std::uint32_t had)
     {
         Vec const d = end.at - from.at;
         double const length = Length(d);
@@ -1277,6 +1361,10 @@ private:
         // the step from the vertex to its twin runs along the border, a turn of its own: from the twin the way may
         // go on to either hand
         bool const stepped = Dist(end.at, at.at) > AT;
+        // round a ring only as far as the turn saves entries
+        dtPolyRef last = 0;
+        if (!stepped && !from.mirror && end.poly == view.ref && !Reach(view, end, door, left, last))
+            return;
         std::uint32_t const made = MakeRoot(Stands(door, at), at.at, cost + reach,
                                             stepped ? Side::ALL
                                             : left  ? Side::LEFT
@@ -1287,6 +1375,7 @@ private:
         _roots[made].vert = at.vert;
         _roots[made].vertexPoly = at.poly;
         _roots[made].vertexIndex = at.index;
+        _roots[made].last = last;
         Node node;
         node.wedge.full = stepped;
         node.wedge.left = left ? Back(dir) : dir;
@@ -1414,14 +1503,15 @@ private:
             next.step = Step::DOOR;
             next.entry = entry;
             // a root that has turned goes on round its vertex to the hand it turned to: to the left through the
-            // doorway that starts at it, to the right through the one that ends there
+            // doorway that starts at it, to the right through the one that ends there; round a ring no further than
+            // its last polygon (Reach)
             bool onward = true;
             if (node.atRoot && root.side != Side::ALL)
             {
                 bool const atA = Dist(root.at, view.v[door.edge]) <= AT || Dist(root.at, door.a.at) <= AT;
                 bool const atB =
                     Dist(root.at, view.v[(door.edge + 1) % view.count]) <= AT || Dist(root.at, door.b.at) <= AT;
-                onward = atA == atB || atA == (root.side == Side::LEFT);
+                onward = atA == atB || (atA == (root.side == Side::LEFT) && root.last != node.poly);
             }
             if (onward && door.border && node.atRoot)
             {
@@ -1487,9 +1577,9 @@ private:
         double const ahead = _estimate ? Through(root.at, cut.a, cut.b, _goal) : DistToSegment(root.at, cut.a, cut.b);
         std::uint32_t const made = Push(next, cost + ahead);
         if (cut.ownA && Turns(view, door.a))
-            Turn(made, door, door.a, true, root, cost, Layer(root.had, next.pens));
+            Turn(made, view, door, door.a, true, root, cost, Layer(root.had, next.pens));
         if (cut.ownB && Turns(view, door.b))
-            Turn(made, door, door.b, false, root, cost, Layer(root.had, next.pens));
+            Turn(made, view, door, door.b, false, root, cost, Layer(root.had, next.pens));
     }
 
     // A fold: the node has come into the polygon through this edge, and the edge has another doorway, to a floor that
@@ -1535,6 +1625,7 @@ private:
             mirror.vert = nullptr;
             mirror.vertexPoly = view.ref;
             mirror.vertexIndex = door.edge;
+            mirror.last = 0;
             mirror.mirror = true;
             _roots.push_back(mirror);
         }
@@ -1703,6 +1794,7 @@ private:
     std::vector<Hop> _hops;
     std::vector<Spoke> _spokes;
     std::vector<Sector> _sectors;
+    std::vector<Seat> _seats;
     std::vector<std::unique_ptr<Rim>> _rims;
     Rim const* _rim = nullptr;
     Table _table;
