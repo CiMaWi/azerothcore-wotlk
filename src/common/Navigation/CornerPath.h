@@ -79,25 +79,31 @@
 //     changes direction there. It never lists a point inside an edge (where the line crosses an edge or a shore) and
 //     never a point where the way goes straight on: none of its corners lies on the straight line between its
 //     neighbours (within 0.001 yd). Both ends of a connection it walks are always listed. Start and end are listed
-//     also when they are the same place.
+//     also when they are the same place. One point of an answer may lie inside an edge: where a tile's border edge
+//     is linked to two floors that lie over each other (a fold), a way from one of them to the other touches that
+//     edge and goes back, in a point both doorways hold. The answer lists it as PointKind::FOLD.
 //
 //  9. No connection. Status::NO_CONNECTION means that no way (rule 2) exists. It is answered from the pieces, before
 //     any search, when the caller hands them in and they hold both ends apart; else after the search has run dry.
 //     There is no limit that answers "no connection": a search that gives up answers Status::LIMIT.
 //
-// What the rules lean on. Rule 8 needs a mesh without folds:
-//   - across every link the two polygons lie on opposite sides of their shared edge on the map. That holds when all
-//     polygons wind the same way (dtTriArea2D > 0), as Recast builds them;
-//   - no two doorways on one edge of a polygon share more than a point. Detour can break that at a tile border: it
-//     links an edge to every polygon of the next tile that is near it in height at either end, so a sloped edge may
-//     get a floor at its foot and another at its head, one lying over the other. The shortest way from one of those
-//     floors to the other touches that edge in a point that is no vertex.
-// Where a mesh has a fold, the answer is still a way by rules 1 to 7, but not always the shortest one.
+// What the rules lean on. Rule 8 needs that across every link the two polygons lie on opposite sides of their shared
+// edge on the map. That holds when all polygons wind the same way (dtTriArea2D > 0), as Recast builds them. Where a
+// mesh breaks it, the answer is still a way by rules 1 to 7, but not always the shortest one.
 //
-// Rule 4 needs the corner that two tiles share at a border to lie at one place on the map. Where the two tiles hold
-// it a rounding step apart (up to 0.01 yd, as Detour links them), the way steps from one vertex to the other
-// wherever it passes the border at that corner: at the turn behind the doorway, and where the row round the corner
-// crosses the border in place (rule 3; the selftest's twins and rings, 0.0005 yd apart).
+// Two doorways on one edge of a polygon may share more than a point. Detour makes that at a tile border: it links an
+// edge to every polygon of the next tile that is near it in height at either end, so an edge may get a floor at its
+// foot and another at its head, one lying over the other (some hundred edges on each map of the game). The shortest
+// way from one of those floors to the other touches the edge in a point that is no vertex: rule 8's FOLD point.
+//
+// The border between two tiles is one line of the mesh's grid (dtNavMeshParams: orig, tileWidth, tileHeight, and
+// the tiles' x and y). Each tile holds its border vertices a rounding step beside that line, and the two tiles not
+// the same step (about a quarter of the border vertices of real tiles lie up to 0.001 yd from their twin). The search
+// takes every vertex that ends an edge on a tile's border, and lies within 0.01 yd of that border's line, on the
+// line. Along the border a vertex stays where its tile holds it: two tiles that hold one corner at two places along
+// their border have two vertices there (rule 3), and a way may turn at each. The answer names each vertex where its
+// own tile holds it, and its lengths are those between its points (the selftest's twins, rings and random meshes
+// with a tile off its place). A mesh whose tiles do not lie on the grid of its parameters is searched as it is.
 namespace Acore::CornerPath
 {
 // How far outside its polygon (on the map, yards) a start or an end may lie and still count as lying in it.
@@ -141,7 +147,8 @@ enum class PointKind : std::uint8_t
     CORNER,            // a vertex of the mesh where the way turns
     CONNECTION_START,  // the vertex of an off-mesh connection where the way steps onto it
     CONNECTION_END,    // the vertex where it steps off
-    END
+    END,
+    FOLD  // a point of an edge that the way touches from one floor and leaves into another (rule 8)
 };
 
 struct PathPoint
@@ -149,7 +156,8 @@ struct PathPoint
     float pos[3] = {0.0f, 0.0f, 0.0f};
     PointKind kind = PointKind::START;
     // The vertex this point is: a polygon that has it and its index in dtPoly::verts. For a connection's end: the
-    // connection and 0 or 1. For start and end: 0 and -1.
+    // connection and 0 or 1. For start and end: 0 and -1. For a fold: the polygon whose edge the way touches (it
+    // stands in the row with this one point) and the edge's index.
     dtPolyRef vertexPoly = 0;
     int vertexIndex = -1;
     // Index into Answer::polys of the polygon in which the piece that leaves this point starts; that polygon holds
@@ -173,6 +181,8 @@ struct Counters
     std::uint64_t nodesMade = 0;
     // Polygons whose edges the search looked at, counted each time. 0 when no search ran.
     std::uint64_t polysTouched = 0;
+    // Bytes the search held in its own tables when it ended. 0 when no search ran.
+    std::uint64_t bytes = 0;
 };
 
 struct Answer

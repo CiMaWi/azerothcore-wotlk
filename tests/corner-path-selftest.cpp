@@ -18,7 +18,12 @@
 //      into water. It must give every case's cost and the three hand-computed lengths, and it is held against a
 //      second, coarse answer that knows nothing of sight;
 //   6. random meshes from a logged seed, and the invariant on them: the search's cost is the reference's within
-//      0.01 yd, and it finds a way exactly when the reference does.
+//      0.01 yd, and it finds a way exactly when the reference does. Every mesh of several tiles is built a second
+//      time with one tile a rounding step off its place (0.000125 to 0.00095 yd, as about a quarter of the border
+//      vertices of real tiles lie from their twin), and the same questions are held against the same reference;
+//   7. a fold (a border edge linked to two floors that lie over each other) with the way worked out by hand, and
+//      a field of real size (3600 cells, open and with pillars and ponds, as one tile and as 64) with a bound on the
+//      nodes the search makes for each question, so that its work cannot grow back unseen.
 // Run by the hub's tools/selftests.js (tests/selftests.json), which asks for 10,000 random meshes.
 //
 // Arguments: --seed N (the seed of the random meshes; it is printed), --meshes N (how many), --mesh K (only random
@@ -30,6 +35,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -789,12 +795,17 @@ bool MeetsDoorway(XZ a, XZ b, Doorway const& doorway, double slack, double& low,
         return false;
     // where the piece's line cuts the doorway's; and an end of the doorway that the piece passes within the slack is
     // a place where the two meet as well: a corner the way goes straight past (rule 8) lies up to the slack beside
-    // the piece, and the line then cuts the two doorways that end there in the other order
+    // the piece, and the line then cuts the two doorways that end there in the other order. So is an end of the
+    // piece that lies within the slack of the doorway: where two tiles hold their border a rounding step apart, a
+    // place on that border lies up to that step before or behind the doorway, and a piece that leaves it along the
+    // border cuts the doorway's line far outside itself
     double const cut = alongA + (alongB - alongA) * offA / (offA - offB);
-    double const places[3] = {cut, alongA, alongB};
-    bool const meets[3] = {true, std::fabs(offA) <= slack, std::fabs(offB) <= slack};
+    double const places[5] = {cut, alongA, alongB, 0.0, length};
+    bool const meets[5] = {true, std::fabs(offA) <= slack, std::fabs(offB) <= slack,
+                           DistToSegment(a, doorway.a, doorway.b) <= slack,
+                           DistToSegment(b, doorway.a, doorway.b) <= slack};
     bool any = false;
-    for (int i = 0; i < 3; ++i)
+    for (int i = 0; i < 5; ++i)
     {
         if (!meets[i] || places[i] < -slack || places[i] > length + slack)
             continue;
@@ -810,7 +821,7 @@ bool MeetsDoorway(XZ a, XZ b, Doorway const& doorway, double slack, double& low,
 // row[first] .. row[last] one after the other. Then it also stays inside those polygons: each is convex and holds the
 // two points where the piece comes in and goes out. Empty when it does; else why not.
 std::string PieceThroughRow(BuiltMesh const& mesh, std::vector<dtPolyRef> const& row, std::size_t first,
-                            std::size_t last, XZ a, XZ b)
+                            std::size_t last, XZ a, XZ b, double slack)
 {
     double at = 0.0;
     for (std::size_t k = first; k < last; ++k)
@@ -820,7 +831,7 @@ std::string PieceThroughRow(BuiltMesh const& mesh, std::vector<dtPolyRef> const&
         {
             double low = 0.0;
             double high = 0.0;
-            if (!MeetsDoorway(a, b, doorway, 1e-3, low, high) || high < at - 1e-3)
+            if (!MeetsDoorway(a, b, doorway, slack, low, high) || high < at - slack)
                 continue;
             double const here = std::max(at, low);
             if (best < 0.0 || here < best)
@@ -935,6 +946,7 @@ struct Case
     std::size_t maxNodes = 0;
     double penalty = PENALTY;  // yards per entry into water
     double slack = 0.0;        // how far outside their polygons the case's places may lie
+    double apart = 1e-3;       // how far apart the mesh may hold what is one place: a point and its polygon or doorway
     bool byHand = false;       // the reference is not asked
     Status wantStatus = Status::FOUND;
     double wantCost = 0.0;
@@ -971,7 +983,8 @@ Answer Ask(Case const& c)
     Settings settings;
     settings.filter = &FilterOf(c.filter);
     settings.waterEntryPenalty = c.penalty;
-    settings.maxNodes = c.maxNodes;
+    // no question of this test needs a thousandth of this; a search that runs away answers LIMIT and is red
+    settings.maxNodes = c.maxNodes ? c.maxNodes : 2000000;
     Pieces pieces;
     if (c.pieces)
         pieces = BuildPieces(*c.mesh->nav, *settings.filter);
@@ -1086,13 +1099,13 @@ std::string Judge(Case const& c, Answer const& a)
             (i + 1 == count && first + 1 != a.polys.size()))
             return "point " + std::to_string(i) + " names no polygon of the row, or one out of order";
         // the first and the last point are the question's places, which may lie in the slack outside their polygon
-        if (!OnPoly(mesh, a.polys[first], at[i], i == 0 || i + 1 == count ? PLACE_SLACK + 1e-3 : 1e-3))
+        if (!OnPoly(mesh, a.polys[first], at[i], i == 0 || i + 1 == count ? PLACE_SLACK + c.apart : c.apart))
             return "point " + std::to_string(i) + " does not lie in the polygon it names";
     }
     for (std::size_t i = 0; i + 1 < count; ++i)
     {
         std::string const why =
-            PieceThroughRow(mesh, a.polys, a.points[i].firstPoly, a.points[i + 1].firstPoly, at[i], at[i + 1]);
+            PieceThroughRow(mesh, a.polys, a.points[i].firstPoly, a.points[i + 1].firstPoly, at[i], at[i + 1], c.apart);
         if (!why.empty())
             return "the piece from point " + std::to_string(i) + " " + why;
     }
@@ -1103,11 +1116,11 @@ std::string Judge(Case const& c, Answer const& a)
         if (Wet(mesh, entry.from) || !Wet(mesh, entry.into) || !Linked(mesh, entry.from, entry.into))
             return "an entry that is not a step from dry to water";
         if (entry.segment + 1 >= count ||
-            DistToSegment(mesh.MapOf(entry.pos), at[entry.segment], at[entry.segment + 1]) > 1e-3)
+            DistToSegment(mesh.MapOf(entry.pos), at[entry.segment], at[entry.segment + 1]) > c.apart)
             return "an entry that does not lie on its piece of the way";
         bool inDoorway = false;
         for (Doorway const& doorway : Doorways(mesh, entry.from, entry.into))
-            inDoorway = inDoorway || DistToSegment(mesh.MapOf(entry.pos), doorway.a, doorway.b) <= 1e-3;
+            inDoorway = inDoorway || DistToSegment(mesh.MapOf(entry.pos), doorway.a, doorway.b) <= c.apart;
         if (!inDoorway)
             return "an entry that does not lie in the doorway into the water";
     }
@@ -2456,7 +2469,10 @@ struct RandomMesh
     bool floors = false;  // an upper floor, joined by a ramp
     bool flat = false;    // a polygon without area between two cells
     int connections = 0;
-    int straight = 0;  // vertices on a polygon's side where it goes straight on
+    int straight = 0;   // vertices on a polygon's side where it goes straight on
+    std::string nudge;  // which tile was built off its place, and how far
+    int nudgeTile[2] = {0, 0};
+    float nudgeBy[2] = {0.0f, 0.0f};
 };
 
 // Lines that cut 0 .. RANDOM_TILE into two to four parts, mostly at every fourth yard: the lines of two tiles or two
@@ -2500,7 +2516,7 @@ unsigned char RandomArea(Rng& rng)
 // inside the other tile's edge. A cell is ground, water, nothing, or something the bots' filter leaves out; some
 // are cut into two triangles of different kinds. Some meshes have an upper floor over the lower one, joined by one
 // ramp; some a polygon without area between two cells; some off-mesh connections.
-RandomMesh MakeRandom(std::uint64_t seed, bool describe)
+RandomMesh MakeRandom(std::uint64_t seed, bool describe, bool nudged = false)
 {
     static constexpr float ORIGINS[5][3] = {{0.0f, 0.0f, 0.0f},
                                             {4096.0f, -64.0f, -8192.0f},
@@ -2773,6 +2789,24 @@ RandomMesh MakeRandom(std::uint64_t seed, bool describe)
         ++made.connections;
     }
 
+    if (nudged && made.tiles > 1)
+    {
+        // one tile a rounding step off its place; the draws are its own, so the plan is the plain mesh's
+        static constexpr float STEPS[5] = {0.000125f, 0.00025f, 0.0005f, 0.00075f, 0.00095f};
+        static constexpr float WAYS[8][2] = {{1.0f, 0.0f}, {-1.0f, 0.0f}, {0.0f, 1.0f},  {0.0f, -1.0f},
+                                             {0.8f, 0.6f}, {-0.6f, 0.8f}, {0.6f, -0.8f}, {-0.8f, -0.6f}};
+        Rng step(seed ^ 0x2545f4914f6cdd1dull);
+        Tile const& tile = tiles[static_cast<std::size_t>(step.Below(Size(tiles)))];
+        float const length = STEPS[step.Below(5)];
+        float const* way = WAYS[step.Below(8)];
+        plan.Nudge(tile.tx, tile.tz, length * way[0], length * way[1]);
+        made.nudgeTile[0] = tile.tx;
+        made.nudgeTile[1] = tile.tz;
+        made.nudgeBy[0] = length * way[0];
+        made.nudgeBy[1] = length * way[1];
+        made.nudge = "tile (" + std::to_string(tile.tx) + ", " + std::to_string(tile.tz) + ") by (" +
+                     Num(1000.0 * length * way[0]) + ", " + Num(1000.0 * length * way[1]) + ") thousandths of a yard";
+    }
     made.mesh = plan.Build();
     if (describe)
         made.plan = plan.Describe();
@@ -2879,8 +2913,25 @@ void Tell(Case const& c, Answer const& reference, Answer const& got, std::string
               << " yd per entry" << (c.pieces ? ", with the pieces" : "") << "\n  from " << place(c.start) << "\n";
     for (Place const& end : c.ends)
         std::cout << "  to " << place(end) << "\n";
-    std::cout << "  reference: " << way(reference) << "\n  search: " << way(got) << "\n  "
-              << (why.empty() ? "green" : "red: " + why) << "\n";
+    std::cout << "  reference: " << way(reference) << "\n  search: " << way(got) << "\n";
+    if (!why.empty() && !got.polys.empty())
+    {
+        std::cout << "  its row:";
+        for (dtPolyRef ref : got.polys)
+        {
+            auto const found = std::find(mesh.polys.begin(), mesh.polys.end(), ref);
+            std::cout << " "
+                      << (found == mesh.polys.end() ? std::string("connection")
+                                                    : std::to_string(found - mesh.polys.begin()));
+        }
+        std::cout << "\n";
+        for (WaterEntry const& entry : got.waterEntries)
+        {
+            XZ const at = mesh.MapOf(entry.pos);
+            std::cout << "  an entry on piece " << entry.segment << " at (" << Num(at.x) << ", " << Num(at.z) << ")\n";
+        }
+    }
+    std::cout << "  " << (why.empty() ? "green" : "red: " + why) << "\n";
 }
 
 struct Options
@@ -2911,6 +2962,9 @@ struct RandomTally
     int sampled = 0;                // questions held against the coarse second answer
     double gap = 0.0;               // the farthest it lay above the reference's, yards
     std::vector<std::string> reds;  // the first few
+    int nudgedMeshes = 0;           // meshes built a second time with a tile off its place
+    int nudgedGreen = 0;            // the same questions on them, against the plain mesh's reference
+    int nudgedRed = 0;
     // meshes that hold: several tiles, a doorway over part of an edge, a doorway that ends inside an edge, a link
     // that leads one way, a vertex where a side goes straight on, water, polygons the bots' filter leaves out, two
     // floors, a polygon without area, connections
@@ -2947,6 +3001,12 @@ void AskRandom(Options const& options, int index, RandomTally& tally)
         return;
     }
     BuiltMesh const& mesh = *made.mesh;
+    RandomMesh const moved = made.tiles > 1 ? MakeRandom(seed, false, true) : RandomMesh();
+    if (made.tiles > 1 && !moved.mesh)
+        tally.Fault(label + ": it could not be built with a tile off its place");
+    tally.nudgedMeshes += moved.mesh ? 1 : 0;
+    if (tell && moved.mesh)
+        std::cout << label << ", built again with " << moved.nudge << "\n";
     if (tell)
         std::cout << label << " of seed " << options.seed << ", origin (" << mesh.origin[0] << ", " << mesh.origin[1]
                   << ", " << mesh.origin[2] << "):\n"
@@ -3046,12 +3106,117 @@ void AskRandom(Options const& options, int index, RandomTally& tally)
             ++tally.green;
         else if (++tally.red <= options.reds)
             tally.reds.push_back(c.name + (c.outward ? " (outward): " : " (to a goal): ") + why);
+        if (moved.mesh)
+        {
+            // the same question where two tiles hold their shared corners a rounding step apart; a place moves with
+            // its tile
+            Case there = c;
+            there.mesh = moved.mesh.get();
+            // the tile's step is up to 0.00095 yd, and up to 0.0011 yd as floats hold it at these coordinates: the
+            // two tiles hold a corner, and a doorway's line, that far apart
+            there.apart = 2e-3;
+            auto const carry = [&moved](Place& place)
+            {
+                dtMeshTile const* tile = nullptr;
+                dtPoly const* poly = nullptr;
+                if (!place.ref || dtStatusFailed(moved.mesh->nav->getTileAndPolyByRef(place.ref, &tile, &poly)))
+                    return;
+                if (tile->header->x != moved.nudgeTile[0] || tile->header->y != moved.nudgeTile[1])
+                    return;
+                place.pos[0] += moved.nudgeBy[0];
+                place.pos[2] += moved.nudgeBy[1];
+            };
+            carry(there.start);
+            for (Place& end : there.ends)
+                carry(end);
+            Answer const gotThere = Ask(there);
+            std::string const whyThere = JudgeAgainstReference(there, reference, gotThere);
+            if (tell && !whyThere.empty())
+            {
+                there.name += ", with " + moved.nudge;
+                Tell(there, reference, gotThere, whyThere);
+            }
+            if (whyThere.empty())
+                ++tally.nudgedGreen;
+            else if (++tally.nudgedRed <= options.reds)
+                tally.reds.push_back(c.name + ", with " + moved.nudge + ": " + whyThere);
+        }
     }
     for (int k = 0; k < 2; ++k)
         if (!references[k]->Faults().empty())
             tally.Fault(label + ": the reference: " + references[k]->Faults().front());
     if (references[1]->Folds())
         tally.Fault(label + ": two doorways of a polygon share a stretch of an edge, a fold");
+}
+
+// A field of 60 x 60 cells of 4 yd, as one tile or as tiles of 32 yd, open or with pillars and ponds on about an
+// eighth of its cells each, and an island apart from it. The search once made millions of nodes on it (the review of
+// PA104, finding B1): every vertex on a wall, a shore or a tile's border was a place to turn.
+constexpr int FIELD_CELLS = 60;
+
+struct FieldMesh
+{
+    std::unique_ptr<BuiltMesh> mesh;
+    Place from;
+    Place to;
+    Place isle;
+    int polys = 0;
+};
+
+FieldMesh MakeField(int tileYards, int percent)
+{
+    FieldMesh made;
+    MeshPlan plan("field", tileYards, 0.0f, 0.0f, 0.0f);
+    int first = -1;
+    int last = -1;
+    std::uint64_t state = 12345;
+    for (int c = 0; c < FIELD_CELLS; ++c)
+        for (int r = 0; r < FIELD_CELLS; ++r)
+        {
+            state = state * 6364136223846793005ull + 1442695040888963407ull;
+            int const roll = static_cast<int>((state >> 33) % 100);
+            bool const ends = (c == 0 && r == 0) || (c == FIELD_CELLS - 1 && r == FIELD_CELLS - 1);
+            if (!ends && roll < percent)
+                continue;
+            bool const wet = !ends && roll < 2 * percent;
+            last = plan.Rect(c * 4, r * 4, c * 4 + 4, r * 4 + 4, 0, wet ? WATER : GROUND);
+            first = first < 0 ? last : first;
+            ++made.polys;
+        }
+    int const isle = plan.Rect(300, 300, 304, 304);
+    made.mesh = plan.Build();
+    if (!made.mesh)
+        return made;
+    made.from = At(*made.mesh, first, 1, 1);
+    made.to = At(*made.mesh, last, FIELD_CELLS * 4 - 1.0f, FIELD_CELLS * 4 - 1.0f);
+    made.isle = At(*made.mesh, isle, 302, 302);
+    return made;
+}
+
+// A fold: the west edge of m (tile (1, 0), h = 1) is linked to two floors of tile (0, 0) that lie over each other,
+// low (h = 0, z 0..20) and up (h = 2, z south..20). low and up share no vertex and no link.
+//
+//   z=20 +----------+----+
+//        | low / up |  m |
+//   z=0  +----------+----+
+//       x=12        32   40
+struct FoldMesh
+{
+    std::unique_ptr<BuiltMesh> mesh;
+    int low = -1;
+    int up = -1;
+    int m = -1;
+};
+
+FoldMesh MakeFold(int south)
+{
+    FoldMesh made;
+    MeshPlan plan("fold", 32, 0.0f, 0.0f, 0.0f);
+    made.low = plan.Rect(12, 0, 32, 20, 0);
+    made.up = plan.Rect(12, south, 32, 20, 2);
+    made.m = plan.Rect(32, 0, 40, 20, 1);
+    made.mesh = plan.Build();
+    return made;
 }
 
 int Run(Options const& options)
@@ -3712,6 +3877,97 @@ int Run(Options const& options)
     }
 
     int const harnessFailed = failed;
+    // ----- a fold: from one floor to the other over the edge both are linked to, both ways
+    for (int south : {0, 12})
+    {
+        FoldMesh const fold = MakeFold(south);
+        std::string const label = south ? "fold, the upper floor on a part of the edge" : "fold";
+        Check(fold.mesh != nullptr, label + ": built");
+        if (!fold.mesh)
+            continue;
+        BuiltMesh const& m = *fold.mesh;
+        Check(
+            LinkTo(*m.nav, m.polys[static_cast<std::size_t>(fold.m)], m.polys[static_cast<std::size_t>(fold.low)]) &&
+                LinkTo(*m.nav, m.polys[static_cast<std::size_t>(fold.m)], m.polys[static_cast<std::size_t>(fold.up)]) &&
+                !LinkTo(*m.nav, m.polys[static_cast<std::size_t>(fold.up)],
+                        m.polys[static_cast<std::size_t>(fold.low)]),
+            label + ": m is linked to both floors, and they are not linked");
+        // whole edge: the way touches it at (32, 10), where the straight line to the end's mirror image crosses;
+        // part of the edge (z 12..20): that point lies outside the upper floor's doorway, so the way turns at (32, 12)
+        Place const high = At(m, fold.up, 14, south ? 14 : 2, 2);
+        Place const deep = At(m, fold.low, 14, south ? 2 : 18, 0);
+        double const want = south ? std::hypot(18.0, 2.0) + std::hypot(18.0, 10.0) : std::hypot(36.0, 16.0);
+        Settings settings;
+        settings.filter = &FilterOf(FilterKind::BOTS);
+        settings.maxNodes = 100000;
+        for (bool down : {true, false})
+        {
+            Answer const a = FindPath(*m.nav, settings, down ? high : deep, down ? deep : high);
+            double walked = 0.0;
+            for (std::size_t i = 0; i + 1 < a.points.size(); ++i)
+                walked += std::hypot(static_cast<double>(a.points[i + 1].pos[0]) - a.points[i].pos[0],
+                                     static_cast<double>(a.points[i + 1].pos[2]) - a.points[i].pos[2]);
+            bool const touch = a.points.size() == 3 && std::fabs(a.points[1].pos[0] - 32.0f) <= 1e-3f &&
+                               std::fabs(a.points[1].pos[2] - (south ? 12.0f : 10.0f)) <= 1e-3f &&
+                               a.points[1].kind == (south ? PointKind::CORNER : PointKind::FOLD);
+            Check(a.status == Status::FOUND && std::fabs(a.cost - want) <= 0.01 && std::fabs(walked - a.cost) <= 1e-3 &&
+                      touch && a.polys.size() == 3,
+                  label + (down ? ", down" : ", up") + ": " + Name(a.status) + ", cost " + Num(a.cost) + ", wanted " +
+                      Num(want) + ", " + std::to_string(a.points.size()) + " points, " +
+                      std::to_string(a.polys.size()) + " polygons in the row");
+        }
+    }
+
+    // ----- the search's work on a field of real size: a bound on the nodes of each question
+    {
+        struct FieldCase
+        {
+            int tileYards;
+            int percent;
+            double cost;
+            std::uint64_t goal;
+            std::uint64_t outward;
+            std::uint64_t isle;
+        };
+        static constexpr FieldCase FIELDS[4] = {{512, 0, 336.5828, 700, 135000, 135000},
+                                                {512, 12, 467.0594, 500000, 2140000, 2680000},
+                                                {32, 0, 336.5828, 700, 135000, 135000},
+                                                {32, 12, 467.0594, 500000, 2140000, 2680000}};
+        for (FieldCase const& f : FIELDS)
+        {
+            FieldMesh const field = MakeField(f.tileYards, f.percent);
+            std::string const label = "field, tiles of " + std::to_string(f.tileYards) + " yd, pillars and ponds on " +
+                                      std::to_string(f.percent) + " % of the cells each";
+            Check(field.mesh != nullptr, label + ": built");
+            if (!field.mesh)
+                continue;
+            Settings settings;
+            settings.filter = &FilterOf(FilterKind::BOTS);
+            auto const ask =
+                [&](std::string const& what, std::uint64_t most, bool outward, Place const& end, Status want)
+            {
+                settings.maxNodes = static_cast<std::size_t>(most + most / 2);  // whatever the search does
+                auto const t0 = std::chrono::steady_clock::now();
+                Answer const a = outward ? FindNearest(*field.mesh->nav, settings, field.from, {end})
+                                         : FindPath(*field.mesh->nav, settings, field.from, end);
+                double const ms =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                std::string const told = std::string(Name(a.status)) + ", cost " + Num(a.cost) + ", " +
+                                         std::to_string(a.points.size()) + " points, " +
+                                         std::to_string(a.counters.nodesMade) + " nodes (at most " +
+                                         std::to_string(most) + ")";
+                std::cout << "corner-path: " << label << ", " << field.polys << " polygons, " << what << ": " << told
+                          << ", " << Num(ms) << " ms, " << (a.counters.bytes / 1024) << " KiB\n";
+                Check(a.status == want && (want != Status::FOUND || std::fabs(a.cost - f.cost) <= 0.01) &&
+                          a.counters.nodesMade <= most,
+                      label + ", " + what + ": " + told);
+            };
+            ask("to the goal", f.goal, false, field.to, Status::FOUND);
+            ask("outward to the same end", f.outward, true, field.to, Status::FOUND);
+            ask("to an island, without the pieces", f.isle, false, field.isle, Status::NO_CONNECTION);
+        }
+    }
+
     std::cout << "corner-path: harness: " << passed << " passed, " << failed
               << " failed (the meshes as Detour built them, the judge on answers written by hand, the reference "
                  "answer)\n";
@@ -3790,9 +4046,12 @@ int Run(Options const& options)
               << tally.sampled << " random questions at most " << Num(tally.gap) << " yd (a cheaper one is a fault)\n";
     std::cout << "corner-path: random questions: " << tally.green << " green, " << tally.red << " red of "
               << (tally.green + tally.red) << " (one mesh again: --seed " << options.seed << " --mesh K)\n";
+    std::cout << "corner-path: the same questions on " << tally.nudgedMeshes
+              << " of the meshes built again with one tile a rounding step off its place: " << tally.nudgedGreen
+              << " green, " << tally.nudgedRed << " red of " << (tally.nudgedGreen + tally.nudgedRed) << "\n";
 
-    passed += green + tally.green;
-    failed += red + tally.red;
+    passed += green + tally.green + tally.nudgedGreen;
+    failed += red + tally.red + tally.nudgedRed;
     std::cout << "corner-path: " << passed << " passed, " << failed << " failed\n";
     return failed || harnessFailed ? 1 : 0;
 }
