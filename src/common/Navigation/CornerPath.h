@@ -1,0 +1,217 @@
+/*
+ * Copyright (C) 2016+     AzerothCore <www.azerothcore.org>, released under GNU GPL v2 license, you may redistribute it
+ * and/or modify it under version 2 of the License, or (at your option), any later version.
+ */
+
+#ifndef _ACORE_CORNER_PATH_H
+#define _ACORE_CORNER_PATH_H
+
+#include <cstddef>
+#include <cstdint>
+#include <unordered_map>
+#include <vector>
+
+#include "DetourNavMesh.h"
+#include "DetourNavMeshQuery.h"
+
+// A walk search over a Detour mesh that turns only at corners: the shortest way on the map from a point to a goal, or
+// outward from a point to the nearest of several ends. This header is the search's contract. The rules below are held
+// by the search and by the reference answer of its selftest alike (tests/corner-path-selftest.cpp), and each has a
+// case there.
+//
+// The pair includes Detour and the standard library only, and keeps nothing between calls: any thread may call it for
+// a mesh that nobody changes during the call.
+//
+// Axes and lengths. Positions are Detour's: (x, y, z) = world (y, height, x). "On the map" means Detour (x, z). Every
+// length here is measured on the map, in yards; heights never count. Lengths are doubles: world coordinates reach
+// thousands of yards as floats, so the search does its arithmetic in a type or a frame that keeps 0.01 yd.
+//
+// The rules
+//
+//  1. Floor. A polygon is floor when the filter passes it (dtQueryFilter::passFilter; getCost is never called). Every
+//     other polygon is a wall, like a missing one. A polygon without area is floor like any other: a way runs along
+//     its line.
+//
+//  2. A way is a row of floor polygons P0 .. Pn and a line of straight pieces drawn through them in that order. P0 is
+//     the polygon named for the start, Pn the one named for the end. Pi+1 follows Pi only through a link of Pi that
+//     names Pi+1: links, not dtPoly::neis, and never positions (floors lying over each other share places on the map
+//     and nothing else; a link may lead one way only). The line passes from Pi to Pi+1 in a point of that link's
+//     doorway (rule 3) and stays inside or on the border of the polygon it is in. A polygon may stand in the row more
+//     than once, and with a single point of the line.
+//
+//  3. Doorways. The doorway of a link inside a tile is the whole edge, both vertices included. The doorway of a link
+//     across a tile border is the part of this polygon's edge where the two polygons really meet on the map: the
+//     edge, cut to the stretch of the border line that the other polygon covers with its edges facing this side
+//     (neis == DT_EXT_LINK | the opposite side, on this edge's line within 0.01 yd, as Detour matches them). Both of
+//     its ends are included. Such a doorway ends at a vertex of one of the two tiles, often one that only one of
+//     them has and that lies inside the other's edge. dtLink::bmin and bmax are not used: they are cut to a byte (up
+//     to 1/255 of the edge off) and differ between the two directions.
+//
+//  4. Passing a vertex. By rule 2 a way passes a vertex from one polygon into another only along a row of polygons
+//     round that vertex, each linked to the next by an edge that ends there. Two polygons that touch in a vertex
+//     only, with a wall or a filtered polygon on either side, are not joined there.
+//
+//  5. Off-mesh connections are walked. A connection is a polygon of the row with two vertices and must pass the
+//     filter. The way steps onto it at one vertex, from the polygon that the connection's link at that vertex names,
+//     hops to the other vertex and leaves into the polygon that the link there names. It may step on at vertex 0
+//     always, at vertex 1 only when the connection is DT_OFFMESH_CON_BIDIR. The hop costs the distance on the map
+//     between the two vertices as the tile holds them. A connection whose end has no link is not walked.
+//
+//  6. Water. A polygon is water when (flags & Settings::waterFlags) != 0, whatever its depth. Each step of the row
+//     from a polygon that is not water to one that is, is an entry and costs Settings::waterEntryPenalty yards. Water
+//     to water and water to dry cost nothing. From this follows:
+//     - a way that starts in water has not entered it; a goal in water is paid for;
+//     - a start or an end on an edge or on a vertex is wet or dry as the polygon the caller names for it;
+//     - a way along a shore edge is dry (it runs in the dry polygon), so the way round a pond costs no entry;
+//     - a way through a shore vertex pays where its row round the vertex (rule 4) steps from dry to water: passing a
+//       pond's corner on the dry side is free, and so is a straight line through it from dry to dry.
+//
+//  7. Cost. cost = mapLength + waterEntryPenalty * entries. That is the one cost: no area cost, no slope and no
+//     height term. The search answers a way of the lowest cost; of several ways (or ends) whose costs are equal, any.
+//     "Length" in the selftest's invariant is this cost; mapLength is the yards walked, hops included.
+//
+//  8. The answer's points are the start, the turns and the end. A way of the lowest cost turns only at vertices: the
+//     corners of a wall (a filtered polygon is a wall) and of a shore. The answer lists a vertex only where the way
+//     changes direction there. It never lists a point inside an edge (where the line crosses an edge or a shore) and
+//     never a point where the way goes straight on: none of its corners lies on the straight line between its
+//     neighbours (within 0.001 yd). Both ends of a connection it walks are always listed. Start and end are listed
+//     also when they are the same place.
+//
+//  9. No connection. Status::NO_CONNECTION means that no way (rule 2) exists. It is answered from the pieces, before
+//     any search, when the caller hands them in and they hold both ends apart; else after the search has run dry.
+//     There is no limit that answers "no connection": a search that gives up answers Status::LIMIT.
+//
+// What the rules lean on. Rule 8 needs a mesh without folds: across every link the two polygons lie on opposite sides
+// of their shared edge on the map. That holds when all polygons wind the same way (dtTriArea2D > 0), as Recast builds
+// them. Where a tile holds a polygon wound the other way, the answer is still a way by rules 1 to 7, but not always
+// the shortest one.
+namespace Acore::CornerPath
+{
+// How far outside its polygon (on the map, yards) a start or an end may lie and still count as lying in it.
+inline constexpr double PLACE_SLACK = 0.01;
+
+enum class Status : std::uint8_t
+{
+    NOT_ANSWERED,   // nothing was searched (what a default Answer says)
+    FOUND,          // a way of the lowest cost
+    NO_CONNECTION,  // no way exists (rule 9)
+    BAD_INPUT,      // no filter, or a start or an end that is not a place on the floor
+    LIMIT           // the search gave up at Settings::maxNodes; nothing is known
+};
+
+// A start or an end: a position and the polygon it lies in. The polygon is named, never looked up by position: two
+// floors may lie over each other, and on an edge or a vertex it says which side the place is on (rule 6). A place is
+// good when its polygon exists, passes the filter, is not an off-mesh connection, and holds the position on the map
+// within PLACE_SLACK.
+struct Place
+{
+    dtPolyRef ref = 0;
+    float pos[3] = {0.0f, 0.0f, 0.0f};
+};
+
+struct Settings
+{
+    // Which polygons are floor (rule 1). Required.
+    dtQueryFilter const* filter = nullptr;
+    // The polygon flags that mean water (NAV_WATER of MapDefines.h; on generated tiles flags == area).
+    unsigned short waterFlags = 0x08;
+    // Yards per entry into water (rule 6). The variants of how entries are counted get their settings here.
+    double waterEntryPenalty = 40.0;
+    // 0: no limit. Else the search answers Status::LIMIT once it has made this many nodes without an answer.
+    std::size_t maxNodes = 0;
+};
+
+enum class PointKind : std::uint8_t
+{
+    START,
+    CORNER,            // a vertex of the mesh where the way turns
+    CONNECTION_START,  // the vertex of an off-mesh connection where the way steps onto it
+    CONNECTION_END,    // the vertex where it steps off
+    END
+};
+
+struct PathPoint
+{
+    float pos[3] = {0.0f, 0.0f, 0.0f};
+    PointKind kind = PointKind::START;
+    // The vertex this point is: a polygon that has it and its index in dtPoly::verts. For a connection's end: the
+    // connection and 0 or 1. For start and end: 0 and -1.
+    dtPolyRef vertexPoly = 0;
+    int vertexIndex = -1;
+    // Index into Answer::polys of the polygon in which the piece that leaves this point starts; that polygon holds
+    // the point. For the last point: the last index.
+    std::uint32_t firstPoly = 0;
+};
+
+struct WaterEntry
+{
+    // Where the line is when the row steps into water: on a shore edge, at a vertex, or at a connection's end.
+    float pos[3] = {0.0f, 0.0f, 0.0f};
+    // The piece it lies on: from points[segment] to points[segment + 1].
+    std::uint32_t segment = 0;
+    dtPolyRef from = 0;
+    dtPolyRef into = 0;
+};
+
+struct Counters
+{
+    // Search nodes made (each an interval on an edge with its root). 0 when no search ran.
+    std::uint64_t nodesMade = 0;
+    // Polygons whose edges the search looked at, counted each time. 0 when no search ran.
+    std::uint64_t polysTouched = 0;
+};
+
+struct Answer
+{
+    Status status = Status::NOT_ANSWERED;
+    // Start, turns, end (rule 8). At least two when FOUND, else empty.
+    std::vector<PathPoint> points;
+    // The row of rule 2, connections included: from the start's polygon to the end's, each linked to the next. The
+    // piece from points[i] to points[i + 1] crosses polys[points[i].firstPoly] .. polys[points[i + 1].firstPoly]. A
+    // polygon the way only passes in a vertex stands with either of the two pieces that meet there.
+    std::vector<dtPolyRef> polys;
+    // One per step of the row from dry to water, in order (rule 6).
+    std::vector<WaterEntry> waterEntries;
+    // Yards walked on the map, hops included.
+    double mapLength = 0.0;
+    // mapLength + waterEntryPenalty * waterEntries.size() (rule 7).
+    double cost = 0.0;
+    // Which end was reached: its index in the caller's list (0 for FindPath). -1 unless FOUND.
+    int end = -1;
+    Counters counters;
+};
+
+// Which polygons no way can join: the pieces of the floor under one filter, for the tiles the mesh held when they were
+// built. An explicit object of the caller, who rebuilds it when the mesh gains or loses a tile; nothing here is global.
+class Pieces
+{
+public:
+    // True only when no way leads from one polygon to the other, in either direction: a link that leads one way only
+    // joins its two polygons. False means "not known to be apart", also for a polygon this object has not seen.
+    // Two floor polygons that no chain of links joins are apart.
+    bool Apart(dtPolyRef from, dtPolyRef to) const;
+
+    std::size_t PolygonCount() const { return _piece.size(); }
+
+private:
+    friend Pieces BuildPieces(dtNavMesh const& mesh, dtQueryFilter const& filter);
+
+    std::unordered_map<dtPolyRef, std::uint32_t> _piece;
+};
+
+// Floods the floor once through its links.
+Pieces BuildPieces(dtNavMesh const& mesh, dtQueryFilter const& filter);
+
+// The way of the lowest cost from start to goal. The estimate is the straight distance on the map.
+// pieces: optional; they must have been built for this mesh and settings.filter.
+Answer FindPath(dtNavMesh const& mesh, Settings const& settings, Place const& start, Place const& goal,
+                Pieces const* pieces = nullptr);
+
+// Outward from start, with no estimate, to the end that is cheapest to reach; it stops at the first end it reaches.
+// Ends that are not good places are left out. BAD_INPUT when the start is bad or no end is good; NO_CONNECTION when
+// no good end can be reached. Several ends may lie in one polygon, also in the start's.
+Answer FindNearest(dtNavMesh const& mesh, Settings const& settings, Place const& start, std::vector<Place> const& ends,
+                   Pieces const* pieces = nullptr);
+}  // namespace Acore::CornerPath
+
+#endif  // _ACORE_CORNER_PATH_H

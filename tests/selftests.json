@@ -1,0 +1,25 @@
+{
+  "tests": [
+    {
+      "file": "corner-path-selftest.cpp",
+      "includes": [
+        "src/common/Navigation",
+        "deps/recastnavigation/Detour/Include"
+      ],
+      "sources": [
+        "src/common/Navigation/CornerPath.cpp",
+        "deps/recastnavigation/Detour/Source/DetourAlloc.cpp",
+        "deps/recastnavigation/Detour/Source/DetourAssert.cpp",
+        "deps/recastnavigation/Detour/Source/DetourCommon.cpp",
+        "deps/recastnavigation/Detour/Source/DetourNavMesh.cpp",
+        "deps/recastnavigation/Detour/Source/DetourNavMeshBuilder.cpp",
+        "deps/recastnavigation/Detour/Source/DetourNavMeshQuery.cpp",
+        "deps/recastnavigation/Detour/Source/DetourNode.cpp"
+      ],
+      "flags": [
+        "/O2"
+      ],
+      "success": "corner-path: \\d+ passed, 0 failed"
+    }
+  ]
+}
