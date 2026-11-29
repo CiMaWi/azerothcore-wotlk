@@ -4182,6 +4182,68 @@ int Run(Options const& options)
         }
     }
 
+    // ----- a fold, with an end nearer to the folded edge than two tiles hold one border apart: a way all the same
+    {
+        FoldMesh const fold = MakeFold(0);
+        if (fold.mesh)
+        {
+            BuiltMesh const& m = *fold.mesh;
+            Settings settings;
+            settings.filter = &FilterOf(FilterKind::BOTS);
+            settings.maxNodes = 100000;
+            Place const beside = At(m, fold.low, 31.995f, 10, 0);
+            Place const high = At(m, fold.up, 14, 10, 2);
+            for (bool down : {true, false})
+            {
+                Answer const a = FindPath(*m.nav, settings, down ? high : beside, down ? beside : high);
+                Check(a.status == Status::FOUND && std::fabs(a.cost - 18.005) <= 0.01 && a.polys.size() == 3,
+                      std::string("fold, an end 0.005 yd from the edge") + (down ? ", down" : ", up") + ": " +
+                          Name(a.status) + ", cost " + Num(a.cost) + ", wanted 18.0050");
+            }
+        }
+    }
+
+    // ----- two floors over each other between two borders that both fold (the next tiles' edges are linked to
+    // both): a way folds at the nearer border, and a search that finds no way ends instead of going to and fro
+    {
+        MeshPlan plan("mirrors", 32, 0.0f, 0.0f, 0.0f);
+        plan.Rect(24, 0, 32, 20, 1);
+        int const low = plan.Rect(32, 0, 64, 20, 0);
+        int const up = plan.Rect(32, 0, 64, 20, 2);
+        plan.Rect(64, 0, 72, 20, 1);
+        int const isle = plan.Rect(80, 40, 88, 48, 0);
+        std::unique_ptr<BuiltMesh> const built = plan.Build();
+        Check(built != nullptr, "mirrors: built");
+        if (built)
+        {
+            BuiltMesh const& m = *built;
+            Settings settings;
+            settings.filter = &FilterOf(FilterKind::BOTS);
+            settings.maxNodes = 100000;
+            double const want = std::hypot(30.0, 14.0);
+            for (bool down : {true, false})
+            {
+                Place const deep = At(m, low, 34, 3, 0);
+                Place const high = At(m, up, 60, 17, 2);
+                Answer const a = FindPath(*m.nav, settings, down ? high : deep, down ? deep : high);
+                Check(a.status == Status::FOUND && std::fabs(a.cost - want) <= 0.01 && a.points.size() == 3 &&
+                          a.points[1].kind == PointKind::FOLD,
+                      std::string("mirrors") + (down ? ", down" : ", up") + ": " + Name(a.status) + ", cost " +
+                          Num(a.cost) + ", wanted " + Num(want));
+            }
+            Place const from = At(m, low, 48, 10, 0);
+            Place const off = At(m, isle, 84, 44, 0);
+            for (bool outward : {false, true})
+            {
+                Answer const a =
+                    outward ? FindNearest(*m.nav, settings, from, {off}) : FindPath(*m.nav, settings, from, off);
+                Check(a.status == Status::NO_CONNECTION && a.counters.nodesMade <= 1000,
+                      std::string("mirrors, to an island") + (outward ? ", outward" : "") + ": " + Name(a.status) +
+                          ", " + std::to_string(a.counters.nodesMade) + " nodes, at most 1000 wanted");
+            }
+        }
+    }
+
     // ----- the search's work on a field of real size: a bound on the nodes of each question
     {
         struct FieldCase

@@ -1499,26 +1499,27 @@ private:
     // Two doorways that share one point only are no fold: the row round that vertex is walked in place.
     void Fold(Node const& node, Node next, View const& view, Door const& door, double cost)
     {
-        // A root as near to the edge's line as two tiles may hold one border apart is on that border: its ways along
-        // the edge are walked in place and as rays, and its mirror image would be the root again.
-        Vec const first = view.v[door.edge];
-        Vec const second = view.v[(door.edge + 1) % view.count];
-        if (node.atRoot || node.wedge.ray || node.wedge.full || node.parent == NONE ||
-            Cross(second - first, _roots[node.root].at - first) <= WELD * Dist(first, second))
+        // The caller has found the root outside the edge. A root on the edge's line (every border vertex, by Spot)
+        // never comes here: its ways along the edge are walked in place and as rays.
+        if (node.atRoot || node.wedge.ray || node.wedge.full || node.parent == NONE)
             return;
         dtPolyRef const before = _nodes[node.parent].poly;
         bool through = false;
         for (Door const& other : _doors)
             through = through || (other.edge == door.edge && other.to == before);
-        // the way does not come back into a polygon it has been in at this touch of the edge: the row would go round
-        bool been = door.to == before;
-        for (Node const* at = &node; !been && at->step == Step::FOLD && at->parent != NONE;)
-        {
-            at = &_nodes[at->parent];
-            been = at->poly == door.to || (at->parent != NONE && _nodes[at->parent].poly == door.to);
-        }
-        if (!through || been)
+        if (!through)
             return;
+        // The way does not come back into a polygon it has been in since its last turn. Up to here it is one straight
+        // line, seen from the root's images, and the polygon is convex: from where the line was in it to where it
+        // would come back, the straight piece inside the polygon is no longer and makes no entry. Without this the
+        // row would go round at one touch of an edge, and to and fro for ever between two borders that both fold.
+        for (std::uint32_t at = node.parent; at != NONE; at = _nodes[at].parent)
+        {
+            if (_nodes[at].poly == door.to)
+                return;
+            if (_nodes[at].step != Step::DOOR && _nodes[at].step != Step::FOLD)
+                break;
+        }
         Vec const va = view.v[door.edge];
         Vec const vb = view.v[(door.edge + 1) % view.count];
         bool fresh = false;
