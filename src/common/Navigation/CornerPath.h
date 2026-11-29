@@ -45,7 +45,10 @@
 //     (neis == DT_EXT_LINK | the opposite side, on this edge's line within 0.01 yd, as Detour matches them). Both of
 //     its ends are included. Such a doorway ends at a vertex of one of the two tiles, often one that only one of
 //     them has and that lies inside the other's edge. dtLink::bmin and bmax are not used: they are cut to a byte (up
-//     to 1/255 of the edge off) and differ between the two directions.
+//     to 1/255 of the edge off) and differ between the two directions. Where both tiles have a vertex at the
+//     doorway's end and hold it at two places (Detour links edges that lie up to 0.01 yd apart), these are two
+//     vertices: a way that turns there behind the doorway turns at the vertex of the tile it has stepped into, and
+//     its cost is the lowest within the distance between the two.
 //
 //  4. Passing a vertex. By rule 2 a way passes a vertex from one polygon into another only along a row of polygons
 //     round that vertex, each linked to the next by an edge that ends there. Two polygons that touch in a vertex
@@ -90,6 +93,11 @@
 //     get a floor at its foot and another at its head, one lying over the other. The shortest way from one of those
 //     floors to the other touches that edge in a point that is no vertex.
 // Where a mesh has a fold, the answer is still a way by rules 1 to 7, but not always the shortest one.
+//
+// Rule 4 needs the corner that two tiles share at a border to lie at one place on the map. Where the two tiles hold
+// it a rounding step apart, the turn behind the doorway is taken care of (rule 3; the selftest's twins, 0.0005 yd
+// apart). Not proven, and possibly missed: a way whose row round such a corner crosses the border without turning
+// behind that doorway and then passes a doorway inside the second tile that ends at its twin.
 namespace Acore::CornerPath
 {
 // How far outside its polygon (on the map, yards) a start or an end may lie and still count as lying in it.

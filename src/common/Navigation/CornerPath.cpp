@@ -24,6 +24,11 @@
 //     may turn there: a new root behind the doorway, which sees the half plane on that end's side.
 //   - The open list is ordered by the cost so far plus the straight distance through the node's interval to the goal.
 //     An end is a node of its own with its full cost, and the search stops when one is taken from the list.
+//   - The outward form has no goal to aim at. Its list is ordered by the cost so far plus the distance from the root
+//     to the node's interval: no way through the node costs less, and no node behind it lies below it. So the nodes
+//     leave the list in the order of their cost, and the first end taken from it is the cheapest of all ends.
+//   - The pieces are flooded over every link between two floor polygons, both ways, also over a link the search does
+//     not walk. So two polygons of different pieces are joined by no way, whichever way the links lead.
 //
 // Everything is measured in doubles on the map (Detour x and z). A float holds a vertex exactly as a double, so no
 // frame is needed.
@@ -301,11 +306,14 @@ struct End
 };
 
 // A doorway of the polygon that is being opened (rule 3). `a` is the end towards the edge's first vertex: the left
-// one, seen from inside.
+// one, seen from inside. A border doorway's end that is this polygon's own vertex may have a twin: the vertex of the
+// polygon behind the doorway that is the same corner, held by the other tile (up to 0.01 yd away, as Detour links).
 struct Door
 {
     End a;
     End b;
+    End twinA;
+    End twinB;
     dtPolyRef to = 0;
     int edge = 0;
     bool wet = false;
@@ -622,14 +630,22 @@ private:
         }
         if (!any)
             return false;
+        End twinLo;
+        End twinHi;
         if (Beside(upright, low.at) > Beside(upright, lo.at))
             lo = low;
+        else if (Dist(low.at, lo.at) <= 0.01)
+            twinLo = low;
         if (Beside(upright, high.at) < Beside(upright, hi.at))
             hi = high;
+        else if (Dist(high.at, hi.at) <= 0.01)
+            twinHi = high;
         if (!(Beside(upright, hi.at) > Beside(upright, lo.at)))
             return false;
         door.a = forward ? lo : hi;
         door.b = forward ? hi : lo;
+        door.twinA = forward ? twinLo : twinHi;
+        door.twinB = forward ? twinHi : twinLo;
         return true;
     }
 
@@ -815,16 +831,22 @@ private:
         if (length <= AT)
             return;
         Vec const dir = {d.x / length, d.z / length};
-        std::uint32_t const made = MakeRoot(door.to, end.at, cost + length, left ? Side::LEFT : Side::RIGHT, dir);
+        // Behind a border doorway the root is the vertex of the tile the way has stepped into. Two tiles may hold one
+        // corner at two places, a rounding step apart: a root at this tile's vertex would lie beside the polygons
+        // round its twin, and the row round the corner (rule 4) would break off. The way steps from one to the other.
+        End const& twin = left ? door.twinA : door.twinB;
+        End const& at = twin.vert ? twin : end;
+        double const reach = length + Dist(end.at, at.at);
+        std::uint32_t const made = MakeRoot(door.to, at.at, cost + reach, left ? Side::LEFT : Side::RIGHT, dir);
         if (made == NONE)
             return;
-        _roots[made].vert = end.vert;
-        _roots[made].vertexPoly = end.poly;
-        _roots[made].vertexIndex = end.index;
+        _roots[made].vert = at.vert;
+        _roots[made].vertexPoly = at.poly;
+        _roots[made].vertexIndex = at.index;
         Node node;
         node.wedge.left = left ? Back(dir) : dir;
         node.wedge.right = left ? dir : Back(dir);
-        node.a = node.b = end.at;
+        node.a = node.b = at.at;
         node.poly = door.to;
         node.parent = through;
         node.root = made;
@@ -832,7 +854,7 @@ private:
         node.atRoot = true;
         bool fresh = false;
         _table.At(Key{{KEY_AT_ROOT | made, door.to, 0, 0}}, 0, fresh);
-        Push(node, cost + length + Ahead(end.at));
+        Push(node, cost + reach + Ahead(at.at));
     }
 
     // Rule 5: to the connection's end, onto it, along it and off: a root at its far end, which sees all round.
@@ -1068,11 +1090,62 @@ private:
 };
 }  // namespace
 
-// Seam (PA104b): the pieces are still the stub's. BuildPieces floods the floor through its links, both ways, and
-// Apart compares two polygons' pieces; Search::Run already answers from them before it searches.
-bool Pieces::Apart(dtPolyRef, dtPolyRef) const { return false; }
+bool Pieces::Apart(dtPolyRef from, dtPolyRef to) const
+{
+    auto const first = _piece.find(from);
+    auto const second = _piece.find(to);
+    return first != _piece.end() && second != _piece.end() && first->second != second->second;
+}
 
-Pieces BuildPieces(dtNavMesh const&, dtQueryFilter const&) { return Pieces(); }
+Pieces BuildPieces(dtNavMesh const& mesh, dtQueryFilter const& filter)
+{
+    Pieces pieces;
+    std::vector<dtPolyRef> floor;
+    for (int t = 0; t < mesh.getMaxTiles(); ++t)
+    {
+        dtMeshTile const* tile = mesh.getTile(t);
+        if (!tile || !tile->header)
+            continue;
+        dtPolyRef const base = mesh.getPolyRefBase(tile);
+        for (int p = 0; p < tile->header->polyCount; ++p)
+        {
+            dtPolyRef const ref = base | static_cast<dtPolyRef>(p);
+            if (!filter.passFilter(ref, tile, &tile->polys[p]))
+                continue;
+            pieces._piece.emplace(ref, static_cast<std::uint32_t>(floor.size()));
+            floor.push_back(ref);
+        }
+    }
+
+    // every polygon starts as a piece of its own; a link between two of them makes their pieces one
+    std::vector<std::uint32_t> head(floor.size(), 0);
+    for (std::size_t i = 0; i < head.size(); ++i)
+        head[i] = static_cast<std::uint32_t>(i);
+    auto const headOf = [&head](std::uint32_t i)
+    {
+        while (head[i] != i)
+        {
+            head[i] = head[head[i]];
+            i = head[i];
+        }
+        return i;
+    };
+    for (std::size_t i = 0; i < floor.size(); ++i)
+    {
+        dtMeshTile const* tile = nullptr;
+        dtPoly const* poly = nullptr;
+        mesh.getTileAndPolyByRefUnsafe(floor[i], &tile, &poly);
+        for (unsigned int l = poly->firstLink; l != DT_NULL_LINK; l = tile->links[l].next)
+        {
+            auto const other = pieces._piece.find(tile->links[l].ref);
+            if (other != pieces._piece.end())
+                head[headOf(static_cast<std::uint32_t>(i))] = headOf(other->second);
+        }
+    }
+    for (std::size_t i = 0; i < floor.size(); ++i)
+        pieces._piece[floor[i]] = headOf(static_cast<std::uint32_t>(i));
+    return pieces;
+}
 
 Answer FindPath(dtNavMesh const& mesh, Settings const& settings, Place const& start, Place const& goal,
                 Pieces const* pieces)
@@ -1081,10 +1154,10 @@ Answer FindPath(dtNavMesh const& mesh, Settings const& settings, Place const& st
     return search.Run(start, &goal, 1, true, pieces);
 }
 
-// Seam (PA104b): the outward form is still the stub's. Search::Run takes several ends and orders its open list
-// without an estimate when it is told so: Run(start, ends.data(), ends.size(), false, pieces) is the call to prove.
-Answer FindNearest(dtNavMesh const&, Settings const&, Place const&, std::vector<Place> const&, Pieces const*)
+Answer FindNearest(dtNavMesh const& mesh, Settings const& settings, Place const& start, std::vector<Place> const& ends,
+                   Pieces const* pieces)
 {
-    return Answer();
+    Search search(mesh, settings);
+    return search.Run(start, ends.data(), ends.size(), false, pieces);
 }
 }  // namespace Acore::CornerPath

@@ -8,7 +8,7 @@
 //   1. a builder that makes small Detour meshes from lists of polygons in whole yards (MeshPlan);
 //   2. the meshes: a wall, a pond, a river with a bridge, a marsh of ponds, two floors joined by a ramp, three tiles
 //      with doorways that cover part of an edge, polygons the filter leaves out, polygons that touch in a vertex
-//      only, a ledge with off-mesh connections;
+//      only, a ledge with off-mesh connections, two tiles whose shared corner lies a rounding step apart;
 //   3. the cases: a start, one or several ends, and the answer worked out by hand (its cost, its entries into water,
 //      its turns). Three of them are the hand-computed lengths the reference answer must agree with;
 //   4. a judge that reads an answer against its case and against Detour's own tables, proven on answers written by
@@ -18,12 +18,11 @@
 //      second, coarse answer that knows nothing of sight;
 //   6. random meshes from a logged seed, and the invariant on them: the search's cost is the reference's within
 //      0.01 yd, and it finds a way exactly when the reference does.
-// Run by the hub's tools/selftests.js (tests/selftests.json). It is red until the search is written: the stub in
-// CornerPath.cpp answers nothing.
+// Run by the hub's tools/selftests.js (tests/selftests.json), which asks for 10,000 random meshes.
 //
 // Arguments: --seed N (the seed of the random meshes; it is printed), --meshes N (how many), --mesh K (only random
 // mesh K of that seed, with its plan, its questions and the reference's ways), --sampled N (on how many of the
-// meshes the reference is held against the coarse answer).
+// meshes the reference is held against the coarse answer), --reds N (how many red random questions are told).
 //
 // Plans are drawn with x to the right and z up, in yards from the plan's origin; h is the height. Detour's x and z are
 // the plan's x and z plus the origin.
@@ -167,6 +166,9 @@ public:
     {
         return Poly({{x0, z0, h}, {x0, z1, h}, {x1, z1, h}, {x1, z0, h}}, area, weld);
     }
+
+    // Builds one tile so many yards off its place on the map: its vertices no longer meet the next tile's exactly.
+    void Nudge(int tileX, int tileZ, float dx, float dz) { _nudges[{tileX, tileZ}] = {dx, dz}; }
 
     // An off-mesh connection from one point to another; both must lie inside a polygon.
     int Con(P3 from, P3 to, bool bothWays)
@@ -390,9 +392,15 @@ private:
         create.offMeshConCount = static_cast<int>(cons.size());
         create.tileX = tileX;
         create.tileY = tileZ;
+        auto const nudge = _nudges.find({tileX, tileZ});
         create.bmin[0] = _origin[0] + static_cast<float>(tileX * _tileYards);
         create.bmin[1] = _origin[1];
         create.bmin[2] = _origin[2] + static_cast<float>(tileZ * _tileYards);
+        if (nudge != _nudges.end())
+        {
+            create.bmin[0] += nudge->second[0];
+            create.bmin[2] += nudge->second[1];
+        }
         create.bmax[0] = create.bmin[0] + static_cast<float>(_tileYards);
         create.bmax[1] = _origin[1] + 64.0f;
         create.bmax[2] = create.bmin[2] + static_cast<float>(_tileYards);
@@ -429,6 +437,7 @@ private:
     std::array<float, 3> _origin;
     std::vector<PlanPoly> _polys;
     std::vector<PlanCon> _cons;
+    std::map<std::array<int, 2>, std::array<float, 2>> _nudges;
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -907,6 +916,14 @@ struct Case
         return *this;
     }
 
+    // The mesh does not lie on the builder's grid, where alone the reference's tests are exact: the answer by hand
+    // stands alone.
+    Case& ByHand()
+    {
+        byHand = true;
+        return *this;
+    }
+
     std::string name;
     BuiltMesh const* mesh = nullptr;
     FilterKind filter = FilterKind::BOTS;
@@ -917,6 +934,7 @@ struct Case
     std::size_t maxNodes = 0;
     double penalty = PENALTY;  // yards per entry into water
     double slack = 0.0;        // how far outside their polygons the case's places may lie
+    bool byHand = false;       // the reference is not asked
     Status wantStatus = Status::FOUND;
     double wantCost = 0.0;
     std::size_t wantEntries = 0;
@@ -2077,6 +2095,36 @@ TilesMesh MakeTiles()
     return m;
 }
 
+// Two tiles whose shared corner does not lie at one place: the east tile is built a rounding step (dx, dz) off its
+// place, as two real tiles may be whose border vertices were worked out apart. Detour links edges that lie up to
+// 0.01 yd apart, so a and b are linked; the corner at (32, 16) is two vertices, a's and the one b and b2 share.
+//
+//   z=32                +-----------+
+//                       | b2      / |
+//   z=16  +-------------+      /    |
+//         |      a      |   /    b  |
+//   z=0   +-------------+-----------+
+//        x=16           32          48
+constexpr float TWIN_STEP = 0.0005f;  // yards
+
+struct TwinsMesh
+{
+    std::unique_ptr<BuiltMesh> mesh;
+    int a, b, b2;
+};
+
+TwinsMesh MakeTwins(std::string name, float dx, float dz)
+{
+    MeshPlan plan(std::move(name), 32, 0.0f, 0.0f, 0.0f);
+    TwinsMesh m;
+    m.a = plan.Rect(16, 0, 32, 16);
+    m.b = plan.Poly({{32, 0, 0}, {32, 16, 0}, {48, 32, 0}, {48, 0, 0}});
+    m.b2 = plan.Poly({{32, 16, 0}, {32, 32, 0}, {48, 32, 0}});
+    plan.Nudge(1, 0, dx, dz);
+    m.mesh = plan.Build();
+    return m;
+}
+
 // A field with a block the bots' filter leaves out (magma and steep ground), a strip of slime that parts the field
 // from the land j1/j2, and an island:
 //
@@ -2978,9 +3026,17 @@ int Run(Options const& options)
     MagmaMesh const magma = MakeMagma();
     ContactsMesh const contacts = MakeContacts();
     LedgeMesh const ledge = MakeLedge();
-    std::vector<BuiltMesh const*> const meshes = {wall.mesh.get(),  pond.mesh.get(),     river.mesh.get(),
-                                                  marsh.mesh.get(), floors.mesh.get(),   tiles.mesh.get(),
-                                                  magma.mesh.get(), contacts.mesh.get(), ledge.mesh.get()};
+    // the east tile a step to the east or west, and half a step to the north or south
+    std::vector<TwinsMesh> twinsMeshes;
+    twinsMeshes.push_back(MakeTwins("twins east north", TWIN_STEP, 0.5f * TWIN_STEP));
+    twinsMeshes.push_back(MakeTwins("twins east south", TWIN_STEP, -0.5f * TWIN_STEP));
+    twinsMeshes.push_back(MakeTwins("twins west north", -TWIN_STEP, 0.5f * TWIN_STEP));
+    twinsMeshes.push_back(MakeTwins("twins west south", -TWIN_STEP, -0.5f * TWIN_STEP));
+    std::vector<BuiltMesh const*> meshes = {wall.mesh.get(),  pond.mesh.get(),     river.mesh.get(),
+                                            marsh.mesh.get(), floors.mesh.get(),   tiles.mesh.get(),
+                                            magma.mesh.get(), contacts.mesh.get(), ledge.mesh.get()};
+    for (TwinsMesh const& twins : twinsMeshes)
+        meshes.push_back(twins.mesh.get());
     for (BuiltMesh const* mesh : meshes)
         if (!mesh)
         {
@@ -2991,6 +3047,18 @@ int Run(Options const& options)
     // ----- the meshes are what their plans say, by Detour's own tables
     for (BuiltMesh const* mesh : meshes)
         Check(WoundBack(*mesh) == 0, mesh->name + ": no polygon winds the other way");
+    for (TwinsMesh const& twins : twinsMeshes)
+    {
+        BuiltMesh const& m = *twins.mesh;
+        auto const r = [&m](int poly) { return m.polys[static_cast<std::size_t>(poly)]; };
+        Check(TileCount(m) == 2 && Linked(m, r(twins.a), r(twins.b)) && Linked(m, r(twins.b), r(twins.a)) &&
+                  Linked(m, r(twins.b), r(twins.b2)) && !Linked(m, r(twins.a), r(twins.b2)),
+              m.name + ": a and b are linked over the border, a and b2 are not");
+        double nearest = 1e9;
+        for (XZ const& corner : Corners(m, r(twins.b2)))
+            nearest = std::min(nearest, Dist(corner, XZ{32.0, 16.0}));
+        Check(nearest > 1e-4 && nearest < 1e-3, m.name + ": the corner is two vertices less than 0.001 yd apart");
+    }
     {
         BuiltMesh const& m = *wall.mesh;
         auto const r = [&m](int poly) { return m.polys[static_cast<std::size_t>(poly)]; };
@@ -3259,6 +3327,24 @@ int Run(Options const& options)
                 .Turns({{6, 10}, {6, 10}}));
     }
 
+    // twins: a border corner that two tiles hold a rounding step apart is passed like one corner, from either side
+    for (TwinsMesh const& twins : twinsMeshes)
+    {
+        BuiltMesh const& m = *twins.mesh;
+        add(Way(m.name + "/straight through the doorway", m, At(m, twins.a, 20, 8), At(m, twins.b, 44, 8))
+                .Costs(24.0)
+                .Points(2)
+                .ByHand());
+        add(Way(m.name + "/round the corner", m, At(m, twins.a, 20, 14), At(m, twins.b2, 34, 28))
+                .Costs(2.0 * std::sqrt(148.0))
+                .Points(3)
+                .ByHand());
+        add(Way(m.name + "/round the corner, back", m, At(m, twins.b2, 34, 28), At(m, twins.a, 20, 14))
+                .Costs(2.0 * std::sqrt(148.0))
+                .Points(3)
+                .ByHand());
+    }
+
     // tiles: doorways that cover part of an edge, and corners that only one tile has
     {
         BuiltMesh const& m = *tiles.mesh;
@@ -3510,7 +3596,7 @@ int Run(Options const& options)
         }
         // a place in the slack outside its polygon is the search's own affair: the reference wants it in or on, and
         // the case's answer by hand stands alone
-        if (c.slack > 0.0)
+        if (c.slack > 0.0 || c.byHand)
             continue;
         std::string const why = Judge(c, answer);
         Check(why.empty(), "reference, " + c.name + ": " + why);
