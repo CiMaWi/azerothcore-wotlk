@@ -8,7 +8,8 @@
 //   1. a builder that makes small Detour meshes from lists of polygons in whole yards (MeshPlan);
 //   2. the meshes: a wall, a pond, a river with a bridge, a marsh of ponds, two floors joined by a ramp, three tiles
 //      with doorways that cover part of an edge, polygons the filter leaves out, polygons that touch in a vertex
-//      only, a ledge with off-mesh connections, two tiles whose shared corner lies a rounding step apart;
+//      only, a ledge with off-mesh connections, two tiles whose shared corner lies a rounding step apart (with a wall
+//      on one side of it, and with floor all round it but for a spike of wall);
 //   3. the cases: a start, one or several ends, and the answer worked out by hand (its cost, its entries into water,
 //      its turns). Three of them are the hand-computed lengths the reference answer must agree with;
 //   4. a judge that reads an answer against its case and against Detour's own tables, proven on answers written by
@@ -2125,6 +2126,44 @@ TwinsMesh MakeTwins(std::string name, float dx, float dz)
     return m;
 }
 
+// The same corner with floor round it in both tiles, but for a spike of wall inside the east tile between b2 and the
+// south: the way from b2 to the south goes round the corner through a2 and a, and its row crosses the border twice
+// in place. `split` cuts the south into s1 and s2 by a line from the corner to (40, 0): a doorway inside the east
+// tile that ends at the east tile's vertex.
+//
+//   z=32  +-------------+-----------+
+//         |      a2     | b2     /
+//   z=16  +-------------+     /
+//         |      a      | s1 \  s2 \
+//   z=0   +-------------+-----+-----+
+//        x=16           32    40    48
+struct RingMesh
+{
+    std::unique_ptr<BuiltMesh> mesh;
+    int a, a2, b2, s1, s2;
+    bool split;
+};
+
+RingMesh MakeRing(std::string name, float dx, float dz, bool split)
+{
+    MeshPlan plan(std::move(name), 32, 0.0f, 0.0f, 0.0f);
+    RingMesh m;
+    m.split = split;
+    m.a = plan.Rect(16, 0, 32, 16);
+    m.a2 = plan.Rect(16, 16, 32, 32);
+    m.b2 = plan.Poly({{32, 16, 0}, {32, 32, 0}, {48, 32, 0}});
+    if (split)
+    {
+        m.s1 = plan.Poly({{32, 0, 0}, {32, 16, 0}, {40, 0, 0}});
+        m.s2 = plan.Poly({{32, 16, 0}, {48, 0, 0}, {40, 0, 0}});
+    }
+    else
+        m.s1 = m.s2 = plan.Poly({{32, 0, 0}, {32, 16, 0}, {48, 0, 0}});
+    plan.Nudge(1, 0, dx, dz);
+    m.mesh = plan.Build();
+    return m;
+}
+
 // A field with a block the bots' filter leaves out (magma and steep ground), a strip of slime that parts the field
 // from the land j1/j2, and an island:
 //
@@ -3032,11 +3071,22 @@ int Run(Options const& options)
     twinsMeshes.push_back(MakeTwins("twins east south", TWIN_STEP, -0.5f * TWIN_STEP));
     twinsMeshes.push_back(MakeTwins("twins west north", -TWIN_STEP, 0.5f * TWIN_STEP));
     twinsMeshes.push_back(MakeTwins("twins west south", -TWIN_STEP, -0.5f * TWIN_STEP));
+    std::vector<RingMesh> ringMeshes;
+    for (bool split : {false, true})
+    {
+        std::string const kind = split ? "ring, split" : "ring";
+        ringMeshes.push_back(MakeRing(kind + " east north", TWIN_STEP, 0.5f * TWIN_STEP, split));
+        ringMeshes.push_back(MakeRing(kind + " east south", TWIN_STEP, -0.5f * TWIN_STEP, split));
+        ringMeshes.push_back(MakeRing(kind + " west north", -TWIN_STEP, 0.5f * TWIN_STEP, split));
+        ringMeshes.push_back(MakeRing(kind + " west south", -TWIN_STEP, -0.5f * TWIN_STEP, split));
+    }
     std::vector<BuiltMesh const*> meshes = {wall.mesh.get(),  pond.mesh.get(),     river.mesh.get(),
                                             marsh.mesh.get(), floors.mesh.get(),   tiles.mesh.get(),
                                             magma.mesh.get(), contacts.mesh.get(), ledge.mesh.get()};
     for (TwinsMesh const& twins : twinsMeshes)
         meshes.push_back(twins.mesh.get());
+    for (RingMesh const& ring : ringMeshes)
+        meshes.push_back(ring.mesh.get());
     for (BuiltMesh const* mesh : meshes)
         if (!mesh)
         {
@@ -3058,6 +3108,16 @@ int Run(Options const& options)
         for (XZ const& corner : Corners(m, r(twins.b2)))
             nearest = std::min(nearest, Dist(corner, XZ{32.0, 16.0}));
         Check(nearest > 1e-4 && nearest < 1e-3, m.name + ": the corner is two vertices less than 0.001 yd apart");
+    }
+    for (RingMesh const& ring : ringMeshes)
+    {
+        BuiltMesh const& m = *ring.mesh;
+        auto const r = [&m](int poly) { return m.polys[static_cast<std::size_t>(poly)]; };
+        Check(TileCount(m) == 2 && Linked(m, r(ring.b2), r(ring.a2)) && Linked(m, r(ring.a2), r(ring.a)) &&
+                  Linked(m, r(ring.a), r(ring.s1)) && Linked(m, r(ring.s1), r(ring.a)) &&
+                  (!ring.split || Linked(m, r(ring.s1), r(ring.s2))) && !Linked(m, r(ring.b2), r(ring.s1)) &&
+                  !Linked(m, r(ring.b2), r(ring.s2)),
+              m.name + ": b2, a2, a and the south in a row round the corner, b2 and the south not linked");
     }
     {
         BuiltMesh const& m = *wall.mesh;
@@ -3343,6 +3403,18 @@ int Run(Options const& options)
                 .Costs(2.0 * std::sqrt(148.0))
                 .Points(3)
                 .ByHand());
+    }
+
+    // rings: the row round such a corner crosses the border in place, from the west tile's vertex to the east
+    // tile's, and then (split) passes a doorway inside the east tile that ends at the east tile's vertex
+    for (RingMesh const& ring : ringMeshes)
+    {
+        BuiltMesh const& m = *ring.mesh;
+        Place const north = At(m, ring.b2, 36, 28);
+        Place const south = ring.split ? At(m, ring.s2, 40, 4) : At(m, ring.s1, 36, 4);
+        double const cost = std::sqrt(160.0) + (ring.split ? std::sqrt(208.0) : std::sqrt(160.0));
+        add(Way(m.name + "/round the corner over the border", m, north, south).Costs(cost).Points(3).ByHand());
+        add(Way(m.name + "/round the corner over the border, back", m, south, north).Costs(cost).Points(3).ByHand());
     }
 
     // tiles: doorways that cover part of an edge, and corners that only one tile has

@@ -306,8 +306,9 @@ struct End
 };
 
 // A doorway of the polygon that is being opened (rule 3). `a` is the end towards the edge's first vertex: the left
-// one, seen from inside. A border doorway's end that is this polygon's own vertex may have a twin: the vertex of the
-// polygon behind the doorway that is the same corner, held by the other tile (up to 0.01 yd away, as Detour links).
+// one, seen from inside. This polygon's vertex at an end of a border doorway may have a twin: the vertex of the polygon
+// behind the doorway that is the same corner, held by the other tile (up to 0.01 yd away, as Detour links). The
+// doorway ends at whichever of the two cuts it shorter.
 struct Door
 {
     End a;
@@ -632,14 +633,14 @@ private:
             return false;
         End twinLo;
         End twinHi;
+        if (Dist(low.at, lo.at) <= 0.01)
+            twinLo = low;
+        if (Dist(high.at, hi.at) <= 0.01)
+            twinHi = high;
         if (Beside(upright, low.at) > Beside(upright, lo.at))
             lo = low;
-        else if (Dist(low.at, lo.at) <= 0.01)
-            twinLo = low;
         if (Beside(upright, high.at) < Beside(upright, hi.at))
             hi = high;
-        else if (Dist(high.at, hi.at) <= 0.01)
-            twinHi = high;
         if (!(Beside(upright, hi.at) > Beside(upright, lo.at)))
             return false;
         door.a = forward ? lo : hi;
@@ -857,6 +858,40 @@ private:
         Push(node, cost + reach + Ahead(at.at));
     }
 
+    // The row round a corner (rule 4) steps over a tile border in place, and the two tiles may hold the corner at two
+    // places (rule 3). A root at this tile's vertex then lies beside every doorway of the other tile that ends at
+    // the twin, and the row would break off there. So the way steps from the vertex to its twin: a root of its own
+    // behind the doorway, which sees from the twin what the root saw from here.
+    void Across(Root const& from, Door const& door, End const& twin, Node const& step, double cost)
+    {
+        double const reach = Dist(from.at, twin.at);
+        std::uint32_t const made = MakeRoot(door.to, twin.at, cost + reach, from.side, from.dir);
+        if (made == NONE)
+            return;
+        _roots[made].vert = twin.vert;
+        _roots[made].vertexPoly = twin.poly;
+        _roots[made].vertexIndex = twin.index;
+        // the step through the doorway is a link of the way's chain only: it is never opened
+        std::uint32_t const through = static_cast<std::uint32_t>(_nodes.size());
+        _nodes.push_back(step);
+        Node node;
+        node.wedge.full = from.side == Side::ALL;
+        if (!node.wedge.full)
+        {
+            node.wedge.left = from.side == Side::LEFT ? Back(from.dir) : from.dir;
+            node.wedge.right = from.side == Side::LEFT ? from.dir : Back(from.dir);
+        }
+        node.a = node.b = twin.at;
+        node.poly = door.to;
+        node.parent = through;
+        node.root = made;
+        node.step = Step::TURN;
+        node.atRoot = true;
+        bool fresh = false;
+        _table.At(Key{{KEY_AT_ROOT | made, door.to, 0, 0}}, 0, fresh);
+        Push(node, cost + reach + Ahead(twin.at));
+    }
+
     // Rule 5: to the connection's end, onto it, along it and off: a root at its far end, which sees all round.
     void Walk(std::uint32_t index, Root const& from, View const& view, Hop const& hop, double cost)
     {
@@ -937,6 +972,23 @@ private:
             next.pens = pens;
             next.step = Step::DOOR;
             next.entry = entry;
+            if (door.border && node.atRoot)
+            {
+                // the root at this polygon's corner, which the tile behind the doorway holds at another place
+                End const* twin = nullptr;
+                if (Dist(root.at, view.v[door.edge]) <= AT)
+                    twin = &door.twinA;
+                else if (Dist(root.at, view.v[(door.edge + 1) % view.count]) <= AT)
+                    twin = &door.twinB;
+                if (twin && twin->vert && Dist(root.at, twin->at) > AT)
+                {
+                    Node step = next;
+                    step.wedge = node.wedge;
+                    step.a = step.b = root.at;
+                    step.atRoot = true;
+                    Across(root, door, *twin, step, cost);
+                }
+            }
             if (DistToSegment(root.at, door.a.at, door.b.at) <= AT)
             {
                 // the root lies in the doorway: a step of the row at that point, and the wedge stays (rule 4)

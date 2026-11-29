@@ -95,9 +95,9 @@
 // Where a mesh has a fold, the answer is still a way by rules 1 to 7, but not always the shortest one.
 //
 // Rule 4 needs the corner that two tiles share at a border to lie at one place on the map. Where the two tiles hold
-// it a rounding step apart, the turn behind the doorway is taken care of (rule 3; the selftest's twins, 0.0005 yd
-// apart). Not proven, and possibly missed: a way whose row round such a corner crosses the border without turning
-// behind that doorway and then passes a doorway inside the second tile that ends at its twin.
+// it a rounding step apart (up to 0.01 yd, as Detour links them), the way steps from one vertex to the other
+// wherever it passes the border at that corner: at the turn behind the doorway, and where the row round the corner
+// crosses the border in place (rule 3; the selftest's twins and rings, 0.0005 yd apart).
 namespace Acore::CornerPath
 {
 // How far outside its polygon (on the map, yards) a start or an end may lie and still count as lying in it.
