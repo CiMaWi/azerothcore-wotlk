@@ -777,12 +777,23 @@ bool MeetsDoorway(XZ a, XZ b, Doorway const& doorway, double slack, double& low,
     }
     if ((offA > 0.0) == (offB > 0.0) && std::fabs(offA) > slack && std::fabs(offB) > slack)
         return false;
+    // where the piece's line cuts the doorway's; and an end of the doorway that the piece passes within the slack is
+    // a place where the two meet as well: a corner the way goes straight past (rule 8) lies up to the slack beside
+    // the piece, and the line then cuts the two doorways that end there in the other order
     double const cut = alongA + (alongB - alongA) * offA / (offA - offB);
-    if (cut < -slack || cut > length + slack)
-        return false;
-    low = std::clamp(cut, 0.0, length);
-    high = low;
-    return true;
+    double const places[3] = {cut, alongA, alongB};
+    bool const meets[3] = {true, std::fabs(offA) <= slack, std::fabs(offB) <= slack};
+    bool any = false;
+    for (int i = 0; i < 3; ++i)
+    {
+        if (!meets[i] || places[i] < -slack || places[i] > length + slack)
+            continue;
+        double const here = std::clamp(places[i], 0.0, length);
+        low = any ? std::min(low, here) : here;
+        high = any ? std::max(high, here) : here;
+        any = true;
+    }
+    return any;
 }
 
 // The sight walk of one piece of an answer (rule 2): the straight piece from a to b passes the doorways of
@@ -889,6 +900,13 @@ struct Case
         return *this;
     }
 
+    // The start or an end lies in the slack outside its polygon (PLACE_SLACK).
+    Case& InSlack()
+    {
+        slack = PLACE_SLACK;
+        return *this;
+    }
+
     std::string name;
     BuiltMesh const* mesh = nullptr;
     FilterKind filter = FilterKind::BOTS;
@@ -898,6 +916,7 @@ struct Case
     bool pieces = false;   // the mesh's pieces are handed to the search
     std::size_t maxNodes = 0;
     double penalty = PENALTY;  // yards per entry into water
+    double slack = 0.0;        // how far outside their polygons the case's places may lie
     Status wantStatus = Status::FOUND;
     double wantCost = 0.0;
     std::size_t wantEntries = 0;
@@ -1047,7 +1066,8 @@ std::string Judge(Case const& c, Answer const& a)
         if (first >= a.polys.size() || (i > 0 && first < a.points[i - 1].firstPoly) ||
             (i + 1 == count && first + 1 != a.polys.size()))
             return "point " + std::to_string(i) + " names no polygon of the row, or one out of order";
-        if (!OnPoly(mesh, a.polys[first], at[i], 1e-3))
+        // the first and the last point are the question's places, which may lie in the slack outside their polygon
+        if (!OnPoly(mesh, a.polys[first], at[i], i == 0 || i + 1 == count ? PLACE_SLACK + 1e-3 : 1e-3))
             return "point " + std::to_string(i) + " does not lie in the polygon it names";
     }
     for (std::size_t i = 0; i + 1 < count; ++i)
@@ -2782,6 +2802,7 @@ struct Options
     int meshes = 300;
     int replay = -1;   // only this mesh, told in full
     int sampled = 50;  // on so many of the meshes the reference is held against the coarse second answer
+    int reds = 5;      // so many red random questions are told
 };
 
 struct RandomTally
@@ -2936,8 +2957,8 @@ void AskRandom(Options const& options, int index, RandomTally& tally)
             Tell(c, reference, got, why);
         if (why.empty())
             ++tally.green;
-        else if (++tally.red <= 5)
-            tally.reds.push_back(c.name + ": " + why);
+        else if (++tally.red <= options.reds)
+            tally.reds.push_back(c.name + (c.outward ? " (outward): " : " (to a goal): ") + why);
     }
     for (int k = 0; k < 2; ++k)
         if (!references[k]->Faults().empty())
@@ -3117,6 +3138,17 @@ int Run(Options const& options)
         add(Way("wall/start on an edge", m, At(m, wall.wu, 9, 20), At(m, wall.el, 34, 4))
                 .Costs(33.0)
                 .Turns({{22, 20}}));
+        // places up to PLACE_SLACK outside their polygon, beyond a wall: the way is walked from the polygon's nearest
+        // point, and the answer's first and last point are the places themselves
+        add(Way("wall/start and end in the slack outside their polygon", m, At(m, wall.wl, -0.005f, 4),
+                At(m, wall.wl, 18.004f, 10))
+                .InSlack()
+                .Costs(std::sqrt(18.009 * 18.009 + 36.0))
+                .Turns({}));
+        add(Way("wall/from the slack round the pillar", m, At(m, wall.wl, -0.005f, 4), At(m, wall.el, 34, 4))
+                .InSlack()
+                .Costs(std::sqrt(18.005 * 18.005 + 256.0) + 24.0)
+                .Turns({{18, 20}, {22, 20}}));
     }
 
     // pond: round it when that is cheaper, turning at the shore's corners; the entry is paid once
@@ -3455,9 +3487,9 @@ int Run(Options const& options)
     {
         if (c.wantStatus == Status::BAD_INPUT)
             continue;
-        bool good = OnPoly(*c.mesh, c.start.ref, c.mesh->MapOf(c.start.pos), 0.0);
+        bool good = OnPoly(*c.mesh, c.start.ref, c.mesh->MapOf(c.start.pos), c.slack);
         for (Place const& end : c.ends)
-            good = good && (!end.ref || OnPoly(*c.mesh, end.ref, c.mesh->MapOf(end.pos), 0.0));
+            good = good && (!end.ref || OnPoly(*c.mesh, end.ref, c.mesh->MapOf(end.pos), c.slack));
         Check(good, c.name + ": start and ends lie in the polygons named for them");
     }
 
@@ -3476,6 +3508,10 @@ int Run(Options const& options)
             Check(answer.status == Status::FOUND, "reference, " + c.name + ": it knows no limit and finds the way");
             continue;
         }
+        // a place in the slack outside its polygon is the search's own affair: the reference wants it in or on, and
+        // the case's answer by hand stands alone
+        if (c.slack > 0.0)
+            continue;
         std::string const why = Judge(c, answer);
         Check(why.empty(), "reference, " + c.name + ": " + why);
         if (answer.status == Status::FOUND || answer.status == Status::NO_CONNECTION)
@@ -3619,9 +3655,11 @@ int main(int argc, char** argv)
             options.replay = std::atoi(value);
         else if (value && key == "--sampled")
             options.sampled = std::atoi(value);
+        else if (value && key == "--reds")
+            options.reds = std::atoi(value);
         else
         {
-            std::cout << "usage: corner-path-selftest [--seed N] [--meshes N] [--mesh K] [--sampled N]\n";
+            std::cout << "usage: corner-path-selftest [--seed N] [--meshes N] [--mesh K] [--sampled N] [--reds N]\n";
             return 2;
         }
     }

@@ -107,7 +107,8 @@ enum class Status : std::uint8_t
 // A start or an end: a position and the polygon it lies in. The polygon is named, never looked up by position: two
 // floors may lie over each other, and on an edge or a vertex it says which side the place is on (rule 6). A place is
 // good when its polygon exists, passes the filter, is not an off-mesh connection, and holds the position on the map
-// within PLACE_SLACK.
+// within PLACE_SLACK. A place in the slack outside its polygon is walked from the polygon's nearest point; the
+// answer's first or last point is the place itself, and the lengths are those between the answer's points.
 struct Place
 {
     dtPolyRef ref = 0;
