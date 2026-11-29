@@ -69,10 +69,24 @@
 //     - a way along a shore edge is dry (it runs in the dry polygon), so the way round a pond costs no entry;
 //     - a way through a shore vertex pays where its row round the vertex (rule 4) steps from dry to water: passing a
 //       pond's corner on the dry side is free, and so is a straight line through it from dry to dry.
+//     What an entry costs is Settings::waterRule's choice (WaterCost says each rule in a line). Under FLAT, the
+//     default, every entry costs the penalty. The others are there to be tried on marsh walks, one at a time:
+//     - AT_MOST: the first Settings::waterEntriesCounted entries of a way cost the penalty, every later one nothing.
+//     - HALVING: each entry costs half the one before (the penalty, a half, a quarter ...), and from the 17th on
+//       nothing (HALVING_ENTRIES; of 40 yd the 17th would be 0.0006 yd).
+//     - GOAL_FREE: a way whose end lies in water (the polygon named for the end) has one entry free; a way to a dry
+//       end pays every entry. So every way from dry floor to an end in water costs one penalty less, and none of
+//       them gains on another: the rule changes the way only from a start in water, where leaving the water and
+//       coming back in once costs no more than staying in. FindNearest holds the rule for each end by its own
+//       polygon, and answers the end that is cheapest at its own price.
+//     Under these three the price of an entry hangs on the entries before it, so the cheaper of two ways to a place
+//     is no longer the better start for every way on. The search keeps such ways apart by the entries they have
+//     made (CornerPath.cpp, "Entries that do not cost the same"); the flat rule's search is what it was.
 //
-//  7. Cost. cost = mapLength + waterEntryPenalty * entries. That is the one cost: no area cost, no slope and no
-//     height term. The search answers a way of the lowest cost; of several ways (or ends) whose costs are equal, any.
-//     "Length" in the selftest's invariant is this cost; mapLength is the yards walked, hops included.
+//  7. Cost. cost = mapLength + what the way's entries cost by rule 6 (WaterCost; under the flat rule
+//     waterEntryPenalty * entries). That is the one cost: no area cost, no slope and no height term. The search
+//     answers a way of the lowest cost; of several ways (or ends) whose costs are equal, any. "Length" in the
+//     selftest's invariant is this cost; mapLength is the yards walked, hops included.
 //
 //  8. The answer's points are the start, the turns and the end. A way of the lowest cost turns only at vertices: the
 //     corners of a wall (a filtered polygon is a wall) and of a shore. The answer lists a vertex only where the way
@@ -108,13 +122,17 @@ namespace Acore::CornerPath
 {
 // How far outside its polygon (on the map, yards) a start or an end may lie and still count as lying in it.
 inline constexpr double PLACE_SLACK = 0.01;
+// WaterRule::HALVING: so many entries of a way cost something.
+inline constexpr std::uint32_t HALVING_ENTRIES = 16;
+// WaterRule::AT_MOST: the most that Settings::waterEntriesCounted may be.
+inline constexpr std::uint32_t MOST_ENTRIES_COUNTED = 64;
 
 enum class Status : std::uint8_t
 {
     NOT_ANSWERED,   // nothing was searched (what a default Answer says)
     FOUND,          // a way of the lowest cost
     NO_CONNECTION,  // no way exists (rule 9)
-    BAD_INPUT,      // no filter, or a start or an end that is not a place on the floor
+    BAD_INPUT,      // no filter, a start or an end that is not a place on the floor, or settings out of range
     LIMIT           // the search gave up at Settings::maxNodes; nothing is known
 };
 
@@ -129,14 +147,32 @@ struct Place
     float pos[3] = {0.0f, 0.0f, 0.0f};
 };
 
+// What the entries into water of one way cost (rule 6).
+enum class WaterRule : std::uint8_t
+{
+    // every entry costs Settings::waterEntryPenalty
+    FLAT,
+    // the first Settings::waterEntriesCounted entries cost the penalty, every later one nothing
+    AT_MOST,
+    // each entry costs half the one before; the first the penalty, those after HALVING_ENTRIES nothing
+    HALVING,
+    // a way whose end lies in water has one entry free; else as FLAT
+    GOAL_FREE
+};
+
 struct Settings
 {
     // Which polygons are floor (rule 1). Required.
     dtQueryFilter const* filter = nullptr;
     // The polygon flags that mean water (NAV_WATER of MapDefines.h; on generated tiles flags == area).
     unsigned short waterFlags = 0x08;
-    // Yards per entry into water (rule 6). The variants of how entries are counted get their settings here.
+    // Yards per entry into water (rule 6): the price of every entry under the flat rule, and what the other rules
+    // start from. Below 0 is 0 for them.
     double waterEntryPenalty = 40.0;
+    // How the entries of one way are priced. One rule at a time: they do not combine.
+    WaterRule waterRule = WaterRule::FLAT;
+    // WaterRule::AT_MOST only: so many entries of a way are paid for. More than MOST_ENTRIES_COUNTED is BAD_INPUT.
+    std::uint32_t waterEntriesCounted = 3;
     // 0: no limit. Else the search answers Status::LIMIT once it has made this many nodes without an answer.
     std::size_t maxNodes = 0;
 };
@@ -198,7 +234,8 @@ struct Answer
     std::vector<WaterEntry> waterEntries;
     // Yards walked on the map, hops included.
     double mapLength = 0.0;
-    // mapLength + waterEntryPenalty * waterEntries.size() (rule 7).
+    // mapLength + WaterCost(settings, waterEntries.size(), whether the end's polygon is water) (rule 7); under the
+    // flat rule mapLength + waterEntryPenalty * waterEntries.size().
     double cost = 0.0;
     // Which end was reached: its index in the caller's list (0 for FindPath). -1 unless FOUND.
     int end = -1;
@@ -233,9 +270,15 @@ Answer FindPath(dtNavMesh const& mesh, Settings const& settings, Place const& st
 
 // Outward from start, with no estimate, to the end that is cheapest to reach; it stops at the first end it reaches.
 // Ends that are not good places are left out. BAD_INPUT when the start is bad or no end is good; NO_CONNECTION when
-// no good end can be reached. Several ends may lie in one polygon, also in the start's.
+// no good end can be reached. Several ends may lie in one polygon, also in the start's. Every water rule holds here
+// as in FindPath; under GOAL_FREE each end is priced by its own polygon (an end in water has one entry free, a dry
+// one none), and the ends may be of both kinds.
 Answer FindNearest(dtNavMesh const& mesh, Settings const& settings, Place const& start, std::vector<Place> const& ends,
                    Pieces const* pieces = nullptr);
+
+// What the entries into water of one way cost under the settings' rule (rule 6), in yards: `entries` of them, on a way
+// whose end lies in water or not. An answer's cost is its mapLength plus this.
+double WaterCost(Settings const& settings, std::size_t entries, bool endInWater);
 }  // namespace Acore::CornerPath
 
 #endif  // _ACORE_CORNER_PATH_H

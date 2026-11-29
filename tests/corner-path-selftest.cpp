@@ -848,6 +848,44 @@ std::string PieceThroughRow(BuiltMesh const& mesh, std::vector<dtPolyRef> const&
 // The cases and their judge
 // ---------------------------------------------------------------------------------------------------------------
 
+// The header's rule 6 in the test's own words, for the judge and the reference answer: what the n-th entry into water
+// of a way costs (n from 1), the way's end aside.
+double EntryPrice(WaterRule rule, std::uint32_t counted, double penalty, std::size_t n)
+{
+    if (rule == WaterRule::AT_MOST)
+        return n <= counted ? penalty : 0.0;
+    if (rule == WaterRule::HALVING)
+        return n <= HALVING_ENTRIES ? penalty / std::pow(2.0, static_cast<double>(n - 1)) : 0.0;
+    return penalty;
+}
+
+// What a way pays for its entries: each its price, and under GOAL_FREE one of them back when the way ends in water.
+double EntriesCost(WaterRule rule, std::uint32_t counted, double penalty, std::size_t entries, bool endWet)
+{
+    if (rule == WaterRule::FLAT)
+        return penalty * static_cast<double>(entries);
+    double cost = 0.0;
+    for (std::size_t n = 1; n <= entries; ++n)
+        cost += EntryPrice(rule, counted, penalty, n);
+    return cost - (rule == WaterRule::GOAL_FREE && endWet && entries ? penalty : 0.0);
+}
+
+char const* Name(WaterRule rule)
+{
+    switch (rule)
+    {
+        case WaterRule::FLAT:
+            return "FLAT";
+        case WaterRule::AT_MOST:
+            return "AT_MOST";
+        case WaterRule::HALVING:
+            return "HALVING";
+        case WaterRule::GOAL_FREE:
+            return "GOAL_FREE";
+    }
+    return "?";
+}
+
 char const* Name(Status status)
 {
     switch (status)
@@ -936,6 +974,14 @@ struct Case
         return *this;
     }
 
+    // How the entries into water are priced (the header's rule 6).
+    Case& Rule(WaterRule priced, std::uint32_t entriesCounted = 3)
+    {
+        rule = priced;
+        counted = entriesCounted;
+        return *this;
+    }
+
     std::string name;
     BuiltMesh const* mesh = nullptr;
     FilterKind filter = FilterKind::BOTS;
@@ -944,6 +990,9 @@ struct Case
     bool outward = false;  // FindNearest instead of FindPath
     bool pieces = false;   // the mesh's pieces are handed to the search
     std::size_t maxNodes = 0;
+    // how the entries into water are priced, and under WaterRule::AT_MOST how many of them are paid for
+    WaterRule rule = WaterRule::FLAT;
+    std::uint32_t counted = 3;
     double penalty = PENALTY;  // yards per entry into water
     double slack = 0.0;        // how far outside their polygons the case's places may lie
     double apart = 1e-3;       // how far apart the mesh may hold what is one place: a point and its polygon or doorway
@@ -983,6 +1032,8 @@ Answer Ask(Case const& c)
     Settings settings;
     settings.filter = &FilterOf(c.filter);
     settings.waterEntryPenalty = c.penalty;
+    settings.waterRule = c.rule;
+    settings.waterEntriesCounted = c.counted;
     // no question of this test needs a thousandth of this; a search that runs away answers LIMIT and is red
     settings.maxNodes = c.maxNodes ? c.maxNodes : 2000000;
     Pieces pieces;
@@ -1035,7 +1086,8 @@ std::string Judge(Case const& c, Answer const& a)
         return "cost " + Num(a.cost) + ", wanted " + Num(c.wantCost);
     if (a.waterEntries.size() != c.wantEntries)
         return std::to_string(a.waterEntries.size()) + " entries into water, wanted " + std::to_string(c.wantEntries);
-    if (std::fabs(a.mapLength + c.penalty * static_cast<double>(a.waterEntries.size()) - a.cost) > 1e-3)
+    if (std::fabs(a.mapLength + EntriesCost(c.rule, c.counted, c.penalty, a.waterEntries.size(), Wet(mesh, goal.ref)) -
+                  a.cost) > 1e-3)
         return "cost is not the length on the map plus the entries";
 
     // the points
@@ -1375,7 +1427,14 @@ public:
 
     // The way of the lowest cost from the start to the end that is cheapest to reach, as the search is to answer it
     // (the counters aside): its status, cost, points, row of polygons and entries.
-    Answer Solve(Place const& start, std::vector<Place> const& ends, double penalty)
+    //
+    // Under the flat rule one cost per node is all there is to know. Under the other rules an entry's price hangs on
+    // how many entries the way has made, so a state is a node and that number: each number keeps its own cost, and
+    // nothing is dropped because a way with another number came to the node cheaper. Past `top` entries every rule's
+    // price stays what it is, so they are counted no further. Nothing here is shared with the search's layers but
+    // the header's rule.
+    Answer Solve(Place const& start, std::vector<Place> const& ends, double penalty, WaterRule rule = WaterRule::FLAT,
+                 std::uint32_t counted = 3)
     {
         Answer answer;
         int const startPoly = GoodPlace(start);
@@ -1403,29 +1462,45 @@ public:
         for (int i = _base; i < Size(_nodes); ++i)
             Spread(i);
 
-        std::vector<double> cost(_nodes.size(), std::numeric_limits<double>::infinity());
-        std::vector<int> before(_nodes.size(), -1);
-        std::vector<char> done(_nodes.size(), 0);
+        int const top =
+            rule == WaterRule::FLAT ? 0 : static_cast<int>(std::max<std::uint32_t>(HALVING_ENTRIES, counted)) + 1;
+        int const layers = top + 1;
+        std::size_t const states = _nodes.size() * static_cast<std::size_t>(layers);
+        std::vector<double> cost(states, std::numeric_limits<double>::infinity());
+        std::vector<int> before(states, -1);
+        std::vector<char> done(states, 0);
+        // what leaves a node of the mesh itself is kept for the next question; what has to do with this question's
+        // start and ends is worked out once for the question
+        std::vector<std::vector<Move>> asked(_nodes.size());
+        std::vector<char> askedKnown(_nodes.size(), 0);
         std::priority_queue<std::pair<double, int>, std::vector<std::pair<double, int>>, std::greater<>> open;
-        cost[from] = 0.0;
-        open.push({0.0, from});
+        cost[from * layers] = 0.0;
+        open.push({0.0, from * layers});
+        // GOAL_FREE gives a way that ends in water one entry back at its end. So the first end taken from the list
+        // is not yet the answer there: the search goes on until nothing left in the list could end cheaper.
+        double const back = rule == WaterRule::GOAL_FREE ? penalty : 0.0;
+        double lowest = std::numeric_limits<double>::infinity();
         int reached = -1;
-        std::vector<Move> fresh;
-        while (!open.empty())
+        while (!open.empty() && open.top().first - back < lowest)
         {
-            int const node = open.top().second;
+            int const state = open.top().second;
             open.pop();
-            if (done[node])
+            if (done[state])
                 continue;
-            done[node] = 1;
+            done[state] = 1;
+            int const node = state / layers;
+            int const had = state % layers;
             if (std::find(goals.begin(), goals.end(), node) != goals.end())
             {
-                reached = node;
-                break;
+                double const whole = cost[state] - (had && _polys[_nodes[node].poly].wet ? back : 0.0);
+                if (whole < lowest)
+                {
+                    lowest = whole;
+                    reached = state;
+                }
+                if (back == 0.0)
+                    break;
             }
-            // what leaves a node of the mesh itself is kept for the next question; what has to do with this
-            // question's start and ends is worked out anew
-            fresh.clear();
             std::vector<Move> const* kept = nullptr;
             if (node < _base)
             {
@@ -1437,24 +1512,39 @@ public:
                 }
                 kept = &_moves[node];
             }
-            else
+            if (!askedKnown[node])
             {
-                MovesAt(node, fresh);
-                WalksFrom(node, _targets, all, fresh);
+                if (node >= _base)
+                {
+                    MovesAt(node, asked[node]);
+                    WalksFrom(node, _targets, all, asked[node]);
+                }
+                WalksFrom(node, endPlaces, all, asked[node]);
+                askedKnown[node] = 1;
             }
-            WalksFrom(node, endPlaces, all, fresh);
-            for (std::vector<Move> const* moves : {kept, static_cast<std::vector<Move> const*>(&fresh)})
+            for (std::vector<Move> const* moves : {kept, static_cast<std::vector<Move> const*>(&asked[node])})
             {
                 if (!moves)
                     continue;
                 for (Move const& move : *moves)
                 {
-                    double const next = cost[node] + move.length + penalty * move.entries;
-                    if (next >= cost[move.to])
+                    int count = had;
+                    double next = cost[state] + move.length + penalty * move.entries;
+                    if (rule != WaterRule::FLAT)
+                    {
+                        next = cost[state] + move.length;
+                        for (int e = 0; e < move.entries; ++e)
+                        {
+                            next += EntryPrice(rule, counted, penalty, static_cast<std::size_t>(count) + 1);
+                            count = std::min(count + 1, top);
+                        }
+                    }
+                    int const to = move.to * layers + count;
+                    if (next >= cost[to])
                         continue;
-                    cost[move.to] = next;
-                    before[move.to] = node;
-                    open.push({next, move.to});
+                    cost[to] = next;
+                    before[to] = state;
+                    open.push({next, to});
                 }
             }
         }
@@ -1463,20 +1553,27 @@ public:
             answer.status = Status::NO_CONNECTION;
         else
         {
+            int const last = reached / layers;
             answer.status = Status::FOUND;
-            answer.end = static_cast<int>(std::find(goals.begin(), goals.end(), reached) - goals.begin());
+            answer.end = static_cast<int>(std::find(goals.begin(), goals.end(), last) - goals.begin());
+            bool const endWet = _polys[_nodes[last].poly].wet;
             std::vector<int> chain;
-            for (int node = reached; node >= 0; node = before[node])
-                chain.push_back(node);
+            for (int state = reached; state >= 0; state = before[state])
+                chain.push_back(state / layers);
             std::reverse(chain.begin(), chain.end());
             // Written out, the way may be a hair shorter than over the nodes: rule 8 drops a turn that lies within
             // 0.001 yd of the straight line (a start one float step from a corner). The answer's cost is the cost of
             // the way as written.
             if (!Trace(chain, start, ends[static_cast<std::size_t>(answer.end)], penalty, answer))
                 _faults.push_back("a way that could not be written out");
-            else if (std::fabs(answer.cost - cost[reached]) > 5e-3)
-                _faults.push_back("a way that costs " + std::to_string(answer.cost) + " yd written out and " +
-                                  std::to_string(cost[reached]) + " yd over the nodes");
+            else
+            {
+                answer.cost =
+                    answer.mapLength + EntriesCost(rule, counted, penalty, answer.waterEntries.size(), endWet);
+                if (std::fabs(answer.cost - lowest) > 5e-3)
+                    _faults.push_back("a way that costs " + std::to_string(answer.cost) + " yd written out and " +
+                                      std::to_string(lowest) + " yd over the nodes");
+            }
         }
         for (Poly& poly : _polys)
             poly.nodes.resize(poly.base);
@@ -2024,6 +2121,43 @@ MarshMesh MakeMarsh()
     MarshMesh m;
     m.cell =
         plan.Grid({0, 20, 30, 40, 50, 60, 70, 90}, {0, 15, 25, 40}, {{1, 0}, {1, 1}, {3, 1}, {3, 2}, {5, 0}, {5, 1}});
+    m.mesh = plan.Build();
+    return m;
+}
+
+// For the water rules: a field of 90 x 80 yd with four ponds that reach from the south wall up to z = 70, and a dry
+// lane north of them; columns every 10 yd, rows at z = 0, 70, 80. Straight across is 4 entries, round the ponds none.
+//
+//   z=80 +--+--+--+--+--+--+--+--+--+
+//   z=70 +--+~~+--+~~+--+~~+--+~~+--+
+//        |  |~~|  |~~|  |~~|  |~~|  |
+//   z=0  +--+~~+--+~~+--+~~+--+~~+--+
+//       x=0 10 20 30 40 50 60 70 80 90
+MarshMesh MakeStrips()
+{
+    MeshPlan plan("strips", 128, 0.0f, 0.0f, 0.0f);
+    MarshMesh m;
+    m.cell = plan.Grid({0, 10, 20, 30, 40, 50, 60, 70, 80, 90}, {0, 70, 80}, {{1, 0}, {3, 0}, {5, 0}, {7, 0}});
+    m.mesh = plan.Build();
+    return m;
+}
+
+// For the water rules: a pond like a horseshoe, its two arms 10 yd apart with dry land between them, dry land south
+// of it and north of it; the land north of it is reached through the water only. Columns at x = 0, 10, 20, 30 and
+// rows at z = 0, 30, 40, 50, 60.
+//
+//   z=60 +--+--+--+
+//   z=50 +~~+~~+~~+
+//   z=40 +~~+--+~~+
+//   z=30 +--+--+--+
+//        |  |  |  |
+//   z=0  +--+--+--+
+//       x=0 10 20 30
+MarshMesh MakeHorseshoe()
+{
+    MeshPlan plan("horseshoe", 128, 0.0f, 0.0f, 0.0f);
+    MarshMesh m;
+    m.cell = plan.Grid({0, 10, 20, 30}, {0, 30, 40, 50, 60}, {{0, 1}, {0, 2}, {1, 2}, {2, 2}, {2, 1}});
     m.mesh = plan.Build();
     return m;
 }
@@ -2941,6 +3075,12 @@ struct Options
     int replay = -1;   // only this mesh, told in full
     int sampled = 50;  // on so many of the meshes the reference is held against the coarse second answer
     int reds = 5;      // so many red random questions are told
+    // the water rule each random question is asked under a second time: 1 AT_MOST, 2 HALVING, 3 GOAL_FREE; -1: each
+    // mesh one of the three by its number; 0: none
+    int rule = -1;
+    // the fields under the water rules are asked outward too, with so many times the flat bound as the limit; a
+    // measurement (millions of nodes), no part of the test
+    int fieldOutward = 0;
 };
 
 struct RandomTally
@@ -2965,6 +3105,13 @@ struct RandomTally
     int nudgedMeshes = 0;           // meshes built a second time with a tile off its place
     int nudgedGreen = 0;            // the same questions on them, against the plain mesh's reference
     int nudgedRed = 0;
+    // the questions again under AT_MOST, HALVING, GOAL_FREE: against the reference under that rule; and on how many
+    // the reference's answer costs less than under the flat rule, and is another way
+    int ruleGreen[3] = {0, 0, 0};
+    int ruleRed[3] = {0, 0, 0};
+    int ruleCheaper[3] = {0, 0, 0};
+    int ruleOtherWay[3] = {0, 0, 0};
+    int ruleEntries[3] = {0, 0, 0};  // the reference's way makes more than one entry
     // meshes that hold: several tiles, a doorway over part of an edge, a doorway that ends inside an edge, a link
     // that leads one way, a vertex where a side goes straight on, water, polygons the bots' filter leaves out, two
     // floors, a polygon without area, connections
@@ -3106,6 +3253,44 @@ void AskRandom(Options const& options, int index, RandomTally& tally)
             ++tally.green;
         else if (++tally.red <= options.reds)
             tally.reds.push_back(c.name + (c.outward ? " (outward): " : " (to a goal): ") + why);
+        if (options.rule != 0)
+        {
+            // The same question under another water rule: the one asked for, or the mesh's own by its number. The
+            // penalty is the mesh's own by its number too, and mostly a small one: on meshes of this size a way makes
+            // several entries only where one costs a few yards, and only there do the rules part from the flat one.
+            static constexpr WaterRule RULES[3] = {WaterRule::AT_MOST, WaterRule::HALVING, WaterRule::GOAL_FREE};
+            static constexpr double RULE_PENALTIES[4] = {3.0, 8.0, 20.0, 40.0};
+            int const r = options.rule > 0 ? (options.rule - 1) % 3 : index % 3;
+            Case priced = c;
+            priced.rule = RULES[r];
+            priced.counted = 1 + static_cast<std::uint32_t>(index / 3 % 3);
+            priced.penalty = RULE_PENALTIES[index % 4];
+            priced.name += std::string(", under ") + Name(priced.rule);
+            Answer const flat = references[k]->Solve(priced.start, priced.ends, priced.penalty);
+            Answer const second =
+                references[k]->Solve(priced.start, priced.ends, priced.penalty, priced.rule, priced.counted);
+            if (second.status != reference.status || flat.status != reference.status)
+                tally.Fault(priced.name + ": the reference's status is not the flat rule's");
+            if (second.status == Status::FOUND && flat.status == Status::FOUND)
+            {
+                std::string const own = JudgeAgainstReference(priced, second, second);
+                if (!own.empty())
+                    tally.Fault(priced.name + ": the reference's own way: " + own);
+                if (second.cost > flat.cost + 1e-6)
+                    tally.Fault(priced.name + ": the reference's way costs more than under the flat rule");
+                tally.ruleCheaper[r] += second.cost < flat.cost - 1e-6 ? 1 : 0;
+                tally.ruleOtherWay[r] += std::fabs(second.mapLength - flat.mapLength) > 1e-6 ? 1 : 0;
+                tally.ruleEntries[r] += second.waterEntries.size() > 1 ? 1 : 0;
+            }
+            Answer const gotPriced = Ask(priced);
+            std::string const whyPriced = JudgeAgainstReference(priced, second, gotPriced);
+            if (tell)
+                Tell(priced, second, gotPriced, whyPriced);
+            if (whyPriced.empty())
+                ++tally.ruleGreen[r];
+            else if (++tally.ruleRed[r] <= options.reds)
+                tally.reds.push_back(priced.name + (c.outward ? " (outward): " : " (to a goal): ") + whyPriced);
+        }
         if (moved.mesh)
         {
             // the same question where two tiles hold their shared corners a rounding step apart; a place moves with
@@ -3230,6 +3415,8 @@ int Run(Options const& options)
     MagmaMesh const magma = MakeMagma();
     ContactsMesh const contacts = MakeContacts();
     LedgeMesh const ledge = MakeLedge();
+    MarshMesh const strips = MakeStrips();
+    MarshMesh const horseshoe = MakeHorseshoe();
     // the east tile a step to the east or west, and half a step to the north or south
     std::vector<TwinsMesh> twinsMeshes;
     twinsMeshes.push_back(MakeTwins("twins east north", TWIN_STEP, 0.5f * TWIN_STEP));
@@ -3325,6 +3512,16 @@ int Run(Options const& options)
             wet += Wet(m, ref) ? 1 : 0;
         Check(m.polys.size() == 21 && wet == 6, "marsh: 21 cells, 6 of them water");
         Check(PieceCount(m, FilterKind::BOTS) == 1, "marsh: one piece");
+    }
+    {
+        int wet = 0;
+        for (dtPolyRef ref : strips.mesh->polys)
+            wet += Wet(*strips.mesh, ref) ? 1 : 0;
+        Check(strips.mesh->polys.size() == 18 && wet == 4, "strips: 18 cells, 4 of them water");
+        wet = 0;
+        for (dtPolyRef ref : horseshoe.mesh->polys)
+            wet += Wet(*horseshoe.mesh, ref) ? 1 : 0;
+        Check(horseshoe.mesh->polys.size() == 12 && wet == 5, "horseshoe: 12 cells, 5 of them water");
     }
     {
         BuiltMesh const& m = *floors.mesh;
@@ -3521,6 +3718,72 @@ int Run(Options const& options)
         add(Way("marsh/round the first pond into the second", m, At(m, cell(0, 0), 10, 10), At(m, cell(3, 2), 45, 30))
                 .Costs(std::sqrt(325.0) + std::sqrt(650.0) + PENALTY, 1)
                 .Turns({{20, 25}}));
+    }
+
+    // the water rules (rule 6): each case is red under every other rule (checked below, with the cases)
+    {
+        BuiltMesh const& m = *strips.mesh;
+        auto const cell = [&strips, &cellOf](int c, int r) { return cellOf(strips.cell, c, r); };
+        // Across the four ponds: 80 yd straight and 4 entries, or round their north ends, 2 * sqrt(5^2 + 69^2) + 70
+        // = 208.36 yd. Flat: 80 + 160 against 208.36, round. At most 3 counted: 80 + 120, straight. Halving:
+        // 80 + 40 + 20 + 10 + 5, straight. (Through the first pond only and round the rest: 232.57 flat.)
+        add(Way("rules/flat: round four ponds", m, At(m, cell(0, 0), 5, 1), At(m, cell(8, 0), 85, 1))
+                .Costs(2.0 * std::sqrt(4786.0) + 70.0)
+                .Turns({{10, 70}, {80, 70}}));
+        add(Way("rules/at most 3 counted: straight through four ponds", m, At(m, cell(0, 0), 5, 1),
+                At(m, cell(8, 0), 85, 1))
+                .Costs(80.0 + 3.0 * PENALTY, 4)
+                .Turns({})
+                .Rule(WaterRule::AT_MOST, 3));
+        add(Way("rules/halving: straight through four ponds", m, At(m, cell(0, 0), 5, 1), At(m, cell(8, 0), 85, 1))
+                .Costs(80.0 + 75.0, 4)
+                .Turns({})
+                .Rule(WaterRule::HALVING));
+        // Across three ponds: 60 yd straight, or 2 * sqrt(4786) + 50 = 188.36 round. Every rule goes straight, and
+        // each at its own price: flat 60 + 120, at most 2 counted 60 + 80, halving 60 + 70.
+        add(Way("rules/flat: straight through three ponds", m, At(m, cell(0, 0), 5, 1), At(m, cell(6, 0), 65, 1))
+                .Costs(60.0 + 3.0 * PENALTY, 3)
+                .Turns({}));
+        add(Way("rules/at most 2 counted: the third pond is free", m, At(m, cell(0, 0), 5, 1), At(m, cell(6, 0), 65, 1))
+                .Costs(60.0 + 2.0 * PENALTY, 3)
+                .Turns({})
+                .Rule(WaterRule::AT_MOST, 2));
+        add(Way("rules/halving: three ponds for 70", m, At(m, cell(0, 0), 5, 1), At(m, cell(6, 0), 65, 1))
+                .Costs(60.0 + 70.0, 3)
+                .Turns({})
+                .Rule(WaterRule::HALVING));
+    }
+    {
+        BuiltMesh const& m = *horseshoe.mesh;
+        auto const cell = [&horseshoe, &cellOf](int c, int r) { return cellOf(horseshoe.cell, c, r); };
+        // From one arm of the pond to the other: 20 yd straight over the land between them, out of the water and in
+        // again; or round in the water, 2 * sqrt(50) + 10 = 24.14 yd. Flat: 60 against 24.14. Goal in water: the
+        // one entry is free, 20.
+        add(Way("rules/flat: round in the horseshoe's water", m, At(m, cell(0, 1), 5, 35), At(m, cell(2, 1), 25, 35))
+                .Costs(2.0 * std::sqrt(50.0) + 10.0)
+                .Turns({{10, 40}, {20, 40}}));
+        add(Way("rules/goal in water: over the land between the arms", m, At(m, cell(0, 1), 5, 35),
+                At(m, cell(2, 1), 25, 35))
+                .Costs(20.0, 1)
+                .Turns({})
+                .Rule(WaterRule::GOAL_FREE));
+        // outward, an end of each kind: the dry one 22 yd south of the start, the one in water as above. Flat: the
+        // dry end, 22 against 24.14. Goal in water: the end in water, 20.
+        add(Outward("rules/goal in water: the end in water is the nearer", m, At(m, cell(0, 1), 5, 35),
+                    {At(m, cell(0, 0), 5, 13), At(m, cell(2, 1), 25, 35)})
+                .Costs(20.0, 1)
+                .Nearest(1)
+                .Turns({})
+                .Rule(WaterRule::GOAL_FREE));
+        // outward from the land between the arms: a dry end 16 yd north, behind the water, and an end in the water
+        // sqrt(13^2 + 14^2) = 19.10 yd off. The dry end pays its entry (56), the end in water does not: the end in
+        // water. Flat: 56 against 59.10, the dry end. (A dry end with a free entry would win with 16.)
+        add(Outward("rules/goal in water: a dry end pays its entry", m, At(m, cell(1, 1), 15, 35),
+                    {At(m, cell(1, 3), 15, 51), At(m, cell(0, 2), 2, 49)})
+                .Costs(std::sqrt(365.0), 1)
+                .Nearest(1)
+                .Turns({})
+                .Rule(WaterRule::GOAL_FREE));
     }
 
     // floors: a corner is known by what it is, not by where it is on the map
@@ -3825,7 +4088,7 @@ int Run(Options const& options)
         std::unique_ptr<Reference>& reference = references[{c.mesh, c.filter}];
         if (!reference)
             reference = std::make_unique<Reference>(*c.mesh, c.filter);
-        Answer const answer = reference->Solve(c.start, c.ends, c.penalty);
+        Answer const answer = reference->Solve(c.start, c.ends, c.penalty, c.rule, c.counted);
         if (c.wantStatus == Status::LIMIT)
         {
             Check(answer.status == Status::FOUND, "reference, " + c.name + ": it knows no limit and finds the way");
@@ -3837,7 +4100,8 @@ int Run(Options const& options)
             continue;
         std::string const why = Judge(c, answer);
         Check(why.empty(), "reference, " + c.name + ": " + why);
-        if (answer.status == Status::FOUND || answer.status == Status::NO_CONNECTION)
+        // the coarse second answer knows the flat rule only
+        if (c.rule == WaterRule::FLAT && (answer.status == Status::FOUND || answer.status == Status::NO_CONNECTION))
         {
             std::string const coarse = AgainstSampled(c, answer, caseGap);
             Check(coarse.empty(), "reference against the coarse second answer, " + c.name + ": " + coarse);
@@ -3965,6 +4229,40 @@ int Run(Options const& options)
             ask("to the goal", f.goal, false, field.to, Status::FOUND);
             ask("outward to the same end", f.outward, true, field.to, Status::FOUND);
             ask("to an island, without the pieces", f.isle, false, field.isle, Status::NO_CONNECTION);
+            // The same field under the other water rules, to the goal: what keeping ways apart by their entries costs
+            // the search, told beside the flat rule's numbers above and held to one and a half times the flat bound.
+            // No rule's way costs more than the flat rule's. Outward the layers cost far more (no goal bounds them):
+            // that is measured on request only (--field-outward), and a LIMIT there is an answer.
+            for (WaterRule rule : {WaterRule::AT_MOST, WaterRule::HALVING, WaterRule::GOAL_FREE})
+                for (bool outward : {false, true})
+                {
+                    if (outward && options.fieldOutward <= 0)
+                        continue;
+                    std::uint64_t const most =
+                        outward ? f.outward * static_cast<std::uint64_t>(options.fieldOutward) : f.goal + f.goal / 2;
+                    settings.waterRule = rule;
+                    settings.maxNodes = static_cast<std::size_t>(outward ? most : 2 * most);
+                    auto const t0 = std::chrono::steady_clock::now();
+                    Answer const a = outward ? FindNearest(*field.mesh->nav, settings, field.from, {field.to})
+                                             : FindPath(*field.mesh->nav, settings, field.from, field.to);
+                    double const ms =
+                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                    std::string const what =
+                        std::string("under ") + Name(rule) + (outward ? ", outward to the same end" : ", to the goal");
+                    std::string const told = std::string(Name(a.status)) + ", cost " + Num(a.cost) + ", " +
+                                             std::to_string(a.waterEntries.size()) + " entries, " +
+                                             std::to_string(a.counters.nodesMade) + " nodes (at most " +
+                                             std::to_string(most) + ")";
+                    std::cout << "corner-path: " << label << ", " << what << ": " << told << ", " << Num(ms) << " ms, "
+                              << (a.counters.bytes / 1024) << " KiB\n";
+                    if (outward)
+                        Check(a.status == Status::LIMIT || (a.status == Status::FOUND && a.cost <= f.cost + 0.01),
+                              label + ", " + what + ": " + told);
+                    else
+                        Check(a.status == Status::FOUND && a.cost <= f.cost + 0.01 && a.counters.nodesMade <= most,
+                              label + ", " + what + ": " + told);
+                }
+            settings.waterRule = WaterRule::FLAT;
         }
     }
 
@@ -3984,6 +4282,27 @@ int Run(Options const& options)
         {
             ++red;
             std::cout << "red: " << c.name << ": " << why << "\n";
+        }
+    }
+    // a case of a water rule is red under every other rule: the cases tell the rules apart
+    for (Case const& c : cases)
+    {
+        if (c.rule == WaterRule::FLAT)
+            continue;
+        for (WaterRule other : {WaterRule::FLAT, WaterRule::AT_MOST, WaterRule::HALVING, WaterRule::GOAL_FREE})
+        {
+            if (other == c.rule)
+                continue;
+            Case under = c;
+            under.rule = other;
+            under.counted = 3;
+            if (!Judge(under, Ask(under)).empty())
+                ++green;
+            else
+            {
+                ++red;
+                std::cout << "red: " << c.name << ": green under " << Name(other) << " too\n";
+            }
         }
     }
     std::vector<PiecesCase> const piecesCases = {
@@ -4050,6 +4369,20 @@ int Run(Options const& options)
               << " of the meshes built again with one tile a rounding step off its place: " << tally.nudgedGreen
               << " green, " << tally.nudgedRed << " red of " << (tally.nudgedGreen + tally.nudgedRed) << "\n";
 
+    static constexpr WaterRule RULES[3] = {WaterRule::AT_MOST, WaterRule::HALVING, WaterRule::GOAL_FREE};
+    for (int r = 0; r < 3; ++r)
+    {
+        if (!(tally.ruleGreen[r] + tally.ruleRed[r]))
+            continue;
+        std::cout << "corner-path: the random questions again under " << Name(RULES[r]) << ": " << tally.ruleGreen[r]
+                  << " green, " << tally.ruleRed[r] << " red of " << (tally.ruleGreen[r] + tally.ruleRed[r])
+                  << "; the reference's answer costs less than under the flat rule on " << tally.ruleCheaper[r]
+                  << ", is another way on " << tally.ruleOtherWay[r] << ", makes more than one entry on "
+                  << tally.ruleEntries[r] << "\n";
+        passed += tally.ruleGreen[r];
+        failed += tally.ruleRed[r];
+    }
+
     passed += green + tally.green + tally.nudgedGreen;
     failed += red + tally.red + tally.nudgedRed;
     std::cout << "corner-path: " << passed << " passed, " << failed << " failed\n";
@@ -4074,9 +4407,17 @@ int main(int argc, char** argv)
             options.sampled = std::atoi(value);
         else if (value && key == "--reds")
             options.reds = std::atoi(value);
+        else if (value && key == "--rule")
+        {
+            std::string const rule = value;
+            options.rule = rule == "none" ? 0 : rule == "most" ? 1 : rule == "halving" ? 2 : rule == "goal" ? 3 : -1;
+        }
+        else if (value && key == "--field-outward")
+            options.fieldOutward = std::atoi(value);
         else
         {
-            std::cout << "usage: corner-path-selftest [--seed N] [--meshes N] [--mesh K] [--sampled N] [--reds N]\n";
+            std::cout << "usage: corner-path-selftest [--seed N] [--meshes N] [--mesh K] [--sampled N] [--reds N] "
+                         "[--rule each|none|most|halving|goal] [--field-outward N]\n";
             return 2;
         }
     }

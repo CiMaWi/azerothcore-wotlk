@@ -45,6 +45,19 @@
 //   - The outward form has no goal to aim at. Its list is ordered by the cost so far plus the distance from the root
 //     to the node's interval: no way through the node costs less, and no node behind it lies below it. So the nodes
 //     leave the list in the order of their cost, and the first end taken from it is the cheapest of all ends.
+//   - Entries that do not cost the same (every water rule but the flat one). What an entry costs then hangs on how
+//     many the way has made, so a cheap arrival at a root does not stand for a dearer one that has made more
+//     entries, or fewer: the dearer one may go on cheaper. A root is therefore also known by its layer: the entries
+//     of the way up to it, counted up to the number from which every further entry costs the same. The rule is a
+//     list of prices, one for each layer (_price); the flat rule's list has one price and one layer, and its search
+//     is the one it was. Each layer of a root keeps its own lowest cost. An arrival is dropped for another layer's
+//     only when that one is cheaper by more than its way on can ever cost more: the most by which the two layers'
+//     prices differ over any number of further entries, the end's price included (_worse). So no way through a
+//     dropped arrival is of the lowest cost. A node's cost is its root's plus the price of its entries since, read
+//     from the root's layer. Within one root fewer entries to one place are never dearer, under any list of prices
+//     that are not below 0: the tables that keep the fewest entries per root stay as they are.
+//   - GOAL_FREE is such a list too: the first entry costs nothing and each later one the penalty; a way that has
+//     made an entry pays the penalty at a dry end. The outward form may hold ends of both kinds.
 //   - The pieces are flooded over every link between two floor polygons, both ways, also over a link the search does
 //     not walk. So two polygons of different pieces are joined by no way, whichever way the links lead.
 //
@@ -297,6 +310,18 @@ public:
         return _slots[i].value;
     }
 
+    // The number kept for the key, or none. Nothing is put in.
+    std::uint32_t const* Find(Key const& key) const
+    {
+        if (_slots.empty())
+            return nullptr;
+        std::size_t const mask = _slots.size() - 1;
+        std::size_t i = Hash(key) & mask;
+        while (_slots[i].used && std::memcmp(&_slots[i].key, &key, sizeof(Key)) != 0)
+            i = (i + 1) & mask;
+        return _slots[i].used ? &_slots[i].value : nullptr;
+    }
+
     std::size_t Bytes() const { return _slots.capacity() * sizeof(Slot); }
 
 private:
@@ -432,6 +457,7 @@ struct Root
     std::uint32_t state = NONE;
     std::uint32_t next = NONE;  // the next root of the same state and cost
     std::uint32_t on = NONE;    // a connection's far end: the root where the way stepped onto it
+    std::uint32_t had = 0;      // its layer: the entries into water of the way up to here, counted up to _most
     Side side = Side::ALL;
     // The image of a root across an edge the way has touched (Fold): no place of the mesh. vertexPoly and vertexIndex
     // then name that polygon and its edge.
@@ -483,6 +509,7 @@ struct Target
     dtPolyRef ref = 0;
     Vec at;
     std::uint32_t index = 0;
+    bool wet = false;
 };
 
 // A point of the answer while it is written.
@@ -519,7 +546,9 @@ public:
     {
         Answer answer;
         View view;
-        if (!_settings.filter || !Good(start, view))
+        bool const counted =
+            _settings.waterRule != WaterRule::AT_MOST || _settings.waterEntriesCounted <= MOST_ENTRIES_COUNTED;
+        if (!_settings.filter || !counted || !Good(start, view))
         {
             answer.status = Status::BAD_INPUT;
             return answer;
@@ -529,7 +558,8 @@ public:
         {
             View there;
             if (Good(ends[i], there))
-                _ends.push_back({ends[i].ref, Into(there, MapOf(ends[i].pos)), static_cast<std::uint32_t>(i)});
+                _ends.push_back(
+                    {ends[i].ref, Into(there, MapOf(ends[i].pos)), static_cast<std::uint32_t>(i), there.wet});
         }
         if (_ends.empty())
         {
@@ -550,6 +580,7 @@ public:
         _estimate = estimate && _ends.size() == 1;
         _goal = _ends.front().at;
         _penalty = std::max(0.0, _settings.waterEntryPenalty);
+        Prices();
 
         bool fresh = false;
         _table.At(Key{{KEY_STATE, start.ref, Bits(from.x), Bits(from.z)}}, 0, fresh);
@@ -598,6 +629,70 @@ public:
 
 private:
     bool Wet(dtPoly const* poly) const { return (poly->flags & _settings.waterFlags) != 0; }
+
+    // The water rule as a list of prices (rule 6): _price[i] is what an entry costs a way that has made i before it,
+    // and after more than the list holds, what the last one says. A list of one price is the flat rule.
+    void Prices()
+    {
+        _price.assign(1, _penalty);
+        _dryEnd = 0.0;
+        if (_settings.waterRule == WaterRule::AT_MOST)
+        {
+            _price.assign(_settings.waterEntriesCounted, _penalty);
+            _price.push_back(0.0);
+        }
+        else if (_settings.waterRule == WaterRule::HALVING)
+        {
+            _price.clear();
+            for (std::uint32_t i = 0; i < HALVING_ENTRIES; ++i)
+                _price.push_back(std::ldexp(_penalty, -static_cast<int>(i)));
+            _price.push_back(0.0);
+        }
+        else if (_settings.waterRule == WaterRule::GOAL_FREE)
+        {
+            // Told from the way's start: its first entry is the free one. A way to a dry end has none free and pays
+            // for that one where it ends. With no end in water the rule is the flat one.
+            bool wet = false;
+            for (Target const& end : _ends)
+                wet = wet || end.wet;
+            if (wet)
+            {
+                _price = {0.0, _penalty};
+                _dryEnd = _penalty;
+            }
+        }
+        while (_price.size() > 1 && _price[_price.size() - 2] == _price.back())
+            _price.pop_back();
+        _most = static_cast<std::uint32_t>(_price.size() - 1);
+        _sum.assign(1, 0.0);
+        for (std::uint32_t i = 0; i < _most; ++i)
+            _sum.push_back(_sum.back() + _price[i]);
+        // _worse[j * layers + k]: the most a way in layer j can have to pay more, for what comes, than a way in layer
+        // k that goes on like it. Behind _most further entries both pay the same for each, so no more are tried.
+        std::uint32_t const layers = _most + 1;
+        _worse.assign(static_cast<std::size_t>(layers) * layers, 0.0);
+        for (std::uint32_t j = 0; j < layers; ++j)
+            for (std::uint32_t k = 0; k < layers; ++k)
+                for (std::uint32_t more = 0; j != k && more <= layers; ++more)
+                {
+                    double const gap = Paid(j, more) - Paid(k, more);
+                    double const atDryEnd = (Layer(j, more) ? _dryEnd : 0.0) - (Layer(k, more) ? _dryEnd : 0.0);
+                    double& worst = _worse[static_cast<std::size_t>(j) * layers + k];
+                    worst = std::max(worst, std::max(gap, gap + atDryEnd));
+                }
+    }
+
+    // What `more` entries cost a way that has made `had` (a layer) before them.
+    double Paid(std::uint32_t had, std::uint32_t more) const
+    {
+        if (!_most)
+            return _price[0] * more;
+        std::uint32_t const all = had + more;
+        return (all <= _most ? _sum[all] : _sum[_most] + _price[_most] * (all - _most)) - _sum[had];
+    }
+
+    // The layer of a way in layer `had` after `more` entries.
+    std::uint32_t Layer(std::uint32_t had, std::uint32_t more) const { return std::min(had + more, _most); }
 
     void Fill(View& view, dtPolyRef ref, dtMeshTile const* tile, dtPoly const* poly)
     {
@@ -1120,12 +1215,22 @@ private:
         return index;
     }
 
-    // A root at this place, in this polygon or in the run it stands for, reached with this cost; NONE when it is
-    // known cheaper, or as cheap from the same direction.
-    std::uint32_t MakeRoot(dtPolyRef poly, Vec at, double cost, Side side, Vec dir)
+    // A root at this place, in this polygon or in the run it stands for, reached with this cost by a way of this
+    // layer; NONE when it is known cheaper, or as cheap from the same direction, or when a way of another layer has
+    // come here so much cheaper that it stays cheaper whatever follows.
+    std::uint32_t MakeRoot(dtPolyRef poly, Vec at, double cost, Side side, Vec dir, std::uint32_t had)
     {
+        for (std::uint32_t other = 0; other <= _most; ++other)
+        {
+            if (other == had)
+                continue;
+            std::uint32_t const* known = _table.Find(Key{{KEY_STATE | other, poly, Bits(at.x), Bits(at.z)}});
+            if (known &&
+                _states[*known].best + _worse[static_cast<std::size_t>(other) * (_most + 1) + had] < cost - SAME_COST)
+                return NONE;
+        }
         bool fresh = false;
-        std::uint32_t const state = _table.At(Key{{KEY_STATE, poly, Bits(at.x), Bits(at.z)}},
+        std::uint32_t const state = _table.At(Key{{KEY_STATE | had, poly, Bits(at.x), Bits(at.z)}},
                                               static_cast<std::uint32_t>(_states.size()), fresh);
         if (fresh)
             _states.push_back({cost, NONE});
@@ -1147,6 +1252,7 @@ private:
         root.dir = dir;
         root.state = state;
         root.next = _states[state].first;
+        root.had = had;
         root.side = side;
         _roots.push_back(root);
         _states[state].first = static_cast<std::uint32_t>(_roots.size() - 1);
@@ -1154,7 +1260,8 @@ private:
     }
 
     // The way turns at a doorway's own end, behind the doorway: it sees the half plane on that end's side.
-    void Turn(std::uint32_t through, Door const& door, End const& end, bool left, Root const& from, double cost)
+    void Turn(std::uint32_t through, Door const& door, End const& end, bool left, Root const& from, double cost,
+              std::uint32_t had)
     {
         Vec const d = end.at - from.at;
         double const length = Length(d);
@@ -1174,7 +1281,7 @@ private:
                                             stepped ? Side::ALL
                                             : left  ? Side::LEFT
                                                     : Side::RIGHT,
-                                            stepped ? Vec() : dir);
+                                            stepped ? Vec() : dir, had);
         if (made == NONE)
             return;
         _roots[made].vert = at.vert;
@@ -1202,7 +1309,8 @@ private:
     void Across(Root const& from, Door const& door, End const& twin, Node const& step, double cost)
     {
         double const reach = Dist(from.at, twin.at);
-        std::uint32_t const made = MakeRoot(Stands(door, twin), twin.at, cost + reach, Side::ALL, Vec());
+        std::uint32_t const made =
+            MakeRoot(Stands(door, twin), twin.at, cost + reach, Side::ALL, Vec(), Layer(from.had, step.pens));
         if (made == NONE)
             return;
         _roots[made].vert = twin.vert;
@@ -1225,18 +1333,18 @@ private:
     }
 
     // Rule 5: to the connection's end, onto it, along it and off: a root at its far end, which sees all round.
-    void Walk(std::uint32_t index, Root const& from, View const& view, Hop const& hop, double cost)
+    void Walk(std::uint32_t index, Root const& from, View const& view, Hop const& hop, double cost, std::uint32_t had)
     {
         if (from.vert == hop.on.vert)
             return;  // the way has just come off this connection here
         bool const entry = !view.wet && hop.conWet;
         bool const entryOff = !hop.conWet && hop.landWet;
-        cost += Dist(from.at, hop.on.at) + Dist(hop.on.at, hop.off.at) +
-                _penalty * ((entry ? 1.0 : 0.0) + (entryOff ? 1.0 : 0.0));
+        std::uint32_t const more = (entry ? 1u : 0u) + (entryOff ? 1u : 0u);
+        cost += Dist(from.at, hop.on.at) + Dist(hop.on.at, hop.off.at) + Paid(had, more);
         View land;
         Fill(land, hop.land);
         Vec const at = Into(land, hop.off.at);
-        std::uint32_t const made = MakeRoot(hop.land, at, cost, Side::ALL, Vec());
+        std::uint32_t const made = MakeRoot(hop.land, at, cost, Side::ALL, Vec(), Layer(had, more));
         if (made == NONE)
             return;
         Root on;
@@ -1273,7 +1381,8 @@ private:
         Fill(view, node.poly);
         ReadDoors(view);
         ++_touched;
-        double const base = root.cost + _penalty * node.pens;
+        double const base = root.cost + Paid(root.had, node.pens);
+        std::uint32_t const had = Layer(root.had, node.pens);
 
         for (Target const& end : _ends)
             if (end.ref == node.poly && Holds(node.wedge, root.at, end.at))
@@ -1284,18 +1393,18 @@ private:
                 last.root = node.root;
                 last.pens = end.index;
                 last.step = Step::END;
-                Push(last, base + Dist(root.at, end.at));
+                Push(last, base + Dist(root.at, end.at) + (had && !end.wet ? _dryEnd : 0.0));
             }
         for (std::size_t h = 0; h < _hops.size(); ++h)
             if (Holds(node.wedge, root.at, _hops[h].on.at))
-                Walk(index, root, view, _hops[h], base);
+                Walk(index, root, view, _hops[h], base, had);
 
         for (std::size_t d = 0; d < _doors.size(); ++d)
         {
             Door const& door = _doors[d];
             bool const entry = !view.wet && door.wet;
             std::uint32_t const pens = node.pens + (entry ? 1u : 0u);
-            double const cost = root.cost + _penalty * pens;
+            double const cost = root.cost + Paid(root.had, pens);
             bool fresh = false;
             Node next;
             next.poly = door.to;
@@ -1378,9 +1487,9 @@ private:
         double const ahead = _estimate ? Through(root.at, cut.a, cut.b, _goal) : DistToSegment(root.at, cut.a, cut.b);
         std::uint32_t const made = Push(next, cost + ahead);
         if (cut.ownA && Turns(view, door.a))
-            Turn(made, door, door.a, true, root, cost);
+            Turn(made, door, door.a, true, root, cost, Layer(root.had, next.pens));
         if (cut.ownB && Turns(view, door.b))
-            Turn(made, door, door.b, false, root, cost);
+            Turn(made, door, door.b, false, root, cost, Layer(root.had, next.pens));
     }
 
     // A fold: the node has come into the polygon through this edge, and the edge has another doorway, to a floor that
@@ -1565,7 +1674,10 @@ private:
             entry.into = row[soak.into];
             answer.waterEntries.push_back(entry);
         }
-        answer.cost = answer.mapLength + _settings.waterEntryPenalty * static_cast<double>(soaks.size());
+        dtMeshTile const* endTile = nullptr;
+        dtPoly const* endPoly = nullptr;
+        _mesh.getTileAndPolyByRefUnsafe(goal.ref, &endTile, &endPoly);
+        answer.cost = answer.mapLength + WaterCost(_settings, soaks.size(), Wet(endPoly));
         answer.end = static_cast<int>(_nodes[last].pens);
         answer.status = Status::FOUND;
     }
@@ -1575,6 +1687,11 @@ private:
     bool _estimate = false;
     Vec _goal;
     double _penalty = 0.0;
+    std::vector<double> _price;  // per layer: what the next entry costs (Prices)
+    std::vector<double> _sum;    // per layer: what the entries before it have cost
+    std::vector<double> _worse;  // per pair of layers (Prices)
+    std::uint32_t _most = 0;     // the last layer
+    double _dryEnd = 0.0;        // what a way that has made an entry pays at a dry end (GOAL_FREE)
     std::uint64_t _touched = 0;
     std::vector<Target> _ends;
     std::vector<Root> _roots;
@@ -1590,6 +1707,24 @@ private:
     Table _table;
 };
 }  // namespace
+
+double WaterCost(Settings const& settings, std::size_t entries, bool endInWater)
+{
+    double const penalty = std::max(0.0, settings.waterEntryPenalty);
+    switch (settings.waterRule)
+    {
+        case WaterRule::AT_MOST:
+            return penalty * static_cast<double>(std::min<std::size_t>(entries, settings.waterEntriesCounted));
+        case WaterRule::HALVING:
+            // 1 + 1/2 + 1/4 ... over the entries that cost something
+            return penalty *
+                   (2.0 - std::ldexp(2.0, -static_cast<int>(std::min<std::size_t>(entries, HALVING_ENTRIES))));
+        case WaterRule::GOAL_FREE:
+            return penalty * static_cast<double>(endInWater && entries ? entries - 1 : entries);
+        default:
+            return settings.waterEntryPenalty * static_cast<double>(entries);
+    }
+}
 
 bool Pieces::Apart(dtPolyRef from, dtPolyRef to) const
 {
