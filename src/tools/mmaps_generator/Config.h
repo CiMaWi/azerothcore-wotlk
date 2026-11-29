@@ -43,18 +43,33 @@ namespace std
 
 namespace MMAP
 {
+    // The resolution the config's cell counts are written for: verticesPerMapEdge 2000, cells of 0.2667 yd.
+    int constexpr REFERENCE_VERTICES_PER_MAP_EDGE = 2000;
+
+    // A count of reference cells in cells of a grid `scale` times as fine (scale 1: the count itself)
+    inline int ScaleCells(int cells, float scale)
+    {
+        return scale == 1.0f ? cells : int(cells * scale + 0.5f);
+    }
+
     struct ResolvedMeshConfig {
         float walkableSlopeAngle;
-        int walkableRadius;
-        int walkableHeight;
-        int walkableClimb;
+        int walkableRadius; // in cells of the actual grid (scaled from the config's reference cells)
+        int walkableHeight; // the same
+        int walkableClimb;  // the same
         int vertexPerMapEdge;
         int vertexPerTileEdge;
         int tilesPerMapEdge;
         float baseUnitDim;
         float cellSizeHorizontal;
         float cellSizeVertical;
-        float maxSimplificationError;
+        float maxSimplificationError; // in cells of the actual grid, never scaled
+        // reference cell / actual cell, horizontally and vertically: 1 at verticesPerMapEdge 2000, and in a direction
+        // whose cell size a map sets in yards (cellSizeHorizontal, cellSizeVertical)
+        float cellScaleHorizontal;
+        float cellScaleVertical;
+        // the cells between the floors the ledge filter's slope check compares (one reference cell's width)
+        int ledgeReach;
 
         MmapTileRecastConfig toMMAPTileRecastConfig() const;
     };

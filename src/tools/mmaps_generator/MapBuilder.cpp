@@ -143,12 +143,102 @@ namespace MMAP
         return nullptr;
     }
 
+    // rcFilterLedgeSpans with its slope check taken between the floors `reach` cells away along each axis, reached
+    // cell by cell over steps of at most walkableClimb (and within walkableClimb of the span itself); the drop check
+    // stays one cell away. At reach 1 it is Recast's filter, which the caller then runs instead.
+    static void filterLedgeSpansReach(int walkableHeight, int walkableClimb, int reach, rcHeightfield& hf)
+    {
+        int const w = hf.width;
+        int const h = hf.height;
+        int const maxHeight = 0xffff;
+        auto topOf = [maxHeight](rcSpan const* s) { return s->next ? int(s->next->smin) : maxHeight; };
+        std::vector<rcSpan const*> from;
+        std::vector<rcSpan const*> next;
+        for (int y = 0; y < h; ++y)
+        {
+            for (int x = 0; x < w; ++x)
+            {
+                for (rcSpan* s = hf.spans[x + y * w]; s; s = s->next)
+                {
+                    if (s->area == RC_NULL_AREA)
+                        continue;
+                    int const bot = int(s->smax);
+                    int const top = topOf(s);
+                    int minh = maxHeight;
+                    int asmin = bot;
+                    int asmax = bot;
+                    for (int dir = 0; dir < 4; ++dir)
+                    {
+                        int const ox = rcGetDirOffsetX(dir);
+                        int const oy = rcGetDirOffsetY(dir);
+                        if (x + ox < 0 || y + oy < 0 || x + ox >= w || y + oy >= h)
+                        {
+                            minh = rcMin(minh, -walkableClimb - bot);
+                            continue;
+                        }
+                        // from minus infinity to the neighbour's first span (the drop, as Recast)
+                        rcSpan const* first = hf.spans[x + ox + (y + oy) * w];
+                        if (rcMin(top, first ? int(first->smin) : maxHeight) - rcMax(bot, -walkableClimb) >
+                            walkableHeight)
+                            minh = rcMin(minh, -walkableClimb - bot);
+                        from.assign(1, s);
+                        bool complete = true;
+                        for (int step = 1; step <= reach && !from.empty(); ++step)
+                        {
+                            int const cx = x + ox * step;
+                            int const cy = y + oy * step;
+                            if (cx < 0 || cy < 0 || cx >= w || cy >= h)
+                            {
+                                complete = false;
+                                break;
+                            }
+                            next.clear();
+                            for (rcSpan const* p : from)
+                            {
+                                int const pbot = int(p->smax);
+                                int const ptop = topOf(p);
+                                for (rcSpan const* ns = hf.spans[cx + cy * w]; ns; ns = ns->next)
+                                {
+                                    int const nbot = int(ns->smax);
+                                    if (rcMin(ptop, topOf(ns)) - rcMax(pbot, nbot) <= walkableHeight)
+                                        continue;
+                                    if (step == 1)
+                                        minh = rcMin(minh, nbot - bot);
+                                    if (rcAbs(nbot - pbot) <= walkableClimb &&
+                                        std::find(next.begin(), next.end(), ns) == next.end())
+                                        next.push_back(ns);
+                                }
+                            }
+                            from.swap(next);
+                        }
+                        if (!complete)
+                            continue;
+                        for (rcSpan const* p : from)
+                        {
+                            int const nbot = int(p->smax);
+                            if (rcAbs(nbot - bot) > walkableClimb)
+                                continue;
+                            asmin = rcMin(asmin, nbot);
+                            asmax = rcMax(asmax, nbot);
+                        }
+                    }
+                    if (minh < -walkableClimb || asmax - asmin > walkableClimb)
+                        s->area = RC_NULL_AREA;
+                }
+            }
+        }
+    }
+
     // Recast's ledge filter drops a span whose reachable neighbours' floors spread more than walkableClimb: a ramp
     // steeper than atan(walkableClimb * ch / (2 * cs)), 63.4 degrees along a grid axis at climb 4 (70.5 diagonally).
+    // On a finer grid walkableClimb keeps its yards (a step stays a step) while the neighbours come closer, so the
+    // slope check compares the floors one reference cell away (ledgeReach cells, pathing PA116): the same ramp passes
+    // at every resolution. The drop check stays one cell away, so a span at a drop is cut over one cell's width.
     // Inside a walkable area the spans keep their area, so the area carries a ramp until neighbouring floors part by
-    // more than walkableClimb (76 degrees along an axis), where the compact heightfield joins them no more.
+    // more than walkableClimb (76 degrees along an axis at the reference resolution, steeper on a finer grid), where
+    // the compact heightfield joins them no more.
     static void filterLedgeSpans(rcContext* ctx, std::vector<Config::MarkedArea const*> const& walkable,
-                                 int walkableHeight, int walkableClimb, rcHeightfield& hf)
+                                 int walkableHeight, int walkableClimb, int ledgeReach, rcHeightfield& hf)
     {
         std::vector<std::pair<rcSpan*, unsigned char>> kept;
         if (!walkable.empty())
@@ -158,7 +248,10 @@ namespace MMAP
                         if (span->area != RC_NULL_AREA &&
                             cellArea(walkable, hf.bmin, hf.cs, hf.ch, x, y, int(span->smax)))
                             kept.emplace_back(span, span->area);
-        rcFilterLedgeSpans(ctx, walkableHeight, walkableClimb, hf);
+        if (ledgeReach > 1)
+            filterLedgeSpansReach(walkableHeight, walkableClimb, ledgeReach, hf);
+        else
+            rcFilterLedgeSpans(ctx, walkableHeight, walkableClimb, hf);
         for (auto const& [span, area] : kept)
             span->area = area;
     }
@@ -1889,7 +1982,7 @@ namespace MMAP
                     countCut(lowObstacleLoss);
                     cuts.lowObstacle -= lowObstacleLoss;
                     filterLedgeSpans(m_rcContext, walkableAreas, tileCfg.walkableHeight, tileCfg.walkableClimb,
-                                     *tile.solid);
+                                     cfg.ledgeReach, *tile.solid);
                     countCut(cuts.ledge);
                     rcFilterWalkableLowHeightSpans(m_rcContext, tileCfg.walkableHeight, *tile.solid);
                     countCut(cuts.lowCeiling);
@@ -2369,16 +2462,20 @@ namespace MMAP
         config.ch = cfg.cellSizeVertical;
         config.walkableSlopeAngle = cfg.walkableSlopeAngle;
         config.tileSize = cfg.vertexPerTileEdge;
+        // cfg's walkable values are in cells of this grid already; the constants below are reference cells, scaled
+        // so that each keeps its size in yards on a finer grid (maxSimplificationError is not: cells of this grid)
+        float const scaleH = cfg.cellScaleHorizontal;
+        float const scaleV = cfg.cellScaleVertical;
         config.walkableRadius = cfg.walkableRadius;
-        config.borderSize = cfg.walkableRadius + 3;
+        config.borderSize = cfg.walkableRadius + ScaleCells(3, scaleH);
         config.maxEdgeLen = cfg.vertexPerTileEdge + 1;              // anything bigger than tileSize
         config.walkableHeight = cfg.walkableHeight;
         config.walkableClimb = cfg.walkableClimb;
-        config.minRegionArea = rcSqr(60);
-        config.mergeRegionArea = rcSqr(50);
+        config.minRegionArea = rcSqr(ScaleCells(60, scaleH));
+        config.mergeRegionArea = rcSqr(ScaleCells(50, scaleH));
         config.maxSimplificationError = cfg.maxSimplificationError; // eliminates most jagged edges (tiny polygons)
-        config.detailSampleDist = config.cs * 16;
-        config.detailSampleMaxError = config.ch * 1;
+        config.detailSampleDist = config.cs * 16 * scaleH;
+        config.detailSampleMaxError = config.ch * 1 * scaleV;
         return config;
     }
 

@@ -18,6 +18,7 @@
 #include "Config.h"
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fkYAML/node.hpp>
 #include "PathCommon.h"
@@ -167,6 +168,22 @@ namespace MMAP
 
         if (mapOverride && mapOverride->cellSizeVertical.has_value())
             config.cellSizeVertical = *mapOverride->cellSizeVertical;
+
+        // The cell counts (walkableRadius, walkableHeight, walkableClimb and the generator's own constants) are
+        // written for the reference resolution: at another verticesPerMapEdge they are scaled so that each keeps its
+        // size in yards. A direction whose cell size the map sets in yards keeps its counts as written.
+        float const scale = float(vertexPerMap) / float(REFERENCE_VERTICES_PER_MAP_EDGE);
+        bool const fixedHorizontal = mapOverride && mapOverride->cellSizeHorizontal.has_value();
+        bool const fixedVertical = mapOverride && mapOverride->cellSizeVertical.has_value();
+        config.cellScaleHorizontal = fixedHorizontal ? 1.0f : scale;
+        config.cellScaleVertical = fixedVertical ? 1.0f : scale;
+        config.walkableRadius = ScaleCells(config.walkableRadius, config.cellScaleHorizontal);
+        config.walkableHeight = ScaleCells(config.walkableHeight, config.cellScaleVertical);
+        config.walkableClimb = ScaleCells(config.walkableClimb, config.cellScaleVertical);
+        config.ledgeReach = std::max(1, ScaleCells(1, config.cellScaleHorizontal));
+        // a trial switch (pathing PA116): MMAPS_LEDGE_REACH=1 compares neighbouring cells at any resolution
+        if (char const* reach = std::getenv("MMAPS_LEDGE_REACH"))
+            config.ledgeReach = std::max(1, std::atoi(reach));
 
         return config;
     }
