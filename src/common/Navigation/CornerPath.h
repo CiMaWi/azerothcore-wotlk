@@ -55,7 +55,8 @@
 //     filter. The way steps onto it at one vertex, from the polygon that the connection's link at that vertex names,
 //     hops to the other vertex and leaves into the polygon that the link there names. It may step on at vertex 0
 //     always, at vertex 1 only when the connection is DT_OFFMESH_CON_BIDIR. The hop costs the distance on the map
-//     between the two vertices as the tile holds them. A connection whose end has no link is not walked.
+//     between the two vertices as the tile holds them: nothing where one lies straight over the other, and they
+//     are two vertices all the same. A connection whose end has no link is not walked.
 //
 //  6. Water. A polygon is water when (flags & Settings::waterFlags) != 0, whatever its depth. Each step of the row
 //     from a polygon that is not water to one that is, is an entry and costs Settings::waterEntryPenalty yards. Water
@@ -81,10 +82,14 @@
 //     any search, when the caller hands them in and they hold both ends apart; else after the search has run dry.
 //     There is no limit that answers "no connection": a search that gives up answers Status::LIMIT.
 //
-// What the rules lean on. Rule 8 needs a mesh without folds: across every link the two polygons lie on opposite sides
-// of their shared edge on the map. That holds when all polygons wind the same way (dtTriArea2D > 0), as Recast builds
-// them. Where a tile holds a polygon wound the other way, the answer is still a way by rules 1 to 7, but not always
-// the shortest one.
+// What the rules lean on. Rule 8 needs a mesh without folds:
+//   - across every link the two polygons lie on opposite sides of their shared edge on the map. That holds when all
+//     polygons wind the same way (dtTriArea2D > 0), as Recast builds them;
+//   - no two doorways on one edge of a polygon share more than a point. Detour can break that at a tile border: it
+//     links an edge to every polygon of the next tile that is near it in height at either end, so a sloped edge may
+//     get a floor at its foot and another at its head, one lying over the other. The shortest way from one of those
+//     floors to the other touches that edge in a point that is no vertex.
+// Where a mesh has a fold, the answer is still a way by rules 1 to 7, but not always the shortest one.
 namespace Acore::CornerPath
 {
 // How far outside its polygon (on the map, yards) a start or an end may lie and still count as lying in it.
