@@ -1248,6 +1248,19 @@ private:
     // cost more, under any water rule). Step by step the entries of the row it takes only grow and those round the
     // other hand only fall: behind the first polygon that is not worth it, none is. A way that goes straight on
     // through the vertex needs no root: it is the side of the wedge that has come to the vertex.
+    //
+    // The polygon is the one the node stands in. That need not be the one in which the way's line meets the vertex:
+    // a wedge whose side runs through the vertex, and a ray, step round the vertex first (Leave), and every polygon
+    // they come to asks here. The count from such a polygon refuses no turn that the count from the line's polygon
+    // would keep:
+    //   - stepped to the hand the way then turns to: the row round the other hand leads back through the line's
+    //     polygon, so it makes at least the entries of the cut from there, and the way has made at least those
+    //     counted here;
+    //   - stepped to the other hand and turned back: as far as the line's polygon the same holds. Past it the way
+    //     has also made the entries of its steps out, and the cut from the line's polygon makes those same entries
+    //     before it comes by this polygon: both counts miss the same number.
+    // An end on the vertex needs no root either: the ray's walk round the vertex comes to every polygon of the ring
+    // with the fewer entries of the two hands.
     bool Reach(View const& view, End const& end, Door const& door, bool left, dtPolyRef& last)
     {
         last = 0;

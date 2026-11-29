@@ -3756,6 +3756,12 @@ int Run(Options const& options)
         add(Way("tip/out of the water in one line", m, At(m, tip.w, 55, 20), At(m, tip.p[2], 5, 20))
                 .Costs(50.0)
                 .Turns({}));
+        // an end on the point, named in the far land: out of the water nothing is saved on either hand, so no
+        // root is made at the point, and the ray's walk round it comes to the far polygon
+        add(Way("tip/out of the water to the point, named in the far land", m, At(m, tip.w, 55, 20),
+                At(m, tip.p[2], 30, 20))
+                .Costs(25.0)
+                .Turns({}));
     }
     {
         BuiltMesh const& m = *spit.mesh;
