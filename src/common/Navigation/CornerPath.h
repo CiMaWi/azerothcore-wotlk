@@ -101,9 +101,20 @@
 //     any search, when the caller hands them in and they hold both ends apart; else after the search has run dry.
 //     There is no limit that answers "no connection": a search that gives up answers Status::LIMIT.
 //
-// What the rules lean on. Rule 8 needs that across every link the two polygons lie on opposite sides of their shared
-// edge on the map. That holds when all polygons wind the same way (dtTriArea2D > 0), as Recast builds them. Where a
-// mesh breaks it, the answer is still a way by rules 1 to 7, but not always the shortest one.
+// What the rules lean on: two things about the mesh, which Detour's own searches need as well.
+//
+// Every polygon is convex on the map. The search takes the straight line between two points of a polygon's border for
+// a line inside it. In a polygon with a dent (a vertex that lies inside the line between its two neighbours) such a
+// line may cross the dent, and with it an edge that is a wall: there a piece of the answer may leave its row, so the
+// answer is not always a way (rule 2), and not always the shortest one.
+//
+// Across every link the two polygons lie on opposite sides of their shared edge on the map (rule 8 needs it). That
+// holds when all polygons wind the same way (dtTriArea2D > 0), as Recast builds them. Where one winds the other way,
+// the answer is still a way by rules 1 to 7, but not always the shortest one: it may be longer than the answer to the
+// same question asked backwards.
+//
+// The game's tiles break each of the two in about one floor polygon of 100,000. Those are faults of the mesh and are
+// repaired there; the search does not look for them.
 //
 // Two doorways on one edge of a polygon may share more than a point. Detour makes that at a tile border: it links an
 // edge to every polygon of the next tile that is near it in height at either end, so an edge may get a floor at its
