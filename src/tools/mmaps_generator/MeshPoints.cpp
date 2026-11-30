@@ -19,9 +19,11 @@
 #include "MeshPoints.h"
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
@@ -1501,5 +1503,86 @@ namespace MMAP::MeshPoints
                         std::to_string(borders.tileY + toY[s]) + "]";
         result.stage.fields.push_back({ "run", "{\"neighbours\":[" + read + "]}" });
         return true;
+    }
+
+    bool runStage(std::string const& set, int map, std::vector<std::pair<int, int>> const& tiles,
+                  PointsParams const& params, double (*peakMegabytes)())
+    {
+        using Clock = std::chrono::steady_clock;
+        auto const since = [](Clock::time_point t)
+        { return std::chrono::duration<double>(Clock::now() - t).count(); };
+        std::string const in = set + "/borders";
+        std::string const outDir = set + "/points";
+        int const toX[4] = { 0, -1, 0, 1 };
+        int const toY[4] = { 1, 0, -1, 0 };
+        bool ok = true;
+        for (auto const& [tileX, tileY] : tiles)
+        {
+            auto const start = Clock::now();
+            std::string const name = MeshStage::fileName(map, tileX, tileY);
+            Stage borders;
+            FloorHeights floor;
+            Stage beside[4];
+            Stage const* neighbours[4] = {};
+            std::string error;
+            bool read = MeshStage::readFile(in + "/" + name, borders, error) &&
+                        MeshStage::readFloorFile(in + "/" + MeshStage::floorFileName(map, tileX, tileY), floor, error);
+            for (int s = 0; s < 4 && read; ++s)
+            {
+                std::string const path = in + "/" + MeshStage::fileName(map, tileX + toX[s], tileY + toY[s]);
+                if (!std::filesystem::exists(path))
+                    continue;
+                read = MeshStage::readFile(path, beside[s], error);
+                neighbours[s] = &beside[s];
+            }
+            double const readSeconds = since(start);
+            auto const cutStart = Clock::now();
+            PointsResult result;
+            if (!read || !cutPoints(borders, floor, neighbours, params, result, error))
+            {
+                std::printf("points %s: REFUSED %s\n", name.c_str(), error.c_str());
+                ok = false;
+                continue;
+            }
+            double const cutSeconds = since(cutStart);
+            double const peak = peakMegabytes ? peakMegabytes() : 0.0;
+            for (auto& [field, text] : result.stage.fields)
+                if (field == "run" && !text.empty() && text.back() == '}')
+                    text = text.substr(0, text.size() - 1) + ",\"seconds\":{\"read\":" + num(readSeconds) +
+                           ",\"cut\":" + num(cutSeconds) + "},\"peakMB\":" + num(peak) + "}";
+
+            std::error_code made;
+            std::filesystem::create_directories(outDir, made);
+            if (!MeshStage::writeFile(outDir + "/" + name, result.stage, error))
+            {
+                std::printf("points %s: FAILED writing: %s\n", name.c_str(), error.c_str());
+                ok = false;
+                continue;
+            }
+
+            PointsReport const& r = result.report;
+            double lost = 0.0;
+            double gained = 0.0;
+            for (int a = 0; a < 17; ++a)
+            {
+                lost += r.lost[a];
+                gained += r.gained[a];
+            }
+            int sides = 0;
+            for (int s = 0; s < 4; ++s)
+                sides += (result.neighboursRead >> s) & 1;
+            std::printf("points %s: %llu points become %llu, %.1f s (read %.1f, cut %.1f), peak %.0f MB; %llu loops "
+                        "(%llu of 3 points, %llu of 4); deviation p99 %.3f max %.3f yd, height p99 %.2f max %.2f yd; "
+                        "floor lost %.1f gained %.1f yd2; %u chains repaired in %u rounds; %d neighbours read; "
+                        "check %s%s\n",
+                        name.c_str(), static_cast<unsigned long long>(r.pointsBefore),
+                        static_cast<unsigned long long>(r.pointsAfter), since(start), readSeconds, cutSeconds, peak,
+                        static_cast<unsigned long long>(r.loops), static_cast<unsigned long long>(r.loopsBySize[0]),
+                        static_cast<unsigned long long>(r.loopsBySize[1]), r.plan.Quantile(0.99), r.plan.max,
+                        r.height.Quantile(0.99), r.height.max, lost, gained, r.repairedChains, r.repairRounds, sides,
+                        result.check.Ok() ? "ok" : "FAULT ", result.check.first.c_str());
+            ok = result.check.Ok() && ok;
+        }
+        return ok;
     }
 } // namespace MMAP::MeshPoints

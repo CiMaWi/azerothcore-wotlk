@@ -191,6 +191,13 @@ namespace MMAP::MeshPoints
     // reads) alone: no part of the cut is used.
     PointsCheck checkPoints(MeshStage::Stage const& borders, MeshStage::FloorHeights const& floor,
                             MeshStage::Stage const* const neighbours[4], MeshStage::Stage const& points);
+
+    // The stage's run (mmaps_generator --stage points): each tile of the list (the stage files' tile x and y)
+    // from <set>/borders, its heights file and the borders stages beside it that exist into <set>/points, with
+    // the run's seconds and peak MB in the header's run field and one printed line per tile. False where a file
+    // is missing or refused or a tile's check fails (that tile's stage is written all the same).
+    bool runStage(std::string const& set, int map, std::vector<std::pair<int, int>> const& tiles,
+                  PointsParams const& params, double (*peakMegabytes)());
 } // namespace MMAP::MeshPoints
 
 #endif

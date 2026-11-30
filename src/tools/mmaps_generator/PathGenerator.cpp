@@ -17,6 +17,7 @@
 
 #include "Config.h"
 #include "MapBuilder.h"
+#include "MeshPoints.h"
 #include "PathCommon.h"
 #include "Timer.h"
 #include "Util.h"
@@ -79,7 +80,9 @@ bool handleArgs(int argc, char** argv,
                 char*& stage,
                 char*& out,
                 char*& tiles,
-                char*& trace)
+                char*& trace,
+                double& borderDistance,
+                double& heightTolerance)
 {
     bool hasCustomConfigPath = false;
     char* param = nullptr;
@@ -150,6 +153,19 @@ bool handleArgs(int argc, char** argv,
                 return false;
             to = param;
         }
+        else if (strcmp(argv[i], "--border-distance") == 0 || strcmp(argv[i], "--height-tolerance") == 0)
+        {
+            param = argv[++i];
+            if (!param)
+                return false;
+            double const yards = atof(param);
+            if (!(yards > 0.0))
+            {
+                printf("%s takes yards above 0.\n", argv[i - 1]);
+                return false;
+            }
+            (argv[i - 1][2] == 'b' ? borderDistance : heightTolerance) = yards;
+        }
         else
         {
             int map = atoi(argv[i]);
@@ -164,11 +180,16 @@ bool handleArgs(int argc, char** argv,
     }
 
     // --stage borders writes stage 1 of the staged build for the tiles of its list (stage file names) into
-    // <out>/borders: no other mode beside it. --trace x,y prints the front half's spans of that world column.
-    if ((stage && (strcmp(stage, "borders") != 0 || !out || !tiles || vessels || file || tileX >= 0 || tileY >= 0)) ||
-        (trace && !stage))
+    // <out>/borders, --stage points stage 2 from <out>/borders into <out>/points: no other mode beside them.
+    // --trace x,y prints the front half's spans of that world column (borders); --border-distance and
+    // --height-tolerance are stage 2's tolerances in yards.
+    bool const borders = stage && strcmp(stage, "borders") == 0;
+    bool const points = stage && strcmp(stage, "points") == 0;
+    if ((stage && ((!borders && !points) || !out || !tiles || vessels || file || tileX >= 0 || tileY >= 0)) ||
+        (trace && !borders) || ((borderDistance > 0.0 || heightTolerance > 0.0) && !points))
     {
-        printf("--stage borders takes --out <folder>, --tiles <MMMXXYY,...> and --trace <x,y>, no --tile, --file or "
+        printf("--stage borders takes --out <folder>, --tiles <MMMXXYY,...> and --trace <x,y>, --stage points "
+               "--out, --tiles, --border-distance <yd> and --height-tolerance <yd>; neither --tile, --file or "
                "--vessels.\n");
         return false;
     }
@@ -250,8 +271,10 @@ int main(int argc, char** argv)
     char* out = nullptr;
     char* tiles = nullptr;
     char* trace = nullptr;
+    double borderDistance = 0.0;
+    double heightTolerance = 0.0;
     bool validParam = handleArgs(argc, argv, mapnum, tileX, tileY, configFilePath, silent, file, vessels, threads,
-                                 stage, out, tiles, trace);
+                                 stage, out, tiles, trace, borderDistance, heightTolerance);
     std::vector<std::pair<uint32, uint32>> stageTileList;
     if (validParam && stage && !stageTiles(tiles, mapnum, stageTileList))
     {
@@ -261,6 +284,20 @@ int main(int argc, char** argv)
 
     if (!validParam)
         return silent ? -1 : finish("You have specified invalid parameters", -1);
+
+    // stage 2 reads stage 1's files only: no map data and no configuration
+    if (stage && strcmp(stage, "points") == 0)
+    {
+        MMAP::MeshPoints::PointsParams params;
+        if (borderDistance > 0.0)
+            params.borderDistance = borderDistance;
+        if (heightTolerance > 0.0)
+            params.heightTolerance = heightTolerance;
+        std::vector<std::pair<int, int>> names;
+        for (auto const& [generatorX, generatorY] : stageTileList)
+            names.emplace_back(int(generatorY), int(generatorX));
+        return MMAP::MeshPoints::runStage(out, mapnum, names, params, peakMegabytes) ? 0 : 1;
+    }
 
     auto config = Config::FromFile(configFilePath);
     if (!config)
