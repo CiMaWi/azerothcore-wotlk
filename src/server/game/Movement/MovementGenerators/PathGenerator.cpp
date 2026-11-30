@@ -1035,15 +1035,16 @@ namespace
     }
 }
 
-bool PathGenerator::CornerPlace(float const* point, dtQueryFilter const& filter, dtPolyRef& ref, float* onPoly) const
+// A place of the corner search by the query given: PathGenerator::CornerPlace's rule
+static bool CornerPlaceOf(dtNavMeshQuery const* query, float const* point, dtQueryFilter const& filter, dtPolyRef& ref,
+                          float* onPoly)
 {
     // GetPolyByLocation's boxes: the low one first, and what it finds is the answer
     float extents[VERTEX_SIZE] = { 3.0f, 5.0f, 3.0f };
     for (int box = 0; box < 2; ++box)
     {
         ref = INVALID_POLYREF;
-        if (dtStatusSucceed(_navMeshQuery->findNearestPoly(point, extents, &filter, &ref, onPoly)) &&
-            ref != INVALID_POLYREF)
+        if (dtStatusSucceed(query->findNearestPoly(point, extents, &filter, &ref, onPoly)) && ref != INVALID_POLYREF)
             return dtVdist(onPoly, point) <= CORNER_PATH_PLACE_YARDS;
 
         extents[1] = 50.0f;
@@ -1051,6 +1052,11 @@ bool PathGenerator::CornerPlace(float const* point, dtQueryFilter const& filter,
 
     ref = INVALID_POLYREF;
     return false;
+}
+
+bool PathGenerator::CornerPlace(float const* point, dtQueryFilter const& filter, dtPolyRef& ref, float* onPoly) const
+{
+    return CornerPlaceOf(_navMeshQuery, point, filter, ref, onPoly);
 }
 
 void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 const& endPos)
@@ -1215,6 +1221,81 @@ PathGenerator::Piece PathGenerator::SamePiece(WorldObject const* unit, G3D::Vect
         return Piece::APART;
 
     return path._cornerTables->cornerFloor.Same(firstRef, secondRef) ? Piece::SAME : Piece::UNKNOWN;
+}
+
+PathGenerator::WalkEnds PathGenerator::NearestByWalk(Map const* map, G3D::Vector3 const& from,
+                                                     std::vector<G3D::Vector3> const& ends, std::size_t most,
+                                                     float spreadYards, bool steepStart)
+{
+    namespace CP = Acore::CornerPath;
+
+    WalkEnds answer;
+    if (!map || !most)
+        return answer;
+
+    MMapData const& data = map->GetMapCollisionData().GetMMapData();
+    dtNavMesh const* mesh = data.GetNavMesh();
+    MMAP::MeshTables const* tables = data.GetMeshTables();
+    dtQueryFilterExt floor;
+    floor.setIncludeFlags(MMAP::CORNER_FLOOR_INCLUDE);
+    floor.setExcludeFlags(MMAP::CORNER_FLOOR_EXCLUDE);
+    if (!mesh || !tables || !tables->cornerFloor.BuiltFor(floor))
+        return answer;
+
+    // The places are found with a query of this call (no search runs on it): the map's own belongs to its thread
+    MMAP::ManagedNavMeshQuery query(dtAllocNavMeshQuery());
+    if (!query || dtStatusFailed(query->init(mesh, 16)))
+        return answer;
+
+    dtQueryFilterExt steepFilter = floor;
+    steepFilter.setIncludeFlags(uint16(floor.getIncludeFlags() | NAV_GROUND_STEEP));
+    steepFilter.setExcludeFlags(uint16(floor.getExcludeFlags() & ~NAV_GROUND_STEEP));
+    float const startPoint[VERTEX_SIZE] = {from.y, from.z, from.x};
+    CP::Place start;
+    bool steep = false;
+    bool haveStart = CornerPlaceOf(query.get(), startPoint, floor, start.ref, start.pos);
+    if (!haveStart && steepStart)
+        haveStart = steep = CornerPlaceOf(query.get(), startPoint, steepFilter, start.ref, start.pos);
+    if (!haveStart)
+        return answer;
+
+    std::vector<CP::Place> places;
+    std::vector<uint32> indexOf;
+    for (std::size_t i = 0; i < ends.size(); ++i)
+    {
+        float const point[VERTEX_SIZE] = {ends[i].y, ends[i].z, ends[i].x};
+        CP::Place place;
+        if (!CornerPlaceOf(query.get(), point, floor, place.ref, place.pos))
+            continue;
+
+        places.push_back(place);
+        indexOf.push_back(uint32(i));
+    }
+
+    answer.known = true;
+    if (places.empty())
+        return answer;
+
+    CP::Settings settings;
+    settings.filter = &floor;
+    settings.startFilter = steep ? &steepFilter : nullptr;
+    settings.waterFlags = NAV_WATER;
+    settings.waterEntryPenalty = CORNER_PATH_WATER_ENTRY_YARDS;
+    settings.waterRule = CP::WaterRule::FLAT;
+    settings.maxNodes = CORNER_PATH_MAX_NODES;
+    CP::NearestEnds const nearest =
+        CP::FindNearestEnds(*mesh, settings, start, places, most, spreadYards, &tables->cornerFloor, &tables->rims);
+    answer.nodes = nearest.counters.nodesMade;
+    if (nearest.status != CP::Status::FOUND && nearest.status != CP::Status::NO_CONNECTION)
+    {
+        answer.known = false;  // the node limit before any end: nothing is known
+        return answer;
+    }
+
+    for (CP::ReachedEnd const& end : nearest.ends)
+        answer.ends.push_back({indexOf[std::size_t(end.end)], float(end.mapLength), float(end.cost)});
+
+    return answer;
 }
 
 void PathGenerator::BuildPointPath(float const* startPoint, float const* endPoint)

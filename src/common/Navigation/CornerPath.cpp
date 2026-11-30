@@ -601,7 +601,10 @@ public:
     }
 
     // To the cheapest of the ends. With `estimate` and one end the open list is ordered towards it; else outward.
-    Answer Run(Place const& start, Place const* ends, std::size_t count, bool estimate, Pieces const* pieces)
+    // With `several` (FindNearestEnds, outward only): on past the first end to the `most` cheapest, each written there
+    // as it leaves the list, while the cost stays within the first one's plus `spread`.
+    Answer Run(Place const& start, Place const* ends, std::size_t count, bool estimate, Pieces const* pieces,
+               NearestEnds* several = nullptr, std::size_t most = 1, double spread = 0.0)
     {
         Answer answer;
         View view;
@@ -625,6 +628,7 @@ public:
             answer.status = Status::BAD_INPUT;
             return answer;
         }
+        std::size_t joined = _ends.size();  // the ends no table holds apart from the start
         if (pieces && pieces->BuiltFor(*_settings.filter))
         {
             // the pieces the way starts in: the start's own, or for a start that is no floor (rule 1) those of the
@@ -642,11 +646,18 @@ public:
                     if (_settings.filter->passFilter(ref, tile, poly))
                         starts.push_back(ref);
                 }
-            bool apart = true;
-            for (dtPolyRef const ref : starts)
-                for (Target const& end : _ends)
+            // An end that lies apart from every piece the way starts in is never reached: with all of them so there
+            // is no way, and FindNearestEnds does not wait for such an end
+            joined = 0;
+            for (Target const& end : _ends)
+            {
+                bool apart = true;
+                for (dtPolyRef const ref : starts)
                     apart = apart && pieces->Apart(ref, end.ref);
-            if (apart)
+                if (!apart)
+                    ++joined;
+            }
+            if (!joined)
             {
                 answer.status = Status::NO_CONNECTION;
                 return answer;
@@ -673,15 +684,36 @@ public:
         _table.At(Key{{KEY_AT_ROOT, start.ref, 0, 0}}, 0, fresh);
         Push(seed, Ahead(from, view.wet, 0));
 
+        std::vector<char> taken(several ? count : 0, 0);
+        double bound = 0.0;  // several, once the first end is in: no end beyond this cost
         while (!_open.empty())
         {
             std::pop_heap(_open.begin(), _open.end(), Later);
             std::uint32_t const index = _open.back().node;
+            double const key = _open.back().key;
             _open.pop_back();
+            if (several && !several->ends.empty() && key > bound)
+                break;  // outward the list is left in the order of cost: every end still in it is dearer
             if (_nodes[index].step == Step::END)
             {
-                Trace(index, start, ends, answer);
-                break;
+                if (!several)
+                {
+                    Trace(index, start, ends, answer);
+                    break;
+                }
+                // An end leaves the list first by its cheapest way: what comes later for the same end is not read
+                std::uint32_t const which = _nodes[index].pens;
+                if (taken[which])
+                    continue;
+                taken[which] = 1;
+                Answer way;
+                Trace(index, start, ends, way);
+                several->ends.push_back({way.end, way.mapLength, way.cost});
+                if (several->ends.size() == 1)
+                    bound = key + spread;
+                if (several->ends.size() >= std::min(most, joined))
+                    break;
+                continue;
             }
             Root const& root = _roots[_nodes[index].root];
             if (root.cost > _states[root.state].best + SAME_COST)
@@ -2055,5 +2087,23 @@ Answer FindNearest(dtNavMesh const& mesh, Settings const& settings, Place const&
 {
     Search search(mesh, settings, rims);
     return search.Run(start, ends.data(), ends.size(), false, pieces);
+}
+
+NearestEnds FindNearestEnds(dtNavMesh const& mesh, Settings const& settings, Place const& start,
+                            std::vector<Place> const& ends, std::size_t most, double spread, Pieces const* pieces,
+                            Rims const* rims)
+{
+    NearestEnds nearest;
+    if (!most)
+    {
+        nearest.status = Status::BAD_INPUT;
+        return nearest;
+    }
+    Search search(mesh, settings, rims);
+    Answer const answer =
+        search.Run(start, ends.data(), ends.size(), false, pieces, &nearest, most, std::max(0.0, spread));
+    nearest.status = nearest.ends.empty() ? answer.status : Status::FOUND;
+    nearest.counters = answer.counters;
+    return nearest;
 }
 }  // namespace Acore::CornerPath

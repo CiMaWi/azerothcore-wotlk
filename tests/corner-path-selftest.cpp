@@ -4407,6 +4407,59 @@ int Run(Options const& options)
             ask("to the goal", f.goal, false, field.to, Status::FOUND);
             ask("outward to the same end", f.outward, true, field.to, Status::FOUND);
             ask("to an island, without the pieces", f.isle, false, field.isle, Status::NO_CONNECTION);
+            // FindNearestEnds (pathing PA115b): on past the first end to the cheapest `most`, in the order of their
+            // cost, each at the cost of the way to it alone; an end dearer than the first by more than the spread is
+            // left out; with the pieces the island's end is not waited for (the search does not flood the field)
+            {
+                settings.maxNodes = static_cast<std::size_t>(f.outward + f.outward / 2);
+                Pieces const pieces = BuildPieces(*field.mesh->nav, *settings.filter);
+                std::vector<Place> const ends = {field.to, field.isle, field.from, field.to};
+                auto const tell = [](NearestEnds const& n)
+                {
+                    std::string told = std::string(Name(n.status)) + ", ends";
+                    for (ReachedEnd const& end : n.ends)
+                        told += " " + std::to_string(end.end) + ":" + Num(end.cost);
+                    return told + ", " + std::to_string(n.counters.nodesMade) + " nodes";
+                };
+                auto const atGoal = [&f](ReachedEnd const& end)
+                {
+                    return (end.end == 0 || end.end == 3) && std::fabs(end.cost - f.cost) <= 0.01 &&
+                           end.mapLength <= end.cost + 0.0001;
+                };
+                NearestEnds const all =
+                    FindNearestEnds(*field.mesh->nav, settings, field.from, ends, 4, 1.0e9, &pieces);
+                Check(all.status == Status::FOUND && all.ends.size() == 3 && all.ends[0].end == 2 &&
+                          all.ends[0].cost <= 0.01 && atGoal(all.ends[1]) && atGoal(all.ends[2]) &&
+                          all.ends[1].end != all.ends[2].end,
+                      label + ", four ends outward (the start's own, the goal twice, the island): " + tell(all));
+                if (f.percent == 0)
+                {
+                    NearestEnds const one =
+                        FindNearestEnds(*field.mesh->nav, settings, field.from, ends, 1, 1.0e9, &pieces);
+                    Check(one.status == Status::FOUND && one.ends.size() == 1 && one.ends[0].end == 2 &&
+                              one.counters.nodesMade < all.counters.nodesMade,
+                          label + ", four ends outward, most 1: " + tell(one));
+                    NearestEnds const within =
+                        FindNearestEnds(*field.mesh->nav, settings, field.from, ends, 4, 10.0, &pieces);
+                    Check(within.status == Status::FOUND && within.ends.size() == 1 && within.ends[0].end == 2 &&
+                              within.counters.nodesMade < all.counters.nodesMade,
+                          label + ", four ends outward, spread 10 yd: " + tell(within));
+                    std::vector<Place> const goalAndIsle = {field.to, field.isle};
+                    NearestEnds const two =
+                        FindNearestEnds(*field.mesh->nav, settings, field.from, goalAndIsle, 2, 0.0, &pieces);
+                    Check(two.status == Status::FOUND && two.ends.size() == 1 && atGoal(two.ends[0]) &&
+                              two.ends[0].end == 0,
+                          label + ", the goal and the island outward, most 2: " + tell(two));
+                    NearestEnds const isle =
+                        FindNearestEnds(*field.mesh->nav, settings, field.from, {field.isle}, 4, 1.0e9, &pieces);
+                    Check(isle.status == Status::NO_CONNECTION && isle.ends.empty() && isle.counters.nodesMade == 0,
+                          label + ", the island alone outward, with the pieces: " + tell(isle));
+                    NearestEnds const none =
+                        FindNearestEnds(*field.mesh->nav, settings, field.from, ends, 0, 0.0, &pieces);
+                    Check(none.status == Status::BAD_INPUT && none.ends.empty(),
+                          label + ", four ends outward, most 0: " + tell(none));
+                }
+            }
             // The same field under the other water rules, to the goal: what keeping ways apart by their entries costs
             // the search, told beside the flat rule's numbers above and held to one and a half times the flat bound.
             // No rule's way costs more than the flat rule's. Outward the layers cost far more (no goal bounds them):

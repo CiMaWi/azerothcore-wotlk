@@ -26,6 +26,7 @@
 #include "SharedDefines.h"
 #include <G3D/Vector3.h>
 
+class Map;
 class Unit;
 class WorldObject;
 
@@ -185,6 +186,33 @@ class PathGenerator
         };
         [[nodiscard]] static Piece SamePiece(WorldObject const* unit, G3D::Vector3 const& first,
                                              G3D::Vector3 const& second);
+
+        // The ends a bot's walk from one point reaches first (pathing PA115b; PA.23 item 4: a route's end node is
+        // picked by walked distance): one Acore::CornerPath::FindNearestEnds outward from `from` over the bots' floor
+        // (MMAP::CORNER_FLOOR_*) of the map's whole mesh, to at most `most` of `ends`, the nearest first by the
+        // search's cost, after the first only those whose cost is within `spreadYards` of its own. The places are
+        // CalculatePath's (a polygon of the floor within CORNER_PATH_PLACE_YARDS; with steepStart also the steep
+        // polygon under `from`); an end without one is left out. The search leaves `from`: of the walk from an end
+        // back to `from` it reads a one-way link the wrong way round, and that walk's own search judges it.
+        // known false: nothing is known (no map, no tables, no place for `from`, the node limit before any end).
+        // known true without ends: none of them can be walked to. It asks no unit and finds the places with a query
+        // of its own, so any thread may call it while the map lives (the mesh and its tables never change); neither
+        // hook is called.
+        struct WalkEnd
+        {
+            uint32 index = 0;       // into the caller's ends
+            float mapYards = 0.0f;  // walked on the map
+            float cost = 0.0f;      // mapYards and the water entries' price
+        };
+        struct WalkEnds
+        {
+            bool known = false;
+            std::vector<WalkEnd> ends;
+            uint64 nodes = 0;  // search nodes made
+        };
+        [[nodiscard]] static WalkEnds NearestByWalk(Map const* map, G3D::Vector3 const& from,
+                                                    std::vector<G3D::Vector3> const& ends, std::size_t most,
+                                                    float spreadYards, bool steepStart);
 
         // result getters
         [[nodiscard]] G3D::Vector3 const& GetStartPosition() const { return _startPosition; }

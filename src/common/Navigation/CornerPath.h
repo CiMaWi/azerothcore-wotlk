@@ -342,6 +342,35 @@ Answer FindPath(dtNavMesh const& mesh, Settings const& settings, Place const& st
 Answer FindNearest(dtNavMesh const& mesh, Settings const& settings, Place const& start, std::vector<Place> const& ends,
                    Pieces const* pieces = nullptr, Rims const* rims = nullptr);
 
+// One end of FindNearestEnds' answer.
+struct ReachedEnd
+{
+    // Its index in the caller's list.
+    int end = -1;
+    // Yards walked on the map to it, hops included.
+    double mapLength = 0.0;
+    // As Answer::cost.
+    double cost = 0.0;
+};
+
+struct NearestEnds
+{
+    // FOUND with at least one end, also when the search gave up at Settings::maxNodes after it: the ends it holds are
+    // right, further ones unknown. Without an end as FindNearest (LIMIT: it gave up before it reached any).
+    Status status = Status::NOT_ANSWERED;
+    // In the order of their cost, each end once.
+    std::vector<ReachedEnd> ends;
+    Counters counters;
+};
+
+// Outward like FindNearest and on past the first end: the `most` cheapest ends in the order of their cost, each at the
+// cost FindNearest answers for it alone. After the first end the search goes on only while the cost stays within that
+// end's plus `spread` yards: a dearer end is left out. With pieces, an end that lies apart from the start is not
+// waited for: the search stops once every end it can reach is in. `most` 0 is BAD_INPUT.
+NearestEnds FindNearestEnds(dtNavMesh const& mesh, Settings const& settings, Place const& start,
+                            std::vector<Place> const& ends, std::size_t most, double spread,
+                            Pieces const* pieces = nullptr, Rims const* rims = nullptr);
+
 // What the entries into water of one way cost under the settings' rule (rule 6), in yards: `entries` of them, on a way
 // whose end lies in water or not. An answer's cost is its mapLength plus this.
 double WaterCost(Settings const& settings, std::size_t entries, bool endInWater);
