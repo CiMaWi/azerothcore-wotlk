@@ -27,7 +27,8 @@
 #include "DetourAlloc.h"
 #include "DetourAssert.h"
 
-static unsigned short MESH_NULL_IDX = 0xffff;
+static const unsigned int MESH_NULL_IDX = 0xffffffff;
+static const unsigned int MESH_PORTAL = 0x80000000;
 
 
 struct BVItem
@@ -206,7 +207,7 @@ static int createBVTree(dtNavMeshCreateParams* params, dtBVNode* nodes, int /*nn
 		}
 		else
 		{
-			const unsigned short* p = &params->polys[i*params->nvp * 2];
+			const unsigned int* p = &params->polys[i*params->nvp * 2];
 			it.bmin[0] = it.bmax[0] = params->verts[p[0] * 3 + 0];
 			it.bmin[1] = it.bmax[1] = params->verts[p[0] * 3 + 1];
 			it.bmin[2] = it.bmax[2] = params->verts[p[0] * 3 + 2];
@@ -281,7 +282,7 @@ bool dtCreateNavMeshData(dtNavMeshCreateParams* params, unsigned char** outData,
 {
 	if (params->nvp > DT_VERTS_PER_POLYGON)
 		return false;
-	if (params->vertCount >= 0xffff)
+	if (params->vertCount < 0 || params->vertCount >= 0x7fffffff)
 		return false;
 	if (!params->vertCount || !params->verts)
 		return false;
@@ -367,15 +368,15 @@ bool dtCreateNavMeshData(dtNavMeshCreateParams* params, unsigned char** outData,
 	int portalCount = 0;
 	for (int i = 0; i < params->polyCount; ++i)
 	{
-		const unsigned short* p = &params->polys[i*2*nvp];
+		const unsigned int* p = &params->polys[i*2*nvp];
 		for (int j = 0; j < nvp; ++j)
 		{
 			if (p[j] == MESH_NULL_IDX) break;
 			edgeCount++;
 			
-			if (p[nvp+j] & 0x8000)
+			if (p[nvp+j] & MESH_PORTAL)
 			{
-				unsigned short dir = p[nvp+j] & 0xf;
+				unsigned int dir = p[nvp+j] & 0xf;
 				if (dir != 0xf)
 					portalCount++;
 			}
@@ -393,7 +394,7 @@ bool dtCreateNavMeshData(dtNavMeshCreateParams* params, unsigned char** outData,
 		detailTriCount = params->detailTriCount;
 		for (int i = 0; i < params->polyCount; ++i)
 		{
-			const unsigned short* p = &params->polys[i*nvp*2];
+			const unsigned int* p = &params->polys[i*nvp*2];
 			int ndv = params->detailMeshes[i*4+1];
 			int nv = 0;
 			for (int j = 0; j < nvp; ++j)
@@ -412,7 +413,7 @@ bool dtCreateNavMeshData(dtNavMeshCreateParams* params, unsigned char** outData,
 		detailTriCount = 0;
 		for (int i = 0; i < params->polyCount; ++i)
 		{
-			const unsigned short* p = &params->polys[i*nvp*2];
+			const unsigned int* p = &params->polys[i*nvp*2];
 			int nv = 0;
 			for (int j = 0; j < nvp; ++j)
 			{
@@ -512,7 +513,7 @@ bool dtCreateNavMeshData(dtNavMeshCreateParams* params, unsigned char** outData,
 	
 	// Store polygons
 	// Mesh polys
-	const unsigned short* src = params->polys;
+	const unsigned int* src = params->polys;
 	for (int i = 0; i < params->polyCount; ++i)
 	{
 		dtPoly* p = &navPolys[i];
@@ -524,10 +525,10 @@ bool dtCreateNavMeshData(dtNavMeshCreateParams* params, unsigned char** outData,
 		{
 			if (src[j] == MESH_NULL_IDX) break;
 			p->verts[j] = src[j];
-			if (src[nvp+j] & 0x8000)
+			if (src[nvp+j] & MESH_PORTAL)
 			{
 				// Border or portal edge.
-				unsigned short dir = src[nvp+j] & 0xf;
+				unsigned int dir = src[nvp+j] & 0xf;
 				if (dir == 0xf) // Border
 					p->neis[j] = 0;
 				else if (dir == 0) // Portal x-
@@ -558,8 +559,8 @@ bool dtCreateNavMeshData(dtNavMeshCreateParams* params, unsigned char** outData,
 		{
 			dtPoly* p = &navPolys[offMeshPolyBase+n];
 			p->vertCount = 2;
-			p->verts[0] = (unsigned short)(offMeshVertsBase + n*2+0);
-			p->verts[1] = (unsigned short)(offMeshVertsBase + n*2+1);
+			p->verts[0] = (unsigned int)(offMeshVertsBase + n*2+0);
+			p->verts[1] = (unsigned int)(offMeshVertsBase + n*2+1);
 			p->flags = params->offMeshConFlags[i];
 			p->setArea(params->offMeshConAreas[i]);
 			p->setType(DT_POLYTYPE_OFFMESH_CONNECTION);
@@ -572,7 +573,7 @@ bool dtCreateNavMeshData(dtNavMeshCreateParams* params, unsigned char** outData,
 	// We compress the mesh data by skipping them and using the navmesh coordinates.
 	if (params->detailMeshes)
 	{
-		unsigned short vbase = 0;
+		unsigned int vbase = 0;
 		for (int i = 0; i < params->polyCount; ++i)
 		{
 			dtPolyDetail& dtl = navDMeshes[i];
@@ -587,7 +588,7 @@ bool dtCreateNavMeshData(dtNavMeshCreateParams* params, unsigned char** outData,
 			if (ndv-nv)
 			{
 				memcpy(&navDVerts[vbase*3], &params->detailVerts[(vb+nv)*3], sizeof(float)*3*(ndv-nv));
-				vbase += (unsigned short)(ndv-nv);
+				vbase += (unsigned int)(ndv-nv);
 			}
 		}
 		// Store triangles.
@@ -635,7 +636,7 @@ bool dtCreateNavMeshData(dtNavMeshCreateParams* params, unsigned char** outData,
 		if (offMeshConClass[i*2+0] == 0xff)
 		{
 			dtOffMeshConnection* con = &offMeshCons[n];
-			con->poly = (unsigned short)(offMeshPolyBase + n);
+			con->poly = (unsigned int)(offMeshPolyBase + n);
 			// Copy connection end-points.
 			const float* endPts = &params->offMeshConVerts[i*2*3];
 			dtVcopy(&con->pos[0], &endPts[0]);

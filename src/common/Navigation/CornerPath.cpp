@@ -829,7 +829,7 @@ private:
             {
                 if (!(poly.neis[j] & DT_EXT_LINK))
                     continue;
-                for (unsigned short vertex : {poly.verts[j], poly.verts[(j + 1) % poly.vertCount]})
+                for (unsigned int vertex : {poly.verts[j], poly.verts[(j + 1) % poly.vertCount]})
                     rim.sides[vertex] |= static_cast<std::uint8_t>(1u << ((poly.neis[j] & 7) / 2));
             }
         }
@@ -842,7 +842,7 @@ private:
     // meet there one number for it. Each tile holds its border vertices a rounding step beside that line, and not
     // the same step: taken as they are, the two tiles would overlap in a strip or leave one open between them.
     // Along the border nothing is moved: every polygon keeps its shape but for that step across the border.
-    Vec Spot(dtMeshTile const* tile, unsigned short vertex)
+    Vec Spot(dtMeshTile const* tile, unsigned int vertex)
     {
         Vec at = MapOf(&tile->verts[vertex * 3]);
         std::uint8_t const sides = RimOf(tile).sides[vertex];
@@ -876,7 +876,7 @@ private:
         if (!forward)
             std::swap(lo, hi);
         double const line = upright ? lo.at.x : lo.at.z;
-        unsigned short const facing = static_cast<unsigned short>(DT_EXT_LINK | ((link.side + 4) & 7));
+        unsigned int const facing = DT_EXT_LINK | static_cast<unsigned int>((link.side + 4) & 7);
         bool any = false;
         End low;
         End high;
@@ -1007,7 +1007,7 @@ private:
     {
         int const count = from.poly->vertCount;
         int const edge = left ? from.index : (from.index + count - 1) % count;
-        unsigned short const nei = from.poly->neis[edge];
+        unsigned int const nei = from.poly->neis[edge];
         if (!nei)
             return Round::WALL;
         if (!(nei & DT_EXT_LINK))

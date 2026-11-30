@@ -283,17 +283,17 @@ private:
 
     // What Detour's builder wants for an edge without a neighbour in its tile: a portal on the border it lies on, or
     // a wall.
-    static unsigned short BorderCode(unsigned short const* a, unsigned short const* b, int tileCells)
+    static unsigned int BorderCode(unsigned short const* a, unsigned short const* b, int tileCells)
     {
         if (a[0] == 0 && b[0] == 0)
-            return 0x8000 | 0;  // x-
+            return 0x80000000u | 0;  // x-
         if (a[2] == tileCells && b[2] == tileCells)
-            return 0x8000 | 1;  // z+
+            return 0x80000000u | 1;  // z+
         if (a[0] == tileCells && b[0] == tileCells)
-            return 0x8000 | 2;  // x+
+            return 0x80000000u | 2;  // x+
         if (a[2] == 0 && b[2] == 0)
-            return 0x8000 | 3;  // z-
-        return 0xffff;
+            return 0x80000000u | 3;  // z-
+        return 0xffffffffu;
     }
 
     bool BuildTile(BuiltMesh& built, int tileX, int tileZ, std::vector<int> const& polys,
@@ -301,9 +301,9 @@ private:
     {
         int const nvp = DT_VERTS_PER_POLYGON;
         int const tileCells = _tileYards * CELLS;
-        std::map<std::array<int, 4>, unsigned short> vertexOf;
+        std::map<std::array<int, 4>, unsigned int> vertexOf;
         std::vector<unsigned short> verts;
-        std::vector<std::vector<unsigned short>> rings;
+        std::vector<std::vector<unsigned int>> rings;
         std::vector<unsigned short> flags;
         std::vector<unsigned char> areas;
         for (int number : polys)
@@ -321,7 +321,7 @@ private:
             }
             if (twice > 0)  // counter-clockwise with x to the right and z up
                 std::reverse(pts.begin(), pts.end());
-            std::vector<unsigned short> ring;
+            std::vector<unsigned int> ring;
             for (P3 const& p : pts)
             {
                 std::array<int, 4> const key = {(p.x - tileX * _tileYards) * CELLS, p.h * CELLS,
@@ -331,7 +331,7 @@ private:
                 auto found = vertexOf.find(key);
                 if (found == vertexOf.end())
                 {
-                    found = vertexOf.emplace(key, static_cast<unsigned short>(verts.size() / 3)).first;
+                    found = vertexOf.emplace(key, static_cast<unsigned int>(verts.size() / 3)).first;
                     for (int axis = 0; axis < 3; ++axis)
                         verts.push_back(static_cast<unsigned short>(key[static_cast<std::size_t>(axis)]));
                 }
@@ -342,16 +342,16 @@ private:
             areas.push_back(plan.area);
         }
 
-        std::map<std::pair<unsigned short, unsigned short>, unsigned short> edgeOwner;
+        std::map<std::pair<unsigned int, unsigned int>, unsigned int> edgeOwner;
         for (std::size_t r = 0; r < rings.size(); ++r)
             for (std::size_t k = 0; k < rings[r].size(); ++k)
-                edgeOwner[{rings[r][k], rings[r][(k + 1) % rings[r].size()]}] = static_cast<unsigned short>(r);
-        std::vector<unsigned short> polyData(rings.size() * 2 * static_cast<std::size_t>(nvp), 0xffff);
+                edgeOwner[{rings[r][k], rings[r][(k + 1) % rings[r].size()]}] = static_cast<unsigned int>(r);
+        std::vector<unsigned int> polyData(rings.size() * 2 * static_cast<std::size_t>(nvp), 0xffffffffu);
         for (std::size_t r = 0; r < rings.size(); ++r)
             for (std::size_t k = 0; k < rings[r].size(); ++k)
             {
-                unsigned short const a = rings[r][k];
-                unsigned short const b = rings[r][(k + 1) % rings[r].size()];
+                unsigned int const a = rings[r][k];
+                unsigned int const b = rings[r][(k + 1) % rings[r].size()];
                 auto const other = edgeOwner.find({b, a});
                 std::size_t const at = r * 2 * static_cast<std::size_t>(nvp) + k;
                 polyData[at] = a;
@@ -692,7 +692,7 @@ bool BorderDoorway(BuiltMesh const& mesh, dtMeshTile const* tile, dtPoly const* 
     XZ b = CornerOf(mesh, tile, poly, link.edge + 1);
     if (along(a) > along(b))
         std::swap(a, b);
-    unsigned short const facing = static_cast<unsigned short>(DT_EXT_LINK | ((link.side + 4) & 7));
+    unsigned int const facing = DT_EXT_LINK | static_cast<unsigned int>((link.side + 4) & 7);
     bool any = false;
     XZ low = a;
     XZ high = a;
@@ -2826,8 +2826,8 @@ RandomMesh MakeRandom(std::uint64_t seed, bool describe, bool nudged = false)
                 sides[side].push_back(z0 + 1 + rng.Below(z1 - z0 - 1));
         }
         int const room = DT_VERTS_PER_POLYGON - 4 - (below >= 0 ? 1 : 0);
-        // what does not fit into six vertices is left out, and now and then one more: a seam that stays unjoined, a
-        // wall inside the tile
+        // what does not fit into DT_VERTS_PER_POLYGON vertices is left out, and now and then one more: a seam that
+        // stays unjoined, a wall inside the tile
         int leftOut = std::max(0, Size(sides[0]) + Size(sides[1]) - room);
         if (rng.Chance(8) && Size(sides[0]) + Size(sides[1]) > leftOut)
             ++leftOut;
@@ -3434,6 +3434,44 @@ FoldMesh MakeFold(int south)
     made.low = plan.Rect(12, 0, 32, 20, 0);
     made.up = plan.Rect(12, south, 32, 20, 2);
     made.m = plan.Rect(32, 0, 40, 20, 1);
+    made.mesh = plan.Build();
+    return made;
+}
+
+// A tile of 512 yd whose indices do not fit into 16 bits (PA124b): 260 x 260 squares of 1 yd at x 252..512, z 0..260,
+// 68,121 vertices and 67,590 polygons, so a vertex, a polygon and an internal neighbour above 65,535 (and 32,766, where
+// the old DT_EXT_LINK bit sat). A wall of one column at x 507..508 runs from z 95 to 105. The east tile holds a column
+// of squares at x 512..514 that meet the last column one to one across the border, and two islands. Connection a leads
+// from a square above 65,535 to island a, one way; connection b from island b to a square above 65,535, both ways.
+// Any vertex, polygon or neighbour index that a 16-bit type cuts somewhere breaks one of its checks.
+constexpr int LARGE_COLUMNS = 260;
+
+struct LargeMesh
+{
+    std::unique_ptr<BuiltMesh> mesh;
+    std::vector<std::vector<int>> grid;  // [column][row]: the square's number, -1 in the wall
+    std::vector<int> east;               // [row]
+    int islandA = -1;
+    int islandB = -1;
+    int conA = -1;
+    int conB = -1;
+};
+
+LargeMesh MakeLarge()
+{
+    LargeMesh made;
+    MeshPlan plan("large indices", 512, 0.0f, 0.0f, 0.0f);
+    made.grid.assign(LARGE_COLUMNS, std::vector<int>(LARGE_COLUMNS, -1));
+    for (int c = 0; c < LARGE_COLUMNS; ++c)
+        for (int r = 0; r < LARGE_COLUMNS; ++r)
+            if (c != 255 || r < 95 || r >= 105)
+                made.grid[c][r] = plan.Rect(252 + c, r, 253 + c, r + 1);
+    for (int r = 0; r < LARGE_COLUMNS; ++r)
+        made.east.push_back(plan.Rect(512, r, 514, r + 1));
+    made.islandA = plan.Rect(600, 100, 604, 104);
+    made.islandB = plan.Rect(700, 100, 704, 104);
+    made.conA = plan.Con({510, 100, 0}, {602, 102, 0}, false);
+    made.conB = plan.Con({702, 102, 0}, {509, 200, 0}, true);
     made.mesh = plan.Build();
     return made;
 }
@@ -4428,6 +4466,83 @@ int Run(Options const& options)
                               label + ", " + what + ": " + told);
                 }
             settings.waterRule = WaterRule::FLAT;
+        }
+    }
+
+    // ----- indices above 16 bits: Detour's tables and the search on a tile of 68,121 vertices and 67,590 polygons
+    {
+        LargeMesh const large = MakeLarge();
+        Check(large.mesh != nullptr, "large indices: built");
+        if (large.mesh)
+        {
+            BuiltMesh const& m = *large.mesh;
+            auto const r = [&m](int poly) { return m.polys[static_cast<std::size_t>(poly)]; };
+            auto const g = [&large, &r](int c, int row) { return r(large.grid[c][row]); };
+            dtMeshTile const* tile = nullptr;
+            PolyOf(*m.nav, g(0, 0), &tile);
+            dtPolyRef const conA = m.cons[static_cast<std::size_t>(large.conA)];
+            dtPolyRef const conB = m.cons[static_cast<std::size_t>(large.conB)];
+            std::cout << "corner-path: large indices: " << (tile ? tile->header->vertCount : 0) << " vertices, "
+                      << (tile ? tile->header->polyCount : 0) << " polygons in the west tile\n";
+            Check(tile && tile->header->vertCount == 261 * 261 + 2 && tile->header->polyCount == 67590 + 1 &&
+                      tile->header->offMeshConCount == 1,
+                  "large indices: the west tile holds every vertex, polygon and connection");
+            Check(Linked(m, g(200, 5), g(200, 6)) && Linked(m, g(200, 6), g(200, 5)) &&
+                      Linked(m, g(258, 259), g(259, 259)) && Linked(m, g(259, 259), g(258, 259)),
+                  "large indices: polygons above 32,766 and 65,535 are linked inside the tile");
+            Check(Linked(m, g(259, 200), r(large.east[200])) && Linked(m, r(large.east[200]), g(259, 200)) &&
+                      Linked(m, g(259, 0), r(large.east[0])) && Linked(m, r(large.east[259]), g(259, 259)),
+                  "large indices: the last column is linked over the border, both ways");
+            bool fromA = false;
+            bool toB = false;
+            bool backB = false;
+            for (int c : {256, 257, 258})
+                for (int row : {99, 100, 199, 200})
+                {
+                    fromA = fromA || Linked(m, g(c, row), conA);
+                    toB = toB || Linked(m, conB, g(c, row));
+                    backB = backB || Linked(m, g(c, row), conB);
+                }
+            Check(fromA && Linked(m, conA, r(large.islandA)),
+                  "large indices: connection a leads from its square to island a");
+            Check(toB && backB && Linked(m, r(large.islandB), conB) && Linked(m, conB, r(large.islandB)),
+                  "large indices: connection b joins island b and its square, both ways");
+
+            Settings settings;
+            settings.filter = &FilterOf(FilterKind::BOTS);
+            auto const ask = [&](std::string const& what, Place const& from, Place const& to, double cost,
+                                 std::vector<XZ> const& through, std::uint64_t most)
+            {
+                Answer const a = FindPath(*m.nav, settings, from, to);
+                std::string told = std::string(Name(a.status)) + ", cost " + Num(a.cost) + " (" + Num(cost) + "), " +
+                                   std::to_string(a.counters.nodesMade) + " nodes (at most " + std::to_string(most) +
+                                   "), " + std::to_string(a.points.size()) + " points:";
+                for (PathPoint const& p : a.points)
+                    told += " (" + Num(p.pos[0]) + ", " + Num(p.pos[2]) + ")";
+                bool passes = true;
+                for (XZ const& want : through)
+                {
+                    bool any = false;
+                    for (PathPoint const& p : a.points)
+                        any = any || Dist(m.MapOf(p.pos), want) < 1e-3;
+                    passes = passes && any;
+                }
+                std::cout << "corner-path: large indices, " << what << ": " << told << "\n";
+                Check(a.status == Status::FOUND && std::fabs(a.cost - cost) <= 0.01 && passes &&
+                          a.counters.nodesMade <= most,
+                      "large indices, " + what + ": " + told);
+            };
+            ask("round the wall into the east tile", At(m, large.grid[48][100], 300.5f, 100.5f),
+                At(m, large.east[100], 513.0f, 100.5f), std::hypot(206.5, 4.5) + 1.0 + std::hypot(5.0, 4.5),
+                {{507.0, 105.0}, {508.0, 105.0}}, 300000);
+            ask("over connection a", At(m, large.grid[258][100], 510.25f, 100.25f),
+                At(m, large.islandA, 602.5f, 102.5f),
+                std::hypot(0.25, 0.25) + std::hypot(92.0, 2.0) + std::hypot(0.5, 0.5), {{510.0, 100.0}, {602.0, 102.0}},
+                75);
+            ask("over connection b, backwards", At(m, large.grid[256][199], 508.5f, 199.5f),
+                At(m, large.islandB, 702.5f, 102.5f),
+                std::hypot(0.5, 0.5) + std::hypot(193.0, 98.0) + std::hypot(0.5, 0.5), {{509.0, 200.0}, {702.0, 102.0}},
+                175);
         }
     }
 

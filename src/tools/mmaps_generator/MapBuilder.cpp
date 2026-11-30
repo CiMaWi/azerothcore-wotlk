@@ -2211,7 +2211,18 @@ namespace MMAP
         memset(&params, 0, sizeof(params));
         params.verts = iv.polyMesh->verts;
         params.vertCount = iv.polyMesh->nverts;
-        params.polys = iv.polyMesh->polys;
+        // Detour's tiles hold 32-bit indices: Recast's 16-bit polygons widened, its null index and portal bit mapped
+        int const polyWords = iv.polyMesh->npolys * 2 * iv.polyMesh->nvp;
+        std::vector<unsigned int> polys32(static_cast<std::size_t>(polyWords));
+        for (int i = 0; i < polyWords; ++i)
+        {
+            unsigned short const v = iv.polyMesh->polys[i];
+            bool const neighbour = i % (2 * iv.polyMesh->nvp) >= iv.polyMesh->nvp;
+            polys32[static_cast<std::size_t>(i)] = v == RC_MESH_NULL_IDX       ? 0xffffffffu
+                                                   : neighbour && (v & 0x8000) ? 0x80000000u | (v & 0x7fffu)
+                                                                               : v;
+        }
+        params.polys = polys32.data();
         params.polyAreas = iv.polyMesh->areas;
         params.polyFlags = iv.polyMesh->flags;
         params.polyCount = iv.polyMesh->npolys;
