@@ -71,7 +71,6 @@ namespace MMAP::MeshPolygons
         std::uint64_t turn = 0;      // a corner that turns right or folds back
         std::uint64_t turnHair = 0;  // of them: the corner less than 0.002 yd off its neighbours' line
         std::uint64_t file = 0;      // the stage file's arithmetic refuses it (area, the reader's turn)
-        std::uint64_t range = 0;     // a cell higher or lower than every corner by more than the tolerance
         std::uint64_t noStart = 0;   // no corner 0 whose fan triangles all have an area
         std::uint64_t floor = 0;     // no corner 0 whose fan lies within the tolerance of the floor
         std::uint64_t keptStart = 0; // made: the growing polygon's corner 0 kept
@@ -160,6 +159,19 @@ namespace MMAP::MeshPolygons
     // The floor rule on the fans: checkFloor of fanOf
     MeshTriangles::FloorCheck checkPolygonFloor(MeshStage::Stage const& polygons,
                                                 MeshStage::FloorHeights const& floor, double tolerance);
+
+    // The corner caps every run counts (0: none), beside the one it writes: PLAN PA124a's choice of
+    // DT_VERTS_PER_POLYGON is read from these counts
+    inline constexpr int COUNTED_CAPS[] = { 6, 8, 12, 0 };
+
+    // --stage polygons: per tile of the list (stage file names' x, y), <set>/triangles/<name>.mstage and the heights
+    // file <set>/borders/<name>.mfloor become <set>/polygons/<name>.mstage at params.cornerCap. The merge runs at
+    // each of COUNTED_CAPS too; the header's field caps holds each run's seconds and report, specks the pieces of
+    // the size classes one cell (an area up to 1.5 cells), up to 0.25 and up to 1 square yard (each class holds the
+    // smaller ones) and per cap the polygons they hold, run the seconds and the peak MB. One printed line per tile;
+    // false where a tile is refused or a check of any cap fails.
+    bool runStage(std::string const& set, int map, std::vector<std::pair<int, int>> const& tiles,
+                  PolygonsParams const& params, double (*peakMegabytes)());
 }
 
 #endif

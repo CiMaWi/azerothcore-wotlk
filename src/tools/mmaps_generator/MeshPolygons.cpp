@@ -22,7 +22,11 @@
 
 #include "MeshPolygons.h"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <iterator>
 #include <queue>
 #include <unordered_map>
 #include <unordered_set>
@@ -99,8 +103,6 @@ namespace MMAP::MeshPolygons
         {
             std::vector<std::uint32_t> corners; // corners[0] is corner 0
             bool alive = true;
-            double lo = 1e300; // the lowest and the highest height of a judged cell under it (world z)
-            double hi = -1e300;
         };
 
         struct Candidate
@@ -154,7 +156,6 @@ namespace MMAP::MeshPolygons
                 {
                     Polygon poly;
                     poly.corners.assign(st_.tris.begin() + t * 3ull, st_.tris.begin() + t * 3ull + 3);
-                    Verdict(poly.corners[0], poly.corners[1], poly.corners[2], &poly.lo, &poly.hi);
                     std::uint32_t const id = static_cast<std::uint32_t>(polys_.size());
                     for (int e = 0; e < 3; ++e)
                         owner_[edgeKey(poly.corners[e], poly.corners[(e + 1) % 3])] = id;
@@ -183,20 +184,17 @@ namespace MMAP::MeshPolygons
             bool Border(std::uint32_t i, std::uint32_t j) const { return segments_.count(undirected(i, j)) != 0; }
 
             // Whether the triangle's surface lies within the tolerance of its judged cells (a verdict is kept for
-            // the piece); `lo` and `hi` take the cells' heights where given
-            bool Verdict(std::uint32_t a, std::uint32_t b, std::uint32_t c, double* lo = nullptr, double* hi = nullptr)
+            // the piece)
+            bool Verdict(std::uint32_t a, std::uint32_t b, std::uint32_t c)
             {
                 FanKey key = { a, b, c };
                 if (b < key.a && b < c)
                     key = { b, c, a };
                 else if (c < key.a && c < b)
                     key = { c, a, b };
-                if (!lo)
-                {
-                    auto const it = cache_.find(key);
-                    if (it != cache_.end())
-                        return it->second != 0;
-                }
+                auto const it = cache_.find(key);
+                if (it != cache_.end())
+                    return it->second != 0;
                 bool const border[3] = { Border(a, b), Border(b, c), Border(c, a) };
                 std::uint32_t const q[3] = { a, b, c };
                 index_.Judge(piece_, At(a), At(b), At(c), border, cells_);
@@ -208,12 +206,6 @@ namespace MMAP::MeshPolygons
                     if (cell.where == 2 ? onLoop_[q[cell.index]] != 0 : cell.exempt != 0)
                         continue;
                     fits = fits && cell.error <= tolerance_;
-                    if (lo)
-                    {
-                        double const h = index_.Height(cell.slot);
-                        *lo = std::min(*lo, h);
-                        *hi = std::max(*hi, h);
-                    }
                 }
                 cache_[key] = fits ? 1 : 0;
                 return fits;
@@ -337,21 +329,6 @@ namespace MMAP::MeshPolygons
                     ++counts_.file;
                     return;
                 }
-                double const lo = std::min(polys_[pid].lo, polys_[qid].lo);
-                double const hi = std::max(polys_[pid].hi, polys_[qid].hi);
-                double zLo = 1e300;
-                double zHi = -1e300;
-                for (std::uint32_t const v : merged_)
-                {
-                    zLo = std::min(zLo, static_cast<double>(At(v)[2]));
-                    zHi = std::max(zHi, static_cast<double>(At(v)[2]));
-                }
-                // a fan's surface lies between its lowest and its highest corner
-                if (lo <= hi && (lo < zLo - tolerance_ || hi > zHi + tolerance_))
-                {
-                    ++counts_.range;
-                    return;
-                }
                 std::size_t const fromP = static_cast<std::size_t>(
                     std::find(merged_.begin(), merged_.end(), P[0]) - merged_.begin());
                 std::size_t const fromQ = static_cast<std::size_t>(
@@ -377,8 +354,6 @@ namespace MMAP::MeshPolygons
                 Polygon joined;
                 joined.corners.assign(merged_.begin() + start, merged_.end());
                 joined.corners.insert(joined.corners.end(), merged_.begin(), merged_.begin() + start);
-                joined.lo = lo;
-                joined.hi = hi;
                 owner_.erase(edgeKey(P[i], P[(i + 1) % np]));
                 owner_.erase(edgeKey(Q[j], Q[(j + 1) % nq]));
                 polys_[pid].alive = false;
@@ -429,7 +404,7 @@ namespace MMAP::MeshPolygons
         std::pair<char const*, std::uint64_t> const counts[] = {
             { "tries", merge.tries },           { "merges", merge.merges },       { "cap", merge.cap },
             { "twice", merge.twice },           { "turn", merge.turn },           { "turnHair", merge.turnHair },
-            { "file", merge.file },             { "range", merge.range },         { "noStart", merge.noStart },
+            { "file", merge.file },             { "noStart", merge.noStart },
             { "floor", merge.floor },           { "keptStart", merge.keptStart }, { "otherStart", merge.otherStart },
             { "newStart", merge.newStart },     { "fans", merge.fans },           { "scanned", merge.scanned }
         };
@@ -579,5 +554,149 @@ namespace MMAP::MeshPolygons
         out.fields.push_back({ "check", result.check.Json() });
         out.fields.push_back({ "floor", result.floor.Json() });
         return true;
+    }
+
+    bool runStage(std::string const& set, int map, std::vector<std::pair<int, int>> const& tiles,
+                  PolygonsParams const& params, double (*peakMegabytes)())
+    {
+        using Clock = std::chrono::steady_clock;
+        auto const since = [](Clock::time_point t)
+        { return std::chrono::duration<double>(Clock::now() - t).count(); };
+        auto const text = [](double v)
+        {
+            char buffer[32];
+            std::snprintf(buffer, sizeof(buffer), "%.3f", v);
+            return std::string(buffer);
+        };
+        std::string const in = set + "/triangles";
+        std::string const heights = set + "/borders";
+        std::string const outDir = set + "/polygons";
+        std::vector<int> caps(std::begin(COUNTED_CAPS), std::end(COUNTED_CAPS));
+        if (std::find(caps.begin(), caps.end(), params.cornerCap) == caps.end())
+            caps.push_back(params.cornerCap);
+        constexpr std::size_t CLASSES = 3; // one cell, up to 0.25 yd2, up to 1 yd2
+        bool ok = true;
+        for (auto const& [tileX, tileY] : tiles)
+        {
+            auto const start = Clock::now();
+            std::string const name = MeshStage::fileName(map, tileX, tileY);
+            Stage tri;
+            FloorHeights floor;
+            std::string error;
+            bool const read = MeshStage::readFile(in + "/" + name, tri, error) &&
+                              MeshStage::readFloorFile(heights + "/" + MeshStage::floorFileName(map, tileX, tileY),
+                                                       floor, error);
+            double const readSeconds = since(start);
+            if (!read)
+            {
+                std::printf("polygons %s: REFUSED %s\n", name.c_str(), error.c_str());
+                ok = false;
+                continue;
+            }
+
+            // the pieces' size classes: the smallest class that holds the piece's area (outer loop less its holes)
+            double const cell = MeshStage::param(tri, "cell", floor.cellSize);
+            double const limits[CLASSES] = { 1.5 * cell * cell, 0.25, 1.0 };
+            std::vector<std::uint8_t> sizeClass(tri.pieces.size(), CLASSES);
+            std::uint64_t classPieces[CLASSES] = {};
+            for (std::size_t p = 0; p < tri.pieces.size(); ++p)
+            {
+                double area2 = 0.0;
+                for (auto const& loop : tri.pieces[p].loops)
+                    area2 += fileArea2(tri.points, loop);
+                for (std::size_t c = CLASSES; c-- > 0;)
+                    if (area2 / 2.0 <= limits[c])
+                        sizeClass[p] = static_cast<std::uint8_t>(c);
+                for (std::size_t c = sizeClass[p]; c < CLASSES; ++c)
+                    ++classPieces[c];
+            }
+
+            PolygonsResult kept;
+            std::string capsJson;
+            double mergeSeconds = 0.0;
+            bool good = true;
+            std::string fault;
+            std::string counts;
+            for (int const cap : caps)
+            {
+                auto const capStart = Clock::now();
+                PolygonsParams capParams = params;
+                capParams.cornerCap = cap;
+                PolygonsResult r;
+                if (!mergePolygons(tri, floor, capParams, r, error))
+                {
+                    good = false;
+                    fault = error;
+                    break;
+                }
+                double const seconds = since(capStart);
+                std::uint64_t classPolys[CLASSES] = {};
+                for (MeshStage::Poly const& poly : r.stage.polys)
+                    for (std::size_t c = sizeClass[poly.piece]; c < CLASSES; ++c)
+                        ++classPolys[c];
+                capsJson += std::string(capsJson.empty() ? "" : ",") + "{\"cap\":" + std::to_string(cap) +
+                            ",\"seconds\":" + text(seconds) + ",\"ok\":" +
+                            (r.check.Ok() && r.floor.Ok() ? "true" : "false") + ",\"specks\":[" +
+                            std::to_string(classPolys[0]) + "," + std::to_string(classPolys[1]) + "," +
+                            std::to_string(classPolys[2]) + "],\"report\":" + r.report.Json() + "}";
+                counts += (counts.empty() ? "" : ", ") + (cap ? std::to_string(cap) : std::string("none")) + ": " +
+                          std::to_string(r.report.polygons);
+                if (!r.check.Ok() || !r.floor.Ok())
+                {
+                    good = false;
+                    if (fault.empty())
+                        fault = "cap " + std::to_string(cap) + ": " + (r.check.Ok() ? r.floor.first : r.check.first);
+                }
+                if (cap == params.cornerCap)
+                {
+                    kept = std::move(r);
+                    mergeSeconds = seconds;
+                }
+            }
+            if (kept.stage.stage != "polygons")
+            {
+                std::printf("polygons %s: REFUSED %s\n", name.c_str(), fault.c_str());
+                ok = false;
+                continue;
+            }
+            double const peak = peakMegabytes ? peakMegabytes() : 0.0;
+            kept.stage.fields.push_back({ "caps", "[" + capsJson + "]" });
+            kept.stage.fields.push_back(
+                { "specks", "{\"classes\":[\"one cell (up to 1.5 cells)\",\"up to 0.25 yd2\",\"up to 1 yd2\"],"
+                            "\"cellArea\":" +
+                                text(cell * cell) + ",\"pieces\":[" + std::to_string(classPieces[0]) + "," +
+                                std::to_string(classPieces[1]) + "," + std::to_string(classPieces[2]) + "]}" });
+            kept.stage.fields.push_back({ "run", "{\"seconds\":{\"read\":" + text(readSeconds) + ",\"merge\":" +
+                                                     text(mergeSeconds) + ",\"all\":" + text(since(start)) +
+                                                     "},\"peakMB\":" + text(peak) + "}" });
+
+            std::error_code made;
+            std::filesystem::create_directories(outDir, made);
+            if (!MeshStage::writeFile(outDir + "/" + name, kept.stage, error))
+            {
+                std::printf("polygons %s: FAILED writing: %s\n", name.c_str(), error.c_str());
+                ok = false;
+                continue;
+            }
+
+            PolygonsReport const& r = kept.report;
+            MeshTriangles::FloorCheck const& f = kept.floor;
+            std::printf("polygons %s: %llu triangles, %llu pieces (%llu one cell, %llu up to 0.25 yd2, %llu up to 1 "
+                        "yd2); polygons at cap %s; written at cap %d: %llu polygons, %llu points (inner %llu of "
+                        "%llu), corners mean %.2f max %llu; %.1f s (read %.1f, merge %.1f), peak %.0f MB; height "
+                        "tolerance %.2f yd, error p99 %.3f max %.3f yd over %llu judged places; check %s%s\n",
+                        name.c_str(), static_cast<unsigned long long>(r.triangles),
+                        static_cast<unsigned long long>(r.pieces), static_cast<unsigned long long>(classPieces[0]),
+                        static_cast<unsigned long long>(classPieces[1]),
+                        static_cast<unsigned long long>(classPieces[2]), counts.c_str(), params.cornerCap,
+                        static_cast<unsigned long long>(r.polygons), static_cast<unsigned long long>(r.points),
+                        static_cast<unsigned long long>(r.innerKept), static_cast<unsigned long long>(r.innerPoints),
+                        r.polygons ? double(r.corners) / double(r.polygons) : 0.0,
+                        static_cast<unsigned long long>(r.maxCorners), since(start), readSeconds, mergeSeconds, peak,
+                        f.tolerance, f.error.Quantile(0.99), f.error.max, static_cast<unsigned long long>(f.judged),
+                        good ? "ok" : "FAULT ", good ? "" : fault.c_str());
+            ok = good && ok;
+        }
+        return ok;
     }
 }

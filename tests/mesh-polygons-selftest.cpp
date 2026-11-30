@@ -919,7 +919,7 @@ void handScenes(Totals& t)
         allCaps(name, tri, fl, &ms);
         Merged const& m = ms[3];
         check(m.ok && m.r.report.polygons > 1 && m.r.report.innerKept == m.r.report.innerPoints &&
-                  (tolerance > 0.5 || m.r.report.merge.floor + m.r.report.merge.range > 0),
+                  (tolerance > 0.5 || m.r.report.merge.floor > 0),
               name + ": several polygons, every inner point kept, joins refused for the floor (" +
                   std::to_string(m.r.report.polygons) + " of " + std::to_string(tri.triPiece.size()) + ")");
         if (m.ok)

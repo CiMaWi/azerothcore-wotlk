@@ -18,6 +18,7 @@
 #include "Config.h"
 #include "MapBuilder.h"
 #include "MeshPoints.h"
+#include "MeshPolygons.h"
 #include "MeshTriangles.h"
 #include "PathCommon.h"
 #include "Timer.h"
@@ -83,7 +84,8 @@ bool handleArgs(int argc, char** argv,
                 char*& tiles,
                 char*& trace,
                 double& borderDistance,
-                double& heightTolerance)
+                double& heightTolerance,
+                int& cornerCap)
 {
     bool hasCustomConfigPath = false;
     char* param = nullptr;
@@ -167,6 +169,18 @@ bool handleArgs(int argc, char** argv,
             }
             (argv[i - 1][2] == 'b' ? borderDistance : heightTolerance) = yards;
         }
+        else if (strcmp(argv[i], "--corner-cap") == 0)
+        {
+            param = argv[++i];
+            if (!param)
+                return false;
+            cornerCap = atoi(param);
+            if (cornerCap != 0 && (cornerCap < 3 || cornerCap > MMAP::MeshPolygons::MAX_CORNERS))
+            {
+                printf("--corner-cap takes 0 (none) or 3 to %d corners.\n", MMAP::MeshPolygons::MAX_CORNERS);
+                return false;
+            }
+        }
         else
         {
             int map = atoi(argv[i]);
@@ -182,20 +196,24 @@ bool handleArgs(int argc, char** argv,
 
     // --stage borders writes stage 1 of the staged build for the tiles of its list (stage file names) into
     // <out>/borders, --stage points stage 2 from <out>/borders into <out>/points, --stage triangles stage 3 from
-    // <out>/points and the heights in <out>/borders into <out>/triangles: no other mode beside them.
+    // <out>/points and the heights in <out>/borders into <out>/triangles, --stage polygons stage 4 from
+    // <out>/triangles and the heights into <out>/polygons: no other mode beside them.
     // --trace x,y prints the front half's spans of that world column (borders); --border-distance and
-    // --height-tolerance are stage 2's tolerances in yards, --height-tolerance also stage 3's (default: the points
-    // stage's).
+    // --height-tolerance are stage 2's tolerances in yards, --height-tolerance also stage 3's and 4's (default: the
+    // stage before's); --corner-cap is stage 4's most corners of a polygon (0: none; default: the cap PA124a chose).
     bool const borders = stage && strcmp(stage, "borders") == 0;
     bool const points = stage && strcmp(stage, "points") == 0;
     bool const triangles = stage && strcmp(stage, "triangles") == 0;
-    if ((stage && ((!borders && !points && !triangles) || !out || !tiles || vessels || file || tileX >= 0 ||
-                   tileY >= 0)) ||
-        (trace && !borders) || (borderDistance > 0.0 && !points) || (heightTolerance > 0.0 && !points && !triangles))
+    bool const polygons = stage && strcmp(stage, "polygons") == 0;
+    if ((stage && ((!borders && !points && !triangles && !polygons) || !out || !tiles || vessels || file ||
+                   tileX >= 0 || tileY >= 0)) ||
+        (trace && !borders) || (borderDistance > 0.0 && !points) ||
+        (heightTolerance > 0.0 && !points && !triangles && !polygons) || (cornerCap >= 0 && !polygons))
     {
         printf("--stage borders takes --out <folder>, --tiles <MMMXXYY,...> and --trace <x,y>, --stage points "
                "--out, --tiles, --border-distance <yd> and --height-tolerance <yd>, --stage triangles --out, --tiles "
-               "and --height-tolerance <yd>; neither --tile, --file or --vessels.\n");
+               "and --height-tolerance <yd>, --stage polygons --out, --tiles, --height-tolerance <yd> and "
+               "--corner-cap <corners>; neither --tile, --file or --vessels.\n");
         return false;
     }
 
@@ -278,8 +296,9 @@ int main(int argc, char** argv)
     char* trace = nullptr;
     double borderDistance = 0.0;
     double heightTolerance = 0.0;
+    int cornerCap = -1;
     bool validParam = handleArgs(argc, argv, mapnum, tileX, tileY, configFilePath, silent, file, vessels, threads,
-                                 stage, out, tiles, trace, borderDistance, heightTolerance);
+                                 stage, out, tiles, trace, borderDistance, heightTolerance, cornerCap);
     std::vector<std::pair<uint32, uint32>> stageTileList;
     if (validParam && stage && !stageTiles(tiles, mapnum, stageTileList))
     {
@@ -313,6 +332,20 @@ int main(int argc, char** argv)
         for (auto const& [generatorX, generatorY] : stageTileList)
             names.emplace_back(int(generatorY), int(generatorX));
         return MMAP::MeshTriangles::runStage(out, mapnum, names, params, peakMegabytes) ? 0 : 1;
+    }
+
+    // stage 4 reads stage 3's files and stage 1's heights only
+    if (stage && strcmp(stage, "polygons") == 0)
+    {
+        // the cap PA124a chose from the counts at COUNTED_CAPS (the hub's measurements/nav/pa124-polygons.md)
+        constexpr int CHOSEN_CORNER_CAP = 8;
+        MMAP::MeshPolygons::PolygonsParams params;
+        params.heightTolerance = heightTolerance;
+        params.cornerCap = cornerCap >= 0 ? cornerCap : CHOSEN_CORNER_CAP;
+        std::vector<std::pair<int, int>> names;
+        for (auto const& [generatorX, generatorY] : stageTileList)
+            names.emplace_back(int(generatorY), int(generatorX));
+        return MMAP::MeshPolygons::runStage(out, mapnum, names, params, peakMegabytes) ? 0 : 1;
     }
 
     auto config = Config::FromFile(configFilePath);
