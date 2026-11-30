@@ -55,7 +55,10 @@
 //     it, or no further off than the old border's points at that cell.
 //   - No two segments of one level (heights within walkableHeight) or of one
 //   piece cross or touch but at a shared
-//     point; no point of the level lies between an old run and its new segment;
+//     point, or where their old runs did (two floors' segments on one line
+//     touch along the part of the stretch they share where their gap, linear
+//     along it, is under walkableHeight; there both old runs lay on the line);
+//     no point of the level lies between an old run and its new segment;
 //     every loop keeps three points or more, its winding and an area; every
 //     hole stays inside its outer loop and outside the other holes.
 //   - A passage: where a ray from the middle of a border segment, across its
@@ -191,6 +194,19 @@ namespace MMAP::MeshPoints
     // reads) alone: no part of the cut is used.
     PointsCheck checkPoints(MeshStage::Stage const& borders, MeshStage::FloorHeights const& floor,
                             MeshStage::Stage const* const neighbours[4], MeshStage::Stage const& points);
+
+    // Where segments a-b and c-d (x, y, z) lie on one line seen from above and
+    // share a stretch of it: the stretch as parameters lo < hi along a-b and the
+    // gap (a-b's height minus c-d's) at both ends, linear between them. The
+    // check's measure of such a touch; false where they share no stretch.
+    struct Overlap
+    {
+        double lo = 0.0;
+        double hi = 0.0;
+        double g0 = 0.0;
+        double g1 = 0.0;
+    };
+    bool overlapOf(double const* a, double const* b, double const* c, double const* d, Overlap& o);
 
     // The stage's run (mmaps_generator --stage points): each tile of the list (the stage files' tile x and y)
     // from <set>/borders, its heights file and the borders stages beside it that exist into <set>/points, with

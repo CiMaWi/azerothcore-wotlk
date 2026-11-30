@@ -223,7 +223,43 @@ namespace MMAP::MeshPoints
                 return true;
             return (a1 != NO && (a1 == b1 || a1 == b2)) || (a2 != NO && (a2 == b1 || a2 == b2));
         }
+
+        // The part [u0, u1] of an overlap where its gap is under the level; false where there is none
+        bool underLevel(Overlap const& o, double level, double& u0, double& u1)
+        {
+            if (o.g1 == o.g0)
+            {
+                u0 = o.lo;
+                u1 = o.hi;
+                return std::fabs(o.g0) < level;
+            }
+            double const k = (o.g1 - o.g0) / (o.hi - o.lo);
+            double const p = o.lo + (-level - o.g0) / k;
+            double const q = o.lo + (level - o.g0) / k;
+            u0 = std::max(o.lo, std::min(p, q));
+            u1 = std::min(o.hi, std::max(p, q));
+            return u1 > u0;
+        }
     } // namespace
+
+    bool overlapOf(double const* a, double const* b, double const* c, double const* d, Overlap& o)
+    {
+        double const ex = b[0] - a[0];
+        double const ey = b[1] - a[1];
+        double const e2 = ex * ex + ey * ey;
+        if (!(e2 > 0.0) || (c[0] == d[0] && c[1] == d[1]) || sign(turn(a, b, c)) || sign(turn(a, b, d)))
+            return false;
+        double const tc = ((c[0] - a[0]) * ex + (c[1] - a[1]) * ey) / e2;
+        double const td = ((d[0] - a[0]) * ex + (d[1] - a[1]) * ey) / e2;
+        o.lo = std::max(0.0, std::min(tc, td));
+        o.hi = std::min(1.0, std::max(tc, td));
+        if (!(o.hi > o.lo))
+            return false;
+        auto gap = [&](double t) { return a[2] + t * (b[2] - a[2]) - (c[2] + (t - tc) / (td - tc) * (d[2] - c[2])); };
+        o.g0 = gap(o.lo);
+        o.g1 = gap(o.hi);
+        return true;
+    }
 
     PointsCheck checkPoints(Stage const& old, FloorHeights const& fl, Stage const* const neighbours[4],
                             Stage const& neu)
@@ -671,6 +707,33 @@ namespace MMAP::MeshPoints
         for (std::uint32_t k = 0; k < runs.size(); ++k)
             lat.Near(P(runs[k].a), P(runs[k].b), 1e-6, [&](std::size_t at) { cells[at].push_back(k); });
         std::vector<std::uint32_t> seen(runs.size(), NO);
+        // whether run r's old points lie along line A-B over the parameters [u0, u1] along it
+        auto alongOld = [&](Run const& r, double const* A, double const* B, double u0, double u1)
+        {
+            auto const& L = *loops[r.loop];
+            std::size_t const size = L.size();
+            double const ex = B[0] - A[0];
+            double const ey = B[1] - A[1];
+            double const e2 = ex * ex + ey * ey;
+            double const eps = SLACK / std::sqrt(e2);
+            std::vector<std::pair<double, double>> parts;
+            for (std::size_t k = r.from; k < r.to; ++k)
+            {
+                double const* p = P(L[k % size]);
+                double const* q = P(L[(k + 1) % size]);
+                if (sign(turn(A, B, p)) || sign(turn(A, B, q)))
+                    continue;
+                double const tp = ((p[0] - A[0]) * ex + (p[1] - A[1]) * ey) / e2;
+                double const tq = ((q[0] - A[0]) * ex + (q[1] - A[1]) * ey) / e2;
+                parts.emplace_back(std::min(tp, tq), std::max(tp, tq));
+            }
+            std::sort(parts.begin(), parts.end());
+            double reach = u0;
+            for (auto const& s : parts)
+                if (s.first <= reach + eps)
+                    reach = std::max(reach, s.second);
+            return reach >= u1 - eps;
+        };
         for (std::uint32_t e = 0; e < runs.size(); ++e)
         {
             Run const& re = runs[e];
@@ -691,9 +754,32 @@ namespace MMAP::MeshPoints
                              double const* D = P(rf.b);
                              if (!touching(A, B, re.a, re.b, C, D, rf.a, rf.b, x, y))
                                  continue;
+                             bool const apart = !together(re.pa, re.pb, rf.pa, rf.pb);
+                             // two floors along a stretch of one line: the gap is linear along it, so the part
+                             // under the level is exact. There their old runs lay along each other, or the
+                             // segments meet.
+                             Overlap o;
+                             if (apart && overlapOf(A, B, C, D, o))
+                             {
+                                 double u0;
+                                 double u1;
+                                 if (!underLevel(o, fr.level, u0, u1))
+                                     continue;
+                                 if ((!re.changed && !rf.changed) ||
+                                     (alongOld(re, A, B, u0, u1) && alongOld(rf, A, B, u0, u1)))
+                                 {
+                                     ++c.inputCrossings;
+                                     continue;
+                                 }
+                                 fault(c.crossings, "segments " + std::to_string(re.a) + "-" + std::to_string(re.b) +
+                                                        " and " + std::to_string(rf.a) + "-" + std::to_string(rf.b) +
+                                                        " meet along a stretch");
+                                 blameRun(re);
+                                 blameRun(rf);
+                                 continue;
+                             }
                              double const ze = A[2] + footOn(A, B, x, y).t * (B[2] - A[2]);
                              double const zf = C[2] + footOn(C, D, x, y).t * (D[2] - C[2]);
-                             bool const apart = !together(re.pa, re.pb, rf.pa, rf.pb);
                              if (apart && std::fabs(ze - zf) >= fr.level)
                                  continue;
                              // two floors that touch at the place of an end of each changed segment touched

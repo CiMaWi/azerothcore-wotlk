@@ -35,6 +35,7 @@
 #include "MeshPoints.h"
 #include "MeshStage.h"
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -822,6 +823,64 @@ void sameEnds()
           "same ends: both runs between the two corners are checked (" + m.Json() + ")");
 }
 
+// Two floors on different pieces whose borders lie on one line (G525): low
+// ground below the line, a higher floor beyond it whose height falls along the
+// line, from above the bot's height over the ground to below it. Both lines are
+// cut to their two ends, so the new segments lie on each other end to end and
+// touch at the place of an end of each. Where the ground's old border leaves
+// the line (a notch) under the low end, they meet along a stretch the old runs
+// did not: a fault, though the place one point would judge is clear or an end.
+// Without the notch the old runs lay along each other there: an input touch.
+// With the floor higher throughout: no touch of the level.
+void collinearOverlap()
+{
+    struct Case
+    {
+        std::string name;
+        bool notch;
+        int top; // cells the floor lies over the ground at the line's start; one less each 10 cells
+    };
+    for (Case const& k : { Case{ "overlap with a notch", true, 14 }, Case{ "overlap above the level", true, 17 },
+                           Case{ "overlap as the input", false, 14 } })
+    {
+        Input const in = built(k.name, sceneOf(C013, 40,
+                                               [k](int u, int v, std::vector<Floor>& out)
+                                               {
+                                                   if (u < 0 || v < 0 || u >= 40 || v >= 40)
+                                                       return;
+                                                   if (v >= 10)
+                                                       out.push_back({ BASE + k.top - u / 10, GROUND });
+                                                   else if (!(k.notch && v == 9 && u >= 28 && u < 36))
+                                                       out.push_back({ BASE, GROUND });
+                                               }));
+        if (!in.ok)
+            continue;
+        Scene s;
+        std::vector<std::uint8_t> keep(in.stage.flags.size(), 1);
+        int along = 0;
+        for (std::size_t i = 0; i < keep.size(); ++i)
+        {
+            double const u = in.stage.points[i * 3] / C013 - static_cast<double>(s.x0 + s.margin);
+            double const v = in.stage.points[i * 3 + 1] / C013 - static_cast<double>(s.y0 + s.margin);
+            if (u > 0.5 && u < 39.5 && v > 8.5 && v < 10.5)
+            {
+                keep[i] = 0;
+                ++along;
+            }
+        }
+        PointsCheck const m = mutantCheck(in, keep);
+        if (k.name == "overlap with a notch")
+            check(along > 0 && m.crossings > 0, k.name + ": the stretch the old runs did not share is caught (" +
+                                                    m.Json() + ")");
+        else if (k.notch)
+            check(along > 0 && m.crossings == 0 && m.inputCrossings == 0,
+                  k.name + ": floors a level apart do not meet (" + m.Json() + ")");
+        else
+            check(along > 0 && m.crossings == 0 && m.inputCrossings > 0,
+                  k.name + ": borders that lay along each other stay an input touch (" + m.Json() + ")");
+    }
+}
+
 // Two neighbouring tiles of one scene (the second at higher world y): each
 // keeps the same edge points, with and without a junction that only one of them
 // flags; tolerance 0 is the default
@@ -1032,9 +1091,77 @@ Floors randomFloors(Rng& rng, int n)
     };
 }
 
+// The check's measure of two segments on one line (G525) against dense
+// samples along every stretch two segments of a points stage share: the
+// stretch lies on both, and its smallest gap and whether it is under the level
+// agree with the samples'. The mismatches; `overlaps` and `under` count.
+struct OverlapCount
+{
+    std::uint64_t overlaps = 0;
+    std::uint64_t under = 0;
+    std::uint64_t mixed = 0; // under the level at one end only
+    std::uint64_t mismatches = 0;
+};
+
+void overlapOracle(Stage const& st, double level, OverlapCount& n)
+{
+    std::vector<std::array<double, 6>> segs;
+    for (auto const& piece : st.pieces)
+        for (auto const& loop : piece.loops)
+            for (std::size_t k = 0; k < loop.size(); ++k)
+            {
+                float const* p = &st.points[loop[k] * 3ull];
+                float const* q = &st.points[loop[(k + 1) % loop.size()] * 3ull];
+                segs.push_back({ p[0], p[1], p[2], q[0], q[1], q[2] });
+            }
+    int const samples = 64;
+    for (std::size_t i = 0; i < segs.size(); ++i)
+    {
+        double const* a = &segs[i][0];
+        double const* b = &segs[i][3];
+        for (std::size_t j = i + 1; j < segs.size(); ++j)
+        {
+            double const* c = &segs[j][0];
+            double const* d = &segs[j][3];
+            if (std::max(a[0], b[0]) < std::min(c[0], d[0]) || std::max(c[0], d[0]) < std::min(a[0], b[0]) ||
+                std::max(a[1], b[1]) < std::min(c[1], d[1]) || std::max(c[1], d[1]) < std::min(a[1], b[1]))
+                continue;
+            MeshPoints::Overlap o;
+            if (!MeshPoints::overlapOf(a, b, c, d, o))
+                continue;
+            ++n.overlaps;
+            double const fx = d[0] - c[0];
+            double const fy = d[1] - c[1];
+            double const f2 = fx * fx + fy * fy;
+            double least = 1e300;
+            bool on = true;
+            for (int k = 0; k <= samples; ++k)
+            {
+                double const t = o.lo + (o.hi - o.lo) * k / samples;
+                double const x = a[0] + t * (b[0] - a[0]);
+                double const y = a[1] + t * (b[1] - a[1]);
+                double const s = ((x - c[0]) * fx + (y - c[1]) * fy) / f2;
+                on = on && s > -1e-9 && s < 1 + 1e-9 &&
+                     std::hypot(c[0] + s * fx - x, c[1] + s * fy - y) < 1e-6;
+                least = std::min(least, std::fabs(a[2] + t * (b[2] - a[2]) - (c[2] + s * (d[2] - c[2]))));
+            }
+            double const exact = o.g0 * o.g1 <= 0.0 ? 0.0 : std::min(std::fabs(o.g0), std::fabs(o.g1));
+            double const step = std::fabs(o.g1 - o.g0) / samples + 1e-6;
+            n.under += exact < level ? 1 : 0;
+            n.mixed += (std::fabs(o.g0) < level) != (std::fabs(o.g1) < level) ? 1 : 0;
+            bool const agree = on && exact <= least + 1e-6 && least - exact <= step &&
+                               ((exact < level) == (least < level) || std::fabs(least - level) <= step);
+            if (!agree && ++n.mismatches <= 5)
+                std::printf("  overlap mismatch: %.4f %.4f - %.4f %.4f, exact %.6f, sampled %.6f, on %d\n", a[0], a[1],
+                            b[0], b[1], exact, least, on ? 1 : 0);
+        }
+    }
+}
+
 void randomScenes(std::uint64_t seed, int scenes)
 {
     Rng rng(seed);
+    OverlapCount overlaps;
     int clean = 0;
     std::uint64_t before = 0;
     std::uint64_t after = 0;
@@ -1056,9 +1183,14 @@ void randomScenes(std::uint64_t seed, int scenes)
         clean += failed == f0 ? 1 : 0;
         before += r.report.pointsBefore;
         after += r.report.pointsAfter;
+        overlapOracle(r.stage, std::ceil(1.6 / s.cellHeight - 1e-9) * s.cellHeight, overlaps);
     }
     std::cout << "random scenes: " << clean << " of " << scenes << " clean, " << before << " points become " << after
               << "\n";
+    std::cout << "overlaps: " << overlaps.overlaps << ", under the level " << overlaps.under << ", at one end only "
+              << overlaps.mixed << ", mismatches " << overlaps.mismatches << "\n";
+    check(overlaps.overlaps > 0 && overlaps.mismatches == 0,
+          "random scenes: every shared stretch's gap agrees with dense samples");
     for (int k = 0; k < std::max(2, scenes / 10); ++k)
     {
         double const cell = rng.below(2) ? C013 : C0067;
@@ -1308,6 +1440,7 @@ int main(int argc, char** argv)
     shapes();
     mutants();
     sameEnds();
+    collinearOverlap();
     tiles();
     randomScenes(seed, scenes);
     std::cout << "mesh-points: " << passed << " passed, " << failed << " failed\n";
