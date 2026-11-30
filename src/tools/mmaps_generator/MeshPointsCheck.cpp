@@ -642,9 +642,10 @@ namespace MMAP::MeshPoints
                 for (std::uint32_t at = pointStart[cellAt]; !between && at < pointStart[cellAt + 1]; ++at)
                 {
                     std::uint32_t const q = points[at];
-                    if (q == r.a || q == r.b)
-                        continue;
                     double const* p = P(q);
+                    // a point at the place of an end keeps its relation to the run there: the end stays
+                    if (q == r.a || q == r.b || (p[0] == A[0] && p[1] == A[1]) || (p[0] == B[0] && p[1] == B[1]))
+                        continue;
                     Foot const f = footOn(A, B, p[0], p[1]);
                     if (!together(r.pa, r.pb, pa[q], pb[q]) &&
                         std::fabs(p[2] - (A[2] + f.t * (B[2] - A[2]))) >= fr.level)
@@ -692,9 +693,15 @@ namespace MMAP::MeshPoints
                                  continue;
                              double const ze = A[2] + footOn(A, B, x, y).t * (B[2] - A[2]);
                              double const zf = C[2] + footOn(C, D, x, y).t * (D[2] - C[2]);
-                             if (!together(re.pa, re.pb, rf.pa, rf.pb) && std::fabs(ze - zf) >= fr.level)
+                             bool const apart = !together(re.pa, re.pb, rf.pa, rf.pb);
+                             if (apart && std::fabs(ze - zf) >= fr.level)
                                  continue;
-                             if (!re.changed && !rf.changed)
+                             // two floors that touch at the place of an end of each changed segment touched
+                             // there in the old runs too: an end stays
+                             auto atEnd = [x, y](double const* p, double const* q)
+                             { return (p[0] == x && p[1] == y) || (q[0] == x && q[1] == y); };
+                             if ((!re.changed && !rf.changed) ||
+                                 (apart && (!re.changed || atEnd(A, B)) && (!rf.changed || atEnd(C, D))))
                              {
                                  ++c.inputCrossings;
                                  continue;

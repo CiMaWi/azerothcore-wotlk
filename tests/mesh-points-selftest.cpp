@@ -21,8 +21,9 @@
 //      yd where the cell size matters;
 //   2. random scenes from a logged seed (ground, water and holes, cliffs, a
 //   deck over the ground, the tile's edge)
-//      and random pairs of neighbouring tiles: the check finds no broken rule
-//      and both tiles keep the same edge;
+//      and random pairs of neighbouring tiles, also with floors stacked over
+//      the edge line, at the tolerances 0.27, 0.5 and 1 yd: the check finds no
+//      broken rule and both tiles keep the same edge;
 //   3. a mutant of each check: a chosen set of points that breaks one rule,
 //   caught by that check;
 //   4. the reader: stage and heights files read back byte for byte, and what it
@@ -242,16 +243,25 @@ Input built(std::string const& name, Scene const& s)
 
 // The cut without its repair: every check must pass from the cut's own rules
 PointsResult cutOf(Input const& in, std::string const& name, Stage const* const* neighbours = nullptr,
-                   bool repair = false)
+                   bool repair = false, double tolerance = 0.0)
 {
     PointsResult r;
     PointsParams p;
     p.repair = repair;
+    if (tolerance > 0.0)
+        p.heightTolerance = tolerance;
     Stage const* none[4] = {};
     std::string error;
     bool const ok = MeshPoints::cutPoints(in.stage, in.heights, neighbours ? neighbours : none, p, r, error);
     check(ok, name + ": the cut runs (" + error + ")");
     check(!ok || r.check.Ok(), name + ": every check passes without a repair (" + r.check.Json() + ")");
+    // the borders points a fault blames, with their flags
+    for (std::size_t k = 0; ok && k < r.check.blame.size() && k < 12; ++k)
+    {
+        std::uint32_t const q = r.check.blame[k];
+        std::printf("  blame %u: %.3f %.3f %.3f flags %u\n", q, in.stage.points[q * 3ull],
+                    in.stage.points[q * 3ull + 1], in.stage.points[q * 3ull + 2], in.stage.flags[q]);
+    }
     if (ok)
     {
         std::vector<std::uint8_t> bytes;
@@ -814,8 +824,8 @@ void sameEnds()
 
 // Two neighbouring tiles of one scene (the second at higher world y): each
 // keeps the same edge points, with and without a junction that only one of them
-// flags
-void tilePair(std::string const& name, Floors const& f, double cell, Rng* rng)
+// flags; tolerance 0 is the default
+void tilePair(std::string const& name, Floors const& f, double cell, Rng* rng, double tolerance = 0.0)
 {
     Scene a;
     a.cell = cell;
@@ -832,7 +842,7 @@ void tilePair(std::string const& name, Floors const& f, double cell, Rng* rng)
         return;
     double const line = static_cast<double>(b.y0) * cell;
     // the edge points A drops by its own view, which B holds as plain
-    PointsResult const own = cutOf(ia, name + " A alone");
+    PointsResult const own = cutOf(ia, name + " A alone", nullptr, false, tolerance);
     std::set<std::uint64_t> const ownKept = keptOnLine(own.stage, true, line, cell / 4);
     std::vector<std::uint32_t> dropped;
     std::set<std::uint64_t> const before = keptOnLine(ia.stage, true, line, cell / 4);
@@ -865,8 +875,8 @@ void tilePair(std::string const& name, Floors const& f, double cell, Rng* rng)
         Stage const* na[4] = { nullptr, nullptr, &ib.stage, nullptr };
         Stage const* nb[4] = { &ia.stage, nullptr, nullptr, nullptr };
         std::string const tag = name + (round ? ", a junction in B only" : "");
-        PointsResult const ra = cutOf(ia, tag + " A", na);
-        PointsResult const rb = cutOf(ib, tag + " B", nb);
+        PointsResult const ra = cutOf(ia, tag + " A", na, false, tolerance);
+        PointsResult const rb = cutOf(ib, tag + " B", nb, false, tolerance);
         // the points both tiles hold on the line (stage 1's contract), and those only one of them holds
         std::set<std::uint64_t> const inA = keptOnLine(ia.stage, true, line, cell / 4);
         std::set<std::uint64_t> const inB = keptOnLine(ib.stage, true, line, cell / 4);
@@ -902,6 +912,70 @@ void tiles()
             out.push_back({ BASE + ((u / 6) % 2 ? 6 : 0) + v / 8, u > 40 && v > 55 && v < 65 ? WATER : GROUND });
         },
         C013, nullptr);
+    // Ground across the edge line that rises 9 cells (1.2 yd) near one end, and
+    // water 14 cells (1.87 yd) under its top part: by height alone at 1 yd the
+    // run's new segment passes within the bot's height of the water's edge points
+    // (pa121-c013 0004831); its foot and top stay and both tiles keep the same edge
+    tilePair(
+        "ground over water on the edge",
+        [](int u, int v, std::vector<Floor>& out)
+        {
+            if (u < 2 || u >= 58 || v < 40 || v >= 80)
+                return;
+            out.push_back({ BASE + (u < 10 ? 14 : u == 10 ? 18 : 23), GROUND });
+            if (u >= 12 && u < 30 && v >= 50 && v < 70)
+                out.push_back({ BASE + 9, WATER });
+        },
+        C013, nullptr, 1.0);
+}
+
+// Floors stacked over the edge line of a tile pair (60 cells each, the line at
+// v = 60): ground in steps within the climb, and stretches of a second floor,
+// water or ground, a little more or less than the bot's height above or below
+// it, flat or sloped; a column where they would come closer has no second floor
+Floors stackedFloors(Rng& rng)
+{
+    std::vector<int> ground(60);
+    int h = BASE + 30;
+    for (int u = 0; u < 60; ++u)
+    {
+        if (rng.below(3) == 0)
+            h += rng.below(11) - 5;
+        ground[u] = h;
+    }
+    struct Stretch
+    {
+        int u0, u1, v0, v1;
+        double z0, slope;
+        std::uint8_t area;
+    };
+    std::vector<Stretch> stretches;
+    int const count = 1 + rng.below(3);
+    for (int k = 0; k < count; ++k)
+    {
+        int const u0 = rng.below(50);
+        int const dz = (rng.below(2) ? 1 : -1) * (12 + rng.below(10));
+        stretches.push_back({ u0, u0 + 3 + rng.below(25), 60 - 1 - rng.below(15), 60 + 1 + rng.below(15),
+                              static_cast<double>(ground[u0] + dz), rng.below(2) ? rng.range(-1.0, 1.0) : 0.0,
+                              rng.below(2) ? WATER : GROUND });
+    }
+    int const first = rng.below(6);
+    int const last = 60 - rng.below(6);
+    return [=](int u, int v, std::vector<Floor>& out)
+    {
+        if (u < first || u >= last || v < 30 || v >= 90)
+            return;
+        out.push_back({ ground[u], GROUND });
+        for (Stretch const& s : stretches)
+        {
+            if (u < s.u0 || u >= s.u1 || v < s.v0 || v >= s.v1)
+                continue;
+            int const z = static_cast<int>(std::lround(s.z0 + s.slope * (u - s.u0)));
+            if (std::abs(z - ground[u]) >= 12)
+                out.push_back({ z, s.area });
+            break;
+        }
+    };
 }
 
 Floors randomFloors(Rng& rng, int n)
@@ -964,18 +1038,21 @@ void randomScenes(std::uint64_t seed, int scenes)
     int clean = 0;
     std::uint64_t before = 0;
     std::uint64_t after = 0;
+    double const tolerances[3] = { 0.27, 0.5, 1.0 };
     for (int k = 0; k < scenes; ++k)
     {
         double const cell = rng.below(2) ? C013 : C0067;
         int const n = 40 + rng.below(100);
         Scene s = sceneOf(cell, n, randomFloors(rng, n));
         s.apron = rng.below(2);
-        std::string const name = "random scene " + std::to_string(k) + " (seed " + std::to_string(seed) + ")";
+        double const tolerance = tolerances[rng.below(3)];
+        std::string const name = "random scene " + std::to_string(k) + " (seed " + std::to_string(seed) + ", " +
+                                 std::to_string(tolerance) + " yd)";
         Input const in = built(name, s);
         if (!in.ok)
             continue;
         int const f0 = failed;
-        PointsResult const r = cutOf(in, name);
+        PointsResult const r = cutOf(in, name, nullptr, false, tolerance);
         clean += failed == f0 ? 1 : 0;
         before += r.report.pointsBefore;
         after += r.report.pointsAfter;
@@ -985,9 +1062,22 @@ void randomScenes(std::uint64_t seed, int scenes)
     for (int k = 0; k < std::max(2, scenes / 10); ++k)
     {
         double const cell = rng.below(2) ? C013 : C0067;
-        tilePair("random tile pair " + std::to_string(k) + " (seed " + std::to_string(seed) + ")",
-                 randomFloors(rng, 90), cell, &rng);
+        double const tolerance = tolerances[rng.below(3)];
+        tilePair("random tile pair " + std::to_string(k) + " (seed " + std::to_string(seed) + ", " +
+                     std::to_string(tolerance) + " yd)",
+                 randomFloors(rng, 90), cell, &rng, tolerance);
     }
+    int const f0 = failed;
+    int const pairs = std::max(6, scenes / 4);
+    for (int k = 0; k < pairs; ++k)
+    {
+        double const cell = rng.below(2) ? C013 : C0067;
+        double const tolerance = tolerances[rng.below(3)];
+        tilePair("stacked tile pair " + std::to_string(k) + " (seed " + std::to_string(seed) + ", " +
+                     std::to_string(tolerance) + " yd)",
+                 stackedFloors(rng), cell, &rng, tolerance);
+    }
+    std::cout << "stacked tile pairs: " << pairs << ", checks failed " << failed - f0 << "\n";
 }
 
 void reader()

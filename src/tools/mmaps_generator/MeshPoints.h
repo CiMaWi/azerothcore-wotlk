@@ -146,7 +146,7 @@ namespace MMAP::MeshPoints
         std::uint64_t segments = 0;       // the points stage's segments (no fault)
         std::uint64_t changed = 0;        // of them with dropped points (no fault)
         std::uint64_t rays = 0;           // passage rays checked (no fault)
-        std::uint64_t inputCrossings = 0; // unchanged segments that meet by the level rule (no fault: stage 1's)
+        std::uint64_t inputCrossings = 0; // segments that meet by the level rule as the old runs did (no fault)
         std::string first;                // the first fault in words
         std::vector<std::uint32_t> blame; // borders points near a fault, for the repair
 

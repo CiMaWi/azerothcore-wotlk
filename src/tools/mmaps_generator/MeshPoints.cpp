@@ -292,6 +292,32 @@ namespace MMAP::MeshPoints
             std::vector<std::uint8_t> deg;
         };
 
+        // An edge line as both tiles hold it: its points and the segments along it, from
+        // this tile's loops and the neighbour's, each once; t is the place along the line
+        struct LinePoint
+        {
+            double t;
+            double z;
+            std::uint64_t key; // lineKey
+        };
+
+        struct LineSeg
+        {
+            double t0; // t0 < t1
+            double z0;
+            double t1;
+            double z1;
+            std::uint64_t k0;
+            std::uint64_t k1;
+        };
+
+        struct EdgeLine
+        {
+            std::vector<LinePoint> pts; // by t
+            std::vector<LineSeg> segs;  // by t0
+            double longest = 0.0;       // the longest segment's t1 - t0
+        };
+
         void addNeighbour(std::uint32_t* nb, std::uint8_t& deg, std::uint32_t b)
         {
             if (deg >= 3 || (deg >= 1 && nb[0] == b) || (deg >= 2 && nb[1] == b))
@@ -338,6 +364,7 @@ namespace MMAP::MeshPoints
             std::uint32_t rayStampNow = 0;
             std::vector<std::uint32_t> runStart;
             View views[4];
+            EdgeLine edgeLines[4];
             PointsReport report;
 
             double const* P(std::uint32_t i) const { return &pt[i * std::size_t(3)]; }
@@ -376,9 +403,62 @@ namespace MMAP::MeshPoints
                 for (std::size_t r = 0; r < fl.runLen.size(); ++r)
                     runStart[r + 1] = runStart[r] + fl.runLen[r];
                 for (int s = 0; s < 4; ++s)
+                {
                     if (neighbours[s])
                         ReadView(s, *neighbours[s]);
+                    ReadLine(s);
+                }
                 Classify();
+            }
+
+            // The points and segments on the edge line of side s, this tile's and the
+            // neighbour's, so that both tiles see the same line
+            void ReadLine(int s)
+            {
+                EdgeLine& ln = edgeLines[s];
+                int const axis = s == 0 || s == 2 ? 0 : 1;
+                auto onLine = [&](float const* p) { return (fr.OnEdge(p[0], p[1]) >> s) & 1; };
+                auto take = [&](Stage const& st)
+                {
+                    for (std::size_t i = 0; i < st.flags.size(); ++i)
+                    {
+                        float const* p = &st.points[i * 3];
+                        if (onLine(p))
+                            ln.pts.push_back({ p[axis], p[2], lineKey(p, s) });
+                    }
+                    for (auto const& piece : st.pieces)
+                    {
+                        for (auto const& loop : piece.loops)
+                        {
+                            std::size_t const m = loop.size();
+                            for (std::size_t k = 0; k < m; ++k)
+                            {
+                                float const* p = &st.points[loop[k] * std::size_t(3)];
+                                float const* q = &st.points[loop[(k + 1) % m] * std::size_t(3)];
+                                if (!onLine(p) || !onLine(q) || p[axis] == q[axis])
+                                    continue;
+                                if (p[axis] > q[axis])
+                                    std::swap(p, q);
+                                ln.segs.push_back({ p[axis], p[2], q[axis], q[2], lineKey(p, s), lineKey(q, s) });
+                            }
+                        }
+                    }
+                };
+                take(in);
+                if (views[s].st)
+                    take(*views[s].st);
+                std::sort(ln.pts.begin(), ln.pts.end(), [](LinePoint const& a, LinePoint const& b)
+                          { return std::tie(a.t, a.z, a.key) < std::tie(b.t, b.z, b.key); });
+                ln.pts.erase(std::unique(ln.pts.begin(), ln.pts.end(),
+                                         [](LinePoint const& a, LinePoint const& b) { return a.key == b.key; }),
+                             ln.pts.end());
+                std::sort(ln.segs.begin(), ln.segs.end(), [](LineSeg const& a, LineSeg const& b)
+                          { return std::tie(a.t0, a.t1, a.k0, a.k1) < std::tie(b.t0, b.t1, b.k0, b.k1); });
+                ln.segs.erase(std::unique(ln.segs.begin(), ln.segs.end(), [](LineSeg const& a, LineSeg const& b)
+                                          { return a.k0 == b.k0 && a.k1 == b.k1; }),
+                              ln.segs.end());
+                for (LineSeg const& g : ln.segs)
+                    ln.longest = std::max(ln.longest, g.t1 - g.t0);
             }
 
             void ReadView(int s, Stage const& st)
@@ -1024,8 +1104,59 @@ namespace MMAP::MeshPoints
                 }
             }
 
+            // The places strictly inside an edge run (its points in ascending t) where
+            // another floor of the line lies, with its height from the run there, by t: the
+            // line's other points, and the run's own points over the line's other segments
+            std::vector<std::pair<double, double>> Marks(int s, std::vector<std::uint32_t> const& pts) const
+            {
+                int const axis = s == 0 || s == 2 ? 0 : 1;
+                EdgeLine const& ln = edgeLines[s];
+                std::size_t const m = pts.size();
+                std::vector<double> t(m);
+                std::vector<std::uint64_t> own(m);
+                for (std::size_t k = 0; k < m; ++k)
+                {
+                    t[k] = P(pts[k])[axis];
+                    own[k] = lineKey(&in.points[pts[k] * std::size_t(3)], s);
+                }
+                std::sort(own.begin(), own.end());
+                std::vector<std::pair<double, double>> marks;
+                auto runZ = [&](double x)
+                {
+                    std::size_t const k = static_cast<std::size_t>(std::upper_bound(t.begin(), t.end(), x) - t.begin());
+                    double const* a = P(pts[k - 1]);
+                    double const* b = P(pts[k]);
+                    return a[2] + (x - t[k - 1]) / (t[k] - t[k - 1]) * (b[2] - a[2]);
+                };
+                auto pt0 = std::partition_point(ln.pts.begin(), ln.pts.end(),
+                                                [&](LinePoint const& q) { return q.t <= t[0]; });
+                for (auto q = pt0; q != ln.pts.end() && q->t < t[m - 1]; ++q)
+                    if (!std::binary_search(own.begin(), own.end(), q->key))
+                        marks.push_back({ q->t, std::fabs(q->z - runZ(q->t)) });
+                auto sg0 = std::partition_point(ln.segs.begin(), ln.segs.end(),
+                                                [&](LineSeg const& g) { return g.t0 < t[0] - ln.longest; });
+                for (auto g = sg0; g != ln.segs.end() && g->t0 < t[m - 1]; ++g)
+                {
+                    if (g->t1 <= t[0] ||
+                        (std::binary_search(own.begin(), own.end(), g->k0) &&
+                         std::binary_search(own.begin(), own.end(), g->k1)))
+                        continue;
+                    auto k = std::lower_bound(t.begin() + 1, t.end() - 1, g->t0);
+                    for (; k != t.end() - 1 && *k <= g->t1; ++k)
+                    {
+                        double const zg = g->z0 + (*k - g->t0) / (g->t1 - g->t0) * (g->z1 - g->z0);
+                        marks.push_back({ *k, std::fabs(P(pts[k - t.begin()])[2] - zg) });
+                    }
+                }
+                std::sort(marks.begin(), marks.end());
+                return marks;
+            }
+
             // An edge run by height alone, from its points in ascending coordinate along
-            // the edge
+            // the edge, kept apart from the line's other floors: a span is not cut over a
+            // mark nearer than the level plus the span's change and the most another run's
+            // cut may change (so neither a point nor a new segment of another floor comes
+            // within the level of it). Both tiles hold the same line, so both cut alike
             void CutEdge(std::uint32_t chId)
             {
                 Chain const& ch = chains[chId];
@@ -1033,9 +1164,11 @@ namespace MMAP::MeshPoints
                 double const* first = P(ch.pts[1]);
                 int const sides = fr.OnEdge(first[0], first[1]);
                 int const axis = sides & 5 ? 0 : 1; // the coordinate that runs along the line
+                int const side = sides & 1 ? 0 : sides & 2 ? 1 : sides & 4 ? 2 : 3;
                 std::vector<std::uint32_t> pts = ch.pts;
                 if (P(pts.front())[axis] > P(pts.back())[axis])
                     std::reverse(pts.begin(), pts.end());
+                std::vector<std::pair<double, double>> const marks = Marks(side, pts);
                 std::vector<std::pair<std::size_t, std::size_t>> stack = { { 0, m } };
                 std::vector<std::uint8_t> drop(m + 1, 0);
                 while (!stack.empty())
@@ -1061,9 +1194,23 @@ namespace MMAP::MeshPoints
                     }
                     if (worst <= prm.heightTolerance)
                     {
-                        for (std::size_t k = i + 1; k < j; ++k)
-                            drop[k] = 1;
-                        continue;
+                        double const need = fr.level + worst + prm.heightTolerance;
+                        auto mk = std::partition_point(marks.begin(), marks.end(),
+                                                       [&](std::pair<double, double> const& e)
+                                                       { return e.first <= a[axis]; });
+                        while (mk != marks.end() && mk->first < b[axis] && mk->second >= need)
+                            ++mk;
+                        if (mk == marks.end() || mk->first >= b[axis])
+                        {
+                            for (std::size_t k = i + 1; k < j; ++k)
+                                drop[k] = 1;
+                            continue;
+                        }
+                        // split at the run's point nearest the mark
+                        at = i + 1;
+                        for (std::size_t k = i + 2; k < j; ++k)
+                            if (std::fabs(P(pts[k])[axis] - mk->first) < std::fabs(P(pts[at])[axis] - mk->first))
+                                at = k;
                     }
                     stack.push_back({ at, j });
                     stack.push_back({ i, at });
