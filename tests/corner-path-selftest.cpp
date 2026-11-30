@@ -1272,10 +1272,16 @@ std::string JudgePieces(PiecesCase const& c)
         if (pieces.Apart(ref(pair[0]), ref(pair[1])) || pieces.Apart(ref(pair[1]), ref(pair[0])))
             return "polygons " + std::to_string(pair[0]) + " and " + std::to_string(pair[1]) +
                    " are held apart, and a way joins them";
+        else if (!pieces.Same(ref(pair[0]), ref(pair[1])) || !pieces.Same(ref(pair[1]), ref(pair[0])))
+            return "polygons " + std::to_string(pair[0]) + " and " + std::to_string(pair[1]) +
+                   " are not held on one piece, and a way joins them";
     for (auto const& pair : c.apart)
         if (!pieces.Apart(ref(pair[0]), ref(pair[1])) || !pieces.Apart(ref(pair[1]), ref(pair[0])))
             return "polygons " + std::to_string(pair[0]) + " and " + std::to_string(pair[1]) +
                    " are not held apart, and no link joins them";
+        else if (pieces.Same(ref(pair[0]), ref(pair[1])) || pieces.Same(ref(pair[1]), ref(pair[0])))
+            return "polygons " + std::to_string(pair[0]) + " and " + std::to_string(pair[1]) +
+                   " are held on one piece, and no link joins them";
     return "";
 }
 
@@ -3051,6 +3057,9 @@ std::string JudgePiecesOf(Case const& c, std::map<dtPolyRef, dtPolyRef> const& p
         if (pieces.Apart(c.start.ref, end.ref) != apart || pieces.Apart(end.ref, c.start.ref) != apart)
             return apart ? "the pieces do not hold the start and an end apart, and no link joins them"
                          : "the pieces hold the start and an end apart, and links join them";
+        if (pieces.Same(c.start.ref, end.ref) == apart || pieces.Same(end.ref, c.start.ref) == apart)
+            return apart ? "the pieces hold the start and an end on one piece, and no link joins them"
+                         : "the pieces do not hold the start and an end on one piece, and links join them";
     }
     return "";
 }
@@ -4538,8 +4547,9 @@ int Run(Options const& options)
                 goal.ref = nav.getPolyRefBase(tile) | static_cast<dtPolyRef>(poly);
                 Answer const later = FindPath(nav, settings, from, goal, &pieces, &rims);
                 Check(tile->salt != salt && !rims.Of(tile) && !pieces.Apart(from.ref, goal.ref) &&
-                          later.status == Status::FOUND && fresh.status == Status::FOUND &&
-                          std::fabs(later.cost - fresh.cost) <= 1e-9 && later.points.size() == fresh.points.size(),
+                          !pieces.Same(from.ref, goal.ref) && later.status == Status::FOUND &&
+                          fresh.status == Status::FOUND && std::fabs(later.cost - fresh.cost) <= 1e-9 &&
+                          later.points.size() == fresh.points.size(),
                       "stale tables: the reloaded tile is not held, and the way is the fresh one (cost " +
                           Num(later.cost) + ", fresh " + Num(fresh.cost) + ")");
             }
