@@ -250,4 +250,54 @@ namespace MMAP::MeshRules
             }
         }
     }
+
+    bool addLiquidSpan(rcContext* ctx, rcHeightfield& hf, int x, int z, unsigned short smin, unsigned short smax,
+                       unsigned char area, int flagMergeThr, LiquidMerge& merge, unsigned char& stock)
+    {
+        // the spans rcAddSpan merges: those that overlap or touch the new span as it grows (a column's spans are
+        // ordered and apart)
+        bool merged = false;
+        unsigned short low = smin;
+        unsigned short high = smax;
+        unsigned short top = smax;
+        unsigned char topArea = area;
+        stock = area;
+        for (rcSpan const* s = hf.spans[x + z * hf.width]; s && s->smin <= high; s = s->next)
+        {
+            if (s->smax < low)
+                continue;
+            merged = true;
+            low = std::min(low, static_cast<unsigned short>(s->smin));
+            high = std::max(high, static_cast<unsigned short>(s->smax));
+            if (std::abs(int(high) - int(s->smax)) <= flagMergeThr)
+                stock = std::max(stock, static_cast<unsigned char>(s->area));
+            if (s->smax > top)
+            {
+                top = s->smax;
+                topArea = s->area;
+            }
+            else if (s->smax == top)
+                topArea = std::max(topArea, static_cast<unsigned char>(s->area));
+        }
+        unsigned char result = area;
+        if (!merged)
+            merge = LiquidMerge::Alone;
+        else if (top == smax)
+        {
+            merge = LiquidMerge::Surface;
+            result = topArea;
+        }
+        else if (topArea != RC_NULL_AREA)
+        {
+            merge = LiquidMerge::UnderFloor;
+            result = topArea;
+        }
+        else
+        {
+            merge = LiquidMerge::UnderRemoved;
+            result = rasterArea(AREA_GROUND);
+        }
+        // a merge threshold below zero keeps the id given
+        return rcAddSpan(ctx, hf, x, z, smin, smax, result, -1);
+    }
 }

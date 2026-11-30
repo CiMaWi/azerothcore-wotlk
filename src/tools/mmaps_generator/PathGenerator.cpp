@@ -21,6 +21,16 @@
 #include "Timer.h"
 #include "Util.h"
 #include <boost/filesystem.hpp>
+#include <sstream>
+#include <utility>
+#include <vector>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <psapi.h>
+#pragma comment(lib, "psapi.lib")
+#endif
 
 using namespace MMAP;
 
@@ -65,7 +75,11 @@ bool handleArgs(int argc, char** argv,
                 bool& silent,
                 char*& file,
                 char*& vessels,
-                unsigned int& threads)
+                unsigned int& threads,
+                char*& stage,
+                char*& out,
+                char*& tiles,
+                char*& trace)
 {
     bool hasCustomConfigPath = false;
     char* param = nullptr;
@@ -127,6 +141,15 @@ bool handleArgs(int argc, char** argv,
         {
             silent = true;
         }
+        else if (strcmp(argv[i], "--stage") == 0 || strcmp(argv[i], "--out") == 0 || strcmp(argv[i], "--tiles") == 0 ||
+                 strcmp(argv[i], "--trace") == 0)
+        {
+            char*& to = argv[i][2] == 's' ? stage : argv[i][2] == 'o' ? out : argv[i][4] == 'l' ? tiles : trace;
+            param = argv[++i];
+            if (!param)
+                return false;
+            to = param;
+        }
         else
         {
             int map = atoi(argv[i]);
@@ -138,6 +161,16 @@ bool handleArgs(int argc, char** argv,
                 return false;
             }
         }
+    }
+
+    // --stage borders writes stage 1 of the staged build for the tiles of its list (stage file names) into
+    // <out>/borders: no other mode beside it. --trace x,y prints the front half's spans of that world column.
+    if ((stage && (strcmp(stage, "borders") != 0 || !out || !tiles || vessels || file || tileX >= 0 || tileY >= 0)) ||
+        (trace && !stage))
+    {
+        printf("--stage borders takes --out <folder>, --tiles <MMMXXYY,...> and --trace <x,y>, no --tile, --file or "
+               "--vessels.\n");
+        return false;
     }
 
     // --vessels builds the models of its list only: no map, tile or mesh file beside it
@@ -167,6 +200,36 @@ bool handleArgs(int argc, char** argv,
     return true;
 }
 
+// the process's peak working set so far, in MB (0 where it is not known)
+double peakMegabytes()
+{
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS counters;
+    if (GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters)))
+        return double(counters.PeakWorkingSetSize) / (1024.0 * 1024.0);
+#endif
+    return 0.0;
+}
+
+// "0004830,0004831": the stage's file names (map MMM, XX along world x, YY along world y) as the map and the
+// generator's tile x (YY) and y (XX); false when a name is not one or the maps differ
+bool stageTiles(char const* list, int& map, std::vector<std::pair<uint32, uint32>>& tiles)
+{
+    std::stringstream names(list);
+    std::string name;
+    while (std::getline(names, name, ','))
+    {
+        if (name.size() != 7 || name.find_first_not_of("0123456789") != std::string::npos)
+            return false;
+        int const m = std::stoi(name.substr(0, 3));
+        if (map >= 0 && m != map)
+            return false;
+        map = m;
+        tiles.emplace_back(uint32(std::stoi(name.substr(5, 2))), uint32(std::stoi(name.substr(3, 2))));
+    }
+    return !tiles.empty();
+}
+
 int finish(char const* message, int returnValue)
 {
     printf("%s", message);
@@ -183,8 +246,18 @@ int main(int argc, char** argv)
     char* file = nullptr;
     char* vessels = nullptr;
     std::string configFilePath = "mmaps-config.yaml";
-    bool validParam = handleArgs(argc, argv, mapnum,
-                                 tileX, tileY, configFilePath, silent, file, vessels, threads);
+    char* stage = nullptr;
+    char* out = nullptr;
+    char* tiles = nullptr;
+    char* trace = nullptr;
+    bool validParam = handleArgs(argc, argv, mapnum, tileX, tileY, configFilePath, silent, file, vessels, threads,
+                                 stage, out, tiles, trace);
+    std::vector<std::pair<uint32, uint32>> stageTileList;
+    if (validParam && stage && !stageTiles(tiles, mapnum, stageTileList))
+    {
+        printf("--tiles takes stage file names of one map: MMMXXYY,MMMXXYY,...\n");
+        validParam = false;
+    }
 
     if (!validParam)
         return silent ? -1 : finish("You have specified invalid parameters", -1);
@@ -211,6 +284,14 @@ int main(int argc, char** argv)
     MapBuilder builder(&config.value(), mapnum, threads);
 
     uint32 start = getMSTime();
+    if (stage)
+    {
+        bool const built = builder.buildBorders(uint32(mapnum), stageTileList, out, peakMegabytes, trace ? trace : "");
+        if (!silent)
+            printf("Finished. The borders were built in %s\n",
+                   secsToTimeString(GetMSTimeDiffToNow(start) / 1000).c_str());
+        return built ? 0 : 1;
+    }
     if (vessels)
         builder.buildVessels(vessels);
     else if (file)

@@ -117,6 +117,7 @@ struct Rng
 
 // A map tile's side as the generator has it (GRID_SIZE)
 double const TILE = static_cast<double>(533.3333f);
+double const PI = 3.14159265358979323846;
 
 // The generator's cell counts at a number of cells along a map tile's edge (Config.cpp, ScaleCells)
 struct Rules
@@ -465,7 +466,7 @@ FloorFacts factsOf(TileFloor const& f, Rules const& r)
 
 // Recast's own front half as the sub-tile build runs it (MapBuilder.cpp, buildMoveMapTile), on one heightfield that
 // holds the tile and a margin: the floor of the tile's cells
-bool referenceFloor(Geo const& geo, FloorParams const& p, TileFloor& out)
+bool referenceFloor(Geo const& geo, FloorParams const& p, TileFloor& out, bool stockLiquid = false)
 {
     rcContext ctx(false);
     FloorInput const in = geo.input();
@@ -518,8 +519,36 @@ bool referenceFloor(Geo const& geo, FloorParams const& p, TileFloor& out)
     std::vector<unsigned char> liquid(static_cast<std::size_t>(in.liquidTriCount));
     for (std::size_t i = 0; i < liquid.size(); ++i)
         liquid[i] = MeshRules::rasterArea(in.liquidAreas[i]);
+    // Recast's rasterizer into a heightfield of their own, then span by span into the solid one by the stage's rule
+    // (a floor above a liquid's surface is ground) or, to show what that rule changes, by Recast's own merge
+    rcHeightfield* lhf = rcAllocHeightfield();
+    if (!rcCreateHeightfield(&ctx, *lhf, w, w, bmin, bmax, static_cast<float>(p.cellSize),
+                             static_cast<float>(p.cellHeight)))
+        return false;
     rcRasterizeTriangles(&ctx, in.liquidVerts, in.liquidVertCount, in.liquidTris, liquid.data(), in.liquidTriCount,
-                         *hf, p.walkableClimb);
+                         *lhf, p.walkableClimb);
+    for (int z = 0; z < w; ++z)
+    {
+        for (int x = 0; x < w; ++x)
+        {
+            for (rcSpan const* s = lhf->spans[x + z * w]; s; s = s->next)
+            {
+                MeshRules::LiquidMerge merge;
+                unsigned char stock = 0;
+                bool const added = stockLiquid ? rcAddSpan(&ctx, *hf, x, z, static_cast<unsigned short>(s->smin),
+                                                           static_cast<unsigned short>(s->smax),
+                                                           static_cast<unsigned char>(s->area), p.walkableClimb)
+                                               : MeshRules::addLiquidSpan(&ctx, *hf, x, z,
+                                                                          static_cast<unsigned short>(s->smin),
+                                                                          static_cast<unsigned short>(s->smax),
+                                                                          static_cast<unsigned char>(s->area),
+                                                                          p.walkableClimb, merge, stock);
+                if (!added)
+                    return false;
+            }
+        }
+    }
+    rcFreeHeightField(lhf);
     rcCompactHeightfield* chf = rcAllocCompactHeightfield();
     if (!rcBuildCompactHeightfield(&ctx, p.walkableHeight, p.walkableClimb, *hf, *chf))
         return false;
@@ -592,6 +621,12 @@ Built builtScene(std::string const& name, Geo const& geo, Rules const& r, int ce
     Built const windowed = build(geo, paramsFor(r, cells, 0, 0, 23));
     check(windowed.ok && columnsDiffering(whole.floor, windowed.floor) == 0 && windowed.stats.windows > 1,
           name + ": the same floor from windows of 23 cells");
+    bool sameRemoved = windowed.ok && windowed.floor.removed.size() == whole.floor.removed.size();
+    for (std::size_t i = 0; sameRemoved && i < whole.floor.removed.size(); ++i)
+        sameRemoved = whole.floor.removed[i].column == windowed.floor.removed[i].column &&
+                      whole.floor.removed[i].height == windowed.floor.removed[i].height &&
+                      whole.floor.removed[i].cause == windowed.floor.removed[i].cause;
+    check(sameRemoved, name + ": the same removed spans and causes from windows of 23 cells");
     TileFloor reference;
     bool const refOk = referenceFloor(geo, paramsFor(r, cells, 0, 0, cells), reference);
     long long const differ = refOk ? columnsDiffering(whole.floor, reference) : -1;
@@ -803,14 +838,13 @@ void ruleScenes()
             std::uint32_t const bank = firstAt(b.floor, cellOf(2.0), cellOf(2.0));
             check(floorsAt(b.floor, cellOf(2.0), cellOf(2.0)) == 1 && b.floor.area[bank] == MeshRules::AREA_GROUND,
                   "pond: ground on the bank");
-            // The water's edge by rule. Recast joins the water's span with a ground span that touches it and the
-            // higher area id wins, so a cell is water where the lowest ground in it lies under the top of the
-            // water's span and one cell more (the bank up to 0.2 yd above the surface carries the water's tag, as
-            // in today's tiles; PA118 is about this join).
-            double const top = (std::ceil(level / r.cs) + 1.0) * r.cs;
+            // The water's edge by rule: a floor above the surface is ground (PA118), so a cell is water where the
+            // highest ground in it lies no higher than the top of the water's span (the surface's cell). On the
+            // bowl's sides a cell's highest ground is at its side nearer the rim.
+            double const top = std::ceil(level / r.cs) * r.cs;
             double const reach = (rim - top) / ((rim - bedY) / 5.0); // yd in from the bowl's rim
-            int const w0 = static_cast<int>(std::ceil((4.0 + reach) / r.cs)) - 1;
-            int const w1 = static_cast<int>(std::floor((20.0 - reach) / r.cs));
+            int const w0 = static_cast<int>(std::ceil((4.0 + reach) / r.cs));
+            int const w1 = static_cast<int>(std::floor((20.0 - reach) / r.cs)) - 1;
             long long const expect = static_cast<long long>(w1 - w0 + 1) * (w1 - w0 + 1);
             long long shoreLinks = 0;
             long long high = 0;
@@ -852,6 +886,237 @@ void ruleScenes()
         if (b.ok)
             check(b.floor.Floors() == 4u * cells * cells && facts.linked == 4 && b.stats.maxFloorsInColumn == 4,
                   "stacked floors: four floors in every column, four linked floors");
+    }
+
+    // the floor of column (x, z) within 0.3 yd of a height, or NO_FLOOR
+    auto floorNear = [](TileFloor const& f, int x, int z, double yards)
+    {
+        std::uint32_t const begin = firstAt(f, x, z);
+        for (std::uint32_t i = begin; i < begin + static_cast<std::uint32_t>(floorsAt(f, x, z)); ++i)
+            if (std::fabs(yardsOf(f, i) - yards) < 0.3)
+                return i;
+        return MeshBorders::NO_FLOOR;
+    };
+    auto areaNear = [&floorNear](TileFloor const& f, int x, int z, double yards)
+    {
+        std::uint32_t const i = floorNear(f, x, z, yards);
+        return i == MeshBorders::NO_FLOOR ? -1 : int(f.area[i]);
+    };
+    auto removedAt = [](TileFloor const& f, int x, int z, int cause)
+    {
+        std::uint32_t const column = static_cast<std::uint32_t>(x + z * f.size);
+        for (MeshBorders::RemovedSpan const& rs : f.removed)
+            if (rs.column == column && rs.cause == cause)
+                return true;
+        return false;
+    };
+    auto wall = [](Geo& geo, double x, double z0, double z1, double y0, double y1)
+    {
+        int const a = geo.vert(geo.sv, x, y0, z0);
+        int const b = geo.vert(geo.sv, x, y0, z1);
+        int const c = geo.vert(geo.sv, x, y1, z1);
+        int const d = geo.vert(geo.sv, x, y1, z0);
+        geo.tri(a, b, c);
+        geo.tri(a, c, d);
+    };
+    int const ground = MeshRules::AREA_GROUND;
+    int const steep = MeshRules::AREA_STEEP;
+    int const water = MeshRules::AREA_WATER;
+    {
+        // A quay (PA118): water at 2.07 yd beside two streets, 1.6 and 0.85 yd above the surface, each with a wall
+        // face down to the bed. Recast's merge gave the liquid's id to the wall's top, a strip at the street's
+        // height; by the rule a floor above the surface is ground: the strip is ground, a step down into the water
+        // where the street is within a step of it, and taken with the bot's radius where it is not.
+        Geo geo;
+        double const level = 2.07;
+        double const high = level + 1.6;
+        double const low = level + 0.85;
+        geo.flat(10.0, -5.0, 30.0, 30.0, 0.0);
+        geo.flat(-5.0, -5.0, 10.0, 12.0, high);
+        geo.flat(-5.0, 12.0, 10.0, 30.0, low);
+        wall(geo, 10.0, -5.0, 12.0, 0.0, high);
+        wall(geo, 10.0, 12.0, 30.0, 0.0, low);
+        geo.liquid(10.0, -5.0, 30.0, 30.0, level, MeshRules::AREA_WATER);
+        Built const b = builtScene("quay", geo, r, cells, facts);
+        TileFloor stock;
+        bool const stockOk = referenceFloor(geo, paramsFor(r, cells, 0, 0, cells), stock, true);
+        if (b.ok && stockOk)
+        {
+            auto raised = [&](TileFloor const& f)
+            {
+                long long n = 0;
+                for (std::uint32_t i = 0; i < f.Floors(); ++i)
+                    n += f.area[i] == water && yardsOf(f, i) > level + 3 * r.cs ? 1 : 0;
+                return n;
+            };
+            long long const stockRaised = raised(stock);
+            check(raised(b.floor) == 0 && stockRaised > 0,
+                  "quay: no water above the surface (Recast's own merge puts " + std::to_string(stockRaised) +
+                      " water cells on the streets' height)");
+            check(areaNear(b.floor, cellOf(5.0), cellOf(5.0), high) == ground &&
+                      areaNear(b.floor, cellOf(5.0), cellOf(20.0), low) == ground &&
+                      areaNear(b.floor, cellOf(20.0), cellOf(5.0), level) == water,
+                  "quay: both streets ground, water on the surface");
+            // the step down: a street floor linked to a water floor, along the low quay only
+            long long lowSteps = 0;
+            long long highSteps = 0;
+            for (int z = 0; z < cells; ++z)
+            {
+                for (int x = 0; x < cells; ++x)
+                {
+                    std::uint32_t const begin = firstAt(b.floor, x, z);
+                    for (std::uint32_t i = begin; i < begin + static_cast<std::uint32_t>(floorsAt(b.floor, x, z));
+                         ++i)
+                    {
+                        if (b.floor.area[i] != ground)
+                            continue;
+                        for (int dir = 0; dir < 4; ++dir)
+                        {
+                            std::uint32_t const to = b.floor.Neighbour(i, x, z, dir);
+                            if (to != MeshBorders::NO_FLOOR && b.floor.area[to] == water)
+                                ++(std::fabs(yardsOf(b.floor, i) - low) < 0.3 ? lowSteps : highSteps);
+                        }
+                    }
+                }
+            }
+            check(lowSteps > 50 && highSteps == 0 && b.stats.liquidUnderRemoved > 0,
+                  "quay: the low street steps down into the water along its quay (" + std::to_string(lowSteps) +
+                      " links; " + std::to_string(highSteps) + " from elsewhere, " +
+                      std::to_string(b.stats.liquidUnderRemoved) + " spans under a top that was no floor" +
+                      "), the high one nowhere; the wall's top under the street's edge is ground");
+        }
+    }
+    {
+        // Marked areas (MAPPING.md): a 55 degree ramp (steep) and a 65 degree ramp (beyond the slope rule) in three
+        // bands: under a plain area (steep turns ground, the 65 degree ramp stays none), under a walkable area (both
+        // ground) and under none. A blocked area on the upper flat takes its cells and the bot's radius round it.
+        Geo geo;
+        double const t55 = std::tan(55.0 * PI / 180.0);
+        double const t65 = std::tan(65.0 * PI / 180.0);
+        double const mid = 2.0 + 3.0 * t55;                // the middle flat
+        double const top = mid + 2.0 * t65;                // the upper flat
+        double const bands[7] = { -5.0, 0.0, 8.0, 10.0, 18.0, 20.0, 30.0 };
+        for (int k = 0; k < 6; ++k)
+        {
+            double const z0 = bands[k];
+            double const z1 = bands[k + 1];
+            geo.flat(-5.0, z0, 2.0, z1, 2.0);
+            geo.sheet(2.0, z0, 5.0, z1, 2.0, 2.0, mid, mid);
+            geo.flat(5.0, z0, 10.0, z1, mid);
+            geo.sheet(10.0, z0, 12.0, z1, mid, mid, top, top);
+            geo.flat(12.0, z0, 30.0, z1, top);
+        }
+        geo.mark(MeshRules::MarkedKind::Plain, 1.0, 0.0, 13.0, 8.0, 0.0, top + 1.0);
+        geo.mark(MeshRules::MarkedKind::Walkable, 1.0, 10.0, 13.0, 18.0, 0.0, top + 1.0);
+        geo.mark(MeshRules::MarkedKind::Blocked, 18.0, 2.0, 24.0, 8.0, top - 1.0, top + 1.0);
+        Built const b = builtScene("marked areas", geo, r, cells, facts);
+        if (b.ok)
+        {
+            int const r55 = cellOf(3.5);
+            int const r65 = cellOf(11.0);
+            int const plain = cellOf(4.0);
+            int const walk = cellOf(14.0);
+            int const none = cellOf(22.0);
+            double const h55 = 2.0 + 1.5 * t55;
+            double const h65 = mid + 1.0 * t65;
+            check(areaNear(b.floor, r55, none, h55) == steep && areaNear(b.floor, r55, plain, h55) == ground &&
+                      areaNear(b.floor, r55, walk, h55) == ground,
+                  "marked areas: the 55 degree ramp steep, ground under a plain and under a walkable area (" +
+                      std::to_string(areaNear(b.floor, r55, none, h55)) + ", " +
+                      std::to_string(areaNear(b.floor, r55, plain, h55)) + ", " +
+                      std::to_string(areaNear(b.floor, r55, walk, h55)) + ")");
+            check(areaNear(b.floor, r65, none, h65) == -1 && areaNear(b.floor, r65, plain, h65) == -1 &&
+                      areaNear(b.floor, r65, walk, h65) == ground,
+                  "marked areas: the 65 degree ramp no floor, under a plain area neither, ground under a walkable "
+                  "area");
+            int const inside = cellOf(21.0);
+            int const close = cellOf(18.0 - 0.3);
+            int const apart = cellOf(18.0 - 1.0);
+            check(areaNear(b.floor, inside, cellOf(5.0), top) == -1 &&
+                      areaNear(b.floor, close, cellOf(5.0), top) == -1 &&
+                      areaNear(b.floor, apart, cellOf(5.0), top) == ground &&
+                      removedAt(b.floor, inside, cellOf(5.0), MeshBorders::CUT_BLOCKED) &&
+                      removedAt(b.floor, close, cellOf(5.0), MeshBorders::CUT_RADIUS) &&
+                      !removedAt(b.floor, apart, cellOf(5.0), MeshBorders::CUT_RADIUS),
+                  "marked areas: a blocked area takes its cells and the bot's radius round them, each with its "
+                  "cause");
+            // the cut file's form: a piece per cause and layer, every removed span of the tile once
+            MeshBorders::BorderParams bp;
+            bp.apron = 0;
+            MeshStage::FloorHeights cut;
+            std::vector<std::uint8_t> bytes;
+            std::string error;
+            bool const made = MeshBorders::removedCells(b.floor, bp, cut, error) &&
+                              MeshStage::serializeFloor(cut, bytes, error);
+            bool causes = made && cut.pieceRuns.size() % MeshBorders::CUT_CAUSES == 1;
+            std::uint64_t byCause[MeshBorders::CUT_CAUSES] = {};
+            for (std::size_t piece = 0; causes && piece + 1 < cut.pieceRuns.size(); ++piece)
+                for (std::uint32_t run = cut.pieceRuns[piece]; run < cut.pieceRuns[piece + 1]; ++run)
+                    byCause[piece % MeshBorders::CUT_CAUSES] += cut.runLen[run];
+            for (int c = 0; c < MeshBorders::CUT_CAUSES; ++c)
+                causes = causes && byCause[c] == b.stats.removed[c];
+            check(causes && cut.heights.size() == b.floor.removed.size() && b.stats.removed[MeshBorders::CUT_BLOCKED],
+                  "marked areas: the cut file holds every removed span under its cause (" + error + ")");
+        }
+    }
+    {
+        // PA.1: a face of 55 degrees or a vertical one that rises 1 yd (a step) or 3 yd. Vertical: a step joins the
+        // two flats, ground on both sides and on the step's edge; 3 yd parts them. Slanted: the 3 yd face keeps the
+        // steep tag, the flats on both sides stay ground where they meet it.
+        Geo geo;
+        double const t55 = std::tan(55.0 * PI / 180.0);
+        double const run1 = 1.0 / t55;
+        double const run3 = 3.0 / t55;
+        geo.flat(-5.0, -5.0, 5.0, 12.0, 0.0);
+        geo.sheet(5.0, -5.0, 5.0 + run1, 12.0, 0.0, 0.0, 1.0, 1.0);
+        geo.flat(5.0 + run1, -5.0, 15.0, 12.0, 1.0);
+        geo.sheet(15.0, -5.0, 15.0 + run3, 12.0, 1.0, 1.0, 4.0, 4.0);
+        geo.flat(15.0 + run3, -5.0, 30.0, 12.0, 4.0);
+        geo.flat(-5.0, 12.0, 5.0, 30.0, 0.0);
+        wall(geo, 5.0, 12.0, 30.0, 0.0, 1.0);
+        geo.flat(5.0, 12.0, 15.0, 30.0, 1.0);
+        wall(geo, 15.0, 12.0, 30.0, 1.0, 4.0);
+        geo.flat(15.0, 12.0, 30.0, 30.0, 4.0);
+        Built const b = builtScene("steps and steep faces", geo, r, cells, facts);
+        if (b.ok)
+        {
+            int const zs = cellOf(4.0);
+            int const zv = cellOf(20.0);
+            // walk along +x from the low flat: the floors met until the link breaks
+            auto walkTo = [&](int z, double fromX)
+            {
+                int x = cellOf(fromX);
+                std::uint32_t i = floorNear(b.floor, x, z, 0.0);
+                while (i != MeshBorders::NO_FLOOR && x + 1 < cells)
+                {
+                    std::uint32_t const to = b.floor.Neighbour(i, x, z, 2);
+                    if (to == MeshBorders::NO_FLOOR)
+                        break;
+                    i = to;
+                    ++x;
+                }
+                return i == MeshBorders::NO_FLOOR ? -1.0 : yardsOf(b.floor, i);
+            };
+            long long steepCells[2] = { 0, 0 }; // on the 1 yd and the 3 yd slanted face
+            for (int x = cellOf(5.0); x <= cellOf(15.0 + run3); ++x)
+            {
+                std::uint32_t const begin = firstAt(b.floor, x, zs);
+                for (std::uint32_t i = begin; i < begin + static_cast<std::uint32_t>(floorsAt(b.floor, x, zs)); ++i)
+                    if (b.floor.area[i] == steep)
+                        ++steepCells[x < cellOf(10.0) ? 0 : 1];
+            }
+            check(areaNear(b.floor, cellOf(5.0), zv, 1.0) == ground && walkTo(zv, 2.0) < 1.5 &&
+                      walkTo(zv, 2.0) > 0.5,
+                  "steps and steep faces: a vertical step of 1 yd is ground on its edge and joins the flats, one of "
+                  "3 yd parts them");
+            check(steepCells[1] >= 5 && areaNear(b.floor, cellOf(15.0) - 1, zs, 1.0) == ground &&
+                      areaNear(b.floor, cellOf(15.0 + run3) + 1, zs, 4.0) == ground,
+                  "steps and steep faces: a slanted face of 3 yd keeps the steep tag (" +
+                      std::to_string(steepCells[1]) + " cells), the flats beside it ground");
+            std::cout << "steps and steep faces: a slanted face of 1 yd at 55 degrees has " << steepCells[0]
+                      << " steep cells across it at " << r.cs << " yd cells (PA.1's tag change only reaches the cells "
+                      << "it shares with plain ground)\n";
+        }
     }
 }
 

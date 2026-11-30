@@ -98,6 +98,10 @@ namespace MMAP
         void WaitCompletion();
 
         void buildTile(uint32 mapID, uint32 tileX, uint32 tileY, dtNavMesh* navMesh);
+        // stage 1 of the staged build (pathing PA121): the tile's borders into <outDir>/<MMMXXYY>.mstage, .mfloor
+        // and .mcut; `trace` "x,y" (world yd) prints the front half's spans of that column when it is the tile's
+        bool buildBordersTile(uint32 mapID, uint32 tileX, uint32 tileY, std::string const& outDir,
+                              double (*peakMegabytes)(), std::string const& trace);
         // move map building
         void buildMoveMapTile(uint32 mapID,
                               uint32 tileX,
@@ -137,6 +141,11 @@ namespace MMAP
 
         // builds an mmap tile for the specified map and its mesh
         void buildSingleTile(uint32 mapID, uint32 tileX, uint32 tileY);
+
+        // stage 1 of the staged build (pathing PA121): the borders of the listed tiles (the generator's tile x, y)
+        // into <outRoot>/borders, one line per tile; false when a tile fails
+        bool buildBorders(uint32 mapID, std::vector<std::pair<uint32, uint32>> const& tiles,
+                          std::string const& outRoot, double (*peakMegabytes)(), std::string const& trace);
 
         // builds list of maps, then builds all of mmap tiles (based on the skip settings)
         void buildMaps(Optional<uint32> mapID);

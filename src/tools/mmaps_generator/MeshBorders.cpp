@@ -113,6 +113,8 @@ namespace MMAP::MeshBorders
             int h = 0;                // and along z
             std::int64_t gridX = 0;   // the heightfield's cell (0, 0) on the map's grid
             std::int64_t gridZ = 0;
+            int traceX = -1;          // the traced column in the heightfield, or -1
+            int traceZ = -1;
         };
 
         // The window's floor, row by row: per cell its number of floors, then the floors as TileFloor holds them
@@ -123,6 +125,7 @@ namespace MMAP::MeshBorders
             std::vector<std::uint16_t> height;
             std::vector<std::uint8_t> area;
             std::vector<std::uint8_t> link;
+            std::vector<RemovedSpan> removed;
         };
 
         // What every window of a tile shares
@@ -138,14 +141,52 @@ namespace MMAP::MeshBorders
             std::vector<MeshRules::MarkedBox const*> cellAreas;
         };
 
+        std::string areaText(unsigned char area)
+        {
+            return area == RC_NULL_AREA ? std::string("none") : std::to_string(int(MeshRules::navArea(area)));
+        }
+
+        std::string spanText(Tile const& tile, int smin, int smax, unsigned char area)
+        {
+            char text[96];
+            std::snprintf(text, sizeof(text), "[%.2f..%.2f yd %s]",
+                          static_cast<double>(tile.y0 + smin) * tile.p->cellHeight,
+                          static_cast<double>(tile.y0 + smax) * tile.p->cellHeight, areaText(area).c_str());
+            return text;
+        }
+
+        // the traced column's spans (world z of their bottom and top, Detour's area id or none)
+        void traceColumn(Tile const& tile, Window const& win, rcHeightfield const& hf, char const* when)
+        {
+            if (!tile.p->trace || win.traceX < 0)
+                return;
+            std::string& out = *tile.p->trace;
+            out += std::string("  ") + when + ":";
+            for (rcSpan const* s = hf.spans[win.traceX + win.traceZ * win.w]; s; s = s->next)
+                out += " " + spanText(tile, s->smin, s->smax, s->area);
+            out += "\n";
+        }
+
+        void traceCompact(Tile const& tile, Window const& win, rcCompactHeightfield const& chf, char const* when)
+        {
+            if (!tile.p->trace || win.traceX < 0)
+                return;
+            std::string& out = *tile.p->trace;
+            out += std::string("  ") + when + ":";
+            rcCompactCell const& cell = chf.cells[win.traceX + win.traceZ * win.w];
+            for (unsigned i = cell.index, end = cell.index + cell.count; i < end; ++i)
+                out += " " + spanText(tile, chf.spans[i].y, chf.spans[i].y, chf.areas[i]);
+            out += "\n";
+        }
+
         // Recast's rasterizeTri on the map's grid. Recast cuts a triangle row by row from its heightfield's first row
         // and places the lines from the heightfield's own origin in float, so the same triangle leaves other spans
         // in another heightfield. Here a cell's part of the triangle is cut from the whole triangle by the cell's
         // four lines (k * cellSize), and its height is counted from the grid's height 0: the span depends on the
         // cell and the triangle alone. A triangle whose corner or edge lies on a line belongs to the cell beyond it,
-        // as in Recast.
+        // as in Recast. A liquid's span is added by MeshRules::addLiquidSpan (a floor above the surface is ground).
         bool rasterTriangle(rcContext* ctx, float const* a, float const* b, float const* c, unsigned char area,
-                            Tile const& tile, Window const& win, rcHeightfield& hf)
+                            Tile const& tile, Window const& win, rcHeightfield& hf, bool liquid, FloorStats& stats)
         {
             double const cs = tile.p->cellSize;
             double const ch = tile.p->cellHeight;
@@ -203,10 +244,35 @@ namespace MMAP::MeshBorders
                         continue;
                     smin = std::clamp<std::int64_t>(smin, 0, RC_SPAN_MAX_HEIGHT);
                     smax = std::clamp<std::int64_t>(smax, smin + 1, RC_SPAN_MAX_HEIGHT);
-                    if (!rcAddSpan(ctx, hf, static_cast<int>(gx - win.gridX), static_cast<int>(gz - win.gridZ),
-                                   static_cast<unsigned short>(smin), static_cast<unsigned short>(smax), area,
-                                   tile.p->walkableClimb))
+                    int const hx = static_cast<int>(gx - win.gridX);
+                    int const hz = static_cast<int>(gz - win.gridZ);
+                    unsigned short const lo = static_cast<unsigned short>(smin);
+                    unsigned short const hi = static_cast<unsigned short>(smax);
+                    if (!liquid)
+                    {
+                        if (!rcAddSpan(ctx, hf, hx, hz, lo, hi, area, tile.p->walkableClimb))
+                            return false;
+                        continue;
+                    }
+                    MeshRules::LiquidMerge merge = MeshRules::LiquidMerge::Alone;
+                    unsigned char stock = RC_NULL_AREA;
+                    if (!MeshRules::addLiquidSpan(ctx, hf, hx, hz, lo, hi, area, tile.p->walkableClimb, merge, stock))
                         return false;
+                    if (hx >= tile.margin && hz >= tile.margin && hx < win.w - tile.margin && hz < win.h - tile.margin)
+                    {
+                        stats.liquidUnderFloor += merge == MeshRules::LiquidMerge::UnderFloor ? 1 : 0;
+                        stats.liquidUnderRemoved += merge == MeshRules::LiquidMerge::UnderRemoved ? 1 : 0;
+                    }
+                    if (hx == win.traceX && hz == win.traceZ)
+                    {
+                        static char const* const names[4] = { "touches no span", "its top is the top",
+                                                               "under a floor above the surface",
+                                                               "under a top that was no floor" };
+                        *tile.p->trace += "  liquid " + spanText(tile, lo, hi, area) + ": " +
+                                          names[static_cast<int>(merge)] + ", Recast's merge gives area " +
+                                          areaText(stock) + "\n";
+                        traceColumn(tile, win, hf, "  column now");
+                    }
                 }
             }
             return true;
@@ -276,6 +342,34 @@ namespace MMAP::MeshBorders
             frame.z0 = win.gridZ;
             frame.y0 = tile.y0;
 
+            int const cellsX = win.x1 - win.x0;
+            int const cellsZ = win.z1 - win.z0;
+            auto columnOf = [&](int x, int z)
+            {
+                return static_cast<std::uint32_t>(win.x0 + x) +
+                       static_cast<std::uint32_t>(win.z0 + z) * static_cast<std::uint32_t>(p.cells);
+            };
+            // Which walkable spans of the window's own cells a step takes (PA.14): the walkable state of every span
+            // in a fixed order, compared after the step (the steps change ids only, not the spans)
+            std::vector<std::uint8_t> walkable;
+            auto taken = [&](int cause)
+            {
+                std::size_t k = 0;
+                for (int z = 0; z < cellsZ; ++z)
+                    for (int x = 0; x < cellsX; ++x)
+                        for (rcSpan const* s = hf->spans[x + tile.margin + (z + tile.margin) * win.w]; s;
+                             s = s->next, ++k)
+                        {
+                            bool const now = s->area != RC_NULL_AREA;
+                            if (cause < 0)
+                                walkable.push_back(now ? 1 : 0);
+                            else if (walkable[k] && !now)
+                                out.removed.push_back({ columnOf(x, z), static_cast<std::uint16_t>(s->smax),
+                                                        static_cast<std::uint8_t>(cause) });
+                            walkable[k] = now ? 1 : 0;
+                        }
+            };
+
             // the front half in the sub-tile build's order (MapBuilder.cpp, buildMoveMapTile): solid triangles, the
             // three filters, then the liquid, which no filter may take
             bool ok = true;
@@ -283,19 +377,40 @@ namespace MMAP::MeshBorders
                 ok = ok && rasterTriangle(&ctx, &in.solidVerts[in.solidTris[t * 3] * 3],
                                           &in.solidVerts[in.solidTris[t * 3 + 1] * 3],
                                           &in.solidVerts[in.solidTris[t * 3 + 2] * 3],
-                                          tile.solidAreas[static_cast<std::size_t>(t)], tile, win, *hf);
+                                          tile.solidAreas[static_cast<std::size_t>(t)], tile, win, *hf, false, stats);
             stats.rasterSeconds += since(mark);
+            traceColumn(tile, win, *hf, "solid");
             rcFilterLowHangingWalkableObstacles(&ctx, p.walkableClimb, *hf);
+            traceColumn(tile, win, *hf, "low hanging obstacles");
+            taken(-1);
             MeshRules::filterLedgeSpans(&ctx, tile.walkable, frame, p.walkableHeight, p.walkableClimb, p.ledgeReach,
                                         *hf);
+            taken(CUT_LEDGE);
+            traceColumn(tile, win, *hf, "ledges");
             rcFilterWalkableLowHeightSpans(&ctx, p.walkableHeight, *hf);
+            taken(CUT_LOW_CEILING);
+            traceColumn(tile, win, *hf, "low ceilings");
             stats.filterSeconds += since(mark);
             for (int t : liquid)
                 ok = ok && rasterTriangle(&ctx, &in.liquidVerts[in.liquidTris[t * 3] * 3],
                                           &in.liquidVerts[in.liquidTris[t * 3 + 1] * 3],
                                           &in.liquidVerts[in.liquidTris[t * 3 + 2] * 3],
-                                          MeshRules::rasterArea(in.liquidAreas[t]), tile, win, *hf);
+                                          MeshRules::rasterArea(in.liquidAreas[t]), tile, win, *hf, true, stats);
             stats.rasterSeconds += since(mark);
+            traceColumn(tile, win, *hf, "liquids");
+            // a removed span that a liquid's merge made floor again (its top is a walkable span's) is no loss
+            auto floorAgain = [&](RemovedSpan const& r)
+            {
+                int const x = static_cast<int>(r.column % static_cast<std::uint32_t>(p.cells)) - win.x0;
+                int const z = static_cast<int>(r.column / static_cast<std::uint32_t>(p.cells)) - win.z0;
+                for (rcSpan const* s = hf->spans[x + tile.margin + (z + tile.margin) * win.w]; s; s = s->next)
+                    if (s->smax == r.height && s->area != RC_NULL_AREA)
+                        return true;
+                return false;
+            };
+            if (!liquid.empty())
+                out.removed.erase(std::remove_if(out.removed.begin(), out.removed.end(), floorAgain),
+                                  out.removed.end());
             if (!ok)
             {
                 error = "out of memory for a window's spans";
@@ -336,18 +451,44 @@ namespace MMAP::MeshBorders
                 return false;
             }
             hf.reset();
+            auto takenCompact = [&](int cause)
+            {
+                std::size_t k = 0;
+                for (int z = 0; z < cellsZ; ++z)
+                {
+                    for (int x = 0; x < cellsX; ++x)
+                    {
+                        rcCompactCell const& cell = chf->cells[x + tile.margin + (z + tile.margin) * win.w];
+                        for (unsigned i = cell.index, end = cell.index + cell.count; i < end; ++i, ++k)
+                        {
+                            bool const now = chf->areas[i] != RC_NULL_AREA;
+                            if (cause < 0)
+                                walkable.push_back(now ? 1 : 0);
+                            else if (walkable[k] && !now)
+                                out.removed.push_back({ columnOf(x, z), static_cast<std::uint16_t>(chf->spans[i].y),
+                                                        static_cast<std::uint8_t>(cause) });
+                            walkable[k] = now ? 1 : 0;
+                        }
+                    }
+                }
+            };
+            traceCompact(tile, win, *chf, "compact");
+            walkable.clear();
+            takenCompact(-1);
             if (!tile.cellAreas.empty())
                 MeshRules::markCells(tile.cellAreas, frame, *chf);
+            takenCompact(CUT_BLOCKED);
+            traceCompact(tile, win, *chf, "marked areas");
             if (!rcErodeWalkableArea(&ctx, p.walkableRadius, *chf))
             {
                 error = "out of memory for a window's erosion";
                 return false;
             }
+            takenCompact(CUT_RADIUS);
+            traceCompact(tile, win, *chf, "radius");
             stats.compactSeconds += since(mark);
 
             // the window's own cells into the table's form
-            int const cellsX = win.x1 - win.x0;
-            int const cellsZ = win.z1 - win.z0;
             out.rowStart.reserve(static_cast<std::size_t>(cellsZ) + 1);
             out.count.reserve(static_cast<std::size_t>(cellsX) * static_cast<std::size_t>(cellsZ));
             for (int z = 0; z < cellsZ; ++z)
@@ -520,6 +661,10 @@ namespace MMAP::MeshBorders
                 win.h = win.z1 - win.z0 + 2 * tile.margin;
                 win.gridX = params.cellX0 + win.x0 - tile.margin;
                 win.gridZ = params.cellZ0 + win.z0 - tile.margin;
+                bool const traced = params.trace && params.traceX >= win.x0 && params.traceX < win.x1 &&
+                                    params.traceZ >= win.z0 && params.traceZ < win.z1;
+                win.traceX = traced ? params.traceX - win.x0 + tile.margin : -1;
+                win.traceZ = traced ? params.traceZ - win.z0 + tile.margin : -1;
                 std::size_t const at = static_cast<std::size_t>(i) + static_cast<std::size_t>(j) *
                                                                          static_cast<std::size_t>(windows);
                 if (!buildWindow(ctx, tile, win, solid[at], liquid[at], band[static_cast<std::size_t>(i)], stats,
@@ -555,8 +700,20 @@ namespace MMAP::MeshBorders
                     floor.link.insert(floor.link.end(), part.link.data() + begin * 4, part.link.data() + end * 4);
                 }
             }
+            for (WindowFloor const& part : band)
+                floor.removed.insert(floor.removed.end(), part.removed.begin(), part.removed.end());
             stats.tableSeconds += since(mark);
         }
+        // the removed spans in an order no window size changes: by column, height and cause
+        std::sort(floor.removed.begin(), floor.removed.end(),
+                  [](RemovedSpan const& a, RemovedSpan const& b)
+                  {
+                      if (a.column != b.column)
+                          return a.column < b.column;
+                      return a.height != b.height ? a.height < b.height : a.cause < b.cause;
+                  });
+        for (RemovedSpan const& r : floor.removed)
+            ++stats.removed[r.cause];
         return true;
     }
 
@@ -1225,6 +1382,88 @@ namespace MMAP::MeshBorders
                   ",\"oneWayLinks\":" + std::to_string(stats.oneWayLinks) + ",\"stackedCorners\":" +
                   std::to_string(stats.stackedCorners) + "}" });
         stats.loopSeconds = since(mark);
+        return true;
+    }
+
+    bool removedCells(TileFloor const& floor, BorderParams const& params, MeshStage::FloorHeights& out,
+                      std::string& error)
+    {
+        out = MeshStage::FloorHeights();
+        error.clear();
+        int const size = floor.size;
+        int const apron = params.apron;
+        if (size - 2 * apron <= 0 || size - 2 * apron > 0xffff)
+        {
+            error = "the table's cells are not a tile's";
+            return false;
+        }
+        out.map = params.map;
+        out.tileX = params.tileX;
+        out.tileY = params.tileY;
+        out.cells = size - 2 * apron;
+        out.cellSize = floor.cellSize;
+        out.cellHeight = floor.cellHeight;
+        out.x0 = floor.cellZ0 + apron;
+        out.y0 = floor.cellX0 + apron;
+        out.z0 = floor.cellY0;
+
+        struct Entry
+        {
+            std::uint32_t piece;
+            std::uint16_t row;
+            std::uint16_t col;
+            std::uint16_t height;
+        };
+        std::vector<Entry> entries;
+        entries.reserve(floor.removed.size());
+        std::uint32_t pieces = CUT_CAUSES;
+        std::uint32_t lastColumn = NO_FLOOR;
+        std::uint32_t layer[CUT_CAUSES] = {};
+        for (RemovedSpan const& r : floor.removed) // by column, then height
+        {
+            if (r.cause >= CUT_CAUSES)
+            {
+                error = "a removed span has no cause";
+                return false;
+            }
+            if (r.column != lastColumn)
+                std::fill(layer, layer + CUT_CAUSES, 0u);
+            lastColumn = r.column;
+            int const x = static_cast<int>(r.column % static_cast<std::uint32_t>(size));
+            int const z = static_cast<int>(r.column / static_cast<std::uint32_t>(size));
+            if (x < apron || z < apron || x >= size - apron || z >= size - apron)
+                continue;
+            std::uint32_t const piece = layer[r.cause]++ * CUT_CAUSES + r.cause;
+            pieces = std::max(pieces, (piece / CUT_CAUSES + 1) * CUT_CAUSES);
+            entries.push_back({ piece, static_cast<std::uint16_t>(z - apron), static_cast<std::uint16_t>(x - apron),
+                                r.height });
+        }
+        std::sort(entries.begin(), entries.end(),
+                  [](Entry const& a, Entry const& b)
+                  {
+                      if (a.piece != b.piece)
+                          return a.piece < b.piece;
+                      return a.row != b.row ? a.row < b.row : a.col < b.col;
+                  });
+        out.pieceRuns.assign(static_cast<std::size_t>(pieces) + 1, 0);
+        out.heights.reserve(entries.size());
+        for (std::size_t i = 0; i < entries.size(); ++i)
+        {
+            Entry const& e = entries[i];
+            bool const fresh = !i || entries[i - 1].piece != e.piece || entries[i - 1].row != e.row ||
+                               entries[i - 1].col + 1 != e.col;
+            if (fresh)
+            {
+                out.runRow.push_back(e.row);
+                out.runCol.push_back(e.col);
+                out.runLen.push_back(0);
+                ++out.pieceRuns[static_cast<std::size_t>(e.piece) + 1];
+            }
+            ++out.runLen.back();
+            out.heights.push_back(e.height);
+        }
+        for (std::size_t p = 1; p < out.pieceRuns.size(); ++p)
+            out.pieceRuns[p] += out.pieceRuns[p - 1];
         return true;
     }
 

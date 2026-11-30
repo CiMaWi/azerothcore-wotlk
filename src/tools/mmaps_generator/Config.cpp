@@ -181,9 +181,6 @@ namespace MMAP
         config.walkableHeight = ScaleCells(config.walkableHeight, config.cellScaleVertical);
         config.walkableClimb = ScaleCells(config.walkableClimb, config.cellScaleVertical);
         config.ledgeReach = std::max(1, ScaleCells(1, config.cellScaleHorizontal));
-        // a trial switch (pathing PA116): MMAPS_LEDGE_REACH=1 compares neighbouring cells at any resolution
-        if (char const* reach = std::getenv("MMAPS_LEDGE_REACH"))
-            config.ledgeReach = std::max(1, std::atoi(reach));
 
         return config;
     }

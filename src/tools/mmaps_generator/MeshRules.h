@@ -125,6 +125,26 @@ namespace MMAP::MeshRules
     // the erosion keeps a bot's radius off a blocked edge: blocked takes every span (liquid too), plain turns the steep
     // tag into ground.
     void markCells(std::vector<MarkedBox const*> const& areas, CellFrame const& frame, rcCompactHeightfield& chf);
+
+    // A floor above a liquid's surface is ground (pathing PA118). Recast's span merge (rcAddSpan) raises the new
+    // span's top to the top of every span it touches before it compares the two tops, so a liquid's span added onto
+    // a column of solid (a quay's wall, a bank that reaches down into the water) gave the liquid's id to the solid's
+    // top, whatever its height over the surface. Stage 1 adds a liquid's span here instead: it merges with the same
+    // spans as in Recast, and the merged span takes the liquid's id where the liquid's top is the merged top (the
+    // higher id where another span's top is the same); where a span's top lies above the liquid's, the merged span
+    // keeps that span's kind, and ground where a filter or the slope rule had left that top no floor (Recast's merge
+    // made it walkable; only its kind changes). The sub-tile build keeps Recast's merge.
+    enum class LiquidMerge : std::uint8_t
+    {
+        Alone,        // the liquid's span touches no other
+        Surface,      // the liquid's top is the merged top
+        UnderFloor,   // a floor above the surface keeps its kind
+        UnderRemoved  // a top that was no floor becomes ground
+    };
+
+    // `stock` receives the id Recast's merge gives the span (flagMergeThr as the generator's: walkableClimb)
+    bool addLiquidSpan(rcContext* ctx, rcHeightfield& hf, int x, int z, unsigned short smin, unsigned short smax,
+                       unsigned char area, int flagMergeThr, LiquidMerge& merge, unsigned char& stock);
 }
 
 #endif

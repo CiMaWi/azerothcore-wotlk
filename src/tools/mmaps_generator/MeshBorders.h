@@ -42,6 +42,24 @@ namespace MMAP::MeshBorders
     inline constexpr std::uint8_t LINK_OFF_TILE = 0xfe; // the floor goes on beyond the tile's edge
     inline constexpr std::uint32_t NO_FLOOR = 0xffffffffu;
 
+    // Why the rules took a walkable span of the tile's cells (PA.14): the score names these causes for a floor
+    // today's mesh has and stage 1 has not. The order is the cut file's (MeshBorders::removedCells).
+    enum RemovedCause : std::uint8_t
+    {
+        CUT_LEDGE = 0,       // the ledge filter (MeshRules::filterLedgeSpans)
+        CUT_LOW_CEILING = 1, // less than the bot's height above it (rcFilterWalkableLowHeightSpans)
+        CUT_BLOCKED = 2,     // a blocked marked area (MeshRules::markCells)
+        CUT_RADIUS = 3,      // within the bot's radius of an edge (rcErodeWalkableArea)
+        CUT_CAUSES = 4
+    };
+
+    struct RemovedSpan
+    {
+        std::uint32_t column = 0; // x + z * size in the tile's table
+        std::uint16_t height = 0; // as TileFloor's heights
+        std::uint8_t cause = 0;   // RemovedCause
+    };
+
     // The walkable floor of one map tile. A column is cell (x, z) of the tile, x along Recast x (world y) and z
     // along Recast z (world x); its floors are first[x + z * size] to first[x + z * size + 1] - 1, lowest first.
     struct TileFloor
@@ -59,6 +77,9 @@ namespace MMAP::MeshBorders
         // per floor and direction (Recast's: 0 = x - 1, 1 = z + 1, 2 = x + 1, 3 = z - 1): which floor of the
         // neighbouring column a walker steps onto (its place in that column, lowest = 0), LINK_NONE or LINK_OFF_TILE
         std::vector<std::uint8_t> link;
+        // the walkable spans the rules took, by column, height and cause (a span a liquid's merge made floor again
+        // is none)
+        std::vector<RemovedSpan> removed;
 
         std::uint32_t Floors() const { return static_cast<std::uint32_t>(height.size()); }
         // the floor reached from floor `floor` of column (x, z) in direction `dir`, or NO_FLOOR
@@ -84,6 +105,11 @@ namespace MMAP::MeshBorders
         // ledge reach and one). maxWindowSpans: what one window's compact heightfield may hold.
         int margin = -1;
         std::uint32_t maxWindowSpans = 0xffffffu;
+
+        // Diagnosis: the spans of one column of the table (x, z) after each step of the front half, as lines of text
+        int traceX = -1;
+        int traceZ = -1;
+        std::string* trace = nullptr;
     };
 
     // Triangles in Recast's frame (world y, world z, world x), as the generator's MeshData holds them: every
@@ -112,6 +138,11 @@ namespace MMAP::MeshBorders
         double filterSeconds = 0.0;
         double compactSeconds = 0.0;       // compact heightfield, marked cells, erosion
         double tableSeconds = 0.0;         // into the tile's table
+        std::uint64_t removed[CUT_CAUSES] = {}; // walkable spans of the tile's cells the rules took, by cause
+        // liquid spans added to the tile's cells (one a triangle and cell) under a floor above the surface: one that
+        // keeps its kind, one whose top was no floor and becomes ground (Recast's merge gave both the liquid's id)
+        std::uint64_t liquidUnderFloor = 0;
+        std::uint64_t liquidUnderRemoved = 0;
     };
 
     // The tile's floor. False with `error` set when a limit of Recast's structures would be passed (a window's
@@ -213,6 +244,12 @@ namespace MMAP::MeshBorders
     // The heights inside the pieces, for the stage's sidecar file (MeshStage::FloorHeights)
     bool floorHeights(TileFloor const& floor, BorderParams const& params, Borders const& borders,
                       MeshStage::FloorHeights& heights, std::string& error);
+
+    // The removed spans of the tile's cells (the apron's left out) in the heights file's form, for the cut file
+    // <MMMXXYY>.mcut beside the stage file: piece p holds the spans of cause p % CUT_CAUSES, the (p / CUT_CAUSES)-th
+    // of that cause in their column counted from the lowest, so a piece has one span a cell at most.
+    bool removedCells(TileFloor const& floor, BorderParams const& params, MeshStage::FloorHeights& out,
+                      std::string& error);
 
     // The stage's own check of a whole tile, made from the loops' points alone and compared with the floor.
     struct BorderCheck
