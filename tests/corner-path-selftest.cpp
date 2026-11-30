@@ -4947,6 +4947,50 @@ int Run(Options const& options)
         }
     }
 
+    // ----- a piece along a polygon's border (pathing PA115d2). A way's turns are the mesh's corners, so a piece
+    // between two of them lies on the border of the polygon's outer triangles, or beside it by the floats' error and
+    // the search's slack. The border's own vertices are cut points all the same: here a ridge of h 5 in the middle of
+    // the edge z = 0, with the piece on the edge, 0.01 yd inside it and 0.01 yd outside it
+    //
+    //   z=10 +---------+
+    //        |         |
+    //   z=0  +----^----+     ^ = (10, 0) at h 5; the corners at h 0
+    //       x=0   10   20
+    {
+        MeshPlan plan("heights on a border", 512, 0.0f, 0.0f, 0.0f);
+        int const floor = plan.Poly({{20, 10, 0}, {20, 0, 0}, {10, 0, 5}, {0, 0, 0}, {0, 10, 0}});
+        std::unique_ptr<BuiltMesh> const built = plan.Build();
+        Check(built != nullptr, "heights on a border: built");
+        if (built)
+        {
+            BuiltMesh const& m = *built;
+            dtPolyRef const row[1] = {m.polys[static_cast<std::size_t>(floor)]};
+            dtMeshTile const* tile = nullptr;
+            dtPoly const* poly = nullptr;
+            m.nav->getTileAndPolyByRefUnsafe(row[0], &tile, &poly);
+            int const details = tile->header->detailMeshCount;
+            for (float beside : {0.0f, 0.01f, -0.01f})
+            {
+                for (bool detail : {true, false})
+                {
+                    tile->header->detailMeshCount = detail ? details : 0;
+                    Place const a = At(m, floor, 2, beside, 1.0f);
+                    Place const b = At(m, floor, 18, beside, 1.0f);
+                    Acore::NavHeights::PieceHeights const h = Acore::NavHeights::Piece(*m.nav, a.pos, b.pos, row, 1);
+                    bool ridge = false;
+                    for (auto const& cut : h.cuts)
+                        ridge = ridge || (std::fabs(cut.first - 0.5) <= 0.01 && std::fabs(cut.second - 5.0) <= 0.05);
+                    Check(details > 0 && ridge && h.gapYards <= 1e-6 && std::fabs(h.maxOff - 4.0) <= 0.05,
+                          std::string("heights on a border, ") + Num(beside) + " yd inside it, " +
+                              (detail ? "with" : "without") + " a detail mesh: the ridge is " +
+                              (ridge ? "a cut point" : "no cut point") + ", the ground at most " + Num(h.maxOff) +
+                              " yd off the line (wanted 4), " + std::to_string(h.cuts.size()) + " cuts");
+                }
+            }
+            tile->header->detailMeshCount = details;
+        }
+    }
+
     std::cout << "corner-path: harness: " << passed << " passed, " << failed
               << " failed (the meshes as Detour built them, the judge on answers written by hand, the reference "
                  "answer)\n";

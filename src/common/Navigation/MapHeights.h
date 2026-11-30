@@ -21,6 +21,12 @@
 // from each polygon's first vertex, as Detour itself makes for a tile built without one. The piece's length along the
 // slope is the sum of the 3D lengths between the cut points. Where no polygon of the list covers a stretch on the map,
 // the stretch is a gap: its length is counted apart and the ground runs straight across it.
+//
+// A piece between two corners of a way runs along a polygon's border: on the edges of its outer triangles, beside
+// them by the floats' error, and up to the slack outside the polygon. It crosses no edge of those triangles, but it
+// passes their corners, and the ground bends there as well (a deck's stair: the border's detail vertices lie up to
+// 0.87 yd over the line between the polygon's two corners; pathing PA115d2). So a triangle's corner within the slack
+// of the piece is a cut point too, at the place where the piece passes it.
 
 #include <algorithm>
 #include <cmath>
@@ -194,29 +200,42 @@ inline double GroundHeight(dtMeshTile const* tile, dtPoly const* poly, double ox
     return poly->vertCount ? sum / poly->vertCount : 0.0;
 }
 
-// The cut points (t, height) of a -> b inside one polygon from t = s to t = e, appended to out in order of t
+// The cut points (t, height) of a -> b inside one polygon from t = s to t = e, appended to out in order of t: the
+// ends, where the piece crosses an edge of one of the polygon's triangles, and where it passes one of their corners
+// within SLACK
 inline void ProfileInPoly(dtMeshTile const* tile, dtPoly const* poly, double ox, double oz, double ax, double az,
                           double bx, double bz, double s, double e, std::vector<std::pair<double, double>>& out)
 {
     std::vector<double> ts{s, e};
-    int const count = TriangleCount(tile, poly);
+    double const dx = bx - ax, dz = bz - az;
+    double const len = std::hypot(dx, dz);
+    int const count = len > 1e-9 ? TriangleCount(tile, poly) : 0;
     for (int j = 0; j < count; ++j)
     {
         float const* corner[3];
         Triangle(tile, poly, j, corner);
-        Ring tri;
-        tri.n = 3;
+        // each corner: how far left of the piece's line it lies (yards) and where along the piece (t)
+        double side[3], along[3];
         for (int k = 0; k < 3; ++k)
         {
-            tri.x[k] = double(corner[k][0]) - ox;
-            tri.z[k] = double(corner[k][2]) - oz;
+            double const px = double(corner[k][0]) - ox - ax, pz = double(corner[k][2]) - oz - az;
+            side[k] = (dx * pz - dz * px) / len;
+            along[k] = (px * dx + pz * dz) / (len * len);
         }
-        double u0, u1;
-        if (!ClipRing(tri, ax, az, bx, bz, 1e-9, u0, u1))
-            continue;
-        for (double const u : {u0, u1})
-            if (u > s && u < e)
-                ts.push_back(u);
+        for (int k = 0; k < 3; ++k)
+        {
+            int const m = (k + 1) % 3;
+            // the piece passes the corner
+            if (std::fabs(side[k]) <= SLACK && along[k] > s && along[k] < e)
+                ts.push_back(along[k]);
+            // the piece crosses the edge from this corner to the next
+            if (side[k] * side[m] < 0.0)
+            {
+                double const u = along[k] + (along[m] - along[k]) * side[k] / (side[k] - side[m]);
+                if (u > s && u < e)
+                    ts.push_back(u);
+            }
+        }
     }
     std::sort(ts.begin(), ts.end());
     double last = -1.0;
