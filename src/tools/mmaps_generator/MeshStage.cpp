@@ -61,6 +61,43 @@ namespace MMAP::MeshStage
             return std::all_of(text.begin(), text.end(), [](char c) { return static_cast<unsigned char>(c) >= 0x20; });
         }
 
+        // a + b as the rounded sum and its rounding error: exact for any two doubles
+        inline void twoSum(double a, double b, double& sum, double& error)
+        {
+            sum = a + b;
+            double const bv = sum - a;
+            double const av = sum - bv;
+            error = (a - av) + (b - bv);
+        }
+
+        // The exact sign of the sum of up to eight doubles: each term is added to a list of parts that do not
+        // overlap, kept in rising size, so the largest part that is not zero has the sum's sign
+        int signOfSum(double const* terms, int n)
+        {
+            double parts[8];
+            int m = 0;
+            for (int i = 0; i < n; ++i)
+            {
+                double q = terms[i];
+                int kept = 0;
+                for (int j = 0; j < m; ++j)
+                {
+                    double sum;
+                    double error;
+                    twoSum(q, parts[j], sum, error);
+                    if (error != 0.0)
+                        parts[kept++] = error;
+                    q = sum;
+                }
+                parts[kept++] = q;
+                m = kept;
+            }
+            for (int j = m - 1; j >= 0; --j)
+                if (parts[j] != 0.0)
+                    return parts[j] > 0.0 ? 1 : -1;
+            return 0;
+        }
+
         // twice the signed area of a cycle of point indices, seen from above (x, y)
         double area2(std::vector<float> const& points, std::vector<std::uint32_t> const& idx)
         {
@@ -111,7 +148,11 @@ namespace MMAP::MeshStage
             }
             if (!turn)
                 return true;
-            double const a2 = area2(st.points, idx);
+            // a triangle by its exact turn: doubles on absolute coordinates refuse a thin one beside a world axis
+            double const a2 = idx.size() == 3 ? double(orient2d(&st.points[idx[0] * std::size_t(3)],
+                                                                &st.points[idx[1] * std::size_t(3)],
+                                                                &st.points[idx[2] * std::size_t(3)]))
+                                              : area2(st.points, idx);
             if (a2 == 0.0)
             {
                 error = "degenerate: " + what + " has no area seen from above";
@@ -295,6 +336,27 @@ namespace MMAP::MeshStage
             while (bytes.size() % 4)
                 bytes.push_back(0);
         }
+    }
+
+    int orient2d(float const* a, float const* b, float const* c)
+    {
+        double const ax = a[0];
+        double const ay = a[1];
+        double const bx = b[0];
+        double const by = b[1];
+        double const cx = c[0];
+        double const cy = c[1];
+        double const left = (ax - cx) * (by - cy);
+        double const right = (ay - cy) * (bx - cx);
+        double const det = left - right;
+        double const bound = 3.3306690738754716e-16 * (std::fabs(left) + std::fabs(right)); // (3 + 16 e) e
+        if (det > bound)
+            return 1;
+        if (-det > bound)
+            return -1;
+        // the six products of float32 values are exact in a double; their sum's sign is worked out exactly
+        double const terms[6] = { ax * by, -(bx * ay), bx * cy, -(cx * by), cx * ay, -(ax * cy) };
+        return signOfSum(terms, 6);
     }
 
     std::string fileName(int map, int tileX, int tileY)

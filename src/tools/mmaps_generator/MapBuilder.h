@@ -18,42 +18,20 @@
 #ifndef _MAP_BUILDER_H
 #define _MAP_BUILDER_H
 
-#include <atomic>
-#include <list>
-#include <set>
-#include <thread>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "Config.h"
-#include "Optional.h"
 #include "TerrainBuilder.h"
 
 #include "DetourNavMesh.h"
-#include "PCQueue.h"
 #include "Recast.h"
 
 using namespace VMAP;
 
 namespace MMAP
 {
-    struct MapTiles
-    {
-        MapTiles() : m_mapId(uint32(-1)) {}
-
-        MapTiles(uint32 id, std::set<uint32>* tiles) : m_mapId(id), m_tiles(tiles) {}
-        ~MapTiles() = default;
-
-        uint32 m_mapId;
-        std::set<uint32>* m_tiles{nullptr};
-
-        bool operator==(uint32 id) const
-        {
-            return m_mapId == id;
-        }
-    };
-
-    typedef std::list<MapTiles> TileList;
-
     struct Tile
     {
         Tile()  {}
@@ -72,135 +50,66 @@ namespace MMAP
         rcPolyMeshDetail* dmesh{nullptr};
     };
 
-    struct TileInfo
-    {
-        TileInfo() : m_mapId(uint32(-1)), m_tileX(), m_tileY(), m_navMeshParams() {}
-
-        uint32 m_mapId;
-        uint32 m_tileX;
-        uint32 m_tileY;
-        dtNavMeshParams m_navMeshParams;
-    };
-
     /// @todo: move this to its own file. For now it will stay here to keep the changes to a minimum, especially in the cpp file
     class MapBuilder;
     class TileBuilder
     {
     public:
-        TileBuilder(MapBuilder* mapBuilder,
-                    bool skipLiquid,
-                    bool debugOutput);
+        TileBuilder(MapBuilder* mapBuilder, bool skipLiquid);
 
         TileBuilder(TileBuilder&&) = default;
         ~TileBuilder();
 
-        void WorkerThread();
-        void WaitCompletion();
-
-        void buildTile(uint32 mapID, uint32 tileX, uint32 tileY, dtNavMesh* navMesh);
         // stage 1 of the staged build (pathing PA121): the tile's borders into <outDir>/<MMMXXYY>.mstage, .mfloor
         // and .mcut; `trace` "x,y" (world yd) prints the front half's spans of that column when it is the tile's
         bool buildBordersTile(uint32 mapID, uint32 tileX, uint32 tileY, std::string const& outDir,
                               double (*peakMegabytes)(), std::string const& trace);
-        // move map building
-        void buildMoveMapTile(uint32 mapID,
-                              uint32 tileX,
-                              uint32 tileY,
-                              MeshData& meshData,
-                              float bmin[3],
-                              float bmax[3],
-                              dtNavMesh* navMesh,
-                              Optional<uint32> vesselDisplayId = {});
-
-        bool shouldSkipTile(uint32 mapID, uint32 tileX, uint32 tileY) const;
+        // a vessel's tile by Recast, in its model's coordinates (until PA126 builds vessels by stages)
+        void buildVesselTile(uint32 displayId, MeshData& meshData, float bmin[3], float bmax[3], dtNavMesh* navMesh);
 
     private:
-        bool m_debugOutput;
-
         MapBuilder* m_mapBuilder;
         TerrainBuilder* m_terrainBuilder;
-        std::thread m_workerThread;
         // build performance - not really used for now
         rcContext* m_rcContext;
     };
 
+    // The map-tile build by Recast is gone (pathing PA124b): a map's tiles are built by stages (--stage borders,
+    // points, triangles, polygons, tiles); vessels still by Recast.
     class MapBuilder
     {
         friend class TileBuilder;
     public:
-        MapBuilder(Config* config,
-                   int mapid,
-                   unsigned int threads);
+        explicit MapBuilder(Config* config);
 
         ~MapBuilder();
 
-        void buildMeshFromFile(char* name);
-
         // builds one navmesh tile per collision model of the display ids in the list, in the model's coordinates
         void buildVessels(char const* listFile);
-
-        // builds an mmap tile for the specified map and its mesh
-        void buildSingleTile(uint32 mapID, uint32 tileX, uint32 tileY);
 
         // stage 1 of the staged build (pathing PA121): the borders of the listed tiles (the generator's tile x, y)
         // into <outRoot>/borders, one line per tile; false when a tile fails
         bool buildBorders(uint32 mapID, std::vector<std::pair<uint32, uint32>> const& tiles,
                           std::string const& outRoot, double (*peakMegabytes)(), std::string const& trace);
 
-        // builds list of maps, then builds all of mmap tiles (based on the skip settings)
-        void buildMaps(Optional<uint32> mapID);
+        // stage 5 of the staged build (pathing PA124b): the listed tiles' polygons in <setRoot>/polygons written as
+        // <dataset>/mmaps/<MMMXXYY>.mmtile at the origin of <dataset>/mmaps/<MMM>.mmap, then all read back
+        // together; one line per tile and one for the check; false when a tile or the check fails
+        bool buildTiles(uint32 mapID, std::vector<std::pair<uint32, uint32>> const& tiles, std::string const& setRoot,
+                        std::string const& dataset, double (*peakMegabytes)());
 
         Config const& getConfig() const { return *m_config; }
     private:
-        // builds all mmap tiles for the specified map id (ignores skip settings)
-        void buildMap(uint32 mapID);
-        // detect maps and tiles
-        void discoverTiles();
-        std::set<uint32>* getTileList(uint32 mapID);
-
-        void buildNavMesh(uint32 mapID, dtNavMesh*& navMesh);
-
         // loads a vessel's written tile as one Detour tile and prints its polygons; false when it has none
         bool checkVesselTile(uint32 displayId, float const* bmin, float const* bmax) const;
 
-        void getTileBounds(uint32 tileX, uint32 tileY,
-                           float* verts, int vertCount,
-                           float* bmin, float* bmax) const;
-        void getGridBounds(uint32 mapID, uint32& minX, uint32& minY, uint32& maxX, uint32& maxY) const;
-
-        bool shouldSkipMap(uint32 mapID) const;
-        bool isTransportMap(uint32 mapID) const;
-        bool isContinentMap(uint32 mapID) const;
-
         rcConfig getRecastConfig(ResolvedMeshConfig const& cfg, float bmin[3], float bmax[3]) const;
 
-        uint32 percentageDone(uint32 totalTiles, uint32 totalTilesDone) const;
-        uint32 currentPercentageDone() const;
-
         TerrainBuilder* m_terrainBuilder{nullptr};
-        TileList m_tiles;
 
-        bool m_debugOutput;
-
-        unsigned int m_threads;
-        bool m_skipContinents;
-        bool m_skipJunkMaps;
-        bool m_skipBattlegrounds;
         bool m_skipLiquid;
 
-        int32 m_mapid;
-
         Config* m_config;
-
-        std::atomic<uint32> m_totalTiles;
-        std::atomic<uint32> m_totalTilesProcessed;
-
-        // build performance - not really used for now
-        rcContext* m_rcContext{nullptr};
-
-        std::vector<TileBuilder*> m_tileBuilders;
-        ProducerConsumerQueue<TileInfo> _queue;
-        std::atomic<bool> _cancelationToken;
     };
 }
 

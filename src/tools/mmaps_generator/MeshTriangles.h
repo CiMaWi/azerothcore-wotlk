@@ -55,12 +55,11 @@ namespace MMAP::MeshTriangles
     inline constexpr std::uint32_t NO_TRIANGLE = 0xffffffffu;
     inline constexpr std::uint32_t FRAME_POINT = 0xffffffffu; // a corner of the mesh's frame: no point of the stage
 
-    // The turn a -> b -> c seen from above: +1 counter-clockwise, -1 clockwise, 0 on one line. Exact for every finite
-    // float32 (x at [0], y at [1]).
-    int orient2d(float const* a, float const* b, float const* c);
+    // The exact turn a -> b -> c seen from above (MeshStage's, which the stage file judges its triangles by)
+    using MeshStage::orient2d;
 
-    // Twice the area of the triangle of three points of a point table as the stage file's writer and reader judge it
-    // (MeshStage's area2: doubles on absolute coordinates); they refuse a triangle where this is not positive
+    // Twice the area of the triangle of three points of a point table in doubles on absolute coordinates, as the
+    // stage file judged a triangle before PA124b2; stage 3 still asks it to be positive (fileTakes)
     double storedArea2(std::vector<float> const& points, std::uint32_t a, std::uint32_t b, std::uint32_t c);
 
     enum class Place : std::uint8_t
@@ -243,8 +242,8 @@ namespace MMAP::MeshTriangles
     // thin the triangle is. The same number whichever corner the triangle starts from.
     double surfaceAt(float const* a, float const* b, float const* c, float const* place);
 
-    // Whether a stage file takes the triangle whichever corner it starts from: an area above 0 in the writer's and
-    // the reader's arithmetic (storedArea2)
+    // Whether the triangle has an area above 0 in doubles on absolute coordinates (storedArea2) whichever corner it
+    // starts from: what the stage file asked before PA124b2, which stage 3 keeps asking until it is built again
     bool fileTakes(float const* a, float const* b, float const* c);
 
     struct JudgedCell

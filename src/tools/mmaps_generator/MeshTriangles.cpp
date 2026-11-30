@@ -72,43 +72,6 @@ namespace MMAP::MeshTriangles
             return (static_cast<std::uint64_t>(from) << 32) | to;
         }
 
-        // a + b as the rounded sum and its rounding error: exact for any two doubles
-        inline void twoSum(double a, double b, double& sum, double& error)
-        {
-            sum = a + b;
-            double const bv = sum - a;
-            double const av = sum - bv;
-            error = (a - av) + (b - bv);
-        }
-
-        // The exact sign of the sum of up to eight doubles: each term is added to a list of parts that do not
-        // overlap, kept in rising size, so the largest part that is not zero has the sum's sign
-        int signOfSum(double const* terms, int n)
-        {
-            double parts[8];
-            int m = 0;
-            for (int i = 0; i < n; ++i)
-            {
-                double q = terms[i];
-                int kept = 0;
-                for (int j = 0; j < m; ++j)
-                {
-                    double sum;
-                    double error;
-                    twoSum(q, parts[j], sum, error);
-                    if (error != 0.0)
-                        parts[kept++] = error;
-                    q = sum;
-                }
-                parts[kept++] = q;
-                m = kept;
-            }
-            for (int j = m - 1; j >= 0; --j)
-                if (parts[j] != 0.0)
-                    return parts[j] > 0.0 ? 1 : -1;
-            return 0;
-        }
-
         // Whether d lies inside the circle through a, b, c (counter-clockwise) beyond what rounding can have made:
         // true only where the exact answer is inside
         bool inCircle(float const* a, float const* b, float const* c, float const* d)
@@ -170,7 +133,9 @@ namespace MMAP::MeshTriangles
             return orient2d(p, q, x) >= 0 && orient2d(q, c, x) >= 0 && orient2d(c, p, x) >= 0;
         }
 
-        // twice the area of a, b, c as the stage file's writer and reader work it out (MeshStage's area2)
+        // twice the area of a, b, c in doubles on absolute coordinates, as the stage file judged a triangle before
+        // PA124b2 (it now takes the exact turn, orient2d): stage 3 still asks it of every triangle it makes, so that
+        // its output stays the stage sets' until the stage is built again
         double fileArea2(float const* a, float const* b, float const* c)
         {
             float const* const p[3] = { a, b, c };
@@ -195,27 +160,6 @@ namespace MMAP::MeshTriangles
             }
             return out + "\"";
         }
-    }
-
-    int orient2d(float const* a, float const* b, float const* c)
-    {
-        double const ax = a[0];
-        double const ay = a[1];
-        double const bx = b[0];
-        double const by = b[1];
-        double const cx = c[0];
-        double const cy = c[1];
-        double const left = (ax - cx) * (by - cy);
-        double const right = (ay - cy) * (bx - cx);
-        double const det = left - right;
-        double const bound = 3.3306690738754716e-16 * (std::fabs(left) + std::fabs(right)); // (3 + 16 e) e
-        if (det > bound)
-            return 1;
-        if (-det > bound)
-            return -1;
-        // the six products of float32 values are exact in a double; their sum's sign is worked out exactly
-        double const terms[6] = { ax * by, -(bx * ay), bx * cy, -(cx * by), cx * ay, -(ax * cy) };
-        return signOfSum(terms, 6);
     }
 
     double storedArea2(std::vector<float> const& points, std::uint32_t a, std::uint32_t b, std::uint32_t c)
@@ -1917,8 +1861,8 @@ namespace MMAP::MeshTriangles
             if (floor)
                 fit.Compact(first);
             out.triPiece.resize(out.tris.size() / 3, p);
-            // the stage file judges a triangle's area in doubles on absolute coordinates: one that is too thin
-            // for that is named here instead of refused by the writer
+            // stage 3 keeps the stage file's rule before PA124b2 (an area in doubles on absolute coordinates): a
+            // triangle too thin for it is named here
             for (std::size_t k = first; k < out.tris.size(); k += 3)
             {
                 if (storedArea2(out.points, out.tris[k], out.tris[k + 1], out.tris[k + 2]) > 0.0)

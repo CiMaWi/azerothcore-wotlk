@@ -62,6 +62,11 @@ namespace MMAP::MeshStage
         std::vector<Poly> polys;
     };
 
+    // The turn a -> b -> c seen from above: +1 counter-clockwise, -1 clockwise, 0 on one line. Exact for every finite
+    // float32 (x at [0], y at [1]). A stage's three-point cycles (triangles) are judged by it; longer cycles by their
+    // area in doubles.
+    int orient2d(float const* a, float const* b, float const* c);
+
     // <MMMXXYY>.mstage
     std::string fileName(int map, int tileX, int tileY);
 

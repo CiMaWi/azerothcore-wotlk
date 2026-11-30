@@ -2011,6 +2011,38 @@ void writer(std::string const& writeTo)
         refused(bad, "winding");
     }
     {
+        // a thin triangle beside the world's x axis (tile 48, 31): no area in doubles on absolute coordinates, but
+        // counter-clockwise by its exact turn, so the writer and the reader take it (PA124b2); wound the other way or
+        // flat it is refused
+        MeshStage::Stage thin = st;
+        thin.tileY = 31;
+        thin.points = { -9000.0f, std::ldexp(1.0f, -28), 100.0f, -8999.5f, 500.75f, 100.0f,
+                        -9000.0f, std::ldexp(5.0f, -30), 100.0f };
+        thin.flags = { 0, 0, 0 };
+        thin.pieces.resize(1);
+        thin.pieces[0].area = 1;
+        thin.pieces[0].loops = { { 0, 1, 2 } };
+        double doubles = 0.0;
+        for (int k = 0; k < 3; ++k)
+        {
+            float const* a = &thin.points[std::size_t(k) * 3];
+            float const* b = &thin.points[std::size_t((k + 1) % 3) * 3];
+            doubles += double(a[0]) * double(b[1]) - double(b[0]) * double(a[1]);
+        }
+        check(doubles == 0.0 && MeshStage::orient2d(&thin.points[0], &thin.points[3], &thin.points[6]) == 1,
+              "writer: the thin triangle has no area in doubles, a counter-clockwise turn exactly");
+        std::vector<std::uint8_t> out;
+        std::string why;
+        MeshStage::Stage back;
+        bool const taken = MeshStage::serialize(thin, out, why) && MeshStage::parse(out.data(), out.size(), back, why);
+        check(taken, "writer: takes a thin triangle beside a world axis by its exact turn (" + why + ")");
+        thin.pieces[0].loops[0] = { 2, 1, 0 };
+        refused(thin, "winding");
+        thin.pieces[0].loops[0] = { 0, 1, 2 };
+        thin.points[3] = -9000.0f;
+        refused(thin, "degenerate");
+    }
+    {
         MeshStage::Stage bad = st;
         bad.pieces[1].loops.clear();
         refused(bad, "hole-without-outer");

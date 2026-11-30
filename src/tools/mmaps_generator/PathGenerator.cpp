@@ -37,7 +37,7 @@
 
 using namespace MMAP;
 
-bool checkDirectories(std::string const& dataDirPath, bool debugOutput)
+bool checkDirectories(std::string const& dataDirPath)
 {
     std::vector<std::string> dirFiles;
 
@@ -56,33 +56,20 @@ bool checkDirectories(std::string const& dataDirPath, bool debugOutput)
 
     dirFiles.clear();
     if (getDirContents(dirFiles, (std::filesystem::path(dataDirPath) / "mmaps").string()) == LISTFILE_DIRECTORY_NOT_FOUND)
-    {
         return boost::filesystem::create_directory((std::filesystem::path(dataDirPath) / "mmaps").string());
-    }
-
-    dirFiles.clear();
-    if (debugOutput && getDirContents(dirFiles, (std::filesystem::path(dataDirPath) / "meshes").string()) == LISTFILE_DIRECTORY_NOT_FOUND)
-    {
-        printf("'meshes' directory does not exist creating...\n");
-        return boost::filesystem::create_directory((std::filesystem::path(dataDirPath) / "meshes").string());
-    }
 
     return true;
 }
 
 bool handleArgs(int argc, char** argv,
-                int& mapnum,
-                int& tileX,
-                int& tileY,
                 std::string& configFilePath,
                 bool& silent,
-                char*& file,
                 char*& vessels,
-                unsigned int& threads,
                 char*& stage,
                 char*& out,
                 char*& tiles,
                 char*& trace,
+                char*& dataset,
                 double& borderDistance,
                 double& heightTolerance,
                 int& cornerCap)
@@ -100,20 +87,6 @@ bool handleArgs(int argc, char** argv,
             hasCustomConfigPath = true;
             configFilePath = param;
         }
-        else if (strcmp(argv[i], "--threads") == 0)
-        {
-            param = argv[++i];
-            if (!param)
-                return false;
-            threads = static_cast<unsigned int>(std::max(0, atoi(param)));
-        }
-        else if (strcmp(argv[i], "--file") == 0)
-        {
-            param = argv[++i];
-            if (!param)
-                return false;
-            file = param;
-        }
         else if (strcmp(argv[i], "--vessels") == 0)
         {
             param = argv[++i];
@@ -121,36 +94,18 @@ bool handleArgs(int argc, char** argv,
                 return false;
             vessels = param;
         }
-        else if (strcmp(argv[i], "--tile") == 0)
-        {
-            param = argv[++i];
-            if (!param)
-                return false;
-
-            char* stileX = strtok(param, ",");
-            char* stileY = strtok(nullptr, ",");
-            int tilex = atoi(stileX);
-            int tiley = atoi(stileY);
-
-            if ((tilex > 0 && tilex < 64) || (tilex == 0 && strcmp(stileX, "0") == 0))
-                tileX = tilex;
-            if ((tiley > 0 && tiley < 64) || (tiley == 0 && strcmp(stileY, "0") == 0))
-                tileY = tiley;
-
-            if (tileX < 0 || tileY < 0)
-            {
-                printf("invalid tile coords.\n");
-                return false;
-            }
-        }
         else if (strcmp(argv[i], "--silent") == 0)
         {
             silent = true;
         }
         else if (strcmp(argv[i], "--stage") == 0 || strcmp(argv[i], "--out") == 0 || strcmp(argv[i], "--tiles") == 0 ||
-                 strcmp(argv[i], "--trace") == 0)
+                 strcmp(argv[i], "--trace") == 0 || strcmp(argv[i], "--dataset") == 0)
         {
-            char*& to = argv[i][2] == 's' ? stage : argv[i][2] == 'o' ? out : argv[i][4] == 'l' ? tiles : trace;
+            char*& to = argv[i][2] == 's'   ? stage
+                        : argv[i][2] == 'o' ? out
+                        : argv[i][2] == 'd' ? dataset
+                        : argv[i][4] == 'l' ? tiles
+                                            : trace;
             param = argv[++i];
             if (!param)
                 return false;
@@ -183,21 +138,25 @@ bool handleArgs(int argc, char** argv,
         }
         else
         {
-            int map = atoi(argv[i]);
-            if (map > 0 || (map == 0 && (strcmp(argv[i], "0") == 0)))
-                mapnum = map;
-            else
-            {
-                printf("invalid map id\n");
-                return false;
-            }
+            printf("unknown argument %s\n", argv[i]);
+            return false;
         }
+    }
+
+    // the map-tile build by Recast is gone (pathing PA124b): a map's tiles come from the stages, vessels from
+    // --vessels
+    if (!stage && !vessels)
+    {
+        printf("The map-tile build is gone (pathing PA124b): build a map's tiles with --stage borders, points, "
+               "triangles, polygons and tiles; --vessels builds the vessels.\n");
+        return false;
     }
 
     // --stage borders writes stage 1 of the staged build for the tiles of its list (stage file names) into
     // <out>/borders, --stage points stage 2 from <out>/borders into <out>/points, --stage triangles stage 3 from
     // <out>/points and the heights in <out>/borders into <out>/triangles, --stage polygons stage 4 from
-    // <out>/triangles and the heights into <out>/polygons: no other mode beside them.
+    // <out>/triangles and the heights into <out>/polygons, --stage tiles the Detour tiles from <out>/polygons into
+    // <dataset>/mmaps at the origin of the dataset's <map>.mmap: no other mode beside them.
     // --trace x,y prints the front half's spans of that world column (borders); --border-distance and
     // --height-tolerance are stage 2's tolerances in yards, --height-tolerance also stage 3's and 4's (default: the
     // stage before's); --corner-cap is stage 4's most corners of a polygon (0: none; default: the cap PA124a chose).
@@ -205,22 +164,16 @@ bool handleArgs(int argc, char** argv,
     bool const points = stage && strcmp(stage, "points") == 0;
     bool const triangles = stage && strcmp(stage, "triangles") == 0;
     bool const polygons = stage && strcmp(stage, "polygons") == 0;
-    if ((stage && ((!borders && !points && !triangles && !polygons) || !out || !tiles || vessels || file ||
-                   tileX >= 0 || tileY >= 0)) ||
-        (trace && !borders) || (borderDistance > 0.0 && !points) ||
+    bool const tileStage = stage && strcmp(stage, "tiles") == 0;
+    if ((stage && ((!borders && !points && !triangles && !polygons && !tileStage) || !out || !tiles || vessels)) ||
+        (trace && !borders) || (!dataset != !tileStage) || (borderDistance > 0.0 && !points) ||
         (heightTolerance > 0.0 && !points && !triangles && !polygons) || (cornerCap >= 0 && !polygons))
     {
         printf("--stage borders takes --out <folder>, --tiles <MMMXXYY,...> and --trace <x,y>, --stage points "
                "--out, --tiles, --border-distance <yd> and --height-tolerance <yd>, --stage triangles --out, --tiles "
                "and --height-tolerance <yd>, --stage polygons --out, --tiles, --height-tolerance <yd> and "
-               "--corner-cap <corners>; neither --tile, --file or --vessels.\n");
-        return false;
-    }
-
-    // --vessels builds the models of its list only: no map, tile or mesh file beside it
-    if (vessels && (mapnum >= 0 || tileX >= 0 || tileY >= 0 || file))
-    {
-        printf("--vessels takes no map id, --tile or --file.\n");
+               "--corner-cap <corners>, --stage tiles --out, --tiles and --dataset <data folder>; no "
+               "--vessels.\n");
         return false;
     }
 
@@ -283,22 +236,20 @@ int finish(char const* message, int returnValue)
 
 int main(int argc, char** argv)
 {
-    unsigned int threads = std::thread::hardware_concurrency();
     int mapnum = -1;
-    int tileX = -1, tileY = -1;
     bool silent = false;
-    char* file = nullptr;
     char* vessels = nullptr;
     std::string configFilePath = "mmaps-config.yaml";
     char* stage = nullptr;
     char* out = nullptr;
     char* tiles = nullptr;
     char* trace = nullptr;
+    char* dataset = nullptr;
     double borderDistance = 0.0;
     double heightTolerance = 0.0;
     int cornerCap = -1;
-    bool validParam = handleArgs(argc, argv, mapnum, tileX, tileY, configFilePath, silent, file, vessels, threads,
-                                 stage, out, tiles, trace, borderDistance, heightTolerance, cornerCap);
+    bool validParam = handleArgs(argc, argv, configFilePath, silent, vessels, stage, out, tiles, trace, dataset,
+                                 borderDistance, heightTolerance, cornerCap);
     std::vector<std::pair<uint32, uint32>> stageTileList;
     if (validParam && stage && !stageTiles(tiles, mapnum, stageTileList))
     {
@@ -352,22 +303,14 @@ int main(int argc, char** argv)
     if (!config)
         return silent ? -1 : finish("Failed to load configuration. Ensure that 'mmaps-config.yaml' exists in the current directory or specify its path using the --config option.", -1);
 
-    if (mapnum == -1 && !vessels && config->IsDebugOutputEnabled())
-    {
-        if (silent)
-            return -2;
+    MapBuilder builder(&config.value());
 
-        printf("You have specified debug output, but didn't specify a map to generate.\n");
-        printf("This will generate debug output for ALL maps.\n");
-        printf("Are you sure you want to continue? (y/n) ");
-        if (getchar() != 'y')
-            return 0;
-    }
+    // stage 5 reads stage 4's files, the configuration's links and the dataset's map navmesh
+    if (stage && strcmp(stage, "tiles") == 0)
+        return builder.buildTiles(uint32(mapnum), stageTileList, out, dataset, peakMegabytes) ? 0 : 1;
 
-    if (!checkDirectories(config->DataDirPath(), config->IsDebugOutputEnabled()))
+    if (!checkDirectories(config->DataDirPath()))
         return silent ? -3 : finish("Press ENTER to close...", -3);
-
-    MapBuilder builder(&config.value(), mapnum, threads);
 
     uint32 start = getMSTime();
     if (stage)
@@ -378,18 +321,9 @@ int main(int argc, char** argv)
                    secsToTimeString(GetMSTimeDiffToNow(start) / 1000).c_str());
         return built ? 0 : 1;
     }
-    if (vessels)
-        builder.buildVessels(vessels);
-    else if (file)
-        builder.buildMeshFromFile(file);
-    else if (tileX > -1 && tileY > -1 && mapnum >= 0)
-        builder.buildSingleTile(mapnum, tileX, tileY);
-    else if (mapnum >= 0)
-        builder.buildMaps(uint32(mapnum));
-    else
-        builder.buildMaps({});
 
+    builder.buildVessels(vessels);
     if (!silent)
-        printf("Finished. MMAPS were built in %s\n", secsToTimeString(GetMSTimeDiffToNow(start) / 1000).c_str());
+        printf("Finished. The vessels were built in %s\n", secsToTimeString(GetMSTimeDiffToNow(start) / 1000).c_str());
     return 0;
 }
