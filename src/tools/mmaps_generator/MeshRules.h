@@ -145,6 +145,59 @@ namespace MMAP::MeshRules
     // `stock` receives the id Recast's merge gives the span (flagMergeThr as the generator's: walkableClimb)
     bool addLiquidSpan(rcContext* ctx, rcHeightfield& hf, int x, int z, unsigned short smin, unsigned short smax,
                        unsigned char area, int flagMergeThr, LiquidMerge& merge, unsigned char& stock);
+
+    // PA.1 at every cell size (stage 1's own rule, pathing PA121c2): a steep face that rises no more than one step is
+    // a step, ground for a bot; one that rises above one step keeps the steep tag. The span merge's order
+    // (rasterArea) frees only the cells a face shares with plain ground, so on fine cells a strip of steep cells was
+    // left across a face lower than one step, a piece of its own that the bots' filter refuses. Here each steep span
+    // of the compact heightfield is judged by the floors round it: the floors of another kind (ground, a liquid's
+    // surface) that border the steep spans within `reach` links of it and lie across the face from it (within 60
+    // degrees of its way downhill or uphill, so a floor sloping along the face does not pair with itself). The span
+    // is a step where such a floor below it and one above it lie no more than walkableClimb apart (a lip between two
+    // floors, each face of a staircase); where one of the two is missing (a bump on the ground, a face at a drop),
+    // where the lowest and the highest of the face's spans and floors within that reach lie no more than
+    // walkableClimb apart. A face rising above one step shows it from every one of its spans: `reach`
+    // (stepFaceReach) covers a face of one step at the steep angle along the grid's diagonal, so within it the face
+    // rises beyond walkableClimb or both of its floors are met. A face is judged by the floor cells it meets, whose
+    // tops hold part of the face, so it is judged to within one cell's rise. Each span is judged on the tags as the
+    // span merge left them (one pass). Only the tag changes: the spans, their links and the steep angle stay. The
+    // sub-tile build keeps the span merge's tag.
+    int stepFaceReach(int walkableClimb, double cellSize, double cellHeight, float steepSlopeAngle);
+
+    class StepFaces
+    {
+    public:
+        StepFaces(int walkableClimb, int reach) : m_climb(walkableClimb), m_reach(reach) {}
+
+        // One steep span (index i of cell (x, z)): true where it is a step. lower and upper: the heights (cells)
+        // that decided it.
+        bool IsStep(rcCompactHeightfield const& chf, int x, int z, int i, int& lower, int& upper);
+
+        // Every steep span of the cells [x0, x1) x [z0, z1) that is a step becomes ground, judged on the tags as
+        // they were: the number of them; `kept` receives the number that keep the tag.
+        std::uint64_t Free(rcCompactHeightfield& chf, int x0, int z0, int x1, int z1, std::uint64_t& kept);
+
+    private:
+        struct Node
+        {
+            int x;
+            int z;
+            int i;
+            int depth;
+        };
+
+        // per span of the heightfield Free judges: the links through steep spans to the nearest floor of another
+        // kind, up to the reach and two (a span with none within its reach is judged by its face's heights alone,
+        // which only spread as the search goes on, so its search ends once they spread beyond walkableClimb)
+        void Distances(rcCompactHeightfield const& chf);
+
+        int m_climb;
+        int m_reach;
+        std::uint32_t m_stamp = 0;
+        std::vector<std::uint32_t> m_seen;
+        std::vector<Node> m_queue;
+        std::vector<std::uint8_t> m_distance;
+    };
 }
 
 #endif

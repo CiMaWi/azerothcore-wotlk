@@ -136,6 +136,7 @@ namespace MMAP::MeshBorders
             int margin = 0;
             std::int64_t y0 = 0;   // the grid height of span height 0
             std::int64_t high = 0; // the tile's triangles in cells of height
+            int stepReach = 0;     // MeshRules::stepFaceReach, 0 without the rule
             std::vector<unsigned char> solidAreas; // per solid triangle, shifted as rasterArea says
             std::vector<MeshRules::MarkedBox const*> walkable;
             std::vector<MeshRules::MarkedBox const*> cellAreas;
@@ -473,6 +474,34 @@ namespace MMAP::MeshBorders
                 }
             };
             traceCompact(tile, win, *chf, "compact");
+            if (tile.stepReach > 0)
+            {
+                MeshRules::StepFaces faces(p.walkableClimb, tile.stepReach);
+                if (p.trace && win.traceX >= 0)
+                {
+                    rcCompactCell const& cell = chf->cells[win.traceX + win.traceZ * win.w];
+                    for (unsigned i = cell.index, end = cell.index + cell.count; i < end; ++i)
+                    {
+                        if (chf->areas[i] != MeshRules::rasterArea(MeshRules::AREA_STEEP))
+                            continue;
+                        int lower = 0;
+                        int upper = 0;
+                        bool const step = faces.IsStep(*chf, win.traceX, win.traceZ, static_cast<int>(i), lower, upper);
+                        char text[160];
+                        std::snprintf(text, sizeof(text), "  step face at %.2f yd: lower %.2f, upper %.2f yd: %s\n",
+                                      static_cast<double>(tile.y0 + chf->spans[i].y) * p.cellHeight,
+                                      static_cast<double>(tile.y0 + lower) * p.cellHeight,
+                                      static_cast<double>(tile.y0 + upper) * p.cellHeight,
+                                      step ? "a step, ground" : "above one step, steep");
+                        *p.trace += text;
+                    }
+                }
+                std::uint64_t kept = 0;
+                stats.stepFacesFreed += faces.Free(*chf, tile.margin, tile.margin, tile.margin + cellsX,
+                                                   tile.margin + cellsZ, kept);
+                stats.steepKept += kept;
+                traceCompact(tile, win, *chf, "step faces");
+            }
             walkable.clear();
             takenCompact(-1);
             if (!tile.cellAreas.empty())
@@ -542,6 +571,16 @@ namespace MMAP::MeshBorders
         }
     }
 
+    int floorMargin(FloorParams const& params)
+    {
+        if (params.margin >= 0)
+            return params.margin;
+        int const faces = params.stepFaces ? MeshRules::stepFaceReach(params.walkableClimb, params.cellSize,
+                                                                      params.cellHeight, params.steepSlopeAngle) + 1
+                                           : 0;
+        return std::max(params.walkableRadius, faces) + params.ledgeReach + 1;
+    }
+
     std::uint32_t TileFloor::Neighbour(std::uint32_t floor, int x, int z, int dir) const
     {
         std::uint8_t const to = link[floor * std::size_t(4) + static_cast<std::size_t>(dir)];
@@ -571,7 +610,10 @@ namespace MMAP::MeshBorders
         tile.p = &params;
         // What a cell's floor depends on: the ledge filter reads `ledgeReach` cells away, a link the neighbouring
         // cell, the erosion the cells nearer than the radius, and a link's end is itself eroded or not.
-        tile.margin = params.margin >= 0 ? params.margin : params.walkableRadius + params.ledgeReach + 1;
+        tile.margin = floorMargin(params);
+        tile.stepReach = params.stepFaces ? MeshRules::stepFaceReach(params.walkableClimb, params.cellSize,
+                                                                     params.cellHeight, params.steepSlopeAngle)
+                                          : 0;
         stats.margin = tile.margin;
 
         std::size_t const columns = static_cast<std::size_t>(params.cells) * static_cast<std::size_t>(params.cells);

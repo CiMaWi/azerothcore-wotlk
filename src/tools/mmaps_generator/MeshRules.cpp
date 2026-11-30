@@ -300,4 +300,193 @@ namespace MMAP::MeshRules
         // a merge threshold below zero keeps the id given
         return rcAddSpan(ctx, hf, x, z, smin, smax, result, -1);
     }
+
+    int stepFaceReach(int walkableClimb, double cellSize, double cellHeight, float steepSlopeAngle)
+    {
+        // the run of a face one step high at the steep angle, along the grid's diagonal in links (a link at a time
+        // covers a cell's side), and two links more for the heights' rounding
+        double const run = walkableClimb * cellHeight / std::tan(double(steepSlopeAngle) * 3.14159265358979323846 /
+                                                                 180.0);
+        return static_cast<int>(std::ceil(std::sqrt(2.0) * run / cellSize)) + 2;
+    }
+
+    bool StepFaces::IsStep(rcCompactHeightfield const& chf, int x, int z, int i, int& lower, int& upper)
+    {
+        unsigned char const steep = rasterArea(AREA_STEEP);
+        if (m_seen.size() < static_cast<std::size_t>(chf.spanCount))
+            m_seen.resize(static_cast<std::size_t>(chf.spanCount), 0);
+        if (++m_stamp == 0)
+        {
+            std::fill(m_seen.begin(), m_seen.end(), 0u);
+            m_stamp = 1;
+        }
+        int const y = chf.spans[i].y;
+        // the face's direction uphill at the span, from the heights of the floors beside it (the span's own where
+        // there is none): a floor beside the face counts only where it lies across the face from the span, within
+        // 60 degrees of straight downhill or uphill, so a floor that slopes along the face (a cliff's foot in a
+        // valley, its top on a hillside) does not pair with itself
+        int side[4];
+        for (int dir = 0; dir < 4; ++dir)
+        {
+            int const con = rcGetCon(chf.spans[i], dir);
+            side[dir] = con == RC_NOT_CONNECTED
+                            ? y
+                            : int(chf.spans[chf.cells[x + rcGetDirOffsetX(dir) + (z + rcGetDirOffsetY(dir)) *
+                                                                                    chf.width].index +
+                                            static_cast<unsigned>(con)].y);
+        }
+        double const gx = side[2] - side[0];
+        double const gz = side[1] - side[3];
+        double const g2 = gx * gx + gz * gz;
+        auto across = [&](int nx, int nz)
+        {
+            double const dx = nx - x;
+            double const dz = nz - z;
+            double const dot = dx * gx + dz * gz;
+            if (g2 == 0.0)
+                return 0; // no direction: every side counts (a peak, a ridge)
+            if (dot * dot < 0.25 * (dx * dx + dz * dz) * g2)
+                return 2; // along the face
+            return dot < 0.0 ? -1 : 1;
+        };
+        bool below = false; // a floor of another kind below the span: `low` the highest of them
+        bool above = false; // and above it: `high` the lowest of them
+        int low = 0;
+        int high = 0;
+        int lowest = y; // the face's spans and floors within the reach
+        int highest = y;
+        bool const alone = m_distance.size() == static_cast<std::size_t>(chf.spanCount) &&
+                           m_distance[static_cast<std::size_t>(i)] > m_reach + 1;
+        m_queue.clear();
+        m_queue.push_back({ x, z, i, 0 });
+        m_seen[static_cast<std::size_t>(i)] = m_stamp;
+        for (std::size_t head = 0; head < m_queue.size(); ++head)
+        {
+            Node const node = m_queue[head];
+            rcCompactSpan const& s = chf.spans[node.i];
+            for (int dir = 0; dir < 4; ++dir)
+            {
+                int const con = rcGetCon(s, dir);
+                if (con == RC_NOT_CONNECTED)
+                    continue;
+                int const nx = node.x + rcGetDirOffsetX(dir);
+                int const nz = node.z + rcGetDirOffsetY(dir);
+                int const ni = static_cast<int>(chf.cells[nx + nz * chf.width].index) + con;
+                if (m_seen[static_cast<std::size_t>(ni)] == m_stamp)
+                    continue;
+                m_seen[static_cast<std::size_t>(ni)] = m_stamp;
+                unsigned char const area = chf.areas[ni];
+                if (area == RC_NULL_AREA)
+                    continue;
+                int const ny = chf.spans[ni].y;
+                lowest = std::min(lowest, ny);
+                highest = std::max(highest, ny);
+                if (alone && highest - lowest > m_climb)
+                {
+                    lower = lowest;
+                    upper = highest;
+                    return false;
+                }
+                if (area == steep)
+                {
+                    if (node.depth < m_reach)
+                        m_queue.push_back({ nx, nz, ni, node.depth + 1 });
+                    continue;
+                }
+                int const way = across(nx, nz);
+                if (ny < y && way <= 0 && (!below || ny > low))
+                {
+                    below = true;
+                    low = ny;
+                }
+                if (ny > y && (way == 0 || way == 1) && (!above || ny < high))
+                {
+                    above = true;
+                    high = ny;
+                }
+                if (below && above && high - low <= m_climb)
+                {
+                    lower = low;
+                    upper = high;
+                    return true;
+                }
+            }
+        }
+        lower = below ? low : lowest;
+        upper = above ? high : highest;
+        return upper - lower <= m_climb;
+    }
+
+    void StepFaces::Distances(rcCompactHeightfield const& chf)
+    {
+        unsigned char const steep = rasterArea(AREA_STEEP);
+        int const cap = std::min(m_reach + 2, 255);
+        m_distance.assign(static_cast<std::size_t>(chf.spanCount), static_cast<std::uint8_t>(cap));
+        m_queue.clear();
+        for (int z = 0; z < chf.height; ++z)
+        {
+            for (int x = 0; x < chf.width; ++x)
+            {
+                rcCompactCell const& cell = chf.cells[x + z * chf.width];
+                for (int i = static_cast<int>(cell.index), end = static_cast<int>(cell.index + cell.count); i < end;
+                     ++i)
+                {
+                    if (chf.areas[i] == RC_NULL_AREA || chf.areas[i] == steep)
+                        continue;
+                    m_distance[static_cast<std::size_t>(i)] = 0;
+                    m_queue.push_back({ x, z, i, 0 });
+                }
+            }
+        }
+        for (std::size_t head = 0; head < m_queue.size(); ++head)
+        {
+            Node const node = m_queue[head];
+            if (node.depth + 1 >= cap)
+                continue;
+            for (int dir = 0; dir < 4; ++dir)
+            {
+                int const con = rcGetCon(chf.spans[node.i], dir);
+                if (con == RC_NOT_CONNECTED)
+                    continue;
+                int const nx = node.x + rcGetDirOffsetX(dir);
+                int const nz = node.z + rcGetDirOffsetY(dir);
+                int const ni = static_cast<int>(chf.cells[nx + nz * chf.width].index) + con;
+                if (chf.areas[ni] != steep || m_distance[static_cast<std::size_t>(ni)] <= node.depth + 1)
+                    continue;
+                m_distance[static_cast<std::size_t>(ni)] = static_cast<std::uint8_t>(node.depth + 1);
+                m_queue.push_back({ nx, nz, ni, node.depth + 1 });
+            }
+        }
+    }
+
+    std::uint64_t StepFaces::Free(rcCompactHeightfield& chf, int x0, int z0, int x1, int z1, std::uint64_t& kept)
+    {
+        unsigned char const steep = rasterArea(AREA_STEEP);
+        std::vector<int> steps;
+        kept = 0;
+        Distances(chf);
+        for (int z = z0; z < z1; ++z)
+        {
+            for (int x = x0; x < x1; ++x)
+            {
+                rcCompactCell const& cell = chf.cells[x + z * chf.width];
+                for (int i = static_cast<int>(cell.index), end = static_cast<int>(cell.index + cell.count); i < end;
+                     ++i)
+                {
+                    if (chf.areas[i] != steep)
+                        continue;
+                    int lower = 0;
+                    int upper = 0;
+                    if (IsStep(chf, x, z, i, lower, upper))
+                        steps.push_back(i);
+                    else
+                        ++kept;
+                }
+            }
+        }
+        for (int i : steps)
+            chf.areas[i] = rasterArea(AREA_GROUND);
+        m_distance.clear();
+        return steps.size();
+    }
 }

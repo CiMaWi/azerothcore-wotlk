@@ -470,6 +470,11 @@ bool referenceFloor(Geo const& geo, FloorParams const& p, TileFloor& out, bool s
 {
     rcContext ctx(false);
     FloorInput const in = geo.input();
+    // The margin is the same with and without the step faces: Recast places its cell lines from the heightfield's
+    // origin in float, where a triangle's edge on a cell's line falls. Faces nearer the tile's edge than the step
+    // faces' reach are judged on less (the scenes keep theirs further away).
+    int const stepReach =
+        p.stepFaces ? MeshRules::stepFaceReach(p.walkableClimb, p.cellSize, p.cellHeight, p.steepSlopeAngle) : 0;
     int const margin = p.walkableRadius + p.ledgeReach + 4;
     int const w = p.cells + 2 * margin;
     double minY = 1e30;
@@ -553,6 +558,12 @@ bool referenceFloor(Geo const& geo, FloorParams const& p, TileFloor& out, bool s
     if (!rcBuildCompactHeightfield(&ctx, p.walkableHeight, p.walkableClimb, *hf, *chf))
         return false;
     rcFreeHeightField(hf);
+    if (stepReach > 0)
+    {
+        MeshRules::StepFaces faces(p.walkableClimb, stepReach);
+        std::uint64_t kept = 0;
+        faces.Free(*chf, 0, 0, w, w, kept);
+    }
     if (!cellAreas.empty())
         MeshRules::markCells(cellAreas, frame, *chf);
     if (!rcErodeWalkableArea(&ctx, p.walkableRadius, *chf))
@@ -1113,11 +1124,426 @@ void ruleScenes()
                       areaNear(b.floor, cellOf(15.0 + run3) + 1, zs, 4.0) == ground,
                   "steps and steep faces: a slanted face of 3 yd keeps the steep tag (" +
                       std::to_string(steepCells[1]) + " cells), the flats beside it ground");
-            std::cout << "steps and steep faces: a slanted face of 1 yd at 55 degrees has " << steepCells[0]
-                      << " steep cells across it at " << r.cs << " yd cells (PA.1's tag change only reaches the cells "
-                      << "it shares with plain ground)\n";
+            check(steepCells[0] == 0,
+                  "steps and steep faces: a slanted face of 1 yd at 55 degrees is a step, ground across it (" +
+                      std::to_string(steepCells[0]) + " steep cells)");
         }
     }
+}
+
+// the floor of column (x, z) within half a yard of a height, or NO_FLOOR
+std::uint32_t floorAtHeight(TileFloor const& f, int x, int z, double yards)
+{
+    if (x < 0 || z < 0 || x >= f.size || z >= f.size)
+        return MeshBorders::NO_FLOOR;
+    std::uint32_t best = MeshBorders::NO_FLOOR;
+    double bestOff = 0.5;
+    std::uint32_t const begin = firstAt(f, x, z);
+    for (std::uint32_t i = begin; i < begin + static_cast<std::uint32_t>(floorsAt(f, x, z)); ++i)
+    {
+        double const off = std::fabs(yardsOf(f, i) - yards);
+        if (off < bestOff)
+        {
+            best = i;
+            bestOff = off;
+        }
+    }
+    return best;
+}
+
+// A bot's walk (the steep tag refused): whether floor `to` is reached from floor `from` of column (x, z)
+bool botWalk(TileFloor const& f, int x, int z, std::uint32_t from, std::uint32_t to)
+{
+    if (from == MeshBorders::NO_FLOOR || to == MeshBorders::NO_FLOOR || f.area[from] == MeshRules::AREA_STEEP)
+        return false;
+    std::vector<std::uint8_t> seen(f.Floors(), 0);
+    std::vector<std::array<int, 3>> queue;
+    queue.push_back({ static_cast<int>(from), x, z });
+    seen[from] = 1;
+    for (std::size_t head = 0; head < queue.size(); ++head)
+    {
+        std::array<int, 3> const node = queue[head];
+        for (int dir = 0; dir < 4; ++dir)
+        {
+            std::uint32_t const n = f.Neighbour(static_cast<std::uint32_t>(node[0]), node[1], node[2], dir);
+            if (n == MeshBorders::NO_FLOOR || seen[n] || f.area[n] == MeshRules::AREA_STEEP)
+                continue;
+            if (n == to)
+                return true;
+            seen[n] = 1;
+            queue.push_back({ static_cast<int>(n), node[1] + rcGetDirOffsetX(dir), node[2] + rcGetDirOffsetY(dir) });
+        }
+    }
+    return false;
+}
+
+// A surface over a strip of the plan, turned `dir` degrees from +x and set at (cx, cz): u runs across it (uphill),
+// v along it over `length`; its profile across (u, height) at v = -length / 2 is `p0`, at +length / 2 `p1` (the same
+// number of points, joined straight)
+void strip(Geo& geo, double cx, double cz, double dir, double length, std::vector<std::array<double, 2>> const& p0,
+           std::vector<std::array<double, 2>> const& p1)
+{
+    double const c = std::cos(dir * PI / 180.0);
+    double const s = std::sin(dir * PI / 180.0);
+    auto place = [&](std::array<double, 2> const& p, double v, double* out)
+    {
+        out[0] = cx + p[0] * c - v * s;
+        out[1] = p[1];
+        out[2] = cz + p[0] * s + v * c;
+    };
+    for (std::size_t j = 0; j + 1 < p0.size(); ++j)
+    {
+        double a[3];
+        double b[3];
+        double d[3];
+        double e[3];
+        place(p0[j], -length / 2.0, a);
+        place(p0[j + 1], -length / 2.0, b);
+        place(p1[j + 1], length / 2.0, d);
+        place(p1[j], length / 2.0, e);
+        geo.face(a, b, d);
+        geo.face(a, d, e);
+    }
+}
+
+// One element of the step faces' scene: a strip (or a bump) and what PA.1 expects of it
+struct FaceElement
+{
+    std::string name;
+    double cx = 0.0;
+    double cz = 0.0;
+    double dir = 0.0;
+    double length = 5.0;
+    std::vector<std::array<double, 2>> p0; // the profile at both ends
+    std::vector<std::array<double, 2>> p1;
+    double run0 = 0.0; // the face's run across (u from 0) at both ends
+    double run1 = 0.0;
+    double rise0 = 0.0;
+    double rise1 = 0.0;
+    int expect = 0; // 0: a step (no steep floor, the flats joined), 1: above one step (nothing freed, parted),
+                    // 2: shown only, 3: low here and high there, 4: a bump (no steep floor)
+};
+
+// PA.1 at any cell size (pathing PA121c2): a steep face (50 to 60 degrees) that rises no more than one step is a step,
+// ground for a bot, slanted or vertical, at any direction to the grid; one that rises above one step keeps the steep
+// tag, and the rule changes nothing else. Faces below, at and above one step at three angles and three directions,
+// vertical ones, a 70 degree one (beyond the slope rule: shown, not judged), a staircase of low faces that together
+// rise above a step, a low bump, a face that is low in one stretch and high in another, and a long cliff. The floor is
+// the same from windows of 23 cells, from Recast's own front half and from a tile that overlaps this one.
+void stepFaceScenes(int perEdge)
+{
+    Rules const r = rulesFor(perEdge);
+    std::string const at = " at " + std::to_string(perEdge) + " (" + std::to_string(r.cs).substr(0, 5) + " yd)";
+    double const step = r.climb * r.cs;
+    double const base = 10.0;
+    auto rad = [](double degrees) { return degrees * PI / 180.0; };
+
+    std::vector<FaceElement> elements;
+    auto face = [&](std::string const& name, double cx, double cz, double dir, double angle, double rise, int expect)
+    {
+        double const run = angle >= 90.0 ? 0.0 : rise / std::tan(rad(angle));
+        FaceElement e;
+        e.name = name;
+        e.cx = cx;
+        e.cz = cz;
+        e.dir = dir;
+        e.p0 = { { -2.4, base }, { 0.0, base }, { run, base + rise }, { run + 2.4, base + rise } };
+        e.p1 = e.p0;
+        e.run0 = e.run1 = run;
+        e.rise0 = e.rise1 = rise;
+        e.expect = expect;
+        elements.push_back(e);
+    };
+
+    // slanted faces: just below, at and above one step (above by a cell's rise and the heights' rounding) and 3 yd
+    double const angles[3] = { 50.5, 55.0, 59.5 };
+    double const dirs[3] = { 0.0, 30.0, 45.0 };
+    int k = 0;
+    for (double angle : angles)
+    {
+        double const above = step + r.cs * std::sqrt(2.0) * std::tan(rad(angle)) + 2.0 * r.cs;
+        double const rises[4] = { 0.5, step - 0.002, above, 3.0 };
+        for (int ri = 0; ri < 4; ++ri)
+        {
+            for (double dir : dirs)
+            {
+                char name[96];
+                std::snprintf(name, sizeof(name), "a %.2f yd face at %.1f degrees, %.0f degrees to the grid",
+                              rises[ri], angle, dir);
+                face(name, 6.0 + 9.5 * (k % 6), 6.0 + 9.5 * (k / 6), dir, angle, rises[ri], ri < 2 ? 0 : 1);
+                ++k;
+            }
+        }
+    }
+    // vertical faces, and one of 70 degrees (beyond the slope rule, not the steep tag's)
+    double const vertical[3] = { 0.5, step - 0.002, step + 2.0 * r.cs };
+    for (int i = 0; i < 6; ++i)
+    {
+        char name[96];
+        std::snprintf(name, sizeof(name), "a vertical %.2f yd face, %.0f degrees to the grid", vertical[i % 3],
+                      i < 3 ? 0.0 : 30.0);
+        face(name, 6.0 + 9.5 * i, 63.0, i < 3 ? 0.0 : 30.0, 90.0, vertical[i % 3], i % 3 < 2 ? 0 : 1);
+    }
+    face("a 0.60 yd face at 70 degrees", 63.0, 63.0, 0.0, 70.0, 0.6, 2);
+    {
+        // a staircase: four faces of 0.6 yd at 55 degrees, treads of 0.5 yd between them
+        double const run = 0.6 / std::tan(rad(55.0));
+        FaceElement e;
+        e.name = "a staircase of four 0.6 yd faces at 55 degrees";
+        e.p0 = { { -2.4, base } };
+        double u = 0.0;
+        for (int stair = 0; stair < 4; ++stair)
+        {
+            e.p0.push_back({ u, base + 0.6 * stair });
+            e.p0.push_back({ u + run, base + 0.6 * (stair + 1) });
+            u += run + (stair < 3 ? 0.5 : 2.4);
+        }
+        e.p0.push_back({ u, base + 2.4 });
+        e.p1 = e.p0;
+        e.cx = 72.5;
+        e.cz = 63.0;
+        e.dir = 30.0;
+        e.run0 = e.run1 = u - 2.4;
+        e.rise0 = e.rise1 = 2.4;
+        elements.push_back(e);
+    }
+    {
+        // a face of 55 degrees from 0.4 yd at one end to 3.2 yd at the other, along x
+        double const t = std::tan(rad(55.0));
+        FaceElement e;
+        e.name = "a face low in one stretch and high in another";
+        e.p0 = { { -2.4, base }, { 0.0, base }, { 0.4 / t, base + 0.4 }, { 0.4 / t + 2.4, base + 0.4 } };
+        e.p1 = { { -2.4, base }, { 0.0, base }, { 3.2 / t, base + 3.2 }, { 3.2 / t + 2.4, base + 3.2 } };
+        e.cx = 20.0;
+        e.cz = 72.0;
+        e.dir = 90.0;
+        e.length = 24.0;
+        e.run0 = 0.4 / t;
+        e.run1 = 3.2 / t;
+        e.rise0 = 0.4;
+        e.rise1 = 3.2;
+        e.expect = 3;
+        elements.push_back(e);
+    }
+    {
+        // a long cliff: 3 yd at 55 degrees, 20 yd long, 30 degrees to the grid
+        double const run = 3.0 / std::tan(rad(55.0));
+        FaceElement e;
+        e.name = "a long cliff";
+        e.p0 = { { -2.4, base }, { 0.0, base }, { run, base + 3.0 }, { run + 2.4, base + 3.0 } };
+        e.p1 = e.p0;
+        e.cx = 55.0;
+        e.cz = 77.0;
+        e.dir = 120.0;
+        e.length = 20.0;
+        e.run0 = e.run1 = run;
+        e.rise0 = e.rise1 = 3.0;
+        e.expect = 1;
+        elements.push_back(e);
+    }
+    {
+        FaceElement e;
+        e.name = "a low bump";
+        e.cx = 82.0;
+        e.cz = 63.0;
+        e.length = 3.0;
+        e.rise0 = e.rise1 = 0.4;
+        e.expect = 4;
+        elements.push_back(e);
+    }
+
+    Geo geo;
+    for (FaceElement const& e : elements)
+    {
+        if (e.expect != 4)
+        {
+            strip(geo, e.cx, e.cz, e.dir, e.length, e.p0, e.p1);
+            continue;
+        }
+        // a pyramid 0.4 yd high on a square of flat ground (its sides 53 degrees)
+        geo.flat(e.cx - 1.5, e.cz - 1.5, e.cx + 1.5, e.cz + 1.5, base);
+        double const tip[3] = { e.cx, base + 0.4, e.cz };
+        double const corner[4][3] = { { e.cx - 0.3, base, e.cz - 0.3 }, { e.cx + 0.3, base, e.cz - 0.3 },
+                                      { e.cx + 0.3, base, e.cz + 0.3 }, { e.cx - 0.3, base, e.cz + 0.3 } };
+        for (int c = 0; c < 4; ++c)
+            geo.face(corner[c], corner[(c + 1) % 4], tip);
+    }
+
+    int const cells = static_cast<int>(std::ceil(92.0 / r.cs));
+    FloorFacts facts;
+    Built const b = builtScene("step faces" + at, geo, r, cells, facts, static_cast<long long>(cells) * cells / 200);
+    FloorParams plain = paramsFor(r, cells, 0, 0, cells);
+    plain.stepFaces = false;
+    Built const without = build(geo, plain);
+    if (!b.ok || !without.ok)
+        return;
+
+    // only the tag changes: the same floors and links, a steep floor made ground or nothing changed
+    long long changed = 0;
+    bool onlyTags = b.floor.first == without.floor.first && b.floor.height == without.floor.height &&
+                    b.floor.link == without.floor.link;
+    for (std::uint32_t i = 0; onlyTags && i < b.floor.Floors(); ++i)
+    {
+        if (b.floor.area[i] == without.floor.area[i])
+            continue;
+        onlyTags = without.floor.area[i] == MeshRules::AREA_STEEP && b.floor.area[i] == MeshRules::AREA_GROUND;
+        ++changed;
+    }
+    check(onlyTags && changed > 0 && static_cast<std::uint64_t>(changed) <= b.stats.stepFacesFreed,
+          "step faces" + at + ": only steep floors become ground, the floors and links stay (" +
+              std::to_string(changed) + " floors; the rule counted " + std::to_string(b.stats.stepFacesFreed) +
+              ", some of them then within the bot's radius of an edge)");
+
+    // the same floor from a tile that overlaps this one, its edges through the faces
+    {
+        Built const moved = build(geo, paramsFor(r, cells, cells / 2, -cells / 3, 41));
+        long long shared = 0;
+        long long const differ = moved.ok ? sharedCellsDiffering(b.floor, moved.floor, shared) : -1;
+        check(differ == 0 && shared > 0, "step faces" + at + ": a tile that overlaps this one gives the same floors "
+                                         "in the shared cells (" + std::to_string(differ) + " of " +
+                                             std::to_string(shared) + " differ)");
+    }
+
+    auto cellOf = [&r](double yards) { return static_cast<int>(std::floor(yards / r.cs)); };
+    auto steepIn = [](TileFloor const& f, int x, int z)
+    {
+        int n = 0;
+        std::uint32_t const begin = firstAt(f, x, z);
+        for (std::uint32_t i = begin; i < begin + static_cast<std::uint32_t>(floorsAt(f, x, z)); ++i)
+            n += f.area[i] == MeshRules::AREA_STEEP ? 1 : 0;
+        return n;
+    };
+    double const zone = 2.5; // yd from where a face's rise passes one step: either may hold there
+    for (FaceElement const& e : elements)
+    {
+        double const c = std::cos(rad(e.dir));
+        double const s = std::sin(rad(e.dir));
+        // the face's columns away from its ends: steep floors with the rule and without it
+        long long faceColumns = 0;
+        long long steepWith = 0;
+        long long steepWithout = 0;
+        long long lowSteep = 0;            // a face low here and high there: where it is low
+        long long highSteep[2] = { 0, 0 }; // and where it is high, with and without the rule
+        long long nearSteep = 0;
+        double const reachOut = e.length / 2.0 + 4.0;
+        int const x0 = std::max(0, cellOf(e.cx - reachOut));
+        int const x1 = std::min(cells - 1, cellOf(e.cx + reachOut));
+        int const z0 = std::max(0, cellOf(e.cz - reachOut));
+        int const z1 = std::min(cells - 1, cellOf(e.cz + reachOut));
+        double const passes = (step - e.rise0) / (e.rise1 - e.rise0 + 1e-9) * e.length - e.length / 2.0;
+        double const highFrom = (step + 1.0 - e.rise0) / (e.rise1 - e.rise0 + 1e-9) * e.length - e.length / 2.0;
+        for (int z = z0; z <= z1; ++z)
+        {
+            for (int x = x0; x <= x1; ++x)
+            {
+                double const dx = (x + 0.5) * r.cs - e.cx;
+                double const dz = (z + 0.5) * r.cs - e.cz;
+                double const u = dx * c + dz * s;
+                double const v = -dx * s + dz * c;
+                double const t = (v + e.length / 2.0) / e.length;
+                double const run = e.run0 + (e.run1 - e.run0) * t;
+                bool const inside = e.expect == 4 ? std::fabs(dx) < 0.5 && std::fabs(dz) < 0.5
+                                                  : std::fabs(v) < e.length / 2.0 - 1.0 && u > -0.3 && u < run + 0.3;
+                if (!inside)
+                    continue;
+                ++faceColumns;
+                int const with = steepIn(b.floor, x, z);
+                int const plainSteep = steepIn(without.floor, x, z);
+                steepWith += with;
+                steepWithout += plainSteep;
+                if (e.expect != 3)
+                    continue;
+                if (v < passes - zone)
+                    lowSteep += with;
+                else if (v > highFrom + zone)
+                {
+                    highSteep[0] += with;
+                    highSteep[1] += plainSteep;
+                }
+                else
+                    nearSteep += with;
+            }
+        }
+        // the flats on both sides, beside the face's middle (near the low end where the face changes)
+        double const v = e.expect == 3 ? -e.length / 2.0 + 1.5 : 0.0;
+        int const lx = cellOf(e.cx - 1.2 * c - v * s);
+        int const lz = cellOf(e.cz - 1.2 * s + v * c);
+        double const runHere = e.run0 + (e.run1 - e.run0) * (v + e.length / 2.0) / e.length;
+        int const ux = cellOf(e.cx + (runHere + 1.2) * c - v * s);
+        int const uz = cellOf(e.cz + (runHere + 1.2) * s + v * c);
+        double const top = base + e.rise0 + (e.rise1 - e.rise0) * (v + e.length / 2.0) / e.length;
+        std::uint32_t const lower = floorAtHeight(b.floor, lx, lz, base);
+        std::uint32_t const upper = floorAtHeight(b.floor, ux, uz, top);
+        bool const joined = botWalk(b.floor, lx, lz, lower, upper);
+        std::string const counts = " (" + std::to_string(steepWith) + " steep floors, " +
+                                   std::to_string(steepWithout) + " without the rule, on " +
+                                   std::to_string(faceColumns) + " columns)";
+        switch (e.expect)
+        {
+            case 0:
+                check(steepWith == 0 && faceColumns > 0 && joined,
+                      "step faces" + at + ": " + e.name + " is a step, a bot walks over it" + counts);
+                break;
+            case 1:
+                check(steepWith == steepWithout && faceColumns > 0 && lower != MeshBorders::NO_FLOOR &&
+                          upper != MeshBorders::NO_FLOOR && !joined,
+                      "step faces" + at + ": " + e.name + " keeps its steep floors, a bot does not cross it" + counts +
+                          (joined ? " joined" : "") + (lower == MeshBorders::NO_FLOOR ? " no lower flat" : "") +
+                          (upper == MeshBorders::NO_FLOOR ? " no upper flat" : ""));
+                break;
+            case 2:
+                std::cout << "step faces" << at << ": " << e.name << ": the flats are " << (joined ? "" : "not ")
+                          << "joined (beyond the slope rule, not PA.1's tag)" << counts << "\n";
+                break;
+            case 3:
+                check(lowSteep == 0 && highSteep[0] == highSteep[1] && highSteep[0] > 0 && joined,
+                      "step faces" + at + ": " + e.name + ": a step where it is low, a bot walks over it there; " +
+                          "where it rises above one step its steep floors stay (" + std::to_string(highSteep[0]) +
+                          " of " + std::to_string(highSteep[1]) + "), " + std::to_string(nearSteep) +
+                          " steep floors within 2.5 yd of where it passes");
+                break;
+            default:
+                check(steepWith == 0 && faceColumns > 0, "step faces" + at + ": " + e.name + " is ground" + counts);
+                break;
+        }
+    }
+
+    // the row across a face of 1 yd at 55 degrees (the cause PA121c found: the span merge frees only the cells the
+    // face shares with plain ground)
+    if (perEdge == 4000 || perEdge == 8000)
+    {
+        Geo row;
+        double const run = 1.0 / std::tan(rad(55.0));
+        row.flat(0.0, 0.0, 3.0, 4.0, base);
+        row.sheet(3.0, 0.0, 3.0 + run, 4.0, base, base, base + 1.0, base + 1.0);
+        row.flat(3.0 + run, 0.0, 6.0 + run, 4.0, base + 1.0);
+        int const n = cellOf(8.0);
+        FloorParams p = paramsFor(r, n, 0, 0, n);
+        Built const with = build(row, p);
+        p.stepFaces = false;
+        Built const plainRow = build(row, p);
+        int const z = cellOf(2.0);
+        std::string text[2];
+        for (int x = cellOf(3.0) - 1; with.ok && plainRow.ok && x <= cellOf(3.0 + run) + 1; ++x)
+        {
+            for (int w = 0; w < 2; ++w)
+            {
+                TileFloor const& f = w ? with.floor : plainRow.floor;
+                std::uint32_t const i = floorAtHeight(f, x, z, base + 0.5);
+                char const* kind = i == MeshBorders::NO_FLOOR            ? "none"
+                                   : f.area[i] == MeshRules::AREA_STEEP ? "steep"
+                                                                         : "ground";
+                char cell[48];
+                std::snprintf(cell, sizeof(cell), " %.2f:%s", i == MeshBorders::NO_FLOOR ? 0.0 : yardsOf(f, i), kind);
+                text[w] += cell;
+            }
+        }
+        std::cout << "step faces" << at << ": the row across a 1 yd face at 55 degrees (yd:kind), span merge only:"
+                  << text[0] << "\n  with the step faces:" << text[1] << "\n";
+    }
+    std::cout << "step faces" << at << ": reach " << MeshRules::stepFaceReach(r.climb, r.cs, r.cs, 50.0f)
+              << " links, margin " << b.stats.margin << " cells; " << b.stats.stepFacesFreed
+              << " steep floors made ground, " << b.stats.steepKept << " kept\n";
 }
 
 void limits()
@@ -2919,6 +3345,8 @@ int main(int argc, char** argv)
         return bench(benchCells, window);
 
     ruleScenes();
+    for (int perEdge : { 2000, 4000, 6000, 8000 })
+        stepFaceScenes(perEdge);
     limits();
     randomScenes(seed, scenes);
     writer(writeTo);

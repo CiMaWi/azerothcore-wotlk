@@ -101,10 +101,12 @@ namespace MMAP::MeshBorders
         float steepSlopeAngle = 50.0f;    // degrees: steeper floor carries the steep tag
         int window = 1000;        // cells along a memory window's edge; the floor is the same for every value
 
-        // Tests only. margin: the cells a window is built beyond its own (-1: what the steps reach, the radius, the
-        // ledge reach and one). maxWindowSpans: what one window's compact heightfield may hold.
+        // Tests only. margin: the cells a window is built beyond its own (-1: floorMargin). maxWindowSpans: what one
+        // window's compact heightfield may hold. stepFaces: false leaves out PA.1's step faces (MeshRules::StepFaces),
+        // so a test sees what the rule changes.
         int margin = -1;
         std::uint32_t maxWindowSpans = 0xffffffu;
+        bool stepFaces = true;
 
         // Diagnosis: the spans of one column of the table (x, z) after each step of the front half, as lines of text
         int traceX = -1;
@@ -143,7 +145,15 @@ namespace MMAP::MeshBorders
         // keeps its kind, one whose top was no floor and becomes ground (Recast's merge gave both the liquid's id)
         std::uint64_t liquidUnderFloor = 0;
         std::uint64_t liquidUnderRemoved = 0;
+        // steep floors of the tile's cells that PA.1's step faces made ground, and those that keep the steep tag
+        std::uint64_t stepFacesFreed = 0;
+        std::uint64_t steepKept = 0;
     };
+
+    // The cells a window is built beyond its own so that its own cells' floors are whole: what the steps after the
+    // ledge filter reach (the erosion's radius, or the step faces' reach and the floor beyond it), the ledge
+    // filter's reach and a link
+    int floorMargin(FloorParams const& params);
 
     // The tile's floor. False with `error` set when a limit of Recast's structures would be passed (a window's
     // spans, the floors of one column, the tile's height in cells): nothing is cut short silently.

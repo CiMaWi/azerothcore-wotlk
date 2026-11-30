@@ -1476,7 +1476,7 @@ namespace MMAP
         // The triangles that reach the table or the windows' margin beyond it, their vertices renumbered: the floor
         // counts its heights from the lowest vertex it is given, so the far end of a large model would make the tile
         // higher than it is.
-        int const margin = fp.walkableRadius + fp.ledgeReach + 1;
+        int const margin = MeshBorders::floorMargin(fp);
         double const lowX = double(fp.cellX0 - margin) * fp.cellSize;
         double const highX = double(fp.cellX0 + fp.cells + margin) * fp.cellSize;
         double const lowZ = double(fp.cellZ0 - margin) * fp.cellSize;
@@ -1596,7 +1596,7 @@ namespace MMAP
         bp.tileY = yy;
         bp.apron = 1;
         bp.walkableClimb = fp.walkableClimb;
-        bp.selfReach = margin;
+        bp.selfReach = fp.walkableRadius + fp.ledgeReach + 1;
         // No island is dropped (PA.14: stage 1 drops no floor today's mesh keeps); those smaller than today's
         // smallest region are counted.
         int const regionSide = ScaleCells(60, cfg.cellScaleHorizontal);
@@ -1641,7 +1641,8 @@ namespace MMAP
                       "\"marked\":%u,\"windows\":%d,\"margin\":%d,\"peakWindowSpans\":%u,"
                       "\"maxFloorsInColumn\":%d,\"seconds\":{\"load\":%.2f,\"floor\":%.2f,\"borders\":%.2f,"
                       "\"check\":%.2f},\"peakMB\":%.0f,\"removed\":{\"ledge\":%llu,\"lowCeiling\":%llu,"
-                      "\"blocked\":%llu,\"radius\":%llu},\"liquid\":{\"underFloor\":%llu,\"underRemoved\":%llu}}",
+                      "\"blocked\":%llu,\"radius\":%llu},\"liquid\":{\"underFloor\":%llu,\"underRemoved\":%llu},"
+                      "\"steep\":{\"stepFaces\":%llu,\"kept\":%llu}}",
                       in.solidTriCount, in.liquidTriCount, loadedSolid, loadedLiquid, unsigned(marked.size()),
                       fs.windows, fs.margin, fs.peakWindowSpans, fs.maxFloorsInColumn, loadSeconds, floorSeconds,
                       bordersSeconds, checkSeconds, peak,
@@ -1650,7 +1651,9 @@ namespace MMAP
                       static_cast<unsigned long long>(fs.removed[MeshBorders::CUT_BLOCKED]),
                       static_cast<unsigned long long>(fs.removed[MeshBorders::CUT_RADIUS]),
                       static_cast<unsigned long long>(fs.liquidUnderFloor),
-                      static_cast<unsigned long long>(fs.liquidUnderRemoved));
+                      static_cast<unsigned long long>(fs.liquidUnderRemoved),
+                      static_cast<unsigned long long>(fs.stepFacesFreed),
+                      static_cast<unsigned long long>(fs.steepKept));
         stage.fields.push_back({ "run", run });
 
         std::error_code made;
@@ -1673,10 +1676,12 @@ namespace MMAP
             edges += digest;
         }
         printf("borders %s: %d cells of %.4f yd, %.1f s (load %.1f, floor %.1f, borders %.1f, check %.1f), peak %.0f "
-               "MB; %u pieces, %u loops, %u points, %u cuts, %u small islands (%llu cells), %llu one-way links, %u "
-               "stacked corners, %u link ends; edges%s; check %s%s\n",
+               "MB; steep floors %llu made ground as step faces, %llu kept; %u pieces, %u loops, %u points, %u cuts, "
+               "%u small islands (%llu cells), %llu one-way links, %u stacked corners, %u link ends; edges%s; check "
+               "%s%s\n",
                name.c_str(), cells, fp.cellSize, since(start), loadSeconds, floorSeconds, bordersSeconds,
-               checkSeconds, peak, s.pieces, s.loops, s.points, s.cuts, s.smallIslands,
+               checkSeconds, peak, static_cast<unsigned long long>(fs.stepFacesFreed),
+               static_cast<unsigned long long>(fs.steepKept), s.pieces, s.loops, s.points, s.cuts, s.smallIslands,
                static_cast<unsigned long long>(s.smallIslandCells), static_cast<unsigned long long>(s.oneWayLinks),
                s.stackedCorners, s.linkEnds, edges.c_str(), check.Ok() ? "ok" : "FAULT ", check.first.c_str());
         return check.Ok();
