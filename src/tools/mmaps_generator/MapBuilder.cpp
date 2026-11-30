@@ -24,6 +24,7 @@
 #include "IntermediateValues.h"
 #include "MapDefines.h"
 #include "MapTree.h"
+#include "MeshRules.h"
 #include "MMapMgr.h"
 #include "ModelInstance.h"
 #include "PathCommon.h"
@@ -41,56 +42,18 @@
 
 namespace MMAP
 {
-    static void modAlmostUnwalkableTriangles(float const playerSlopeAngle,
-                                             float const* verts, int /*nv*/,
-                                             int const* tris, int nt,
-                                             unsigned char* areas)
-    {
-        float const walkableThr = std::cos(playerSlopeAngle / 180.0f * static_cast<float>(M_PI));
-
-        float norm[3];
-
-        for (int i = 0; i < nt; ++i)
-        {
-            if (areas[i] == RC_NULL_AREA)
-                continue;
-
-            int const* tri = &tris[i * 3];
-
-            float e0[3], e1[3];
-            rcVsub(e0, &verts[tri[1] * 3], &verts[tri[0] * 3]);
-            rcVsub(e1, &verts[tri[2] * 3], &verts[tri[0] * 3]);
-            rcVcross(norm, e0, e1);
-            rcVnormalize(norm);
-
-            if (norm[1] <= walkableThr)
-                areas[i] = NAV_GROUND_STEEP;
-        }
-    }
-
-    // Recast's span merge (rcAddSpan) keeps the higher area id where two surfaces meet within the climb height, so a
-    // steep face rising no more than one step would tag the plain ground it meets and a bot's search, which refuses
-    // NAV_GROUND_STEEP, would refuse the step. While a tile is rasterized every id is shifted one bit up and the
-    // steep tag takes id 1, below plain ground (TrinityCore's order, ddcbc01a65): where a steep face and plain ground
-    // share a cell, the cell stays plain ground; a face rising above one step keeps its tag. Liquids keep their order
-    // against plain ground and win against steep ground. navArea maps the ids back before they become polygon flags.
-    static unsigned char rasterArea(unsigned char area)
-    {
-        return area == NAV_GROUND_STEEP ? 1 : static_cast<unsigned char>(area << 1);
-    }
-
-    static unsigned char navArea(unsigned char area)
-    {
-        return area == 1 ? static_cast<unsigned char>(NAV_GROUND_STEEP) : static_cast<unsigned char>(area >> 1);
-    }
+    // the rules of what is floor and of which kind are MeshRules.h's, shared with the staged build
+    static_assert(MeshRules::AREA_GROUND == NAV_GROUND && MeshRules::AREA_MAGMA == NAV_MAGMA &&
+                  MeshRules::AREA_SLIME == NAV_SLIME && MeshRules::AREA_WATER == NAV_WATER &&
+                  MeshRules::AREA_STEEP == NAV_GROUND_STEEP, "MeshRules' area ids are NavTerrain's");
 
     // The marked areas of a map that meet a tile's bounds (Recast order: world y, z, x) widened by `pad`: the walkable
     // ones, or the blocked and plain ones.
-    static std::vector<Config::MarkedArea const*> markedAreasIn(std::vector<Config::MarkedArea> const& areas,
-                                                                 uint32 mapID, float const* bmin, float const* bmax,
-                                                                 float pad, bool walkable)
+    static std::vector<MeshRules::MarkedBox const*> markedAreasIn(std::vector<Config::MarkedArea> const& areas,
+                                                                   uint32 mapID, float const* bmin, float const* bmax,
+                                                                   float pad, bool walkable)
     {
-        std::vector<Config::MarkedArea const*> found;
+        std::vector<MeshRules::MarkedBox const*> found;
         for (Config::MarkedArea const& area : areas)
         {
             if (area.mapId != mapID || (area.kind == Config::MarkedAreaKind::Walkable) != walkable)
@@ -101,186 +64,6 @@ namespace MMAP
             found.push_back(&area);
         }
         return found;
-    }
-
-    // The source triangles whose centroid lies in a walkable area: they become ground before they are rasterized, also
-    // where the slope rule dropped them or tagged them steep (Recast's marking after rasterization reaches only the
-    // ground the slope rule kept).
-    static std::vector<int> walkableTriangles(std::vector<Config::MarkedArea const*> const& areas, float const* verts,
-                                              int const* tris, int nt)
-    {
-        std::vector<int> marked;
-        if (areas.empty())
-            return marked;
-
-        for (int i = 0; i < nt; ++i)
-        {
-            float c[3] = { 0.0f, 0.0f, 0.0f };
-            for (int k = 0; k < 3; ++k)
-                rcVadd(c, c, &verts[tris[i * 3 + k] * 3]);
-            for (Config::MarkedArea const* area : areas)
-            {
-                if (area->Contains(c[2] / 3.0f, c[0] / 3.0f, c[1] / 3.0f))
-                {
-                    marked.push_back(i);
-                    break;
-                }
-            }
-        }
-        return marked;
-    }
-
-    // The area holding a heightfield cell's centre and a floor `top` cells high; the last one if several do
-    static Config::MarkedArea const* cellArea(std::vector<Config::MarkedArea const*> const& areas, float const* bmin,
-                                              float cs, float ch, int x, int y, int top)
-    {
-        float const worldX = bmin[2] + (y + 0.5f) * cs;
-        float const worldY = bmin[0] + (x + 0.5f) * cs;
-        float const worldZ = bmin[1] + top * ch;
-        for (auto it = areas.rbegin(); it != areas.rend(); ++it)
-            if ((*it)->Contains(worldX, worldY, worldZ))
-                return *it;
-        return nullptr;
-    }
-
-    // rcFilterLedgeSpans with its slope check taken between the floors `reach` cells away along each axis, reached
-    // cell by cell over steps of at most walkableClimb (and within walkableClimb of the span itself); the drop check
-    // stays one cell away. At reach 1 it is Recast's filter, which the caller then runs instead.
-    static void filterLedgeSpansReach(int walkableHeight, int walkableClimb, int reach, rcHeightfield& hf)
-    {
-        int const w = hf.width;
-        int const h = hf.height;
-        int const maxHeight = 0xffff;
-        auto topOf = [maxHeight](rcSpan const* s) { return s->next ? int(s->next->smin) : maxHeight; };
-        std::vector<rcSpan const*> from;
-        std::vector<rcSpan const*> next;
-        for (int y = 0; y < h; ++y)
-        {
-            for (int x = 0; x < w; ++x)
-            {
-                for (rcSpan* s = hf.spans[x + y * w]; s; s = s->next)
-                {
-                    if (s->area == RC_NULL_AREA)
-                        continue;
-                    int const bot = int(s->smax);
-                    int const top = topOf(s);
-                    int minh = maxHeight;
-                    int asmin = bot;
-                    int asmax = bot;
-                    for (int dir = 0; dir < 4; ++dir)
-                    {
-                        int const ox = rcGetDirOffsetX(dir);
-                        int const oy = rcGetDirOffsetY(dir);
-                        if (x + ox < 0 || y + oy < 0 || x + ox >= w || y + oy >= h)
-                        {
-                            minh = rcMin(minh, -walkableClimb - bot);
-                            continue;
-                        }
-                        // from minus infinity to the neighbour's first span (the drop, as Recast)
-                        rcSpan const* first = hf.spans[x + ox + (y + oy) * w];
-                        if (rcMin(top, first ? int(first->smin) : maxHeight) - rcMax(bot, -walkableClimb) >
-                            walkableHeight)
-                            minh = rcMin(minh, -walkableClimb - bot);
-                        from.assign(1, s);
-                        bool complete = true;
-                        for (int step = 1; step <= reach && !from.empty(); ++step)
-                        {
-                            int const cx = x + ox * step;
-                            int const cy = y + oy * step;
-                            if (cx < 0 || cy < 0 || cx >= w || cy >= h)
-                            {
-                                complete = false;
-                                break;
-                            }
-                            next.clear();
-                            for (rcSpan const* p : from)
-                            {
-                                int const pbot = int(p->smax);
-                                int const ptop = topOf(p);
-                                for (rcSpan const* ns = hf.spans[cx + cy * w]; ns; ns = ns->next)
-                                {
-                                    int const nbot = int(ns->smax);
-                                    if (rcMin(ptop, topOf(ns)) - rcMax(pbot, nbot) <= walkableHeight)
-                                        continue;
-                                    if (step == 1)
-                                        minh = rcMin(minh, nbot - bot);
-                                    if (rcAbs(nbot - pbot) <= walkableClimb &&
-                                        std::find(next.begin(), next.end(), ns) == next.end())
-                                        next.push_back(ns);
-                                }
-                            }
-                            from.swap(next);
-                        }
-                        if (!complete)
-                            continue;
-                        for (rcSpan const* p : from)
-                        {
-                            int const nbot = int(p->smax);
-                            if (rcAbs(nbot - bot) > walkableClimb)
-                                continue;
-                            asmin = rcMin(asmin, nbot);
-                            asmax = rcMax(asmax, nbot);
-                        }
-                    }
-                    if (minh < -walkableClimb || asmax - asmin > walkableClimb)
-                        s->area = RC_NULL_AREA;
-                }
-            }
-        }
-    }
-
-    // Recast's ledge filter drops a span whose reachable neighbours' floors spread more than walkableClimb: a ramp
-    // steeper than atan(walkableClimb * ch / (2 * cs)), 63.4 degrees along a grid axis at climb 4 (70.5 diagonally).
-    // On a finer grid walkableClimb keeps its yards (a step stays a step) while the neighbours come closer, so the
-    // slope check compares the floors one reference cell away (ledgeReach cells, pathing PA116): the same ramp passes
-    // at every resolution. The drop check stays one cell away, so a span at a drop is cut over one cell's width.
-    // Inside a walkable area the spans keep their area, so the area carries a ramp until neighbouring floors part by
-    // more than walkableClimb (76 degrees along an axis at the reference resolution, steeper on a finer grid), where
-    // the compact heightfield joins them no more.
-    static void filterLedgeSpans(rcContext* ctx, std::vector<Config::MarkedArea const*> const& walkable,
-                                 int walkableHeight, int walkableClimb, int ledgeReach, rcHeightfield& hf)
-    {
-        std::vector<std::pair<rcSpan*, unsigned char>> kept;
-        if (!walkable.empty())
-            for (int y = 0; y < hf.height; ++y)
-                for (int x = 0; x < hf.width; ++x)
-                    for (rcSpan* span = hf.spans[x + y * hf.width]; span; span = span->next)
-                        if (span->area != RC_NULL_AREA &&
-                            cellArea(walkable, hf.bmin, hf.cs, hf.ch, x, y, int(span->smax)))
-                            kept.emplace_back(span, span->area);
-        if (ledgeReach > 1)
-            filterLedgeSpansReach(walkableHeight, walkableClimb, ledgeReach, hf);
-        else
-            rcFilterLedgeSpans(ctx, walkableHeight, walkableClimb, hf);
-        for (auto const& [span, area] : kept)
-            span->area = area;
-    }
-
-    // Blocked and plain, cell by cell on the compact heightfield before the erosion, so they end at the area's edge and
-    // the erosion keeps a bot's radius off a blocked edge: blocked takes every span (liquid too), plain turns the steep
-    // tag into ground.
-    static void markCells(std::vector<Config::MarkedArea const*> const& areas, rcCompactHeightfield& chf)
-    {
-        for (int y = 0; y < chf.height; ++y)
-        {
-            for (int x = 0; x < chf.width; ++x)
-            {
-                rcCompactCell const& cell = chf.cells[x + y * chf.width];
-                for (unsigned int i = cell.index, end = cell.index + cell.count; i < end; ++i)
-                {
-                    if (chf.areas[i] == RC_NULL_AREA)
-                        continue;
-                    Config::MarkedArea const* area = cellArea(areas, chf.bmin, chf.cs, chf.ch, x, y, chf.spans[i].y);
-                    if (!area)
-                        continue;
-                    if (area->kind == Config::MarkedAreaKind::Blocked)
-                        chf.areas[i] = RC_NULL_AREA;
-                    else if (area->kind == Config::MarkedAreaKind::Plain &&
-                             chf.areas[i] == rasterArea(NAV_GROUND_STEEP))
-                        chf.areas[i] = rasterArea(NAV_GROUND);
-                }
-            }
-        }
     }
 
     // What joinSubTileSeams changed on a tile (counts of the final build pass)
@@ -1855,7 +1638,7 @@ namespace MMAP
         int lTriCount = meshData.liquidTris.size() / 3;
         std::vector<unsigned char> lRasterAreas(lTriCount);
         for (int i = 0; i < lTriCount; ++i)
-            lRasterAreas[i] = rasterArea(meshData.liquidType[i]);
+            lRasterAreas[i] = MeshRules::rasterArea(meshData.liquidType[i]);
         unsigned char* lTriFlags = lRasterAreas.data();
 
         // a vessel's model takes the global meshSettings: no map or tile override applies to it
@@ -1885,8 +1668,8 @@ namespace MMAP
 
         // the marked areas of the tile (none for a vessel): walkable by source triangle and in the ledge filter,
         // blocked and plain by cell
-        std::vector<Config::MarkedArea const*> walkableAreas;
-        std::vector<Config::MarkedArea const*> cellAreas;
+        std::vector<MeshRules::MarkedBox const*> walkableAreas;
+        std::vector<MeshRules::MarkedBox const*> cellAreas;
         if (!vesselDisplayId)
         {
             std::vector<Config::MarkedArea> const& areas = m_mapBuilder->getConfig().MarkedAreas();
@@ -1894,7 +1677,8 @@ namespace MMAP
             walkableAreas = markedAreasIn(areas, mapID, config.bmin, config.bmax, pad, true);
             cellAreas = markedAreasIn(areas, mapID, config.bmin, config.bmax, pad, false);
         }
-        std::vector<int> const walkableTris = walkableTriangles(walkableAreas, tVerts, tTris, tTriCount);
+        std::vector<int> const walkableTris =
+            MeshRules::walkableTriangles(walkableAreas, tVerts, tTris, tTriCount);
         TileCuts cuts;
 
         // Detour links a polygon to another of its tile only below index 0x7fff: it stores the neighbour as
@@ -1955,11 +1739,11 @@ namespace MMAP
                     // mod_playerbots (bots should not attempt to use paths that includes slopes beyound 50 degrees)
                     // A steep face that rises no more than one step is a step: rasterArea puts the tag below plain
                     // ground, so the cell where the face meets plain ground stays plain ground.
-                    modAlmostUnwalkableTriangles(50.0f, tVerts, tVertCount, tTris, tTriCount, triFlags);
+                    MeshRules::modAlmostUnwalkableTriangles(50.0f, tVerts, tTris, tTriCount, triFlags);
                     for (int tri : walkableTris)
                         triFlags[tri] = NAV_GROUND;
                     for (int i = 0; i < tTriCount; ++i)
-                        triFlags[i] = rasterArea(triFlags[i]);
+                        triFlags[i] = MeshRules::rasterArea(triFlags[i]);
                     rcRasterizeTriangles(m_rcContext, tVerts, tVertCount, tTris, triFlags, tTriCount, *tile.solid, config.walkableClimb);
                     delete[] triFlags;
 
@@ -1981,8 +1765,10 @@ namespace MMAP
                     rcFilterLowHangingWalkableObstacles(m_rcContext, config.walkableClimb, *tile.solid);
                     countCut(lowObstacleLoss);
                     cuts.lowObstacle -= lowObstacleLoss;
-                    filterLedgeSpans(m_rcContext, walkableAreas, tileCfg.walkableHeight, tileCfg.walkableClimb,
-                                     cfg.ledgeReach, *tile.solid);
+                    MeshRules::filterLedgeSpans(
+                        m_rcContext, walkableAreas,
+                        MeshRules::CellFrame::Of(tile.solid->bmin, tile.solid->cs, tile.solid->ch),
+                        tileCfg.walkableHeight, tileCfg.walkableClimb, cfg.ledgeReach, *tile.solid);
                     countCut(cuts.ledge);
                     rcFilterWalkableLowHeightSpans(m_rcContext, tileCfg.walkableHeight, *tile.solid);
                     countCut(cuts.lowCeiling);
@@ -1999,7 +1785,9 @@ namespace MMAP
                     }
 
                     if (!cellAreas.empty())
-                        markCells(cellAreas, *tile.chf);
+                        MeshRules::markCells(
+                            cellAreas, MeshRules::CellFrame::Of(tile.chf->bmin, tile.chf->cs, tile.chf->ch),
+                            *tile.chf);
 
                     long long const compact = countCuts ? walkableSpans(*tile.chf, border, false) : 0;
                     cuts.compact += compact;
@@ -2137,7 +1925,7 @@ namespace MMAP
         /// @todo: special flags for DYNAMIC polygons, ie surfaces that can be turned on and off
         for (int i = 0; i < iv.polyMesh->npolys; ++i)
         {
-            iv.polyMesh->areas[i] = navArea(iv.polyMesh->areas[i]);
+            iv.polyMesh->areas[i] = MeshRules::navArea(iv.polyMesh->areas[i]);
             if (iv.polyMesh->areas[i] & RC_WALKABLE_AREA)
                 iv.polyMesh->flags[i] = iv.polyMesh->areas[i];
         }

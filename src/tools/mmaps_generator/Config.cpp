@@ -402,23 +402,4 @@ namespace MMAP
 
         return true;
     }
-
-    bool Config::MarkedArea::Contains(float x, float y, float z) const
-    {
-        if (x < minX || x > maxX || y < minY || y > maxY || z < minZ || z > maxZ)
-            return false;
-        if (outline.empty())
-            return true;
-
-        // even-odd rule over the outline's edges
-        bool inside = false;
-        for (std::size_t i = 0, j = outline.size() - 1; i < outline.size(); j = i++)
-        {
-            auto const& [xi, yi] = outline[i];
-            auto const& [xj, yj] = outline[j];
-            if ((yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi)
-                inside = !inside;
-        }
-        return inside;
-    }
 }
