@@ -411,53 +411,65 @@ namespace MMAP::MeshStage
         return name.substr(0, name.size() - 7) + ".mfloor";
     }
 
-    bool serializeFloor(FloorHeights const& fl, std::vector<std::uint8_t>& bytes, std::string& error)
+    namespace
     {
         constexpr std::uint32_t FLOOR_MAGIC = 0x524c464du; // 'MFLR'
-        bytes.clear();
-        if (fl.map < 0 || fl.map > 999 || fl.tileX < 0 || fl.tileX > 63 || fl.tileY < 0 || fl.tileY > 63 ||
-            fl.cells <= 0 || fl.cells > 0xffff || !(fl.cellSize > 0.0) || !(fl.cellHeight > 0.0))
+
+        bool validateFloor(FloorHeights const& fl, std::string& error)
         {
-            error = "header: the floor's map, tile or cells are none";
-            return false;
-        }
-        std::size_t const runs = fl.runRow.size();
-        if (fl.pieceRuns.empty() || fl.pieceRuns.front() != 0 || fl.pieceRuns.back() != runs ||
-            fl.runCol.size() != runs || fl.runLen.size() != runs || runs > 0xfffffffeu ||
-            fl.heights.size() > 0xfffffffeu)
-        {
-            error = "bad-index: the floor's run tables do not fit each other";
-            return false;
-        }
-        std::size_t cells = 0;
-        for (std::size_t p = 0; p + 1 < fl.pieceRuns.size(); ++p)
-        {
-            if (fl.pieceRuns[p + 1] < fl.pieceRuns[p])
+            if (fl.map < 0 || fl.map > 999 || fl.tileX < 0 || fl.tileX > 63 || fl.tileY < 0 || fl.tileY > 63 ||
+                fl.cells <= 0 || fl.cells > 0xffff || !(fl.cellSize > 0.0) || !(fl.cellHeight > 0.0))
             {
-                error = "bad-index: the floor's piece table falls";
+                error = "header: the floor's map, tile or cells are none";
                 return false;
             }
-            for (std::size_t r = fl.pieceRuns[p]; r < fl.pieceRuns[p + 1]; ++r)
+            std::size_t const runs = fl.runRow.size();
+            if (fl.pieceRuns.empty() || fl.pieceRuns.front() != 0 || fl.pieceRuns.back() != runs ||
+                fl.runCol.size() != runs || fl.runLen.size() != runs || runs > 0xfffffffeu ||
+                fl.heights.size() > 0xfffffffeu)
             {
-                bool const first = r == fl.pieceRuns[p];
-                if (!fl.runLen[r] || fl.runRow[r] >= fl.cells || fl.runCol[r] + fl.runLen[r] > fl.cells ||
-                    (!first && (fl.runRow[r] < fl.runRow[r - 1] ||
-                                (fl.runRow[r] == fl.runRow[r - 1] &&
-                                 fl.runCol[r] <= fl.runCol[r - 1] + fl.runLen[r - 1]))))
+                error = "bad-index: the floor's run tables do not fit each other";
+                return false;
+            }
+            std::size_t cells = 0;
+            for (std::size_t p = 0; p + 1 < fl.pieceRuns.size(); ++p)
+            {
+                if (fl.pieceRuns[p + 1] < fl.pieceRuns[p])
                 {
-                    error = "bad-run: run " + std::to_string(r) + " of piece " + std::to_string(p) +
-                            " is empty, off the tile, out of order or touches the run before it";
+                    error = "bad-index: the floor's piece table falls";
                     return false;
                 }
-                cells += fl.runLen[r];
+                for (std::size_t r = fl.pieceRuns[p]; r < fl.pieceRuns[p + 1]; ++r)
+                {
+                    bool const first = r == fl.pieceRuns[p];
+                    if (!fl.runLen[r] || fl.runRow[r] >= fl.cells || fl.runCol[r] + fl.runLen[r] > fl.cells ||
+                        (!first && (fl.runRow[r] < fl.runRow[r - 1] ||
+                                    (fl.runRow[r] == fl.runRow[r - 1] &&
+                                     fl.runCol[r] <= fl.runCol[r - 1] + fl.runLen[r - 1]))))
+                    {
+                        error = "bad-run: run " + std::to_string(r) + " of piece " + std::to_string(p) +
+                                " is empty, off the tile, out of order or touches the run before it";
+                        return false;
+                    }
+                    cells += fl.runLen[r];
+                }
             }
+            if (cells != fl.heights.size())
+            {
+                error = "bad-run: the runs hold " + std::to_string(cells) + " cells, the heights " +
+                        std::to_string(fl.heights.size());
+                return false;
+            }
+            return true;
         }
-        if (cells != fl.heights.size())
-        {
-            error = "bad-run: the runs hold " + std::to_string(cells) + " cells, the heights " +
-                    std::to_string(fl.heights.size());
+    }
+
+    bool serializeFloor(FloorHeights const& fl, std::vector<std::uint8_t>& bytes, std::string& error)
+    {
+        bytes.clear();
+        if (!validateFloor(fl, error))
             return false;
-        }
+        std::size_t const runs = fl.runRow.size();
 
         std::string const header =
             "{\"format\":\"mesh-floor\",\"version\":" + std::to_string(VERSION) + ",\"map\":" +
@@ -504,4 +516,528 @@ namespace MMAP::MeshStage
         }
         return true;
     }
-}
+
+    namespace
+    {
+        // A JSON text read as far as the headers need: objects, arrays, strings,
+        // numbers and literals
+        struct Json
+        {
+            char const* p;
+            char const* end;
+
+            void Space()
+            {
+                while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r'))
+                    ++p;
+            }
+
+            bool Eat(char c)
+            {
+                Space();
+                if (p >= end || *p != c)
+                    return false;
+                ++p;
+                return true;
+            }
+
+            bool String(std::string& out)
+            {
+                if (!Eat('"'))
+                    return false;
+                out.clear();
+                while (p < end && *p != '"')
+                {
+                    if (*p == '\\' && ++p >= end)
+                        return false;
+                    out += *p++;
+                }
+                return Eat('"');
+            }
+
+            bool Number(double& v)
+            {
+                Space();
+                auto const [next, ec] = std::from_chars(p, end, v);
+                if (ec != std::errc())
+                    return false;
+                p = next;
+                return true;
+            }
+
+            bool Literal(char const* word)
+            {
+                std::size_t const n = std::strlen(word);
+                if (static_cast<std::size_t>(end - p) < n || std::memcmp(p, word, n))
+                    return false;
+                p += n;
+                return true;
+            }
+
+            bool Skip(int depth)
+            {
+                Space();
+                if (p >= end || depth > 64)
+                    return false;
+                if (*p == '"')
+                {
+                    std::string ignored;
+                    return String(ignored);
+                }
+                if (*p == '{' || *p == '[')
+                {
+                    bool const object = *p == '{';
+                    char const close = object ? '}' : ']';
+                    ++p;
+                    if (Eat(close))
+                        return true;
+                    do
+                    {
+                        std::string key;
+                        if (object && (!String(key) || !Eat(':')))
+                            return false;
+                        if (!Skip(depth + 1))
+                            return false;
+                    } while (Eat(','));
+                    return Eat(close);
+                }
+                if (Literal("true") || Literal("false") || Literal("null"))
+                    return true;
+                double ignored;
+                return Number(ignored);
+            }
+
+            bool Done()
+            {
+                Space();
+                return p == end;
+            }
+        };
+
+        bool whole(double v, double lo, double hi) { return v == std::floor(v) && v >= lo && v <= hi; }
+
+        // The keys of a header object, each handed to `key` with the text at its value;
+        // false at the first fault
+        template <class F>
+        bool headerKeys(std::string const& text, std::string const& format, std::string& error, F&& key)
+        {
+            Json j{ text.data(), text.data() + text.size() };
+            bool formatSeen = false;
+            if (!j.Eat('{'))
+            {
+                error = "header: the header is no JSON object";
+                return false;
+            }
+            if (!j.Eat('}'))
+            {
+                do
+                {
+                    std::string name;
+                    if (!j.String(name) || !j.Eat(':'))
+                    {
+                        error = "header: a key is no string";
+                        return false;
+                    }
+                    if (name == "format")
+                    {
+                        std::string value;
+                        if (!j.String(value) || value != format)
+                        {
+                            error = "header: the format is not " + format;
+                            return false;
+                        }
+                        formatSeen = true;
+                    }
+                    else if (name == "version")
+                    {
+                        double value;
+                        if (!j.Number(value) || value != VERSION)
+                        {
+                            error = "header: the header's version is not " + std::to_string(VERSION);
+                            return false;
+                        }
+                    }
+                    else if (!key(name, j))
+                    {
+                        if (error.empty())
+                            error = "header: " + name + " is not what the format holds";
+                        return false;
+                    }
+                } while (j.Eat(','));
+                if (!j.Eat('}'))
+                {
+                    error = "header: the object is not closed";
+                    return false;
+                }
+            }
+            if (!j.Done() || !formatSeen)
+            {
+                error = "header: text after the object, or no format";
+                return false;
+            }
+            return true;
+        }
+
+        struct Reader
+        {
+            std::uint8_t const* data;
+            std::size_t size;
+            std::size_t at = 0;
+
+            bool Has(std::uint64_t bytes) const { return bytes <= size - at; }
+
+            std::uint32_t U32()
+            {
+                std::uint32_t const v = std::uint32_t(data[at]) | std::uint32_t(data[at + 1]) << 8 |
+                                        std::uint32_t(data[at + 2]) << 16 | std::uint32_t(data[at + 3]) << 24;
+                at += 4;
+                return v;
+            }
+
+            std::vector<std::uint32_t> Table(std::uint64_t n)
+            {
+                std::vector<std::uint32_t> t(static_cast<std::size_t>(n));
+                for (std::uint32_t& v : t)
+                    v = U32();
+                return t;
+            }
+
+            std::vector<std::uint16_t> Table16(std::uint64_t n)
+            {
+                std::vector<std::uint16_t> t(static_cast<std::size_t>(n));
+                for (std::uint16_t& v : t)
+                {
+                    v = static_cast<std::uint16_t>(data[at] | data[at + 1] << 8);
+                    at += 2;
+                }
+                at = (at + 3) & ~std::size_t(3);
+                return t;
+            }
+        };
+
+        std::uint64_t padded(std::uint64_t bytes) { return (bytes + 3) & ~std::uint64_t(3); }
+
+        // magic, version and header; false with `error` set
+        bool readFront(Reader& r, std::uint32_t magic, std::string& header, std::string& error)
+        {
+            if (!r.Has(12))
+            {
+                error = "truncated: " + std::to_string(r.size) + " bytes hold no front";
+                return false;
+            }
+            if (r.U32() != magic)
+            {
+                error = "bad-magic: the file does not begin with its format's mark";
+                return false;
+            }
+            std::uint32_t const version = r.U32();
+            if (version != VERSION)
+            {
+                error = "bad-version: version " + std::to_string(version) + ", this reader knows " +
+                        std::to_string(VERSION);
+                return false;
+            }
+            std::uint32_t const length = r.U32();
+            if (!r.Has(length) || padded(r.at + length) > r.size)
+            {
+                error = "truncated: the header runs past the end";
+                return false;
+            }
+            header.assign(reinterpret_cast<char const*>(r.data + r.at), length);
+            r.at = static_cast<std::size_t>(padded(r.at + length));
+            return true;
+        }
+
+        bool readBack(Reader& r, std::string& error)
+        {
+            if (r.U32() != END)
+            {
+                error = "bad-end: no end mark where the counts end";
+                return false;
+            }
+            if (r.at != r.size)
+            {
+                error = "trailing: " + std::to_string(r.size - r.at) + " bytes after the end mark";
+                return false;
+            }
+            return true;
+        }
+
+        bool prefix(std::vector<std::uint32_t> const& table, std::uint64_t length)
+        {
+            if (table.front() != 0 || table.back() != length)
+                return false;
+            for (std::size_t k = 1; k < table.size(); ++k)
+                if (table[k] < table[k - 1])
+                    return false;
+            return true;
+        }
+
+        bool readAll(std::string const& path, std::vector<std::uint8_t>& bytes, std::string& error)
+        {
+            std::ifstream in(path, std::ios::binary | std::ios::ate);
+            if (!in)
+            {
+                error = "the file " + path + " could not be opened";
+                return false;
+            }
+            std::streamoff const size = in.tellg();
+            bytes.resize(static_cast<std::size_t>(size));
+            in.seekg(0);
+            in.read(reinterpret_cast<char*>(bytes.data()), size);
+            if (!in)
+            {
+                error = "the file " + path + " could not be read";
+                return false;
+            }
+            return true;
+        }
+    } // namespace
+
+    bool parse(std::uint8_t const* data, std::size_t size, Stage& st, std::string& error)
+    {
+        st = Stage();
+        Reader r{ data, size };
+        std::string header;
+        if (!readFront(r, MAGIC, header, error))
+            return false;
+        bool map = false;
+        bool tile = false;
+        bool stage = false;
+        bool const keys = headerKeys(header, "mesh-stage", error,
+                                     [&](std::string const& name, Json& j)
+                                     {
+                                         double a;
+                                         double b;
+                                         if (name == "map")
+                                         {
+                                             if (!j.Number(a) || !whole(a, -1e6, 1e6))
+                                                 return false;
+                                             st.map = static_cast<int>(a);
+                                             return map = true;
+                                         }
+                                         if (name == "tile")
+                                         {
+                                             if (!j.Eat('[') || !j.Number(a) || !j.Eat(',') || !j.Number(b) ||
+                                                 !j.Eat(']') || !whole(a, -1e6, 1e6) || !whole(b, -1e6, 1e6))
+                                                 return false;
+                                             st.tileX = static_cast<int>(a);
+                                             st.tileY = static_cast<int>(b);
+                                             return tile = true;
+                                         }
+                                         if (name == "stage")
+                                             return stage = j.String(st.stage);
+                                         if (name == "params")
+                                         {
+                                             if (!j.Eat('{'))
+                                                 return false;
+                                             if (j.Eat('}'))
+                                                 return true;
+                                             do
+                                             {
+                                                 std::string param;
+                                                 if (!j.String(param) || !j.Eat(':') || !j.Number(a))
+                                                     return false;
+                                                 st.params.push_back({ param, a });
+                                             } while (j.Eat(','));
+                                             return j.Eat('}');
+                                         }
+                                         if (name == "frame" || name == "winding")
+                                             return j.Skip(0);
+                                         j.Space();
+                                         char const* const from = j.p;
+                                         if (!j.Skip(0))
+                                             return false;
+                                         st.fields.push_back({ name, std::string(from, j.p) });
+                                         return true;
+                                     });
+        if (!keys)
+            return false;
+        if (!map || !tile || !stage)
+        {
+            error = "header: map, tile or stage missing";
+            return false;
+        }
+        if (!r.Has(28))
+        {
+            error = "truncated: no counts";
+            return false;
+        }
+        std::uint64_t c[7];
+        for (std::uint64_t& v : c)
+            v = r.U32();
+        std::uint64_t const need = 12 * c[0] + padded(c[0]) + 4 * c[1] + 4 * (c[1] + 1) + 4 * (c[2] + 1) + 4 * c[3] +
+                                   16 * c[4] + 4 * (c[5] + 1) + 4 * c[5] + 4 * c[6] + 4;
+        if (!r.Has(need))
+        {
+            error = "truncated: the counts need " + std::to_string(need) + " bytes, the file holds " +
+                    std::to_string(r.size - r.at);
+            return false;
+        }
+        st.points.resize(static_cast<std::size_t>(3 * c[0]));
+        for (float& v : st.points)
+        {
+            std::uint32_t const bits = r.U32();
+            std::memcpy(&v, &bits, 4);
+        }
+        st.flags.assign(data + r.at, data + r.at + c[0]);
+        r.at += static_cast<std::size_t>(padded(c[0]));
+        std::vector<std::uint32_t> const area = r.Table(c[1]);
+        std::vector<std::uint32_t> const pieceLoops = r.Table(c[1] + 1);
+        std::vector<std::uint32_t> const loopStart = r.Table(c[2] + 1);
+        std::vector<std::uint32_t> const loopIdx = r.Table(c[3]);
+        st.tris = r.Table(3 * c[4]);
+        st.triPiece = r.Table(c[4]);
+        std::vector<std::uint32_t> const polyStart = r.Table(c[5] + 1);
+        std::vector<std::uint32_t> const polyPiece = r.Table(c[5]);
+        std::vector<std::uint32_t> const polyIdx = r.Table(c[6]);
+        if (!readBack(r, error))
+            return false;
+        if (!prefix(pieceLoops, c[2]) || !prefix(loopStart, c[3]) || !prefix(polyStart, c[6]))
+        {
+            error = "bad-index: a prefix table does not start at 0, falls or does not "
+                    "end at its list's length";
+            return false;
+        }
+        st.pieces.resize(area.size());
+        for (std::size_t i = 0; i < area.size(); ++i)
+        {
+            st.pieces[i].area = area[i];
+            for (std::uint32_t l = pieceLoops[i]; l < pieceLoops[i + 1]; ++l)
+                st.pieces[i].loops.emplace_back(loopIdx.begin() + loopStart[l], loopIdx.begin() + loopStart[l + 1]);
+        }
+        st.polys.resize(polyPiece.size());
+        for (std::size_t k = 0; k < polyPiece.size(); ++k)
+        {
+            st.polys[k].piece = polyPiece[k];
+            st.polys[k].corners.assign(polyIdx.begin() + polyStart[k], polyIdx.begin() + polyStart[k + 1]);
+        }
+        if (!validate(st, error))
+            return false;
+        for (std::size_t k = 0; k < st.polys.size(); ++k)
+        {
+            std::vector<std::uint32_t> const& p = st.polys[k].corners;
+            std::size_t const n = p.size();
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                float const* a = &st.points[p[i] * std::size_t(3)];
+                float const* b = &st.points[p[(i + 1) % n] * std::size_t(3)];
+                float const* d = &st.points[p[(i + 2) % n] * std::size_t(3)];
+                double const turn =
+                    (double(b[0]) - a[0]) * (double(d[1]) - b[1]) - (double(b[1]) - a[1]) * (double(d[0]) - b[0]);
+                if (turn < 0.0)
+                {
+                    error = "not-convex: polygon " + std::to_string(k) + " turns right at corner " +
+                            std::to_string((i + 1) % n);
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    bool readFile(std::string const& path, Stage& stage, std::string& error)
+    {
+        std::vector<std::uint8_t> bytes;
+        return readAll(path, bytes, error) && parse(bytes.data(), bytes.size(), stage, error);
+    }
+
+    double param(Stage const& stage, std::string const& name, double fallback)
+    {
+        for (auto const& [key, value] : stage.params)
+            if (key == name)
+                return value;
+        return fallback;
+    }
+
+    std::string const* field(Stage const& stage, std::string const& name)
+    {
+        for (auto const& [key, json] : stage.fields)
+            if (key == name)
+                return &json;
+        return nullptr;
+    }
+
+    bool parseFloor(std::uint8_t const* data, std::size_t size, FloorHeights& fl, std::string& error)
+    {
+        fl = FloorHeights();
+        Reader r{ data, size };
+        std::string header;
+        if (!readFront(r, FLOOR_MAGIC, header, error))
+            return false;
+        int seen = 0;
+        bool const keys =
+            headerKeys(header, "mesh-floor", error,
+                       [&](std::string const& name, Json& j)
+                       {
+                           double a;
+                           double b;
+                           if (name == "tile")
+                           {
+                               if (!j.Eat('[') || !j.Number(a) || !j.Eat(',') || !j.Number(b) || !j.Eat(']') ||
+                                   !whole(a, -1e6, 1e6) || !whole(b, -1e6, 1e6))
+                                   return false;
+                               fl.tileX = static_cast<int>(a);
+                               fl.tileY = static_cast<int>(b);
+                               seen |= 1;
+                               return true;
+                           }
+                           char const* const names[] = { "map", "cells", "cell", "cellHeight", "x0", "y0", "z0" };
+                           for (int k = 0; k < 7; ++k)
+                           {
+                               if (name != names[k])
+                                   continue;
+                               if (!j.Number(a) || (k != 2 && k != 3 && !whole(a, -9e15, 9e15)))
+                                   return false;
+                               seen |= 2 << k;
+                               if (k == 0)
+                                   fl.map = whole(a, -1e6, 1e6) ? static_cast<int>(a) : -1;
+                               else if (k == 1)
+                                   fl.cells = whole(a, 0, 1e6) ? static_cast<int>(a) : 0;
+                               else if (k == 2)
+                                   fl.cellSize = a;
+                               else if (k == 3)
+                                   fl.cellHeight = a;
+                               else
+                                   (k == 4 ? fl.x0 : k == 5 ? fl.y0 : fl.z0) = static_cast<std::int64_t>(a);
+                               return true;
+                           }
+                           return j.Skip(0);
+                       });
+        if (!keys)
+            return false;
+        if (seen != 0xff)
+        {
+            error = "header: the floor's map, tile, cells, cell, cellHeight, x0, y0 or "
+                    "z0 missing";
+            return false;
+        }
+        if (!r.Has(12))
+        {
+            error = "truncated: no counts";
+            return false;
+        }
+        std::uint64_t const pieces = r.U32();
+        std::uint64_t const runs = r.U32();
+        std::uint64_t const cells = r.U32();
+        std::uint64_t const need = 4 * (pieces + 1) + 3 * padded(2 * runs) + padded(2 * cells) + 4;
+        if (!r.Has(need))
+        {
+            error = "truncated: the counts need " + std::to_string(need) + " bytes, the file holds " +
+                    std::to_string(r.size - r.at);
+            return false;
+        }
+        fl.pieceRuns = r.Table(pieces + 1);
+        fl.runRow = r.Table16(runs);
+        fl.runCol = r.Table16(runs);
+        fl.runLen = r.Table16(runs);
+        fl.heights = r.Table16(cells);
+        return readBack(r, error) && validateFloor(fl, error);
+    }
+
+    bool readFloorFile(std::string const& path, FloorHeights& floor, std::string& error)
+    {
+        std::vector<std::uint8_t> bytes;
+        return readAll(path, bytes, error) && parseFloor(bytes.data(), bytes.size(), floor, error);
+    }
+} // namespace MMAP::MeshStage

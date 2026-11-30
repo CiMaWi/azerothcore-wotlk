@@ -70,6 +70,21 @@ namespace MMAP::MeshStage
 
     bool writeFile(std::string const& path, Stage const& stage, std::string& error);
 
+    // The stage file's bytes read back, as the hub's reader (tools/nav/lib/mesh-stage.js) reads them: false with
+    // `error` set, which begins with the reader's code (truncated, trailing, bad-magic, bad-version, bad-end, header,
+    // the writer's refusals, not-convex). The header's params come back as numbers and its other fields (except
+    // format, version, frame and winding) as their JSON text, in the file's order, so the bytes written again are
+    // the bytes read.
+    bool parse(std::uint8_t const* data, std::size_t size, Stage& stage, std::string& error);
+
+    bool readFile(std::string const& path, Stage& stage, std::string& error);
+
+    // A header parameter of the stage, or `fallback` where it has none
+    double param(Stage const& stage, std::string const& name, double fallback);
+
+    // A free header field's JSON text, or null where the stage has none
+    std::string const* field(Stage const& stage, std::string const& name);
+
     // The borders stage's sidecar, <MMMXXYY>.mfloor beside the stage file: the floor's heights inside every piece,
     // which the later stages and the score read (a borders file holds loop points only). Its format is described
     // with the stage file's, in the hub's tools/nav/lib/mesh-stage.js. Piece i is the stage file's piece i; its cells
@@ -99,6 +114,12 @@ namespace MMAP::MeshStage
     bool serializeFloor(FloorHeights const& floor, std::vector<std::uint8_t>& bytes, std::string& error);
 
     bool writeFloorFile(std::string const& path, FloorHeights const& floor, std::string& error);
+
+    // The heights file read back (readFloor's codes: truncated, trailing, bad-magic, bad-version, bad-end, header,
+    // bad-index, bad-run)
+    bool parseFloor(std::uint8_t const* data, std::size_t size, FloorHeights& floor, std::string& error);
+
+    bool readFloorFile(std::string const& path, FloorHeights& floor, std::string& error);
 }
 
 #endif
