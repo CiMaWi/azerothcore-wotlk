@@ -1329,6 +1329,7 @@ namespace MMAP::MeshBorders
         std::string error;
         if (!tableFits(floor, params, error) || borders.pieceOf.size() != floor.Floors() ||
             borders.pointCorner.size() != borders.stage.flags.size() ||
+            borders.stage.points.size() != borders.pointCorner.size() * 3 ||
             heights.pieceRuns.size() != borders.stage.pieces.size() + 1 ||
             heights.cells != floor.size - 2 * params.apron)
         {
@@ -1352,14 +1353,20 @@ namespace MMAP::MeshBorders
         std::vector<Step> steps;
         std::vector<std::uint64_t> rises; // a piece's steps along world x: row, column, and whether the row ends
         std::vector<std::uint64_t> places;
+        std::vector<std::uint64_t> uses; // a piece's points, each with the loop that passes it
         for (std::uint32_t p = 0; p < pieces; ++p)
         {
             std::string const name = "piece " + std::to_string(p);
             rises.clear();
             places.clear();
-            for (std::vector<std::uint32_t> const& loop : borders.stage.pieces[p].loops)
+            uses.clear();
+            std::vector<std::vector<std::uint32_t>> const& loops = borders.stage.pieces[p].loops;
+            for (std::size_t l = 0; l < loops.size(); ++l)
             {
+                std::vector<std::uint32_t> const& loop = loops[l];
                 bool closed = loop.size() >= 4;
+                bool placed = true;
+                std::int64_t area2 = 0; // twice the loop's area in world x, y, as buildBorders counts it
                 for (std::size_t k = 0; closed && k < loop.size(); ++k)
                 {
                     std::uint32_t const from = loop[k];
@@ -1387,10 +1394,41 @@ namespace MMAP::MeshBorders
                     if (ax == bx)
                         rises.push_back(static_cast<std::uint64_t>(std::min(az, bz)) << 32 |
                                         static_cast<std::uint64_t>(ax) << 1 | (bz > az ? 0u : 1u));
+                    area2 += static_cast<std::int64_t>(az) * bx - static_cast<std::int64_t>(bz) * ax;
+                    uses.push_back(static_cast<std::uint64_t>(from) << 32 | l);
+
+                    // the step ends at the point of the piece's cell on its right, where buildBorders put it: at
+                    // the corner, at the height of the floors that meet the cell there (floors that wind round a
+                    // corner have no one height to compare)
+                    int const cx = bx > ax ? ax : bx < ax ? bx : bz > az ? ax : ax - 1;
+                    int const cz = bx > ax ? az - 1 : bx < ax ? az : bz > az ? az : bz;
+                    std::uint32_t const cell = t.inTable(cx, cz) ? t.pieceFloor(cx, cz, p) : NO_FLOOR;
+                    if (cell == NO_FLOOR)
+                    {
+                        placed = false;
+                        continue;
+                    }
+                    Corner const c = t.corner(cell, cx == bx ? (cz == bz ? 2 : 1) : (cz == bz ? 3 : 0), bx, bz);
+                    float const* const at = &borders.stage.points[to * std::size_t(3)];
+                    if (at[0] != static_cast<float>(static_cast<double>(floor.cellZ0 + bz) * floor.cellSize) ||
+                        at[1] != static_cast<float>(static_cast<double>(floor.cellX0 + bx) * floor.cellSize) ||
+                        (!c.stacked &&
+                         at[2] != static_cast<float>(static_cast<double>(floor.cellY0 + c.height) * floor.cellHeight)))
+                        placed = false;
                 }
                 if (!closed)
                     fault(check.openLoops, name + " has a loop that is no closed walk of single cell sides");
+                else if ((area2 > 0) != (l == 0))
+                    fault(check.crossings, name + " has a hole before its outer loop or a loop the wrong way round");
+                if (closed && !placed)
+                    fault(check.misplacedPoints, name + " has a loop with a point that is not its floor's at the "
+                                                        "corner");
             }
+
+            std::sort(uses.begin(), uses.end());
+            for (std::size_t k = 1; k < uses.size(); ++k)
+                if (uses[k] != uses[k - 1] && uses[k] >> 32 == uses[k - 1] >> 32)
+                    fault(check.crossings, name + " has two loops that share a point");
 
             std::sort(places.begin(), places.end());
             for (std::size_t k = 1; k < places.size(); ++k)

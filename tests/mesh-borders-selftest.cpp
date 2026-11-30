@@ -32,7 +32,8 @@
 //      its hole, a floor that comes back to its own corner higher up, a link one way only;
 //   9. the random scenes again: the same slow check on each, the same borders from another window size and from a
 //      second run, two tiles side by side writing the same points along their edge, and the stage's own check of
-//      whole tiles (MeshBorders::checkBorders) against five faults made on purpose.
+//      whole tiles (MeshBorders::checkBorders) against faults made on purpose (the pond's seven, a storey walked
+//      on another's points, a touch split into two loops).
 // Run by the hub's tools/selftests.js (tests/selftests.json).
 //
 // Arguments: --seed N (of the random scenes; printed), --scenes N (how many), --write FILE (also writes the small
@@ -2303,6 +2304,15 @@ void pieceScenes(std::string const& writeDir)
                     break;
                 }
             });
+            BorderCheck const holeFirst = broken([bankAt](Tile& bad)
+            {
+                auto& loops = bad.borders.stage.pieces[bankAt].loops;
+                std::swap(loops[0], loops[1]);
+            });
+            BorderCheck const raised = broken([waterAt](Tile& bad)
+            {
+                bad.borders.stage.points[bad.borders.stage.pieces[waterAt].loops[0][0] * 3ull + 2] += 1.0f;
+            });
             Tile bad = t;
             ownShore(bad);
             PieceFacts ignored;
@@ -2310,6 +2320,9 @@ void pieceScenes(std::string const& writeDir)
                       twoShores.unsharedBorders > 0 && lostFloor.unpieced > 0 && !borderFault(bad, ignored).empty(),
                   "pond: the stage's check of whole tiles catches a hole turned round, a hole left out, a loop out "
                   "of step, a shore of two sets of points and a floor in no piece");
+            check(holeFirst.crossings > 0 && raised.misplacedPoints > 0 && twoShores.misplacedPoints == 0,
+                  "pond: the stage's check of whole tiles catches a hole listed before its outer loop and a point "
+                  "off its floor's height");
 
             if (!writeDir.empty())
             {
@@ -2330,9 +2343,21 @@ void pieceScenes(std::string const& writeDir)
             geo.box(-5.0, -5.0, 30.0, 30.0, h - 0.4, h);
         Tile const t = scene("stacked floors", geo, bp);
         if (t.ok)
+        {
             check(t.borders.stats.pieces == 4 && t.borders.stats.points == 16u * cells &&
                       facts.levels == 4ll * cells,
                   "stacked floors: four pieces, each with its own points over the same places");
+            // two storeys of the same plan walked on each other's points: every other fact of the loops still holds
+            Tile bad = t;
+            if (bad.borders.stage.pieces.size() >= 2)
+                std::swap(bad.borders.stage.pieces[0].loops, bad.borders.stage.pieces[1].loops);
+            BorderCheck const otherStorey =
+                MeshBorders::checkBorders(bad.built.floor, bad.params, bad.borders, bad.heights);
+            check(otherStorey.misplacedPoints > 0 && !otherStorey.openLoops && !otherStorey.crossings &&
+                      !otherStorey.floorMismatch,
+                  "stacked floors: the stage's check of whole tiles catches a piece walked on another storey's "
+                  "points");
+        }
     }
 }
 
@@ -2409,6 +2434,34 @@ void handTables()
                       t.borders.stats.junctions == 1,
                   "a piece that touches itself round a hole: one piece and one loop, which walks the hole too and "
                   "passes the corner twice, never through itself");
+        if (t.ok && t.borders.stage.pieces.size() == 1 && t.borders.stage.pieces[0].loops.size() == 1)
+        {
+            // the same sides as an outer loop and a hole that share the corner's point: not what the stage writes
+            Tile bad = t;
+            auto& loops = bad.borders.stage.pieces[0].loops;
+            std::size_t from = 0;
+            std::size_t to = 0;
+            for (std::size_t i = 0; i < loops[0].size() && !to; ++i)
+                for (std::size_t k = i + 1; k < loops[0].size() && !to; ++k)
+                    if (loops[0][i] == loops[0][k])
+                    {
+                        from = i;
+                        to = k;
+                    }
+            std::vector<std::uint32_t> part(loops[0].begin() + static_cast<std::ptrdiff_t>(from),
+                                            loops[0].begin() + static_cast<std::ptrdiff_t>(to));
+            loops[0].erase(loops[0].begin() + static_cast<std::ptrdiff_t>(from),
+                           loops[0].begin() + static_cast<std::ptrdiff_t>(to));
+            loops.push_back(part);
+            if (loops[0].size() < loops[1].size())
+                std::swap(loops[0], loops[1]); // the hole is one cell, the shorter walk
+            BorderCheck const twoLoops =
+                MeshBorders::checkBorders(bad.built.floor, bad.params, bad.borders, bad.heights);
+            check(to > 0 && twoLoops.crossings == 1 && !twoLoops.openLoops && !twoLoops.floorMismatch &&
+                      !twoLoops.misplacedPoints,
+                  "a piece that touches itself round a hole: the stage's check catches the walk split into two "
+                  "loops that share the corner's point");
+        }
     }
     {
         Tile t = handTile({ ".bcd", ".a.e", "..gf", "...." });

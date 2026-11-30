@@ -219,8 +219,11 @@ namespace MMAP::MeshBorders
     {
         std::uint64_t openLoops = 0;       // loops that are no closed walk of single cell sides
         std::uint64_t crossings = 0;       // pieces whose loops cross, lie outside their outer loop, inside another
-                                           // hole or the wrong way round, or use a cell side twice
+                                           // hole or the wrong way round, use a cell side twice or share a point,
+                                           // or whose first loop is not the outer one
         std::uint64_t doubledPoints = 0;   // places where one piece has two points
+        std::uint64_t misplacedPoints = 0; // loops with a point that is not at its corner and at the height of the
+                                           // floors that meet the piece's cell there (another storey's point)
         std::uint64_t floorMismatch = 0;   // pieces whose loops do not enclose their cells, row for row
         std::uint64_t unsharedBorders = 0; // cell sides between two pieces that are not the same two points on both
         std::uint64_t unpieced = 0;        // floors of the tile in no piece
@@ -229,7 +232,8 @@ namespace MMAP::MeshBorders
 
         bool Ok() const
         {
-            return !openLoops && !crossings && !doubledPoints && !floorMismatch && !unsharedBorders && !unpieced;
+            return !openLoops && !crossings && !doubledPoints && !misplacedPoints && !floorMismatch &&
+                   !unsharedBorders && !unpieced;
         }
     };
 
