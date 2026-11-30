@@ -237,7 +237,8 @@ namespace MMAP
         tables->rims = Acore::CornerPath::BuildRims(*navMesh);
         tables->cornerFloor = Acore::CornerPath::BuildPieces(*navMesh, floor);
         if (tables->tileCount)
-            LOG_INFO("maps", "MMAP: map {:03} holds all its {} tiles ({} ms); corner tables over {} floor polygons ({} ms)",
+            LOG_INFO("maps",
+                     "MMAP: map {:03} holds all its {} tiles ({} ms); corner tables over {} floor polygons ({} ms)",
                      mapId, tables->tileCount, loadMs, tables->cornerFloor.PolygonCount(),
                      GetMSTimeDiffToNow(startMs) - loadMs);
 

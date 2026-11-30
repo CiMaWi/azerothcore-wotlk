@@ -1029,7 +1029,8 @@ bool PathGenerator::CornerPlace(float const* point, dtQueryFilter const& filter,
     for (int box = 0; box < 2; ++box)
     {
         ref = INVALID_POLYREF;
-        if (dtStatusSucceed(_navMeshQuery->findNearestPoly(point, extents, &filter, &ref, onPoly)) && ref != INVALID_POLYREF)
+        if (dtStatusSucceed(_navMeshQuery->findNearestPoly(point, extents, &filter, &ref, onPoly)) &&
+            ref != INVALID_POLYREF)
             return dtVdist(onPoly, point) <= CORNER_PATH_PLACE_YARDS;
 
         extents[1] = 50.0f;
@@ -1082,7 +1083,8 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
     if (hook)
         began = std::chrono::steady_clock::now();
 
-    CP::Answer const answer = CP::FindPath(*_navMesh, settings, start, goal, &_cornerTables->cornerFloor, &_cornerTables->rims);
+    CP::Answer const answer =
+        CP::FindPath(*_navMesh, settings, start, goal, &_cornerTables->cornerFloor, &_cornerTables->rims);
 
     _cornerSearch.source = _source;
     _cornerSearch.status = uint8(answer.status);
@@ -1111,7 +1113,9 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
             _searchStatus = DT_FAILURE | DT_INVALID_PARAM;
             static std::atomic<uint32> logged{0};
             if (logged.fetch_add(1, std::memory_order_relaxed) < 20)
-                LOG_ERROR("movement", "PathGenerator::BuildCornerPath: {} corner search status {} from ({}, {}, {}) to ({}, {}, {})",
+                LOG_ERROR("movement",
+                          "PathGenerator::BuildCornerPath: {} corner search status {} from ({}, {}, {}) to "
+                          "({}, {}, {})",
                           _source->GetGUID().ToString(), uint32(answer.status), startPos.x, startPos.y, startPos.z,
                           endPos.x, endPos.y, endPos.z);
         }
@@ -1177,7 +1181,8 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
     }
 }
 
-PathGenerator::Piece PathGenerator::SamePiece(WorldObject const* unit, G3D::Vector3 const& first, G3D::Vector3 const& second)
+PathGenerator::Piece PathGenerator::SamePiece(WorldObject const* unit, G3D::Vector3 const& first,
+                                              G3D::Vector3 const& second)
 {
     PathGenerator path(unit);
     if (!path._cornerTables || !path._navMesh || !path._navMeshQuery ||
