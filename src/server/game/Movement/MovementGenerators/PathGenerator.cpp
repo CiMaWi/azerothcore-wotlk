@@ -241,11 +241,24 @@ bool PathGenerator::CalculatePath(float x, float y, float z, float destX, float 
     // make sure navMesh works - we can run on map w/o mmap
     // check if the start and end point have a .mmtile loaded (can we pass via not loaded tile on the way?)
     Unit const* _sourceUnit = _source->ToUnit();
-    if (!_navMesh || !_navMeshQuery || (_sourceUnit && _sourceUnit->HasUnitState(UNIT_STATE_IGNORE_PATHFINDING)) ||
-        !HaveTile(start) || !HaveTile(dest))
+    if (!_navMesh || !_navMeshQuery || (_sourceUnit && _sourceUnit->HasUnitState(UNIT_STATE_IGNORE_PATHFINDING)))
     {
         BuildShortcut();
         _type = PathType(PATHFIND_NORMAL | PATHFIND_NOT_USING_PATH);
+        return true;
+    }
+    bool const startTile = HaveTile(start);
+    bool const destTile = HaveTile(dest);
+    if (!startTile || !destTile)
+    {
+        BuildShortcut();
+        // A unit of the corner search holds its map's whole mesh: a point outside every tile has no floor, so there is
+        // no way (pathing PA115b; DP.17: a line the mesh does not carry is no answer). Other units keep the line.
+        if (_cornerTables && !_useRaycast)
+            _type = PathType(PATHFIND_NOPATH | (startTile ? 0 : PATHFIND_FARFROMPOLY_START) |
+                             (destTile ? 0 : PATHFIND_FARFROMPOLY_END));
+        else
+            _type = PathType(PATHFIND_NORMAL | PATHFIND_NOT_USING_PATH);
         return true;
     }
 

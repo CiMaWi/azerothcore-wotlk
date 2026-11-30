@@ -152,7 +152,8 @@ class PathGenerator
         //   steep polygon under the unit, pathing PA107) adds PATHFIND_FARFROMPOLY_START, none at the end
         //   PATHFIND_FARFROMPOLY_END, and no search runs; the search's "no way joins the two" is GetSearchStatus
         //   DT_PARTIAL_RESULT, its node limit DT_OUT_OF_NODES ("nothing is known"), bad input DT_INVALID_PARAM.
-        //   There is no partial way and forceDest forces none.
+        //   An end outside every tile of the map's mesh has no floor either: its FARFROMPOLY bit, no search (pathing
+        //   PA115b; before, a straight line). There is no partial way and forceDest forces none.
         // One search per CalculatePath, on the caller's thread, with no lock: the mesh and its tables never change.
         struct CornerSearch
         {
@@ -174,14 +175,16 @@ class PathGenerator
         // Whether two points on the unit's map lie on one piece of its floor, by the search's own places (the
         // polygon within CORNER_PATH_PLACE_YARDS, the unit's filter) and the map's pieces table: SAME, a chain of
         // links joins them; APART, no way joins them; UNKNOWN for a unit that is not of the corner search, a point
-        // without a place on the floor (also one on a steep polygon) or a filter the table was not built for.
+        // without a place on the floor (also one on a steep polygon) or a filter the table was not built for. Only on
+        // the unit's map thread: the places are found with the map's query, which is not shared across threads.
         enum class Piece : uint8
         {
             UNKNOWN,
             SAME,
             APART
         };
-        [[nodiscard]] static Piece SamePiece(WorldObject const* unit, G3D::Vector3 const& first, G3D::Vector3 const& second);
+        [[nodiscard]] static Piece SamePiece(WorldObject const* unit, G3D::Vector3 const& first,
+                                             G3D::Vector3 const& second);
 
         // result getters
         [[nodiscard]] G3D::Vector3 const& GetStartPosition() const { return _startPosition; }
