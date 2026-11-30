@@ -29,6 +29,14 @@
 class Unit;
 class WorldObject;
 
+// The most nodes one corner search makes before it answers with its limit's word (CornerPath.h, Settings::maxNodes;
+// 2,000,000 nodes are about 0.3 GB and 1 s per searching thread, pathing PA105). PA115e sets the final number.
+inline constexpr std::size_t CORNER_PATH_MAX_NODES = 2000000;
+// Yards that every entry into water adds to the cost of a corner search's way (pathing PA.23, item 3)
+inline constexpr double CORNER_PATH_WATER_ENTRY_YARDS = 40.0;
+// How far from its polygon a corner search's start or end may lie (pathing PA107: today's bound)
+inline constexpr float CORNER_PATH_PLACE_YARDS = 7.0f;
+
 // 74*4.0f=296y number_of_points*interval = max_path_len
 // this is way more than actual evade range
 // I think we can safely cut those down even more
@@ -87,7 +95,11 @@ class PathGenerator
         // when set, it skips paths with too high slopes (doesn't work with StraightPath enabled)
         void SetSlopeCheck(bool checkSlope) { _slopeCheck = checkSlope; }
         void SetUseStraightPath(bool useStraightPath) { _useStraightPath = useStraightPath; }
-        void SetPathLengthLimit(float distance) { _pointPathLimit = std::min<uint32>(uint32(distance/SMOOTH_PATH_STEP_SIZE), MAX_POINT_PATH_LENGTH); }
+        void SetPathLengthLimit(float distance)
+        {
+            _pointPathLimit = std::min<uint32>(uint32(distance/SMOOTH_PATH_STEP_SIZE), MAX_POINT_PATH_LENGTH);
+            _pathLengthLimited = true;
+        }
         void SetUseRaycast(bool useRaycast) { _useRaycast = useRaycast; }
         // Adjust per-terrain Detour traversal cost on the active query
         // filter. Persists across CalculatePath calls until overwritten.
@@ -125,6 +137,51 @@ class PathGenerator
         // Called, when set, with the time of each CalculatePath in microseconds, on the caller's thread. A module's
         // performance monitor sets it once at load, before the map threads run; unset, the cost is a null test.
         static void (*CalculatePathTimeHook)(uint32 microseconds);
+
+        // The corner search (pathing PA115a, PA.23). A unit of the corner search, today a bot (the headless player of
+        // CreateFilter) on a map whose mesh has its tables, gets its world path from one Acore::CornerPath::FindPath
+        // on the map's whole mesh: turns only at corners, water at CORNER_PATH_WATER_ENTRY_YARDS per entry, what the
+        // filter leaves out is a wall. A vessel's deck and SetUseRaycast stay Detour's. What CalculatePath answers:
+        // - a way: PATHFIND_NORMAL, GetSearchStatus DT_SUCCESS. The points are the unit's place, the way's turns and
+        //   its end, with a point every SMOOTH_PATH_STEP_SIZE between two of them (SetUseStraightPath: none between)
+        //   at the mesh's height (Acore::NavHeights), then put on the ground by NormalizePath. Any length: the point
+        //   limit holds only after SetPathLengthLimit (then as before: a shortcut and PATHFIND_SHORT). With
+        //   forceDest the asked point replaces the last one (PATHFIND_NORMAL | PATHFIND_NOT_USING_PATH, as before).
+        // - no way: PATHFIND_NOPATH and the two points of a shortcut, as a caller that reads points expects them;
+        //   nobody may walk them. Why: no polygon of the floor within CORNER_PATH_PLACE_YARDS of the start (nor the
+        //   steep polygon under the unit, pathing PA107) adds PATHFIND_FARFROMPOLY_START, none at the end
+        //   PATHFIND_FARFROMPOLY_END, and no search runs; the search's "no way joins the two" is GetSearchStatus
+        //   DT_PARTIAL_RESULT, its node limit DT_OUT_OF_NODES ("nothing is known"), bad input DT_INVALID_PARAM.
+        //   There is no partial way and forceDest forces none.
+        // One search per CalculatePath, on the caller's thread, with no lock: the mesh and its tables never change.
+        struct CornerSearch
+        {
+            WorldObject const* source = nullptr;  // the unit asked for (valid during the hook's call)
+            uint8 status = 0;                     // Acore::CornerPath::Status as a number; 0: no search ran
+            uint32 waterEntries = 0;
+            uint64 nodes = 0;         // search nodes made
+            uint32 microseconds = 0;  // the search alone; 0 while CornerSearchHook is unset
+            float mapYards = 0.0f;    // the way's length on the map
+            float cost = 0.0f;        // mapYards and the water entries' price
+        };
+        [[nodiscard]] bool IsCornerSearch() const { return _cornerTables != nullptr; }
+        // What the last CalculatePath's corner search answered; status 0 when it ran none
+        [[nodiscard]] CornerSearch const& GetCornerSearch() const { return _cornerSearch; }
+        // Called, when set, after each corner search on the caller's thread (a module's performance monitor sets it
+        // once at load, before the map threads run). Unset, no clock is read.
+        static void (*CornerSearchHook)(CornerSearch const& search);
+
+        // Whether two points on the unit's map lie on one piece of its floor, by the search's own places (the
+        // polygon within CORNER_PATH_PLACE_YARDS, the unit's filter) and the map's pieces table: SAME, a chain of
+        // links joins them; APART, no way joins them; UNKNOWN for a unit that is not of the corner search, a point
+        // without a place on the floor (also one on a steep polygon) or a filter the table was not built for.
+        enum class Piece : uint8
+        {
+            UNKNOWN,
+            SAME,
+            APART
+        };
+        [[nodiscard]] static Piece SamePiece(WorldObject const* unit, G3D::Vector3 const& first, G3D::Vector3 const& second);
 
         // result getters
         [[nodiscard]] G3D::Vector3 const& GetStartPosition() const { return _startPosition; }
@@ -199,6 +256,9 @@ class PathGenerator
         dtNavMesh const* _navMesh;              // the nav mesh
         dtNavMeshQuery const* _navMeshQuery;    // the nav mesh query used to find the path
         dtStatus _searchStatus = 0;             // the last world search's status (GetSearchStatus)
+        MMAP::MeshTables const* _cornerTables = nullptr;  // set for a unit of the corner search (IsCornerSearch)
+        CornerSearch _cornerSearch;                       // the last CalculatePath's (GetCornerSearch)
+        bool _pathLengthLimited = false;                  // SetPathLengthLimit was called
 
         dtQueryFilterExt _filter;  // use single filter for all movements, update it when needed
 
@@ -221,6 +281,11 @@ class PathGenerator
         void BuildPolyPath(G3D::Vector3 const& startPos, G3D::Vector3 const& endPos);
         void BuildPointPath(float const* startPoint, float const* endPoint);
         void BuildShortcut();
+        // The corner search's answer as this path (IsCornerSearch; what it gives is said at CornerSearch)
+        void BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 const& endPos);
+        // The polygon of the filter's floor at a point by the search's two boxes (3 x 5 x 3 yd, then 3 x 50 x 3 yd)
+        // and the point on it; false when none lies within CORNER_PATH_PLACE_YARDS
+        bool CornerPlace(float const* point, dtQueryFilter const& filter, dtPolyRef& ref, float* onPoly) const;
 
         [[nodiscard]] NavTerrain GetNavTerrain(float x, float y, float z) const;
         void CreateFilter();

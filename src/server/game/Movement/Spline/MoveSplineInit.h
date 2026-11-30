@@ -97,6 +97,12 @@ namespace Movement
          */
         void MovebyPath(PointsArray const& path, int32 pointId = 0);
 
+        /* How much of a path one linear move packet carries: the packet packs its points as offsets from the middle
+         * between its ends, in 11, 11 and 10 bits of 0.25 yd (ByteBuffer::appendPackXYZ), that is 256 yd across and
+         * 128 yd up or down. Returns the index past the last point of the piece that starts at first.
+         */
+        static std::size_t PacketReach(PointsArray const& path, std::size_t first = 0);
+
         /* Initializes simple A to B motion, A is current unit's position, B is destination
          */
         void MoveTo(Vector3 const& start, Vector3 const& destination, bool generatePath = true, bool forceDestination = false);

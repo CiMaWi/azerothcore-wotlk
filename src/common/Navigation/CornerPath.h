@@ -271,6 +271,10 @@ public:
     // Two floor polygons that no chain of links joins are apart.
     bool Apart(dtPolyRef from, dtPolyRef to) const;
 
+    // True only when both are floor polygons this object holds and a chain of links joins them, whatever way the
+    // links lead: they lie on one piece. Where this and Apart are both false, nothing is known of the two.
+    bool Same(dtPolyRef from, dtPolyRef to) const;
+
     // The floor polygons it holds.
     std::size_t PolygonCount() const { return _floor; }
 

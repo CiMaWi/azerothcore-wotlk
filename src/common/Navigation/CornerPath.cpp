@@ -1945,6 +1945,15 @@ bool Pieces::Apart(dtPolyRef from, dtPolyRef to) const
     return one != NO_PIECE && other != NO_PIECE && one != other;
 }
 
+bool Pieces::Same(dtPolyRef from, dtPolyRef to) const
+{
+    std::size_t const first = Slot(from);
+    std::size_t const second = Slot(to);
+    if (first == NO_SLOT || second == NO_SLOT)
+        return false;
+    return _piece[first] != NO_PIECE && _piece[first] == _piece[second];
+}
+
 bool Pieces::BuiltFor(dtQueryFilter const& filter) const
 {
     return _mesh && filter.getIncludeFlags() == _include && filter.getExcludeFlags() == _exclude;
