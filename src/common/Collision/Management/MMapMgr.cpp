@@ -20,8 +20,12 @@
 #include "Errors.h"
 #include "Log.h"
 #include "MapDefines.h"
+#include "Timer.h"
 #include <algorithm>
+#include <cctype>
+#include <filesystem>
 #include <mutex>
+#include <system_error>
 #include <unordered_map>
 
 namespace
@@ -198,6 +202,47 @@ namespace MMAP
         LOG_ERROR("maps", "MMAP:loadMap: Could not load {:03}{:02}{:02}.mmtile into navmesh", mapId, x, y);
         dtFree(data);
         return false;
+    }
+
+    std::shared_ptr<MeshTables const> MMapMgr::LoadWholeMesh(dtNavMesh* navMesh, uint32 mapId)
+    {
+        uint32 const startMs = getMSTime();
+        std::shared_ptr<MeshTables> tables = std::make_shared<MeshTables>();
+
+        // the folder is listed once: a map's tiles are the files MMMXXYY.mmtile of its id
+        std::string const folder = Acore::StringFormat("{}/mmaps", sConfigMgr->GetOption<std::string>("DataDir", "."));
+        std::string const prefix = Acore::StringFormat("{:03}", mapId);
+        std::error_code error;
+        for (std::filesystem::directory_iterator it(folder, error), end; !error && it != end; it.increment(error))
+        {
+            std::string const name = it->path().filename().string();
+            if (name.size() != 14 || prefix.size() != 3 || name.compare(0, 3, prefix) != 0 ||
+                name.compare(7, 7, ".mmtile") != 0 ||
+                !std::all_of(name.begin() + 3, name.begin() + 7, [](unsigned char c) { return std::isdigit(c) != 0; }))
+                continue;
+
+            uint32 const x = uint32(name[3] - '0') * 10 + uint32(name[4] - '0');
+            uint32 const y = uint32(name[5] - '0') * 10 + uint32(name[6] - '0');
+            if (x >= 64 || y >= 64 || !LoadTile(navMesh, mapId, int32(x), int32(y)))
+                continue;
+
+            tables->tiles.set(x * 64 + y);
+            ++tables->tileCount;
+        }
+
+        uint32 const loadMs = GetMSTimeDiffToNow(startMs);
+        dtQueryFilter floor;
+        floor.setIncludeFlags(CORNER_FLOOR_INCLUDE);
+        floor.setExcludeFlags(CORNER_FLOOR_EXCLUDE);
+        tables->rims = Acore::CornerPath::BuildRims(*navMesh);
+        tables->cornerFloor = Acore::CornerPath::BuildPieces(*navMesh, floor);
+        if (tables->tileCount)
+            LOG_INFO("maps",
+                     "MMAP: map {:03} holds all its {} tiles ({} ms); corner tables over {} floor polygons ({} ms)",
+                     mapId, tables->tileCount, loadMs, tables->cornerFloor.PolygonCount(),
+                     GetMSTimeDiffToNow(startMs) - loadMs);
+
+        return tables;
     }
 
     ManagedNavMeshQuery MMapMgr::CreateNavMeshQuery(dtNavMesh const* navMesh, uint16 maxNodes)

@@ -36,6 +36,7 @@ MapCollisionData::MapCollisionData(Map const& map, Map const* parentMap) :
         // If we have a parent map, point our static tree and mmap nav mesh to the parent maps
         _staticVMapData._staticTree = parentMap->GetMapCollisionData().GetStaticTreeSharedPtr();
         _mmapData._navMesh = parentMap->GetMapCollisionData().GetMMapNavMeshSharedPtr();
+        _mmapData._meshTables = parentMap->GetMapCollisionData().GetMMapMeshTablesSharedPtr();
     }
     else
     {
@@ -46,6 +47,11 @@ MapCollisionData::MapCollisionData(Map const& map, Map const* parentMap) :
             _staticVMapData._staticTree = newTree;
 
         _mmapData._navMesh = MMAP::MMapMgr::LoadNavMesh(map.GetId());
+
+        // The whole mesh at once (pathing PA115a): a mesh that grows grid by grid changes under the map threads that
+        // read it, and a search on it answers "no way" for a way over a tile no grid has loaded yet.
+        if (_mmapData._navMesh && DisableMgr::IsPathfindingEnabled(&map))
+            _mmapData._meshTables = MMAP::MMapMgr::LoadWholeMesh(_mmapData._navMesh.get(), map.GetId());
     }
 }
 
@@ -62,10 +68,11 @@ int MapCollisionData::LoadVMapTile(uint32 tileX, uint32 tileY)
 
 int MapCollisionData::LoadMMapTile(uint32 tileX, uint32 tileY)
 {
-    if (!DisableMgr::IsPathfindingEnabled(&_map) || !_mmapData._navMesh)
+    if (!_mmapData._meshTables)
         return MMAP::MMAP_LOAD_RESULT_IGNORED;
 
-    return MMAP::MMapMgr::LoadTile(_mmapData._navMesh.get(), _map.GetId(), tileX, tileY);
+    // The mesh took every tile file at the map's creation (MMAP::MMapMgr::LoadWholeMesh): nothing is loaded here
+    return _mmapData._meshTables->HasTile(tileX, tileY) ? MMAP::MMAP_LOAD_RESULT_OK : MMAP::MMAP_LOAD_RESULT_ERROR;
 }
 
 bool StaticVMapCollisionData::isInLineOfSight(float x1, float y1, float z1, float x2, float y2, float z2, VMAP::ModelIgnoreFlags ignoreFlags) const

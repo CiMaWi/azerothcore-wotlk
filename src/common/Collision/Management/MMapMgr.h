@@ -19,9 +19,12 @@
 #define _MMAP_MANAGER_H
 
 #include "Common.h"
+#include "CornerPath.h"
 #include "DetourAlloc.h"
 #include "DetourExtended.h"
 #include "DetourNavMesh.h"
+#include "MapDefines.h"
+#include <bitset>
 #include <memory>
 
 //  memory management
@@ -66,6 +69,25 @@ namespace MMAP
 
     using ManagedNavMeshQuery = std::unique_ptr<dtNavMeshQuery, NavMeshQueryDeleter>;
 
+    // The floor of the units that walk by the corner search (CornerPath.h; today the bots, whose filter
+    // PathGenerator::CreateFilter makes): ground and water; magma, slime and steep ground are walls.
+    constexpr uint16 CORNER_FLOOR_INCLUDE = NAV_GROUND | NAV_WATER;
+    constexpr uint16 CORNER_FLOOR_EXCLUDE = NAV_MAGMA | NAV_SLIME | NAV_GROUND_STEEP;
+
+    // What a map's mesh has besides its tiles once all of them are loaded (MMapMgr::LoadWholeMesh, pathing PA115a),
+    // for the corner search: which tile files it took, the tiles' border vertices (the same for every filter) and
+    // the pieces of the corner floor. Made once, before any reader sees the mesh, and never changed afterwards, like
+    // the mesh itself: any thread may read both. It refers to the mesh, so its owner keeps the two together.
+    struct MeshTables
+    {
+        std::bitset<64 * 64> tiles;  // by file name MMMXXYY.mmtile: bit XX * 64 + YY
+        uint32 tileCount = 0;
+        Acore::CornerPath::Rims rims;
+        Acore::CornerPath::Pieces cornerFloor;
+
+        [[nodiscard]] bool HasTile(uint32 x, uint32 y) const { return x < 64 && y < 64 && tiles.test(x * 64 + y); }
+    };
+
     class MMapMgr
     {
     public:
@@ -74,6 +96,11 @@ namespace MMAP
 
         static std::shared_ptr<dtNavMesh> LoadNavMesh(uint32 mapId);
         static bool LoadTile(dtNavMesh* navMesh, uint32 mapId, int32 x, int32 y);
+        // Every tile file of the map loaded into its mesh, then the tables over them. For a map's creation only: it
+        // reads the disk (map 0: 515 tiles, 0.9 GB) and walks every polygon twice. The mesh must hold no tile yet
+        // and have no reader; afterwards nothing changes it, so a search on it needs no lock and "no way" is true
+        // for the whole map, not for the tiles some grid happened to load.
+        static std::shared_ptr<MeshTables const> LoadWholeMesh(dtNavMesh* navMesh, uint32 mapId);
         // A query on navMesh with a node pool of maxNodes (Detour's limit, at most 65,535): the map's query keeps
         // 1,024, the wide one (MMapData::GetWideNavMeshQuery) WIDE_SEARCH_NODES.
         static ManagedNavMeshQuery CreateNavMeshQuery(dtNavMesh const* navMesh, uint16 maxNodes = 1024);

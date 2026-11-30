@@ -61,6 +61,9 @@ class MMapData
 
 public:
     dtNavMesh const* GetNavMesh() const { return _navMesh.get(); }
+    // The mesh's tables for the corner search (MMAP::MeshTables); null on a map without a mesh or with path finding
+    // off. A map's mesh holds every tile from the map's creation and is never changed (pathing PA115a).
+    MMAP::MeshTables const* GetMeshTables() const { return _meshTables.get(); }
     dtNavMeshQuery const* GetNavMeshQuery();
     // The same with a node pool of MMAP::WIDE_SEARCH_NODES, for the searches that ask it
     // (PathGenerator::SetWideSearch), made on the first request: a map where none does holds no such query.
@@ -79,6 +82,8 @@ protected:
 
     // _navMesh is a shared_ptr as it will point to a parent maps nav mesh (if exists) to save on memory
     std::shared_ptr<dtNavMesh> _navMesh;
+    // shared with the parent map like the mesh they describe
+    std::shared_ptr<MMAP::MeshTables const> _meshTables;
     // navMeshQuery is not thread safe and needs its own instance per map
     MMAP::ManagedNavMeshQuery _navMeshQuery;
     MMAP::ManagedNavMeshQuery _wideNavMeshQuery;
@@ -105,6 +110,7 @@ public:
 
     std::shared_ptr<VMAP::StaticMapTree> const GetStaticTreeSharedPtr() const { return _staticVMapData._staticTree; }
     std::shared_ptr<dtNavMesh> const GetMMapNavMeshSharedPtr() const { return _mmapData._navMesh; }
+    std::shared_ptr<MMAP::MeshTables const> const GetMMapMeshTablesSharedPtr() const { return _mmapData._meshTables; }
 
 private:
     Map const& _map;

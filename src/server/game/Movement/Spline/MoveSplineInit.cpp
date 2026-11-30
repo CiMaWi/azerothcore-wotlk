@@ -199,12 +199,63 @@ namespace Movement
         args.flags.EnableFacingAngle();
     }
 
+    std::size_t MoveSplineInit::PacketReach(PointsArray const& path, std::size_t first)
+    {
+        // Points in a box of 250 x 250 x 124 yd lie within the packet's range of every point in it, so of the middle
+        // between the piece's ends; the rest of the range is left to the first point, which Launch replaces with the
+        // unit's place.
+        constexpr float ACROSS = 250.0f;
+        constexpr float HIGH = 124.0f;
+        if (first >= path.size())
+            return path.size();
+
+        Vector3 low = path[first];
+        Vector3 high = path[first];
+        std::size_t end = first + 1;
+        for (; end < path.size(); ++end)
+        {
+            Vector3 const lowNext = low.min(path[end]);
+            Vector3 const highNext = high.max(path[end]);
+            Vector3 const size = highNext - lowNext;
+            if (end > first + 1 && (size.x > ACROSS || size.y > ACROSS || size.z > HIGH))
+                break;
+
+            low = lowNext;
+            high = highNext;
+        }
+
+        return end;
+    }
+
+    namespace
+    {
+        // A unit of the corner search (PathGenerator::IsCornerSearch, pathing PA115a): its way is ordered as far as
+        // one move packet carries it, and without a way nothing is ordered, no straight line stands in for it (Launch
+        // returns at an empty path). False for every other unit: its order follows as before.
+        bool OrderCornerPath(MoveSplineInit& init, PathGenerator const& path, bool result)
+        {
+            if (!result || !path.IsCornerSearch())
+                return false;
+
+            PointsArray const& points = path.GetPath();
+            if (path.GetPathType() & PATHFIND_NOPATH)
+                init.MovebyPath(PointsArray());
+            else
+                init.MovebyPath(PointsArray(points.begin(), points.begin() + MoveSplineInit::PacketReach(points)));
+
+            return true;
+        }
+    }
+
     void MoveSplineInit::MoveTo(Vector3 const& start, Vector3 const& dest, bool generatePath, bool forceDestination)
     {
         if (generatePath)
         {
             PathGenerator path(unit);
             bool result = path.CalculatePath(start.x, start.y, start.z, dest.x, dest.y, dest.z, forceDestination);
+            if (OrderCornerPath(*this, path, result))
+                return;
+
             if (result && !(path.GetPathType() & PATHFIND_NOPATH))
             {
                 MovebyPath(path.GetPath());
@@ -224,6 +275,9 @@ namespace Movement
         {
             PathGenerator path(unit);
             bool result = path.CalculatePath(dest.x, dest.y, dest.z, forceDestination);
+            if (OrderCornerPath(*this, path, result))
+                return;
+
             if (result && !(path.GetPathType() & PATHFIND_NOPATH))
             {
                 MovebyPath(path.GetPath());
