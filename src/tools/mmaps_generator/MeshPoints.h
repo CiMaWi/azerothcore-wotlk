@@ -58,7 +58,9 @@
 //     point, or where their old runs did (two floors' segments on one line
 //     touch along the part of the stretch they share where their gap, linear
 //     along it, is under walkableHeight; there both old runs lay on the line);
-//     no point of the level lies between an old run and its new segment;
+//     no point of the level lies between an old run and its new segment or on
+//     it (on the half-cell lattice the points lie on: a segment through a loop
+//     point of its piece closes the floor there to a point, PA125);
 //     every loop keeps three points or more, its winding and an area; every
 //     hole stays inside its outer loop and outside the other holes.
 //   - A passage: where a ray from the middle of a border segment, across its

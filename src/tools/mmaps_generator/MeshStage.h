@@ -67,6 +67,11 @@ namespace MMAP::MeshStage
     // area in doubles.
     int orient2d(float const* a, float const* b, float const* c);
 
+    // whether p lies strictly inside the segment a-b on the half-cell lattice of step `half` (a stage point is k * half
+    // rounded, so k = round(coordinate / half) is its place there): its integer turn zero, between the ends. Stage 2
+    // keeps no segment through a loop point of its piece, which would close the floor to a point there (PA125)
+    bool latticeInside(double const* a, double const* b, double const* p, double half);
+
     // <MMMXXYY>.mstage
     std::string fileName(int map, int tileX, int tileY);
 

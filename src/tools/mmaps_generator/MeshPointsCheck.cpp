@@ -686,7 +686,8 @@ namespace MMAP::MeshPoints
                     if (!together(r.pa, r.pb, pa[q], pb[q]) &&
                         std::fabs(p[2] - (A[2] + f.t * (B[2] - A[2]))) >= fr.level)
                         continue;
-                    between = f.d == 0.0 || inside(p[0], p[1]);
+                    // on the segment on the half-cell lattice the points lie on: between
+                    between = f.d == 0.0 || MeshStage::latticeInside(A, B, p, fr.cell / 2) || inside(p[0], p[1]);
                 }
             };
             if (farthest <= bd + SLACK)

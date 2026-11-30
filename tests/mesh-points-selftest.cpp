@@ -47,6 +47,7 @@
 #include <functional>
 #include <iostream>
 #include <iterator>
+#include <numeric>
 #include <set>
 #include <string>
 #include <vector>
@@ -242,6 +243,38 @@ Input built(std::string const& name, Scene const& s)
     return in;
 }
 
+// The loop points of a piece that lie on the half-cell lattice strictly inside a segment of the same piece (PA125,
+// cause 4). Stage 3 sees the points on the lattice, so there the segment pinches the floor to nothing at the point:
+// a triangle of no area. The selftest's own integer arithmetic.
+std::uint64_t latticePinches(Stage const& st, double cell)
+{
+    double const half = cell / 2;
+    auto at = [&st, half](std::uint32_t i, int axis)
+    { return std::llround(static_cast<double>(st.points[i * 3ull + axis]) / half); };
+    std::uint64_t n = 0;
+    for (auto const& piece : st.pieces)
+    {
+        std::set<std::pair<std::int64_t, std::int64_t>> own;
+        for (auto const& loop : piece.loops)
+            for (std::uint32_t i : loop)
+                own.insert({ at(i, 0), at(i, 1) });
+        for (auto const& loop : piece.loops)
+        {
+            for (std::size_t k = 0; k < loop.size(); ++k)
+            {
+                std::uint32_t const a = loop[k];
+                std::uint32_t const b = loop[(k + 1) % loop.size()];
+                std::int64_t const dx = at(b, 0) - at(a, 0);
+                std::int64_t const dy = at(b, 1) - at(a, 1);
+                std::int64_t const g = std::gcd(dx < 0 ? -dx : dx, dy < 0 ? -dy : dy);
+                for (std::int64_t s = 1; s < g; ++s)
+                    n += own.count({ at(a, 0) + s * dx / g, at(a, 1) + s * dy / g });
+            }
+        }
+    }
+    return n;
+}
+
 // The cut without its repair: every check must pass from the cut's own rules
 PointsResult cutOf(Input const& in, std::string const& name, Stage const* const* neighbours = nullptr,
                    bool repair = false, double tolerance = 0.0)
@@ -256,6 +289,9 @@ PointsResult cutOf(Input const& in, std::string const& name, Stage const* const*
     bool const ok = MeshPoints::cutPoints(in.stage, in.heights, neighbours ? neighbours : none, p, r, error);
     check(ok, name + ": the cut runs (" + error + ")");
     check(!ok || r.check.Ok(), name + ": every check passes without a repair (" + r.check.Json() + ")");
+    std::uint64_t const pinched = ok ? latticePinches(r.stage, in.heights.cellSize) : 0;
+    check(pinched == 0, name + ": no segment runs through a loop point of its piece on the lattice (" +
+                            std::to_string(pinched) + ")");
     // the borders points a fault blames, with their flags
     for (std::size_t k = 0; ok && k < r.check.blame.size() && k < 12; ++k)
     {
@@ -786,6 +822,83 @@ void mutants()
             check(MeshPoints::checkPoints(in.stage, in.heights, none, moved).structure > 0,
                   name + ": a point moved is caught");
         }
+    }
+}
+
+// A loop pinched by the cut (PA125, cause 4, as on map 0's tiles 47/48 and 47/29): three cells of ground in an L,
+// each alone, water in the square's fourth cell and a cell of water touching the L at the two ends of the square's
+// diagonal, so these and the points beside the inner corner are fixed points.
+// The straight line between them, past the outer corner (0.19 yd at most from it), runs through the inner corner,
+// which the loop visits on its other side: the floor between them is closed to a point, and stage 3 needs a
+// triangle of no area there. The cut keeps the points that hold the passage open; the check refuses that line.
+void pinches()
+{
+    for (double cell : { C013, C0067 })
+    {
+        std::string const name = "L of three cells at " + std::to_string(cell).substr(0, 5);
+        // 8 by 8 squares of 2 by 2 cells, two cells apart; square (i, j) lacks the cell (i + j) % 4 names
+        int const missU[4] = { 0, 1, 1, 0 };
+        int const missV[4] = { 0, 0, 1, 1 };
+        std::set<std::pair<int, int>> water;
+        for (int i = 0; i < 8; ++i)
+        {
+            for (int j = 0; j < 8; ++j)
+            {
+                int const m = (i + j) % 4;
+                // the diagonal's ends (2 mu, 2 - 2 mv) and (2 - 2 mu, 2 mv); the water cell beyond each corner
+                int const ends[2][2] = { { 2 * missU[m], 2 - 2 * missV[m] }, { 2 - 2 * missU[m], 2 * missV[m] } };
+                for (auto const& e : ends)
+                    water.insert({ 4 * i + (e[0] ? 2 : -1), 4 * j + (e[1] ? 2 : -1) });
+            }
+        }
+        Scene const s = sceneOf(cell, 34,
+                                [&missU, &missV, &water](int u, int v, std::vector<Floor>& out)
+                                {
+                                    if (water.count({ u, v }))
+                                        out.push_back({ BASE, WATER });
+                                    if (u < 0 || v < 0 || u >= 32 || v >= 32 || u % 4 >= 2 || v % 4 >= 2)
+                                        return;
+                                    int const m = (u / 4 + v / 4) % 4;
+                                    bool const missing = u % 4 == missU[m] && v % 4 == missV[m];
+                                    out.push_back({ BASE, missing ? WATER : GROUND });
+                                });
+        Input const in = built(name, s);
+        if (!in.ok)
+            continue;
+        int squares = 0;
+        for (auto const& piece : in.stage.pieces)
+            squares += piece.area == GROUND ? 1 : 0;
+        check(squares == 64, name + ": 64 squares (" + std::to_string(squares) + ")");
+        check(latticePinches(in.stage, cell) == 0, name + ": stage 1 pinches no loop");
+        cutOf(in, name);
+        // mutant: every square keeps all its points but the outer corner opposite its missing cell and the two
+        // points beside that corner, so its loop runs straight through the inner corner
+        std::vector<std::uint8_t> keep(in.stage.flags.size(), 1);
+        int dropped = 0;
+        for (int i = 0; i < 8; ++i)
+        {
+            for (int j = 0; j < 8; ++j)
+            {
+                int const m = (i + j) % 4;
+                int const ou = 2 - 2 * missU[m];
+                int const ov = 2 - 2 * missV[m];
+                int const places[3][2] = { { ou, ov }, { ou, 1 }, { 1, ov } };
+                for (auto const& pl : places)
+                {
+                    std::uint32_t const q = pointAt(in.stage, s.X(4 * i + pl[0]), s.Y(4 * j + pl[1]), cell / 4);
+                    if (q != NONE)
+                    {
+                        keep[q] = 0;
+                        ++dropped;
+                    }
+                }
+            }
+        }
+        Stage cutStage;
+        PointsCheck const m = mutantCheck(in, keep, &cutStage);
+        check(dropped == 192 && latticePinches(cutStage, cell) == 64,
+              name + ": the mutant pinches every square (" + std::to_string(dropped) + " points dropped)");
+        check(m.regions == 64, name + ": the check refuses every line through an inner corner (" + m.Json() + ")");
     }
 }
 
@@ -1399,6 +1512,8 @@ void realTile(std::string const& dir, std::string const& name, double tolerance)
     std::cout << "tile " << name << ": read " << std::chrono::duration<double>(t1 - t0).count() << " s, cut "
               << std::chrono::duration<double>(t2 - t1).count() << " s, neighbours " << r.neighboursRead << "\n"
               << (ok ? r.report.Json() + "\n" + r.check.Json() : error) << "\n";
+    if (ok)
+        std::cout << "lattice pinches: " << latticePinches(r.stage, fl.cellSize) << "\n";
     // the borders points the check blames, with their flags
     for (std::size_t k = 0; ok && k < r.check.blame.size() && k < 40; ++k)
     {
@@ -1441,6 +1556,7 @@ int main(int argc, char** argv)
     mutants();
     sameEnds();
     collinearOverlap();
+    pinches();
     tiles();
     randomScenes(seed, scenes);
     std::cout << "mesh-points: " << passed << " passed, " << failed << " failed\n";

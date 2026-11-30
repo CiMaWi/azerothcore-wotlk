@@ -1055,7 +1055,8 @@ namespace MMAP::MeshPoints
                                    if (!sharePiece(ch.pa, ch.pb, pieceA[q], pieceB[q]) &&
                                        std::fabs(p[2] - (A[2] + nr.t * (B[2] - A[2]))) >= fr.level)
                                        continue;
-                                   if (nr.d == 0.0 || Inside(ch, i, j, p[0], p[1]))
+                                   if (nr.d == 0.0 || MeshStage::latticeInside(A, B, p, fr.cell / 2) ||
+                                       Inside(ch, i, j, p[0], p[1]))
                                        ok = false;
                                }
                            });

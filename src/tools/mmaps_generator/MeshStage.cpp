@@ -359,6 +359,21 @@ namespace MMAP::MeshStage
         return signOfSum(terms, 6);
     }
 
+    bool latticeInside(double const* a, double const* b, double const* p, double half)
+    {
+        if (!(half > 0.0))
+            return false;
+        auto at = [half](double v) { return std::llround(v / half); };
+        std::int64_t const ex = at(b[0]) - at(a[0]);
+        std::int64_t const ey = at(b[1]) - at(a[1]);
+        std::int64_t const px = at(p[0]) - at(a[0]);
+        std::int64_t const py = at(p[1]) - at(a[1]);
+        if (ex * py - ey * px != 0)
+            return false;
+        std::int64_t const along = ex * px + ey * py;
+        return along > 0 && along < ex * ex + ey * ey;
+    }
+
     std::string fileName(int map, int tileX, int tileY)
     {
         auto digits = [](int v, std::size_t width)
