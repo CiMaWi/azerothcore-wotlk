@@ -423,6 +423,12 @@ namespace MMAP::MeshTriangles
     // The floor rule, checked from the triangles stage and the heights file alone. Of the fit it uses nothing; of
     // the stage's code the rule's own definitions: orient2d, surfaceAt and fileTakes.
     FloorCheck checkFloor(MeshStage::Stage const& triangles, MeshStage::FloorHeights const& floor, double tolerance);
+
+    // --stage triangles: per tile of the list (stage file names' x, y), <set>/points/<name>.mstage and the heights
+    // file <set>/borders/<name>.mfloor become <set>/triangles/<name>.mstage, its header's field run the seconds and
+    // the peak MB. One printed line per tile; false where a tile is refused or a check fails.
+    bool runStage(std::string const& set, int map, std::vector<std::pair<int, int>> const& tiles,
+                  TrianglesParams const& params, double (*peakMegabytes)());
 }
 
 #endif

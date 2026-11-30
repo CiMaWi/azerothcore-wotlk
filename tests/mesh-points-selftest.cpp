@@ -28,7 +28,7 @@
 //   4. the reader: stage and heights files read back byte for byte, and what it
 //   refuses by name.
 // Options: --seed N, --scenes N, --big CELLS (times a large tile), --tile DIR
-// MMMXXYY (cuts a borders file).
+// MMMXXYY [TOLERANCE] (cuts a borders file, prints the points a fault blames).
 
 #include "MeshBorders.h"
 #include "MeshPoints.h"
@@ -778,6 +778,40 @@ void mutants()
     }
 }
 
+// Two different old runs between the same two kept points (PA122 review, N1):
+// a square of ground keeps only two opposite corners, so its loop goes there
+// along two sides and back along the other two. Each run is checked on its
+// own: both sides' far corners lie off the diagonal, and the two new segments
+// lie on each other.
+void sameEnds()
+{
+    Input const in = built("same ends", sceneOf(C013, 20,
+                                                [](int u, int v, std::vector<Floor>& out)
+                                                {
+                                                    if (u >= 0 && v >= 0 && u < 20 && v < 20)
+                                                        out.push_back({ BASE, GROUND });
+                                                }));
+    if (!in.ok)
+        return;
+    Scene s;
+    std::uint32_t const a = pointAt(in.stage, s.X(0), s.Y(0), C013 * 0.01);
+    std::uint32_t const b = pointAt(in.stage, s.X(20), s.Y(20), C013 * 0.01);
+    std::uint32_t const sideA = pointAt(in.stage, s.X(20), s.Y(0), C013 * 0.01);
+    std::uint32_t const sideB = pointAt(in.stage, s.X(0), s.Y(20), C013 * 0.01);
+    check(a != NONE && b != NONE && sideA != NONE && sideB != NONE && in.stage.pieces.size() == 1 &&
+              in.stage.pieces[0].loops.size() == 1,
+          "same ends: one square loop with its four corners");
+    if (a == NONE || b == NONE || sideA == NONE || sideB == NONE)
+        return;
+    std::vector<std::uint8_t> keep(in.stage.flags.size(), 0);
+    keep[a] = 1;
+    keep[b] = 1;
+    PointsCheck const m = mutantCheck(in, keep);
+    auto blamed = [&m](std::uint32_t q) { return std::find(m.blame.begin(), m.blame.end(), q) != m.blame.end(); };
+    check(m.segments == 2 && m.loopFaults > 0 && m.crossings > 0 && blamed(sideA) && blamed(sideB),
+          "same ends: both runs between the two corners are checked (" + m.Json() + ")");
+}
+
 // Two neighbouring tiles of one scene (the second at higher world y): each
 // keeps the same edge points, with and without a junction that only one of them
 // flags
@@ -1111,7 +1145,7 @@ void big(int cells)
               << std::chrono::duration<double>(t2 - t1).count() << " s, " << (ok ? r.check.Json() : error) << "\n";
 }
 
-void realTile(std::string const& dir, std::string const& name)
+void realTile(std::string const& dir, std::string const& name, double tolerance)
 {
     Stage st;
     FloorHeights fl;
@@ -1136,11 +1170,20 @@ void realTile(std::string const& dir, std::string const& name)
     auto const t1 = std::chrono::steady_clock::now();
     PointsResult r;
     PointsParams p;
+    if (tolerance > 0.0)
+        p.heightTolerance = tolerance;
     bool const ok = MeshPoints::cutPoints(st, fl, nb, p, r, error);
     auto const t2 = std::chrono::steady_clock::now();
     std::cout << "tile " << name << ": read " << std::chrono::duration<double>(t1 - t0).count() << " s, cut "
               << std::chrono::duration<double>(t2 - t1).count() << " s, neighbours " << r.neighboursRead << "\n"
               << (ok ? r.report.Json() + "\n" + r.check.Json() : error) << "\n";
+    // the borders points the check blames, with their flags
+    for (std::size_t k = 0; ok && k < r.check.blame.size() && k < 40; ++k)
+    {
+        std::uint32_t const q = r.check.blame[k];
+        std::printf("blame %u: %.3f %.3f %.3f flags %u\n", q, st.points[q * 3ull], st.points[q * 3ull + 1],
+                    st.points[q * 3ull + 2], st.flags[q]);
+    }
 }
 } // namespace
 
@@ -1163,7 +1206,7 @@ int main(int argc, char** argv)
         }
         else if (arg == "--tile" && k + 2 < argc)
         {
-            realTile(argv[k + 1], argv[k + 2]);
+            realTile(argv[k + 1], argv[k + 2], k + 3 < argc ? std::atof(argv[k + 3]) : 0.0);
             return 0;
         }
     }
@@ -1174,6 +1217,7 @@ int main(int argc, char** argv)
     walls();
     shapes();
     mutants();
+    sameEnds();
     tiles();
     randomScenes(seed, scenes);
     std::cout << "mesh-points: " << passed << " passed, " << failed << " failed\n";

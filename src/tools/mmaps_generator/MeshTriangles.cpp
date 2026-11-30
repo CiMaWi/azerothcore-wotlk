@@ -36,8 +36,10 @@
 
 #include "MeshTriangles.h"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <functional>
 #include <queue>
 #include <set>
@@ -1966,5 +1968,78 @@ namespace MMAP::MeshTriangles
     bool triangulate(Stage const& points, TrianglesResult& result, std::string& error)
     {
         return triangulate(points, nullptr, TrianglesParams(), result, error);
+    }
+
+    bool runStage(std::string const& set, int map, std::vector<std::pair<int, int>> const& tiles,
+                  TrianglesParams const& params, double (*peakMegabytes)())
+    {
+        using Clock = std::chrono::steady_clock;
+        auto const since = [](Clock::time_point t)
+        { return std::chrono::duration<double>(Clock::now() - t).count(); };
+        auto const text = [](double v)
+        {
+            char buffer[32];
+            std::snprintf(buffer, sizeof(buffer), "%.3f", v);
+            return std::string(buffer);
+        };
+        std::string const in = set + "/points";
+        std::string const heights = set + "/borders";
+        std::string const outDir = set + "/triangles";
+        bool ok = true;
+        for (auto const& [tileX, tileY] : tiles)
+        {
+            auto const start = Clock::now();
+            std::string const name = MeshStage::fileName(map, tileX, tileY);
+            Stage points;
+            FloorHeights floor;
+            std::string error;
+            bool read = MeshStage::readFile(in + "/" + name, points, error) &&
+                        MeshStage::readFloorFile(heights + "/" + MeshStage::floorFileName(map, tileX, tileY), floor,
+                                                 error);
+            if (read && points.stage != "points")
+            {
+                error = in + "/" + name + " is a " + points.stage + " stage, not a points stage";
+                read = false;
+            }
+            double const readSeconds = since(start);
+            auto const fitStart = Clock::now();
+            TrianglesResult result;
+            if (!read || !triangulate(points, &floor, params, result, error))
+            {
+                std::printf("triangles %s: REFUSED %s\n", name.c_str(), error.c_str());
+                ok = false;
+                continue;
+            }
+            double const fitSeconds = since(fitStart);
+            double const peak = peakMegabytes ? peakMegabytes() : 0.0;
+            result.stage.fields.push_back({ "run", "{\"seconds\":{\"read\":" + text(readSeconds) + ",\"fit\":" +
+                                                       text(fitSeconds) + "},\"peakMB\":" + text(peak) + "}" });
+
+            std::error_code made;
+            std::filesystem::create_directories(outDir, made);
+            if (!MeshStage::writeFile(outDir + "/" + name, result.stage, error))
+            {
+                std::printf("triangles %s: FAILED writing: %s\n", name.c_str(), error.c_str());
+                ok = false;
+                continue;
+            }
+
+            TrianglesReport const& r = result.report;
+            FloorCheck const& f = result.floor;
+            bool const good = result.check.Ok() && f.Ok();
+            std::printf("triangles %s: %llu points and %llu inner points, %llu triangles, %.1f s (read %.1f, fit "
+                        "%.1f), peak %.0f MB; height tolerance %.2f yd, error p99 %.3f max %.3f yd over %llu judged "
+                        "places; exempt %llu (%llu over the tolerance, max %.3f yd); near a bad border %llu; check "
+                        "%s%s%s\n",
+                        name.c_str(), static_cast<unsigned long long>(r.points),
+                        static_cast<unsigned long long>(r.innerPoints), static_cast<unsigned long long>(r.triangles),
+                        since(start), readSeconds, fitSeconds, peak, f.tolerance, f.error.Quantile(0.99), f.error.max,
+                        static_cast<unsigned long long>(f.judged), static_cast<unsigned long long>(f.exempt),
+                        static_cast<unsigned long long>(f.exemptOver), f.exemptMax,
+                        static_cast<unsigned long long>(f.nearBadBorder), good ? "ok" : "FAULT ",
+                        result.check.Ok() ? "" : result.check.first.c_str(), f.Ok() ? "" : f.first.c_str());
+            ok = good && ok;
+        }
+        return ok;
     }
 }

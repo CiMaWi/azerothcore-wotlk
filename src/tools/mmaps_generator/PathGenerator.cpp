@@ -18,6 +18,7 @@
 #include "Config.h"
 #include "MapBuilder.h"
 #include "MeshPoints.h"
+#include "MeshTriangles.h"
 #include "PathCommon.h"
 #include "Timer.h"
 #include "Util.h"
@@ -180,17 +181,21 @@ bool handleArgs(int argc, char** argv,
     }
 
     // --stage borders writes stage 1 of the staged build for the tiles of its list (stage file names) into
-    // <out>/borders, --stage points stage 2 from <out>/borders into <out>/points: no other mode beside them.
+    // <out>/borders, --stage points stage 2 from <out>/borders into <out>/points, --stage triangles stage 3 from
+    // <out>/points and the heights in <out>/borders into <out>/triangles: no other mode beside them.
     // --trace x,y prints the front half's spans of that world column (borders); --border-distance and
-    // --height-tolerance are stage 2's tolerances in yards.
+    // --height-tolerance are stage 2's tolerances in yards, --height-tolerance also stage 3's (default: the points
+    // stage's).
     bool const borders = stage && strcmp(stage, "borders") == 0;
     bool const points = stage && strcmp(stage, "points") == 0;
-    if ((stage && ((!borders && !points) || !out || !tiles || vessels || file || tileX >= 0 || tileY >= 0)) ||
-        (trace && !borders) || ((borderDistance > 0.0 || heightTolerance > 0.0) && !points))
+    bool const triangles = stage && strcmp(stage, "triangles") == 0;
+    if ((stage && ((!borders && !points && !triangles) || !out || !tiles || vessels || file || tileX >= 0 ||
+                   tileY >= 0)) ||
+        (trace && !borders) || (borderDistance > 0.0 && !points) || (heightTolerance > 0.0 && !points && !triangles))
     {
         printf("--stage borders takes --out <folder>, --tiles <MMMXXYY,...> and --trace <x,y>, --stage points "
-               "--out, --tiles, --border-distance <yd> and --height-tolerance <yd>; neither --tile, --file or "
-               "--vessels.\n");
+               "--out, --tiles, --border-distance <yd> and --height-tolerance <yd>, --stage triangles --out, --tiles "
+               "and --height-tolerance <yd>; neither --tile, --file or --vessels.\n");
         return false;
     }
 
@@ -297,6 +302,17 @@ int main(int argc, char** argv)
         for (auto const& [generatorX, generatorY] : stageTileList)
             names.emplace_back(int(generatorY), int(generatorX));
         return MMAP::MeshPoints::runStage(out, mapnum, names, params, peakMegabytes) ? 0 : 1;
+    }
+
+    // stage 3 reads stage 2's files and stage 1's heights only
+    if (stage && strcmp(stage, "triangles") == 0)
+    {
+        MMAP::MeshTriangles::TrianglesParams params;
+        params.heightTolerance = heightTolerance;
+        std::vector<std::pair<int, int>> names;
+        for (auto const& [generatorX, generatorY] : stageTileList)
+            names.emplace_back(int(generatorY), int(generatorX));
+        return MMAP::MeshTriangles::runStage(out, mapnum, names, params, peakMegabytes) ? 0 : 1;
     }
 
     auto config = Config::FromFile(configFilePath);

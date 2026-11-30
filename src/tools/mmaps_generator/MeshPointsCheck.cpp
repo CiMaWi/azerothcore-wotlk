@@ -443,7 +443,22 @@ namespace MMAP::MeshPoints
 
         // the new segments, each with the run of borders points it replaced
         std::vector<Run> runs;
-        std::unordered_map<std::uint64_t, std::uint32_t> runOf;
+        std::unordered_map<std::uint64_t, std::uint32_t> runOf; // the first run between two end points
+        std::vector<std::uint32_t> nextRun;                     // per run: the next one between its end points
+        // whether loop l walks run r's borders points from..to, either way round: the same run seen from the
+        // piece on its other side (two different runs between the same end points are checked each on its own)
+        auto sameRun = [&](Run const& r, std::uint32_t l, std::size_t from, std::size_t to)
+        {
+            if (to - from != r.to - r.from)
+                return false;
+            auto const& L = *loops[l];
+            auto const& R = *loops[r.loop];
+            bool const forward = L[from % L.size()] == R[r.from % R.size()];
+            for (std::size_t k = 1; k < to - from; ++k)
+                if (L[(from + k) % L.size()] != R[(forward ? r.from + k : r.to - k) % R.size()])
+                    return false;
+            return true;
+        };
         for (std::uint32_t l = 0; l < loops.size(); ++l)
         {
             auto const& L = *loops[l];
@@ -462,10 +477,17 @@ namespace MMAP::MeshPoints
                 auto const found = runOf.try_emplace(key, static_cast<std::uint32_t>(runs.size()));
                 if (!found.second)
                 {
-                    Run& r = runs[found.first->second];
-                    if (r.pa != loopPiece[l])
-                        r.pb = loopPiece[l];
-                    continue;
+                    std::uint32_t k = found.first->second;
+                    while (!sameRun(runs[k], l, from, to) && nextRun[k] != NO)
+                        k = nextRun[k];
+                    if (sameRun(runs[k], l, from, to))
+                    {
+                        Run& r = runs[k];
+                        if (r.pa != loopPiece[l])
+                            r.pb = loopPiece[l];
+                        continue;
+                    }
+                    nextRun[k] = static_cast<std::uint32_t>(runs.size());
                 }
                 Run r;
                 r.a = a;
@@ -480,6 +502,7 @@ namespace MMAP::MeshPoints
                     common &= fr.OnEdge(P(L[k % size])[0], P(L[k % size])[1]);
                 r.edge = common != 0;
                 runs.push_back(r);
+                nextRun.push_back(NO);
             }
         }
         c.segments = runs.size();
