@@ -363,11 +363,13 @@ struct NearestEnds
     Counters counters;
 };
 
-// Outward like FindNearest and on past the first end: the `most` cheapest ends in the order of their cost, each at the
+// FindNearest's answer and on past the first end: the `most` cheapest ends in the order of their cost, each at the
 // cost FindNearest answers for it alone. The cheapest end is given at any cost; for further ends the search goes on
 // only while the cost stays within `reach` yards, so an end dearer than both the first and the reach is left out.
-// With pieces, an end that lies apart from the start is not waited for: the search stops once every end it can
-// reach is in. `most` 0 is BAD_INPUT.
+// It does not search outward: it aims at the nearest end still to come (its estimate is the straight distance to that
+// end, which stays below every end's cost), so it opens what lies towards its ends and not all that lies as near.
+// With pieces, an end that lies apart from the start is neither waited for nor aimed at: the search stops once every
+// end it can reach is in. `most` 0 is BAD_INPUT.
 NearestEnds FindNearestEnds(dtNavMesh const& mesh, Settings const& settings, Place const& start,
                             std::vector<Place> const& ends, std::size_t most, double reach,
                             Pieces const* pieces = nullptr, Rims const* rims = nullptr);

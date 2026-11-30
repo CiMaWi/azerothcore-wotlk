@@ -58,6 +58,10 @@
 //   - The outward form has no goal to aim at. Its list is ordered by the cost so far plus the distance from the root
 //     to the node's interval: no way through the node costs less, and no node behind it lies below it. So the nodes
 //     leave the list in the order of their cost, and the first end taken from it is the cheapest of all ends.
+//   - To several ends at once (FindNearestEnds) the estimate is the straight distance through the node's interval to
+//     the nearest end that is still to come and that no table holds apart from the start. It stays below what the
+//     way to any such end costs, so the ends still leave the list in the order of their cost, and the search opens
+//     what lies towards its ends instead of all that lies as near as they do. An end taken leaves the estimate.
 //   - Entries that do not cost the same (every water rule but the flat one). What an entry costs then hangs on how
 //     many the way has made, so a cheap arrival at a root does not stand for a dearer one that has made more
 //     entries, or fewer: the dearer one may go on cheaper. A root is therefore also known by its layer: the entries
@@ -600,9 +604,9 @@ public:
     {
     }
 
-    // To the cheapest of the ends. With `estimate` and one end the open list is ordered towards it; else outward.
-    // With `several` (FindNearestEnds, outward only): on past the first end to the `most` cheapest, each written there
-    // as it leaves the list: the first at any cost, the others while the cost stays within `reach`.
+    // To the cheapest of the ends. With `estimate` the open list is ordered towards the nearest of them; else outward.
+    // With `several` (FindNearestEnds): on past the first end to the `most` cheapest, each written there as it leaves
+    // the list: the first at any cost, the others while the cost stays within `reach`.
     Answer Run(Place const& start, Place const* ends, std::size_t count, bool estimate, Pieces const* pieces,
                NearestEnds* several = nullptr, std::size_t most = 1, double reach = 0.0)
     {
@@ -628,7 +632,8 @@ public:
             answer.status = Status::BAD_INPUT;
             return answer;
         }
-        std::size_t joined = _ends.size();  // the ends no table holds apart from the start
+        // The ends no table holds apart from the start: the search waits for these alone and its estimate aims at them
+        _goals = _ends;
         if (pieces && pieces->BuiltFor(*_settings.filter))
         {
             // the pieces the way starts in: the start's own, or for a start that is no floor (rule 1) those of the
@@ -648,24 +653,25 @@ public:
                 }
             // An end that lies apart from every piece the way starts in is never reached: with all of them so there
             // is no way, and FindNearestEnds does not wait for such an end
-            joined = 0;
+            _goals.clear();
             for (Target const& end : _ends)
             {
                 bool apart = true;
                 for (dtPolyRef const ref : starts)
                     apart = apart && pieces->Apart(ref, end.ref);
                 if (!apart)
-                    ++joined;
+                    _goals.push_back(end);
             }
-            if (!joined)
+            if (_goals.empty())
             {
                 answer.status = Status::NO_CONNECTION;
                 return answer;
             }
         }
-        _estimate = estimate && _ends.size() == 1;
-        _goal = _ends.front().at;
-        _goalWet = _ends.front().wet;
+        std::size_t const joined = _goals.size();
+        _estimate = estimate;
+        // every way on from a dry place makes an entry only when every end lies in water (Toll)
+        _goalWet = std::all_of(_goals.begin(), _goals.end(), [](Target const& goal) { return goal.wet; });
         _penalty = std::max(0.0, _settings.waterEntryPenalty);
         Prices();
 
@@ -693,7 +699,7 @@ public:
             double const key = _open.back().key;
             _open.pop_back();
             if (several && !several->ends.empty() && key > bound)
-                break;  // outward the list is left in the order of cost: every end still in it is dearer
+                break;  // the list is left in the order of cost and estimate: every end still to come is dearer
             if (_nodes[index].step == Step::END)
             {
                 if (!several)
@@ -706,6 +712,10 @@ public:
                 if (taken[which])
                     continue;
                 taken[which] = 1;
+                // the estimate aims at the ends still to come
+                _goals.erase(std::remove_if(_goals.begin(), _goals.end(),
+                                            [which](Target const& goal) { return goal.index == which; }),
+                             _goals.end());
                 Answer way;
                 Trace(index, start, ends, way);
                 several->ends.push_back({way.end, way.mapLength, way.cost});
@@ -1384,16 +1394,31 @@ private:
     }
 
     // What the entry costs that every way on from a place in a polygon of this kind makes, for a way of this layer:
-    // with the goal in water, one from a dry polygon; else nothing. Never more than the rest of the way costs.
+    // with every end in water, one from a dry polygon; else nothing. Never more than the rest of the way costs.
     double Toll(bool wet, std::uint32_t layer) const
     {
         return _estimate && _goalWet && !wet ? _price[std::min(layer, _most)] : 0.0;
     }
 
-    // The estimate from a place in a polygon of this kind, for a way of this layer.
+    // The least of to(end) over the ends the estimate aims at (_goals); 0 with none.
+    template <class To>
+    double Least(To const& to) const
+    {
+        double least = 0.0;
+        bool first = true;
+        for (Target const& goal : _goals)
+        {
+            double const one = to(goal.at);
+            least = first ? one : std::min(least, one);
+            first = false;
+        }
+        return least;
+    }
+
+    // The estimate from a place in a polygon of this kind, for a way of this layer: to the nearest end.
     double Ahead(Vec at, bool wet, std::uint32_t layer) const
     {
-        return _estimate ? Dist(at, _goal) + Toll(wet, layer) : 0.0;
+        return _estimate ? Least([at](Vec goal) { return Dist(at, goal); }) + Toll(wet, layer) : 0.0;
     }
 
     std::uint32_t Push(Node const& node, double key)
@@ -1680,9 +1705,9 @@ private:
         next.wedge = cut.wedge;
         next.a = cut.a;
         next.b = cut.b;
-        double const ahead = _estimate
-                                 ? Through(root.at, cut.a, cut.b, _goal) + Toll(door.wet, Layer(root.had, next.pens))
-                                 : DistToSegment(root.at, cut.a, cut.b);
+        double const ahead = _estimate ? Least([&](Vec goal) { return Through(root.at, cut.a, cut.b, goal); }) +
+                                             Toll(door.wet, Layer(root.had, next.pens))
+                                       : DistToSegment(root.at, cut.a, cut.b);
         std::uint32_t const made = Push(next, cost + ahead);
         if (cut.ownA && Turns(view, door.a))
             Turn(made, view, door, door.a, true, root, cost, Layer(root.had, next.pens));
@@ -1886,8 +1911,8 @@ private:
     Settings const& _settings;
     Rims const* _known = nullptr;  // the caller's
     bool _estimate = false;
-    Vec _goal;
-    bool _goalWet = false;
+    std::vector<Target> _goals;  // the ends the estimate aims at: not apart from the start, not yet taken (Run)
+    bool _goalWet = false;       // every one of them lies in water
     double _penalty = 0.0;
     std::vector<double> _price;  // per layer: what the next entry costs (Prices)
     std::vector<double> _sum;    // per layer: what the entries before it have cost
@@ -2101,7 +2126,7 @@ NearestEnds FindNearestEnds(dtNavMesh const& mesh, Settings const& settings, Pla
     }
     Search search(mesh, settings, rims);
     Answer const answer =
-        search.Run(start, ends.data(), ends.size(), false, pieces, &nearest, most, std::max(0.0, reach));
+        search.Run(start, ends.data(), ends.size(), true, pieces, &nearest, most, std::max(0.0, reach));
     nearest.status = nearest.ends.empty() ? answer.status : Status::FOUND;
     nearest.counters = answer.counters;
     return nearest;

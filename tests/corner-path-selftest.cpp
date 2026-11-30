@@ -3392,12 +3392,20 @@ struct FieldMesh
     Place from;
     Place to;
     Place isle;
+    std::vector<Place> spots;  // the middles of cells spread over the field, ponds among them (FindNearestEnds)
     int polys = 0;
 };
 
 FieldMesh MakeField(int tileYards, int percent)
 {
     FieldMesh made;
+    struct Spot
+    {
+        int poly;
+        int c;
+        int r;
+    };
+    std::vector<Spot> spots;
     MeshPlan plan("field", tileYards, 0.0f, 0.0f, 0.0f);
     int first = -1;
     int last = -1;
@@ -3414,6 +3422,8 @@ FieldMesh MakeField(int tileYards, int percent)
             last = plan.Rect(c * 4, r * 4, c * 4 + 4, r * 4 + 4, 0, wet ? WATER : GROUND);
             first = first < 0 ? last : first;
             ++made.polys;
+            if (c % 17 == 11 && r % 16 == 9)
+                spots.push_back({last, c, r});
         }
     int const isle = plan.Rect(300, 300, 304, 304);
     made.mesh = plan.Build();
@@ -3422,6 +3432,8 @@ FieldMesh MakeField(int tileYards, int percent)
     made.from = At(*made.mesh, first, 1, 1);
     made.to = At(*made.mesh, last, FIELD_CELLS * 4 - 1.0f, FIELD_CELLS * 4 - 1.0f);
     made.isle = At(*made.mesh, isle, 302, 302);
+    for (Spot const& spot : spots)
+        made.spots.push_back(At(*made.mesh, spot.poly, spot.c * 4 + 2.0f, spot.r * 4 + 2.0f));
     return made;
 }
 
@@ -4432,6 +4444,45 @@ int Run(Options const& options)
                           all.ends[0].cost <= 0.01 && atGoal(all.ends[1]) && atGoal(all.ends[2]) &&
                           all.ends[1].end != all.ends[2].end,
                       label + ", four ends outward (the start's own, the goal twice, the island): " + tell(all));
+                // Ends spread over the field, the nearest some 60 yd off, behind pillars and ponds or in a pond: all
+                // of them come in the order of their cost, each at the cost of FindPath to it alone; and the nearest
+                // alone is the outward search's end at its cost in fewer nodes, since the search aims at its ends
+                // (the review of PA115b: outward, a route's end 170 yd from the nearest of its 20 graph nodes took a
+                // million nodes)
+                {
+                    std::vector<double> alone;
+                    bool found = !field.spots.empty();
+                    for (Place const& spot : field.spots)
+                    {
+                        Answer const way = FindPath(*field.mesh->nav, settings, field.from, spot, &pieces);
+                        found = found && way.status == Status::FOUND;
+                        alone.push_back(way.cost);
+                    }
+                    NearestEnds const spread = FindNearestEnds(*field.mesh->nav, settings, field.from, field.spots,
+                                                               field.spots.size(), 1.0e9, &pieces);
+                    bool right = found && spread.status == Status::FOUND && spread.ends.size() == field.spots.size();
+                    for (std::size_t k = 0; right && k < spread.ends.size(); ++k)
+                    {
+                        double const own = alone[static_cast<std::size_t>(spread.ends[k].end)];
+                        right = std::fabs(spread.ends[k].cost - own) <= 0.01 &&
+                                (!k || spread.ends[k - 1].cost <= spread.ends[k].cost + 0.0001);
+                    }
+                    Check(right, label + ", " + std::to_string(field.spots.size()) +
+                                     " ends over the field, each at the cost of the way to it alone: " + tell(spread));
+                    Answer const outward = FindNearest(*field.mesh->nav, settings, field.from, field.spots, &pieces);
+                    NearestEnds const first =
+                        FindNearestEnds(*field.mesh->nav, settings, field.from, field.spots, 1, 0.0, &pieces);
+                    Check(found && outward.status == Status::FOUND && first.status == Status::FOUND &&
+                              first.ends.size() == 1 && std::fabs(first.ends[0].cost - outward.cost) <= 0.01 &&
+                              std::fabs(outward.cost - *std::min_element(alone.begin(), alone.end())) <= 0.01 &&
+                              first.counters.nodesMade < outward.counters.nodesMade,
+                          label + ", ends over the field, the nearest alone: " + tell(first) + "; outward cost " +
+                              Num(outward.cost) + ", " + std::to_string(outward.counters.nodesMade) + " nodes");
+                    std::cout << "corner-path: " << label << ", " << field.spots.size()
+                              << " ends over the field, the nearest alone: " << tell(first) << "; outward "
+                              << outward.counters.nodesMade << " nodes; all: " << spread.counters.nodesMade
+                              << " nodes\n";
+                }
                 if (f.percent == 0)
                 {
                     NearestEnds const one =
