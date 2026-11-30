@@ -6,8 +6,8 @@
 
 // Offline selftest of stage 3 of the staged mesh build, triangles
 // (src/tools/mmaps_generator/MeshTriangles.h; pathing PA123a: the constrained
-// triangulation and its cover check). Written before the stage. It builds its
-// own input:
+// triangulation and its cover check; PA123b: the floor fit and its check).
+// Written before the stage. It builds its own input:
 //   1. the exact turn (orient2d) against near-straight triples whose sign is
 //      known by construction, and against integers;
 //   2. hand-made loops, each at three places of the map (Elwynn with world y
@@ -27,12 +27,25 @@
 //      each triangulated twice to the same bytes;
 //   5. the mesh the floor fit works on: points put in and edges flipped at
 //      random, still an exact cover;
-//   6. a mutant per check, caught by it.
+//   6. a mutant per check, caught by it;
+//   7. the floor fit, each scene with its heights file: a ridge that is an
+//      edge, a ridge that needs a flip, a pyramid, a stair between two flats (no
+//      inner point, its foot and its top are edges) made by hand, made by stages
+//      1 and 2, and with border points that trap single flips; noise above the
+//      tolerance; two floors over one another; slanted borders through cell
+//      centres at the three places of the map; the three tolerances; random
+//      scenes with their floors. For each every judged place is within the
+//      tolerance by the floor check and by a count of the test's own, the same
+//      input gives the same bytes, and the surface mutants are caught.
 // For each: the stage is a file the reader takes, the cover check passes (areas
 // sum to the piece's, no triangle crosses a border), and for small scenes an
 // oracle of its own (every triangle's middle inside its piece, the areas' sum).
 // Options: --seed N, --scenes N, --big CELLS (times a large scene), --tile DIR
-// MMMXXYY and --set DIR (triangulate points stage files and check them).
+// MMMXXYY and --set DIR (triangulate points stage files and check them; with
+// the heights file in DIR/../borders the floor fit runs, --tolerance YD and
+// --look N set its parameters, --no-fit leaves it out), --fit-big CELLS (times
+// stages 1 to 3 on a large scene), --traps N (stairs with random border
+// points: how often single flips and pairs find the foot and the top).
 
 #include "MeshBorders.h"
 #include "MeshPoints.h"
@@ -49,6 +62,7 @@
 #include <functional>
 #include <iostream>
 #include <map>
+#include <set>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -56,9 +70,11 @@
 using namespace MMAP;
 using MeshStage::FloorHeights;
 using MeshStage::Stage;
+using MeshTriangles::FloorCheck;
 using MeshTriangles::PieceMesh;
 using MeshTriangles::Place;
 using MeshTriangles::TrianglesCheck;
+using MeshTriangles::TrianglesParams;
 using MeshTriangles::TrianglesResult;
 
 namespace
@@ -317,6 +333,7 @@ struct Hand
     std::int64_t kx;
     std::int64_t ky;
     std::map<std::tuple<long long, long long, int>, std::uint32_t> at;
+    std::vector<std::pair<double, double>> uv; // per point: its cell place
 
     Hand(Origin const& o, double c) : cell(c)
     {
@@ -338,6 +355,7 @@ struct Hand
         st.points.push_back(static_cast<float>((static_cast<double>(ky) + v) * cell));
         st.points.push_back(static_cast<float>(level * 2.5));
         st.flags.push_back(0);
+        uv.push_back({ u, v });
         return static_cast<std::uint32_t>(st.flags.size() - 1);
     }
 
@@ -1186,26 +1204,784 @@ void big(int cells, std::uint64_t seed)
               << " s with the check; " << r.report.Json() << " " << r.check.Json() << "\n";
 }
 
-bool realTile(std::string const& dir, std::string const& name)
+// ---------------------------------------------------------------------------
+// 7. The floor fit
+
+using FloorOf = std::function<double(std::size_t piece, double u, double v)>;
+
+std::string brief(FloorCheck const& c)
+{
+    return "judged " + std::to_string(c.judged) + ", over " + std::to_string(c.over) + ", misplaced " +
+           std::to_string(c.misplaced) + ", structure " + std::to_string(c.structure) + ", exempt " +
+           std::to_string(c.exempt) + " (" + std::to_string(c.exemptOver) + " over, " + std::to_string(c.exemptThin) +
+           " thin, max " + std::to_string(c.exemptMax) + "), uncovered " + std::to_string(c.uncovered) + ", gained " +
+           std::to_string(c.gained) + ", inner points " + std::to_string(c.innerPoints) + ", near a bad border " +
+           std::to_string(c.nearBadBorder) + ", max error " + std::to_string(c.error.max) +
+           (c.first.empty() ? "" : "; " + c.first);
+}
+
+// The heights file of a hand-made stage. `f` is the floor's height in height cells at a cell place of a piece: a
+// cell whose centre lies in the piece's loops or on them is the piece's, with the rounded height at its centre,
+// and every loop point gets its height there.
+FloorHeights floorOf(Hand& h, FloorOf const& f)
+{
+    FloorHeights fl;
+    fl.map = h.st.map;
+    fl.tileX = h.st.tileX;
+    fl.tileY = h.st.tileY;
+    fl.cells = h.cell == C013 ? 4000 : 8000;
+    fl.cellSize = h.cell;
+    fl.cellHeight = h.cell;
+    fl.x0 = h.kx;
+    fl.y0 = h.ky;
+    fl.z0 = 0;
+    fl.pieceRuns.push_back(0);
+    for (std::size_t p = 0; p < h.st.pieces.size(); ++p)
+    {
+        MeshStage::Piece const& pc = h.st.pieces[p];
+        double lo[2] = { 1e9, 1e9 };
+        double hi[2] = { -1e9, -1e9 };
+        for (auto const& loop : pc.loops)
+        {
+            for (std::uint32_t const i : loop)
+            {
+                lo[0] = std::min(lo[0], h.uv[i].first);
+                hi[0] = std::max(hi[0], h.uv[i].first);
+                lo[1] = std::min(lo[1], h.uv[i].second);
+                hi[1] = std::max(hi[1], h.uv[i].second);
+                h.st.points[i * 3ull + 2] = static_cast<float>(f(p, h.uv[i].first, h.uv[i].second) * h.cell);
+            }
+        }
+        auto inside = [&](double x, double y)
+        {
+            bool in = false;
+            for (auto const& loop : pc.loops)
+            {
+                for (std::size_t k = 0; k < loop.size(); ++k)
+                {
+                    auto const [ax, ay] = h.uv[loop[k]];
+                    auto const [bx, by] = h.uv[loop[(k + 1) % loop.size()]];
+                    double const turn = (bx - ax) * (y - ay) - (by - ay) * (x - ax);
+                    if (turn == 0.0 && x >= std::min(ax, bx) && x <= std::max(ax, bx) && y >= std::min(ay, by) &&
+                        y <= std::max(ay, by))
+                        return true;
+                    if ((ay > y) != (by > y) && x < ax + (y - ay) / (by - ay) * (bx - ax))
+                        in = !in;
+                }
+            }
+            return in;
+        };
+        int const v1 = static_cast<int>(std::ceil(hi[1]));
+        for (int u = static_cast<int>(std::floor(lo[0])); u < static_cast<int>(std::ceil(hi[0])); ++u)
+        {
+            int start = -1;
+            for (int v = static_cast<int>(std::floor(lo[1])); v <= v1; ++v)
+            {
+                if (v < v1 && inside(u + 0.5, v + 0.5))
+                {
+                    start = start < 0 ? v : start;
+                    fl.heights.push_back(static_cast<std::uint16_t>(std::lround(f(p, u + 0.5, v + 0.5))));
+                }
+                else if (start >= 0)
+                {
+                    fl.runRow.push_back(static_cast<std::uint16_t>(u));
+                    fl.runCol.push_back(static_cast<std::uint16_t>(start));
+                    fl.runLen.push_back(static_cast<std::uint16_t>(v - start));
+                    start = -1;
+                }
+            }
+        }
+        fl.pieceRuns.push_back(static_cast<std::uint32_t>(fl.runRow.size()));
+    }
+    return fl;
+}
+
+// The test's own count: every cell of every piece against every triangle of the piece, the plane worked out from
+// its normal
+struct Counted
+{
+    bool done = false;
+    std::uint64_t covered = 0;
+    std::uint64_t uncovered = 0;
+    std::uint64_t onBorder = 0;
+    std::uint64_t over = 0;
+    double max = 0.0;
+};
+
+Counted countFloor(Stage const& out, FloorHeights const& fl, double tolerance)
+{
+    Counted c;
+    std::vector<std::vector<std::size_t>> byPiece(out.pieces.size());
+    for (std::size_t k = 0; k < out.triPiece.size(); ++k)
+        byPiece[out.triPiece[k]].push_back(k);
+    std::uint64_t work = 0;
+    for (std::size_t p = 0; p < out.pieces.size(); ++p)
+        for (std::uint32_t r = fl.pieceRuns[p]; r < fl.pieceRuns[p + 1]; ++r)
+            work += static_cast<std::uint64_t>(fl.runLen[r]) * byPiece[p].size();
+    if (work > 30000000ull)
+        return c;
+    c.done = true;
+    std::vector<std::uint8_t> onLoop(out.flags.size(), 0);
+    std::size_t slot = 0;
+    for (std::size_t p = 0; p < out.pieces.size(); ++p)
+    {
+        std::set<std::pair<std::uint32_t, std::uint32_t>> segments;
+        for (auto const& loop : out.pieces[p].loops)
+        {
+            for (std::size_t k = 0; k < loop.size(); ++k)
+            {
+                onLoop[loop[k]] = 1;
+                segments.insert(std::minmax(loop[k], loop[(k + 1) % loop.size()]));
+            }
+        }
+        for (std::uint32_t r = fl.pieceRuns[p]; r < fl.pieceRuns[p + 1]; ++r)
+        {
+            for (int k = 0; k < fl.runLen[r]; ++k, ++slot)
+            {
+                float const place[2] = {
+                    static_cast<float>((static_cast<double>(fl.x0 + fl.runRow[r]) + 0.5) * fl.cellSize),
+                    static_cast<float>((static_cast<double>(fl.y0 + fl.runCol[r] + k) + 0.5) * fl.cellSize)
+                };
+                double const z = static_cast<double>(fl.z0 + fl.heights[slot]) * fl.cellHeight;
+                bool found = false;
+                for (std::size_t const t : byPiece[p])
+                {
+                    std::uint32_t const i[3] = { out.tris[t * 3], out.tris[t * 3 + 1], out.tris[t * 3 + 2] };
+                    float const* const q[3] = { &out.points[i[0] * 3ull], &out.points[i[1] * 3ull],
+                                                &out.points[i[2] * 3ull] };
+                    int turn[3];
+                    for (int e = 0; e < 3; ++e)
+                        turn[e] = MeshTriangles::orient2d(q[e], q[(e + 1) % 3], place);
+                    if (turn[0] < 0 || turn[1] < 0 || turn[2] < 0)
+                        continue;
+                    found = true;
+                    bool border = false;
+                    for (int e = 0; e < 3; ++e)
+                    {
+                        border = border || (turn[e] == 0 && segments.count(std::minmax(i[e], i[(e + 1) % 3])));
+                        // at a corner: a loop point
+                        border = border || (turn[e] == 0 && turn[(e + 2) % 3] == 0 && onLoop[i[e]]);
+                    }
+                    if (border)
+                    {
+                        ++c.onBorder;
+                        break;
+                    }
+                    double const bx = static_cast<double>(q[1][0]) - q[0][0];
+                    double const by = static_cast<double>(q[1][1]) - q[0][1];
+                    double const bz = static_cast<double>(q[1][2]) - q[0][2];
+                    double const cx = static_cast<double>(q[2][0]) - q[0][0];
+                    double const cy = static_cast<double>(q[2][1]) - q[0][1];
+                    double const cz = static_cast<double>(q[2][2]) - q[0][2];
+                    double const nx = by * cz - bz * cy;
+                    double const ny = bz * cx - bx * cz;
+                    double const nz = bx * cy - by * cx;
+                    double plane = q[0][2] - (nx * (static_cast<double>(place[0]) - q[0][0]) +
+                                              ny * (static_cast<double>(place[1]) - q[0][1])) / nz;
+                    plane = std::min<double>(std::max<double>(plane, std::min({ q[0][2], q[1][2], q[2][2] })),
+                                             std::max({ q[0][2], q[1][2], q[2][2] }));
+                    c.max = std::max(c.max, std::fabs(plane - z));
+                    c.over += std::fabs(plane - z) > tolerance + 1e-3 ? 1 : 0;
+                    break;
+                }
+                ++(found ? c.covered : c.uncovered);
+            }
+        }
+    }
+    return c;
+}
+
+struct Fitted
+{
+    bool ok = false;
+    std::string error;
+    TrianglesResult r;
+    std::uint64_t counted = 0; // 1: the test's own count ran
+};
+
+Fitted fitted(std::string const& name, Stage const& st, FloorHeights const& fl, double tolerance = 0.0, int look = 2)
+{
+    Fitted f;
+    TrianglesParams tp;
+    tp.heightTolerance = tolerance;
+    tp.lookAhead = look;
+    f.ok = MeshTriangles::triangulate(st, &fl, tp, f.r, f.error);
+    check(f.ok, name + ": the stage is triangulated and fitted (" + f.error + ")");
+    if (!f.ok)
+        return f;
+    Stage const& out = f.r.stage;
+    double const tol = MeshStage::param(out, "heightTolerance", -1.0);
+    check(tol > 0.0 && (tolerance <= 0.0 || tol == tolerance) && MeshStage::field(out, "floor") &&
+              MeshStage::param(out, "lookAhead", 0.0) == look,
+          name + ": the header holds the tolerance, the look-ahead and the floor check");
+    check(f.r.check.Ok(), name + ": the cover check passes (" + f.r.check.Json() + ")");
+    check(f.r.floor.Ok() && f.r.floor.tolerance == tol,
+          name + ": every judged place is within the tolerance (" + brief(f.r.floor) + ")");
+    check(f.r.report.fit.blocked == 0, name + ": no place is left where no point could go");
+    std::size_t const n = st.flags.size();
+    bool kept = out.stage == "triangles" && out.pieces.size() == st.pieces.size() && out.flags.size() >= n &&
+                std::equal(st.points.begin(), st.points.end(), out.points.begin()) &&
+                std::equal(st.flags.begin(), st.flags.end(), out.flags.begin());
+    for (std::size_t i = n; kept && i < out.flags.size(); ++i)
+        kept = out.flags[i] == 0;
+    check(kept && out.flags.size() - n == f.r.report.innerPoints && f.r.floor.innerPoints == f.r.report.innerPoints &&
+              f.r.report.fit.inside + f.r.report.fit.onEdge - f.r.report.fit.removed == f.r.report.innerPoints,
+          name + ": the stage keeps the points and pieces; the inner points follow, without a flag");
+    std::vector<std::uint8_t> bytes;
+    std::vector<std::uint8_t> bytes2;
+    Stage back;
+    std::string error;
+    bool const round =
+        MeshStage::serialize(out, bytes, error) && MeshStage::parse(bytes.data(), bytes.size(), back, error);
+    check(round, name + ": the triangles stage is a file the reader takes (" + error + ")");
+    TrianglesResult again;
+    check(MeshTriangles::triangulate(st, &fl, tp, again, error) && MeshStage::serialize(again.stage, bytes2, error) &&
+              bytes == bytes2,
+          name + ": the same input gives the same bytes");
+    Counted const own = countFloor(out, fl, tol);
+    if (own.done)
+    {
+        f.counted = 1;
+        check(own.over <= f.r.floor.exemptThin && own.covered == f.r.floor.judged + f.r.floor.exempt &&
+                  own.uncovered == f.r.floor.uncovered && own.onBorder + f.r.floor.exemptThin == f.r.floor.exempt,
+              name + ": the test's own count agrees (covered " + std::to_string(own.covered) + ", uncovered " +
+                  std::to_string(own.uncovered) + ", on a border " + std::to_string(own.onBorder) + ", over " +
+                  std::to_string(own.over) + ", max " + std::to_string(own.max) + "; the check: " + brief(f.r.floor) +
+                  ")");
+    }
+    return f;
+}
+
+bool hasEdge(Stage const& out, std::uint32_t i, std::uint32_t j)
+{
+    for (std::size_t k = 0; k < out.tris.size(); k += 3)
+        for (int e = 0; e < 3; ++e)
+            if ((out.tris[k + e] == i && out.tris[k + (e + 1) % 3] == j) ||
+                (out.tris[k + e] == j && out.tris[k + (e + 1) % 3] == i))
+                return true;
+    return false;
+}
+
+// a stair between two flats along u: flat to 20, one height cell up per cell to 40 in risers of two, flat again
+double stairAt(double u)
+{
+    return BASE + (u <= 20 ? 0.0 : u >= 40 ? 20.0 : 2.0 * std::floor((u - 20) / 2) + 1.0);
+}
+
+// A stair 60 cells long and W wide whose border holds the corners, the foot's and the top's ends and more points
+// on its sides (cell places on the border); the foot's and the top's ends come back
+struct Stair
+{
+    Hand h;
+    FloorHeights fl;
+    std::uint32_t foot[2];
+    std::uint32_t top[2];
+
+    Stair(Origin const& o, double cell, int w, std::vector<std::pair<int, int>> const& extra) : h(o, cell)
+    {
+        std::vector<std::pair<int, int>> side[4];
+        for (int const u : { 0, 20, 40 })
+        {
+            side[0].push_back({ u, 0 });
+            side[2].push_back({ 60 - u, w });
+        }
+        side[1].push_back({ 60, 0 });
+        side[3].push_back({ 0, w });
+        for (auto const& [u, v] : extra)
+        {
+            int const k = v == 0 ? 0 : u == 60 ? 1 : v == w ? 2 : 3;
+            if (std::find(side[k].begin(), side[k].end(), std::make_pair(u, v)) == side[k].end() &&
+                !(u == 60 && v == w) && !(u == 0 && v == 0))
+                side[k].push_back({ u, v });
+        }
+        std::sort(side[0].begin(), side[0].end());
+        std::sort(side[1].begin(), side[1].end());
+        std::sort(side[2].rbegin(), side[2].rend());
+        std::sort(side[3].rbegin(), side[3].rend());
+        Loop loop;
+        for (auto const& list : side)
+            for (auto const& [u, v] : list)
+                loop.push_back({ u, v });
+        h.piece({ loop });
+        fl = floorOf(h, [](std::size_t, double u, double) { return stairAt(u); });
+        foot[0] = h.P(20, 0);
+        foot[1] = h.P(20, w);
+        top[0] = h.P(40, 0);
+        top[1] = h.P(40, w);
+    }
+
+    bool Edges(Stage const& out) const { return hasEdge(out, foot[0], foot[1]) && hasEdge(out, top[0], top[1]); }
+};
+
+double hillAt(double u, double v)
+{
+    return BASE + 20 + 6.0 * std::sin(u * 0.31) * std::cos(v * 0.27) + 0.2 * u;
+}
+
+void fitScenes()
+{
+    Origin const& elwynn = ORIGINS[0];
+    {
+        // a roof whose ridge joins two border points: the ridge is an edge, nothing more is needed
+        Hand h(elwynn, C013);
+        h.piece({ { { 0, 0 }, { 40, 0 }, { 40, 10 }, { 40, 20 }, { 0, 20 }, { 0, 10 } } });
+        FloorHeights const fl =
+            floorOf(h, [](std::size_t, double, double v) { return BASE + 2 * std::min(v, 20 - v); });
+        Fitted const f = fitted("ridge", h.st, fl, 0.27);
+        check(f.ok && f.r.report.innerPoints == 0 && hasEdge(f.r.stage, h.P(0, 10), h.P(40, 10)),
+              "ridge: no inner point, the ridge is an edge");
+    }
+    {
+        // a square with a ridge from corner to corner: one of the two ways to join its corners is the ridge.
+        // The same square with the ridge along the other diagonal: whichever the triangulation chose, one of the
+        // two needs the flip
+        std::uint64_t flips = 0;
+        for (int way = 0; way < 2; ++way)
+        {
+            Hand h(elwynn, C013);
+            h.piece({ rect(0, 0, 20, 20) });
+            FloorHeights const fl = floorOf(h, [way](std::size_t, double u, double v) {
+                return BASE + 20 - std::fabs(way ? u + v - 20 : u - v);
+            });
+            std::string const name = std::string("ridge on a diagonal, ") + (way ? "second" : "first");
+            Fitted const f = fitted(name, h.st, fl, 0.27);
+            check(f.ok && f.r.report.innerPoints == 0 &&
+                      (way ? hasEdge(f.r.stage, h.P(20, 0), h.P(0, 20)) : hasEdge(f.r.stage, h.P(0, 0), h.P(20, 20))),
+                  name + ": no inner point, the ridge is an edge");
+            flips += f.ok ? f.r.report.fit.floorFlips : 0;
+            if (way == 0 && f.ok)
+            {
+                // the mutant: the other diagonal
+                Stage m = f.r.stage;
+                std::uint32_t const a = h.P(0, 0);
+                std::uint32_t const b = h.P(20, 0);
+                std::uint32_t const c = h.P(20, 20);
+                std::uint32_t const d = h.P(0, 20);
+                m.tris = { a, b, d, b, c, d };
+                check(MeshTriangles::checkCover(h.st, m).Ok(), "mutant: the other diagonal is still a cover");
+                FloorCheck const fc = MeshTriangles::checkFloor(m, fl, 0.27);
+                check(!fc.Ok() && fc.over > 0, "mutant: a diagonal across the ridge is caught (" + brief(fc) + ")");
+            }
+        }
+        check(flips >= 1, "ridge on a diagonal: an edge was flipped for the floor");
+    }
+    {
+        Hand h(elwynn, C013);
+        h.piece({ rect(0, 0, 40, 40) });
+        FloorHeights const fl = floorOf(h, [](std::size_t, double u, double v) {
+            return BASE + 2 * std::min(std::min(u, 40 - u), std::min(v, 40 - v));
+        });
+        Fitted const f = fitted("pyramid", h.st, fl, 0.27);
+        check(f.ok && f.r.report.innerPoints >= 1 && f.r.report.innerPoints <= 6,
+              "pyramid: its top takes a point, and few more (" + std::to_string(f.r.report.innerPoints) + ")");
+    }
+    for (Origin const& o : ORIGINS)
+    {
+        for (double const cell : { C013, C0067 })
+        {
+            std::string const at = std::string(" (") + o.name + ", cell " + (cell == C013 ? "0.13" : "0.067") + ")";
+            Stair s(o, cell, 20, {});
+            Fitted const f = fitted("stair" + at, s.h.st, s.fl, cell == C013 ? 0.27 : 0.14);
+            check(f.ok && f.r.report.innerPoints == 0 && s.Edges(f.r.stage),
+                  "stair" + at + ": no inner point, its foot and its top are edges");
+        }
+    }
+    {
+        // the stair as stages 1 and 2 make it: its foot and top lie where stage 2 kept points, within its tolerance
+        Scene const s = sceneOf(C013, 60, [](int u, int v, std::vector<Floor>& out) {
+            if (u >= 0 && u < 60 && v >= 0 && v < 20)
+                out.push_back({ static_cast<int>(stairAt(u + 0.5)), GROUND });
+        });
+        Input const in = bordersOf(s);
+        MeshPoints::PointsResult cut;
+        MeshPoints::PointsParams pp;
+        pp.heightTolerance = 0.27;
+        Stage const* none[4] = {};
+        std::string error;
+        bool const ok = in.ok && MeshPoints::cutPoints(in.stage, in.heights, none, pp, cut, error) && cut.check.Ok();
+        check(ok, "stair by stages 1 and 2: the stages build it (" + in.error + error + ")");
+        if (ok)
+        {
+            Fitted const f = fitted("stair by stages 1 and 2", cut.stage, in.heights, 0.5);
+            Stage const& out = f.r.stage;
+            auto u = [&](std::uint32_t i) { return out.points[i * 3ull] / C013 - 610.0; };
+            auto v = [&](std::uint32_t i) { return out.points[i * 3ull + 1] / C013 - 610.0; };
+            int rungs[2] = {};
+            int across = 0;
+            std::string seen;
+            for (std::size_t k = 0; f.ok && k < out.tris.size(); k += 3)
+            {
+                for (int e = 0; e < 3; ++e)
+                {
+                    std::uint32_t const i = out.tris[k + e];
+                    std::uint32_t const j = out.tris[k + (e + 1) % 3];
+                    for (int w = 0; w < 2; ++w)
+                    {
+                        double const line = w ? 40 : 20;
+                        if (std::fabs(u(i) - line) <= 4 && std::fabs(u(j) - line) <= 4 && std::fabs(v(i) - v(j)) > 15)
+                            ++rungs[w];
+                        across += (u(i) < line - 4 && u(j) > line + 4) ? 1 : 0;
+                    }
+                }
+            }
+            for (std::size_t i = 0; f.ok && i < cut.stage.flags.size(); ++i)
+                seen += " (" + std::to_string(static_cast<int>(std::lround(u(static_cast<std::uint32_t>(i))))) + "," +
+                        std::to_string(static_cast<int>(std::lround(v(static_cast<std::uint32_t>(i))))) + ")";
+            check(f.ok && f.r.report.innerPoints == 0 && rungs[0] > 0 && rungs[1] > 0 && across == 0,
+                  "stair by stages 1 and 2: no inner point, an edge along its foot and one along its top, none " +
+                      std::string("across them (") + std::to_string(f.r.report.innerPoints) + " inner points, " +
+                      std::to_string(rungs[0]) + " and " + std::to_string(rungs[1]) + " edges, " +
+                      std::to_string(across) + " across; border points" + seen + ")");
+        }
+    }
+    {
+        // More border points on a wide stair: the triangulation starts with edges across the foot and the top
+        // that no single flip mends. The first two were found by --traps (seed 7, stairs 45 and 258): with single
+        // flips alone points stay; two flips together and the points taken out again leave none.
+        int k = 0;
+        for (auto const& [w, extra] : std::vector<std::pair<int, std::vector<std::pair<int, int>>>>{
+                 { 200, { { 0, 181 }, { 36, 200 } } },
+                 { 160, { { 0, 33 }, { 59, 0 } } },
+                 { 200, { { 0, 100 }, { 60, 100 } } },
+                 { 120, { { 0, 40 }, { 60, 80 }, { 30, 0 } } } })
+        {
+            std::string const name = "wide stair " + std::to_string(w) + " with " + std::to_string(extra.size()) +
+                                     " more border points";
+            Stair s(elwynn, C013, w, extra);
+            TrianglesParams single;
+            single.heightTolerance = 0.27;
+            single.lookAhead = 1;
+            TrianglesResult greedy;
+            std::string error;
+            bool const ran = MeshTriangles::triangulate(s.h.st, &s.fl, single, greedy, error);
+            std::cout << name << ": single flips leave " << greedy.report.innerPoints << " inner points, foot and top "
+                      << (s.Edges(greedy.stage) ? "edges" : "no edges") << "\n";
+            check(ran && greedy.floor.Ok(), name + ": single flips alone still end within the tolerance");
+            check(k++ >= 2 || greedy.report.innerPoints > 0, name + ": single flips alone are trapped");
+            Fitted const f = fitted(name, s.h.st, s.fl, 0.27);
+            std::cout << name << ": pairs leave " << f.r.report.innerPoints << " inner points, foot and top "
+                      << (s.Edges(f.r.stage) ? "edges" : "no edges") << ", " << f.r.report.fit.pairs << " pairs, "
+                      << f.r.report.fit.removed << " points taken out again\n";
+            check(f.ok && f.r.report.innerPoints == 0 && s.Edges(f.r.stage),
+                  name + ": no inner point, its foot and its top are edges");
+        }
+    }
+    {
+        // noise above the tolerance: a point in most cells, and it ends
+        for (Origin const& o : { ORIGINS[0], ORIGINS[1] })
+        {
+            Hand h(o, C013);
+            h.piece({ rect(0, 0, 30, 30), rect(10, 10, 14, 15, true) });
+            FloorHeights const fl = floorOf(h, [](std::size_t, double u, double v) {
+                std::uint64_t z = static_cast<std::uint64_t>(std::floor(u * 2)) * 0x9e3779b97f4a7c15ull +
+                                  static_cast<std::uint64_t>(std::floor(v * 2)) * 0xbf58476d1ce4e5b9ull;
+                z = (z ^ (z >> 29)) * 0x94d049bb133111ebull;
+                return BASE + static_cast<double>((z >> 40) % 7);
+            });
+            Fitted const f = fitted(std::string("noise (") + o.name + ")", h.st, fl, 0.27);
+            check(f.ok && f.r.report.innerPoints > 100 && f.r.report.innerPoints <= fl.heights.size(),
+                  std::string("noise (") + o.name + "): points in many cells, never more than cells (" +
+                      std::to_string(f.r.report.innerPoints) + " of " + std::to_string(fl.heights.size()) + ")");
+        }
+    }
+    {
+        // two floors over one another, crossing in plan: each reads its own heights
+        Hand h(elwynn, C013);
+        h.piece({ rect(0, 0, 30, 30) }, 0);
+        h.piece({ rect(10, 10, 44, 40) }, 1);
+        FloorHeights const fl = floorOf(h, [](std::size_t p, double u, double v) {
+            return p ? BASE + 60 - 0.5 * v + 4 * std::sin(u * 0.4) : BASE + 0.5 * u + 3 * std::cos(v * 0.5);
+        });
+        Fitted const f = fitted("two floors", h.st, fl, 0.27);
+        check(f.ok && f.counted && f.r.floor.byArea[GROUND].judged == f.r.floor.judged && f.r.report.innerPoints > 0,
+              "two floors: both are fitted to their own heights");
+        // the mutant: the two pieces' heights exchanged
+        if (f.ok)
+        {
+            Stage m = f.r.stage;
+            std::swap(m.pieces[0], m.pieces[1]);
+            for (std::uint32_t& p : m.triPiece)
+                p = 1 - p;
+            FloorCheck const fc = MeshTriangles::checkFloor(m, fl, 0.27);
+            check(!fc.Ok(), "mutant: two floors read from each other's heights are caught (" + brief(fc) + ")");
+        }
+    }
+    {
+        // slanted borders through cell centres, a slanted hole, hills that need many points: at each place of the
+        // map and both cell sizes every triangle stays one a stage file takes
+        std::uint64_t inner = 0;
+        std::uint64_t exempt = 0;
+        std::uint64_t thin = 0;
+        std::uint64_t beside = 0;
+        std::uint64_t onEdge = 0;
+        for (Origin const& o : ORIGINS)
+        {
+            for (double const cell : { C013, C0067 })
+            {
+                std::string const at = std::string(" (") + o.name + ", cell " + (cell == C013 ? "0.13" : "0.067") + ")";
+                Hand h(o, cell);
+                h.piece({ { { 0, 0 }, { 30, 0 }, { 60, 30 }, { 45, 45 }, { 30, 60 }, { 0, 30 } },
+                          { { 20, 20 }, { 25, 30 }, { 30, 25 } } });
+                h.piece({ { { 70, 0 }, { 71, 0 }, { 70, 1 } } });
+                FloorHeights const fl = floorOf(h, [](std::size_t, double u, double v) {
+                    return BASE + 20 + 5.0 * std::sin(u * 0.5) * std::cos(v * 0.4);
+                });
+                Fitted const f = fitted("slanted borders" + at, h.st, fl, cell == C013 ? 0.27 : 0.14);
+                inner += f.r.report.innerPoints;
+                exempt += f.r.floor.exempt;
+                thin += f.r.floor.exemptThin;
+                beside += f.r.report.fit.besideEdge;
+                onEdge += f.r.report.fit.onEdge;
+            }
+        }
+        std::cout << "slanted borders: " << inner << " inner points (" << onEdge << " on an edge, " << beside
+                  << " beside one), " << exempt << " places exempt on a border (" << thin << " of them beside it)\n";
+        check(inner > 100 && exempt > 0, "slanted borders: points are needed, and centres lie on the borders");
+    }
+    {
+        // the three tolerances on one hill, and what a smaller one says about a larger one's stage
+        Hand h(elwynn, C013);
+        h.piece({ rect(0, 0, 80, 60), rect(30, 20, 40, 30, true) });
+        FloorHeights const fl = floorOf(h, [](std::size_t, double u, double v) { return hillAt(u, v); });
+        std::uint64_t points[3] = {};
+        double const tolerances[3] = { 0.27, 0.5, 1.0 };
+        Stage coarse;
+        Stage fine;
+        for (int k = 0; k < 3; ++k)
+        {
+            Fitted const f = fitted("hill at " + std::to_string(tolerances[k]), h.st, fl, tolerances[k]);
+            points[k] = f.r.report.innerPoints;
+            check(f.ok && f.r.floor.error.max <= tolerances[k] && f.r.floor.judged > 4000,
+                  "hill at " + std::to_string(tolerances[k]) + ": the largest error is within it");
+            (k == 2 ? coarse : k == 0 ? fine : h.st) = k == 1 ? h.st : f.r.stage;
+        }
+        std::cout << "hill: " << points[0] << ", " << points[1] << ", " << points[2]
+                  << " inner points at 0.27, 0.5, 1 yd\n";
+        check(points[0] > points[1] && points[1] > points[2] && points[2] > 0,
+              "hill: a smaller tolerance takes more points");
+        FloorCheck const tight = MeshTriangles::checkFloor(coarse, fl, 0.27);
+        check(!tight.Ok() && tight.over > 0 && tight.misplaced == 0,
+              "mutant: with the points a tolerance of 1 yd leaves out, 0.27 yd is not met (" + brief(tight) + ")");
+        if (!fine.flags.empty() && fine.flags.size() > h.st.flags.size())
+        {
+            Stage m = fine;
+            m.points[(m.flags.size() - 1) * 3 + 2] += 1.0f;
+            FloorCheck c = MeshTriangles::checkFloor(m, fl, 0.27);
+            check(!c.Ok() && c.misplaced == 1 && c.over > 0,
+                  "mutant: an inner point moved up is caught (" + brief(c) + ")");
+            m = fine;
+            m.points[(m.flags.size() - 1) * 3] += 0.01f;
+            c = MeshTriangles::checkFloor(m, fl, 0.27);
+            check(!c.Ok() && c.misplaced == 1, "mutant: an inner point moved aside is caught (" + brief(c) + ")");
+            FloorHeights other = fl;
+            other.pieceRuns.push_back(other.pieceRuns.back());
+            c = MeshTriangles::checkFloor(fine, other, 0.27);
+            check(!c.Ok() && c.structure > 0, "mutant: another stage's heights file is caught");
+            check(MeshTriangles::checkFloor(fine, fl, 0.27).Ok(), "mutants: the stage they were made from passes");
+        }
+        // refused by name
+        Stage named = h.st;
+        named.params.push_back({ "heightTolerance", 0.5 });
+        TrianglesResult r;
+        TrianglesParams tp;
+        tp.heightTolerance = 0.27;
+        std::string error;
+        check(!MeshTriangles::triangulate(named, &fl, tp, r, error) && error.find("smaller") != std::string::npos,
+              "a tolerance below the points stage's is refused by name (" + error + ")");
+        tp.heightTolerance = 0.0;
+        error.clear();
+        check(!MeshTriangles::triangulate(h.st, &fl, tp, r, error) &&
+                  error.find("no height tolerance") != std::string::npos,
+              "no tolerance at all is refused by name (" + error + ")");
+        FloorHeights other = fl;
+        other.pieceRuns.push_back(other.pieceRuns.back());
+        error.clear();
+        check(!MeshTriangles::triangulate(named, &other, tp, r, error) &&
+                  error.find("heights file") != std::string::npos,
+              "another stage's heights file is refused by name (" + error + ")");
+        check(MeshTriangles::triangulate(named, &fl, tp, r, error) &&
+                  MeshStage::param(r.stage, "heightTolerance", 0) == 0.5,
+              "without a tolerance of its own the fit takes the points stage's");
+    }
+}
+
+// random scenes with their floors: stage 1's borders (every cell corner: no centre lies on one) and stage 2's
+void fitRandom(std::uint64_t seed, int scenes)
+{
+    Rng rng(seed ^ 0x5eedf100dull);
+    std::uint64_t inner = 0;
+    std::uint64_t judged = 0;
+    std::uint64_t exempt = 0;
+    std::uint64_t counted = 0;
+    std::uint64_t flips = 0;
+    std::uint64_t pairs = 0;
+    std::uint64_t removed = 0;
+    std::uint64_t nearBad = 0;
+    double const tolerances[3] = { 0.27, 0.5, 1.0 };
+    for (int k = 0; k < scenes; ++k)
+    {
+        double const cell = rng.below(2) ? C013 : C0067;
+        int const n = 40 + rng.below(80);
+        Scene s = sceneOf(cell, n, randomFloors(rng, n));
+        s.apron = rng.below(2);
+        double const tolerance = tolerances[rng.below(3)];
+        std::string const name = "fitted scene " + std::to_string(k) + " (seed " + std::to_string(seed) + ", " +
+                                 std::to_string(tolerance) + " yd)";
+        Input const in = bordersOf(s);
+        check(in.ok, name + ": stage 1 builds the scene (" + in.error + ")");
+        if (!in.ok)
+            continue;
+        Fitted const raw = fitted(name + ", every cell corner", in.stage, in.heights, tolerance);
+        check(!raw.ok || raw.r.floor.exempt == 0, name + ", every cell corner: no centre lies on a border");
+        MeshPoints::PointsResult cut;
+        MeshPoints::PointsParams pp;
+        pp.heightTolerance = tolerance;
+        Stage const* none[4] = {};
+        std::string error;
+        bool const ok = MeshPoints::cutPoints(in.stage, in.heights, none, pp, cut, error);
+        check(ok && cut.check.Ok(), name + ": stage 2 cuts the scene (" + error + ")");
+        if (!ok)
+            continue;
+        Fitted const few = fitted(name + ", few points", cut.stage, in.heights);
+        if (few.ok)
+        {
+            check(MeshStage::param(few.r.stage, "heightTolerance", -1.0) == tolerance,
+                  name + ": the fit works to the points stage's tolerance");
+            inner += few.r.report.innerPoints;
+            judged += few.r.floor.judged;
+            exempt += few.r.floor.exempt;
+            nearBad += few.r.floor.nearBadBorder;
+            flips += few.r.report.fit.floorFlips;
+            pairs += few.r.report.fit.pairs;
+            removed += few.r.report.fit.removed + (raw.ok ? raw.r.report.fit.removed : 0);
+        }
+        counted += raw.counted + few.counted;
+    }
+    std::cout << "fitted scenes: " << scenes << " floor tables, with stage 2's points " << judged << " judged places, "
+              << inner << " inner points (" << nearBad << " beside a border off the floor), " << exempt
+              << " places exempt, " << flips << " flips for the floor, " << pairs << " pairs, " << removed
+              << " points taken out again; the test's own count ran on " << counted << "\n";
+    check(scenes < 10 || (inner > 0 && judged > 0 && flips > 0 && counted > 0 && removed > 0),
+          "the fitted scenes reach every case (inner points, flips for the floor, the test's own count)");
+}
+
+// stairs with random border points: how often single flips, and pairs, find the foot and the top without a point
+void traps(std::uint64_t seed, int n)
+{
+    Rng rng(seed);
+    int solved[2] = {};
+    int listed = 0;
+    for (int k = 0; k < n; ++k)
+    {
+        int const w = 20 + 20 * rng.below(10);
+        std::vector<std::pair<int, int>> extra;
+        for (int e = rng.below(7); e > 0; --e)
+        {
+            int const side = rng.below(4);
+            extra.push_back(side == 0 ? std::make_pair(1 + rng.below(59), 0)
+                                      : side == 1 ? std::make_pair(60, 1 + rng.below(w - 1))
+                                                  : side == 2 ? std::make_pair(1 + rng.below(59), w)
+                                                              : std::make_pair(0, 1 + rng.below(w - 1)));
+        }
+        Stair s(ORIGINS[0], C013, w, extra);
+        bool good[2] = {};
+        std::uint64_t points[2] = {};
+        for (int look = 1; look <= 2; ++look)
+        {
+            TrianglesParams tp;
+            tp.heightTolerance = 0.27;
+            tp.lookAhead = look;
+            TrianglesResult r;
+            std::string error;
+            if (!MeshTriangles::triangulate(s.h.st, &s.fl, tp, r, error) || !r.floor.Ok() || !r.check.Ok())
+            {
+                std::cout << "trap " << k << ": FAILS " << error << " " << brief(r.floor) << "\n";
+                continue;
+            }
+            points[look - 1] = r.report.innerPoints;
+            good[look - 1] = r.report.innerPoints == 0 && s.Edges(r.stage);
+            solved[look - 1] += good[look - 1] ? 1 : 0;
+        }
+        if (good[0] && good[1])
+            continue;
+        if (listed++ < 12)
+        {
+            std::cout << "trap " << k << ": width " << w << ", single flips " << points[0] << " points, pairs "
+                      << points[1] << " points; more border points";
+            for (auto const& [u, v] : extra)
+                std::cout << " (" << u << "," << v << ")";
+            std::cout << "\n";
+        }
+    }
+    std::cout << "traps: " << n << " stairs (seed " << seed << "), no inner point and both edges with single flips "
+              << solved[0] << ", with pairs " << solved[1] << "\n";
+}
+
+void fitBig(int cells, std::uint64_t seed, double tolerance)
+{
+    Rng rng(seed);
+    Scene const s = sceneOf(C013, cells, randomFloors(rng, cells));
+    double const t0 = seconds();
+    Input const in = bordersOf(s);
+    if (!in.ok)
+    {
+        std::cout << "fit-big: stage 1 failed: " << in.error << "\n";
+        return;
+    }
+    double const t1 = seconds();
+    MeshPoints::PointsResult cut;
+    MeshPoints::PointsParams pp;
+    pp.heightTolerance = tolerance;
+    Stage const* none[4] = {};
+    std::string error;
+    if (!MeshPoints::cutPoints(in.stage, in.heights, none, pp, cut, error))
+    {
+        std::cout << "fit-big: stage 2 failed: " << error << "\n";
+        return;
+    }
+    double const t2 = seconds();
+    TrianglesResult r;
+    TrianglesParams tp;
+    bool const ok = MeshTriangles::triangulate(cut.stage, &in.heights, tp, r, error);
+    double const t3 = seconds();
+    std::cout << "fit-big " << cells << " at " << tolerance << " yd: " << (ok ? "ok" : error) << ", "
+              << in.heights.heights.size() << " floor cells, " << cut.stage.flags.size() << " border points, "
+              << cut.stage.pieces.size() << " pieces, " << r.report.innerPoints << " inner points, "
+              << r.stage.triPiece.size() << " triangles; stage 1 " << t1 - t0 << " s, stage 2 " << t2 - t1
+              << " s, stage 3 with its checks " << t3 - t2 << " s; cover " << (r.check.Ok() ? "ok" : r.check.first)
+              << "; floor " << brief(r.floor) << "; " << r.report.Json() << "\n";
+}
+
+bool realTile(std::string const& dir, std::string const& name, double tolerance, int look, bool fit)
 {
     Stage st;
+    FloorHeights fl;
     std::string error;
     if (!MeshStage::readFile(dir + "/" + name + ".mstage", st, error))
     {
         std::cout << name << ": " << error << "\n";
         return false;
     }
+    bool const floor = fit && MeshStage::readFloorFile(dir + "/../borders/" + name + ".mfloor", fl, error);
     double const t0 = seconds();
     TrianglesResult r;
-    bool const ok = MeshTriangles::triangulate(st, r, error);
+    TrianglesParams tp;
+    tp.heightTolerance = tolerance;
+    tp.lookAhead = look;
+    bool const ok = MeshTriangles::triangulate(st, floor ? &fl : nullptr, tp, r, error);
     double const t1 = seconds();
     std::vector<std::uint8_t> bytes;
     std::string werror;
     bool const written = ok && MeshStage::serialize(r.stage, bytes, werror);
-    std::cout << name << ": " << (ok ? (r.check.Ok() && written ? "ok" : "CHECK FAILS " + werror) : "FAILS " + error)
-              << ", " << st.flags.size() << " points, " << st.pieces.size() << " pieces, " << r.stage.triPiece.size()
-              << " triangles, " << t1 - t0 << " s; " << r.report.Json() << " " << r.check.Json() << "\n";
-    return ok && r.check.Ok() && written;
+    bool const good = ok && r.check.Ok() && written && (!floor || r.floor.Ok());
+    std::cout << name << ": " << (good ? "ok" : ok ? "CHECK FAILS " + werror + r.check.first : "FAILS " + error) << ", "
+              << st.flags.size() << " points, " << st.pieces.size() << " pieces, " << r.report.innerPoints
+              << " inner points, " << r.stage.triPiece.size() << " triangles, " << t1 - t0 << " s"
+              << (floor ? "; floor at " + std::to_string(r.floor.tolerance) + " yd: " + brief(r.floor) + ", p99 " +
+                              std::to_string(r.floor.error.Quantile(0.99))
+                        : "; no floor")
+              << "; " << r.report.Json() << "\n";
+    return good;
 }
 }
 
@@ -1214,6 +1990,9 @@ int main(int argc, char** argv)
     std::uint64_t seed =
         static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) % 1000000007ull;
     int scenes = 40;
+    double tolerance = 0.0;
+    int look = 2;
+    bool fit = true;
     for (int k = 1; k < argc; ++k)
     {
         std::string const arg = argv[k];
@@ -1221,13 +2000,29 @@ int main(int argc, char** argv)
             seed = std::strtoull(argv[++k], nullptr, 10);
         else if (arg == "--scenes" && k + 1 < argc)
             scenes = std::atoi(argv[++k]);
+        else if (arg == "--tolerance" && k + 1 < argc)
+            tolerance = std::atof(argv[++k]);
+        else if (arg == "--look" && k + 1 < argc)
+            look = std::atoi(argv[++k]);
+        else if (arg == "--no-fit")
+            fit = false;
         else if (arg == "--big" && k + 1 < argc)
         {
             big(std::atoi(argv[++k]), seed);
             return 0;
         }
+        else if (arg == "--fit-big" && k + 1 < argc)
+        {
+            fitBig(std::atoi(argv[++k]), seed, tolerance > 0.0 ? tolerance : 0.5);
+            return 0;
+        }
+        else if (arg == "--traps" && k + 1 < argc)
+        {
+            traps(seed, std::atoi(argv[++k]));
+            return 0;
+        }
         else if (arg == "--tile" && k + 2 < argc)
-            return realTile(argv[k + 1], argv[k + 2]) ? 0 : 1;
+            return realTile(argv[k + 1], argv[k + 2], tolerance, look, fit) ? 0 : 1;
         else if (arg == "--set" && k + 1 < argc)
         {
             std::vector<std::string> names;
@@ -1236,9 +2031,10 @@ int main(int argc, char** argv)
                     names.push_back(entry.path().stem().string());
             std::sort(names.begin(), names.end());
             int bad = 0;
+            double const t0 = seconds();
             for (std::string const& name : names)
-                bad += realTile(argv[k + 1], name) ? 0 : 1;
-            std::cout << "set: " << names.size() << " tiles, " << bad << " failed\n";
+                bad += realTile(argv[k + 1], name, tolerance, look, fit) ? 0 : 1;
+            std::cout << "set: " << names.size() << " tiles, " << bad << " failed, " << seconds() - t0 << " s\n";
             return bad ? 1 : 0;
         }
     }
@@ -1248,6 +2044,8 @@ int main(int argc, char** argv)
     refusals();
     mutants();
     randomScenes(seed, scenes);
+    fitScenes();
+    fitRandom(seed, scenes);
     std::cout << "mesh-triangles: " << passed << " passed, " << failed << " failed\n";
     return failed ? 1 : 0;
 }

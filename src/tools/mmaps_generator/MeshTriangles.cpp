@@ -29,14 +29,22 @@
 // The error bounds of the two rounded predicates and the exact sum's method are those of J. R. Shewchuk, "Adaptive
 // Precision Floating-Point Arithmetic and Fast Robust Geometric Predicates" (1997; his predicates are in the public
 // domain); the code is written for float32 input, whose products are exact in a double.
+//
+// The floor fit follows the mesh (the rule, the method and why it ends: MeshTriangles.h). It keeps one score per
+// triangle (its worst judged place, the sum of the squared errors) and a heap of the triangles that hold a place
+// over the tolerance; a changed triangle is weighed again over its own cells only, never the piece.
 
 #include "MeshTriangles.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <functional>
+#include <queue>
+#include <set>
 
 namespace MMAP::MeshTriangles
 {
+    using MeshStage::FloorHeights;
     using MeshStage::Stage;
 
     namespace
@@ -160,6 +168,20 @@ namespace MMAP::MeshTriangles
             return orient2d(p, q, x) >= 0 && orient2d(q, c, x) >= 0 && orient2d(c, p, x) >= 0;
         }
 
+        // twice the area of a, b, c as the stage file's writer and reader work it out (MeshStage's area2)
+        double fileArea2(float const* a, float const* b, float const* c)
+        {
+            float const* const p[3] = { a, b, c };
+            double sum = 0.0;
+            for (int k = 0; k < 3; ++k)
+            {
+                float const* const i = p[k];
+                float const* const j = p[(k + 1) % 3];
+                sum += double(i[0]) * double(j[1]) - double(j[0]) * double(i[1]);
+            }
+            return sum;
+        }
+
         std::string quote(std::string const& text)
         {
             std::string out = "\"";
@@ -196,15 +218,7 @@ namespace MMAP::MeshTriangles
 
     double storedArea2(std::vector<float> const& points, std::uint32_t a, std::uint32_t b, std::uint32_t c)
     {
-        std::uint32_t const idx[3] = { a, b, c };
-        double sum = 0.0;
-        for (int k = 0; k < 3; ++k)
-        {
-            std::size_t const i = idx[k] * std::size_t(3);
-            std::size_t const j = idx[(k + 1) % 3] * std::size_t(3);
-            sum += double(points[i]) * double(points[j + 1]) - double(points[j]) * double(points[i + 1]);
-        }
-        return sum;
+        return fileArea2(&points[a * std::size_t(3)], &points[b * std::size_t(3)], &points[c * std::size_t(3)]);
     }
 
     std::uint32_t PieceMesh::AddVertex(std::uint32_t point, float x, float y)
@@ -392,6 +406,100 @@ namespace MMAP::MeshTriangles
         return true;
     }
 
+    bool PieceMesh::Circle(std::uint32_t t, int e) const
+    {
+        std::uint32_t const u = n_[t * 3u + e];
+        if (u == NO || own_[t * 3u + e])
+            return false;
+        int const f = EdgeTo(u, t);
+        if (own_[u * 3u + f])
+            return false;
+        return inCircle(XY(v_[t * 3u + e]), XY(v_[t * 3u + next3(e)]), XY(v_[t * 3u + prev3(e)]),
+                        XY(v_[u * 3u + prev3(f)]));
+    }
+
+    bool PieceMesh::Round(std::uint32_t vertex, std::vector<std::uint32_t>& round) const
+    {
+        round.clear();
+        std::uint32_t const start = vt_[vertex];
+        std::uint32_t t = start;
+        do
+        {
+            int const c = v_[t * 3u] == vertex ? 0 : v_[t * 3u + 1] == vertex ? 1 : v_[t * 3u + 2] == vertex ? 2 : -1;
+            if (c < 0 || in_[t] != 1 || round.size() > in_.size())
+                return false;
+            round.push_back(t * 3u + static_cast<std::uint32_t>(c));
+            t = n_[t * 3u + prev3(c)]; // across the edge that runs back to the vertex
+        } while (t != NO && t != start);
+        return t == start && round.size() >= 3;
+    }
+
+    void PieceMesh::Remove(std::vector<std::uint32_t> const& round, std::vector<std::uint8_t> const& fill)
+    {
+        std::size_t const k = round.size();
+        std::size_t const made = fill.size() / 3;
+        // the ring's points, and per ring edge the triangle beyond it and the loop segments along it
+        ring_.resize(k);
+        beyond_.resize(k * 2);
+        for (std::size_t i = 0; i < k; ++i)
+        {
+            std::uint32_t const slot = round[i] / 3u * 3u + next3(static_cast<int>(round[i] % 3u));
+            ring_[i] = v_[slot];
+            beyond_[i * 2] = n_[slot];
+            beyond_[i * 2 + 1] = own_[slot];
+        }
+        for (std::size_t f = 0; f < made; ++f)
+        {
+            std::uint32_t const t = round[f] / 3u;
+            for (int e = 0; e < 3; ++e)
+            {
+                std::size_t const x = fill[f * 3 + e];
+                std::size_t const y = fill[f * 3 + next3(e)];
+                v_[t * 3u + e] = ring_[x];
+                vt_[ring_[x]] = t;
+                n_[t * 3u + e] = NO;
+                own_[t * 3u + e] = 0;
+                if (y == (x + 1) % k)
+                {
+                    n_[t * 3u + e] = beyond_[x * 2];
+                    own_[t * 3u + e] = static_cast<std::uint8_t>(beyond_[x * 2 + 1]);
+                    continue;
+                }
+                for (std::size_t g = 0; g < made; ++g)
+                    for (int h = 0; h < 3; ++h)
+                        if (g != f && fill[g * 3 + h] == y && fill[g * 3 + next3(h)] == x)
+                            n_[t * 3u + e] = round[g] / 3u;
+            }
+            changed_.push_back(t);
+        }
+        // the triangles beyond the ring point back at the new ones; each is found by its edge, since a new
+        // triangle may bear the number of the old one beside another edge
+        for (std::size_t f = 0; f < made; ++f)
+        {
+            for (int e = 0; e < 3; ++e)
+            {
+                std::size_t const x = fill[f * 3 + e];
+                std::size_t const y = fill[f * 3 + next3(e)];
+                std::uint32_t const u = y == (x + 1) % k ? beyond_[x * 2] : NO;
+                for (int h = 0; u != NO && h < 3; ++h)
+                    if (v_[u * 3u + h] == ring_[y] && v_[u * 3u + next3(h)] == ring_[x])
+                        n_[u * 3u + h] = round[f] / 3u;
+            }
+        }
+        for (std::size_t f = made; f < k; ++f)
+        {
+            std::uint32_t const t = round[f] / 3u;
+            in_[t] = 2;
+            for (int e = 0; e < 3; ++e)
+            {
+                n_[t * 3u + e] = NO;
+                own_[t * 3u + e] = 0;
+            }
+            changed_.push_back(t);
+        }
+        last_ = round[0] / 3u;
+    }
+
     // The edges on the stack, and those a flip makes doubtful, flipped while the circle rule clearly asks for it.
     // Each flip is one the exact rule asks for too, so the flips end (Lawson).
     void PieceMesh::Legalize()
@@ -435,8 +543,12 @@ namespace MMAP::MeshTriangles
         std::uint32_t const total = Triangles();
         if (t >= total)
             t = 0;
+        if (in_[t] == 2)
+            t = last_;
         auto classify = [&](std::uint32_t tri, Place& where)
         {
+            if (in_[tri] == 2)
+                return false;
             int side[3];
             for (int k = 0; k < 3; ++k)
             {
@@ -960,7 +1072,13 @@ namespace MMAP::MeshTriangles
                ",\"segments\":" + std::to_string(mesh.segments) + ",\"recovered\":" + std::to_string(mesh.recovered) +
                ",\"corridorTriangles\":" + std::to_string(mesh.corridorTriangles) +
                ",\"longestCorridor\":" + std::to_string(mesh.longestCorridor) + ",\"flips\":" +
-               std::to_string(mesh.flips) + ",\"spikes\":" + std::to_string(mesh.spikes) + "}";
+               std::to_string(mesh.flips) + ",\"spikes\":" + std::to_string(mesh.spikes) + ",\"fit\":{\"inside\":" +
+               std::to_string(fit.inside) + ",\"onEdge\":" + std::to_string(fit.onEdge) + ",\"besideEdge\":" +
+               std::to_string(fit.besideEdge) + ",\"floorFlips\":" + std::to_string(fit.floorFlips) +
+               ",\"circleFlips\":" + std::to_string(fit.circleFlips) + ",\"pairs\":" + std::to_string(fit.pairs) +
+               ",\"pairTries\":" + std::to_string(fit.pairTries) + ",\"removed\":" + std::to_string(fit.removed) +
+               ",\"removeTries\":" + std::to_string(fit.removeTries) + ",\"blocked\":" + std::to_string(fit.blocked) +
+               ",\"scanned\":" + std::to_string(fit.scanned) + "}}";
     }
 
     std::string TrianglesCheck::Json() const
@@ -979,7 +1097,776 @@ namespace MMAP::MeshTriangles
         return out + "}";
     }
 
-    bool triangulate(Stage const& points, TrianglesResult& result, std::string& error)
+    // ---------------------------------------------------------------------------------------------------------
+    // The floor: the rule's own arithmetic and the heights file by piece and row
+
+    namespace
+    {
+        // yd2: a place that makes a larger triangle with a border edge is far beyond what the file's arithmetic
+        // can turn over (its rounding stays below 1e-6 yd2 anywhere on a map), so it is not asked
+        constexpr double THIN_AREA = 1e-4;
+    }
+
+    double surfaceAt(float const* a, float const* b, float const* c, float const* place)
+    {
+        // from the corner lowest in x, then y: the same sums whichever corner the triangle starts from
+        float const* const q[3] = { a, b, c };
+        int first = 0;
+        for (int k = 1; k < 3; ++k)
+            if (q[k][0] < q[first][0] || (q[k][0] == q[first][0] && q[k][1] < q[first][1]))
+                first = k;
+        float const* const p0 = q[first];
+        float const* const p1 = q[(first + 1) % 3];
+        float const* const p2 = q[(first + 2) % 3];
+        double const x = place[0];
+        double const y = place[1];
+        double const x0 = p0[0] - x;
+        double const y0 = p0[1] - y;
+        double const x1 = p1[0] - x;
+        double const y1 = p1[1] - y;
+        double const x2 = p2[0] - x;
+        double const y2 = p2[1] - y;
+        double const w0 = std::max(0.0, x1 * y2 - x2 * y1);
+        double const w1 = std::max(0.0, x2 * y0 - x0 * y2);
+        double const w2 = std::max(0.0, x0 * y1 - x1 * y0);
+        double const sum = w0 + w1 + w2;
+        if (!(sum > 0.0))
+            return (static_cast<double>(p0[2]) + p1[2] + p2[2]) / 3.0;
+        return (w0 * p0[2] + w1 * p1[2] + w2 * p2[2]) / sum;
+    }
+
+    bool fileTakes(float const* a, float const* b, float const* c)
+    {
+        return fileArea2(a, b, c) > 0.0 && fileArea2(b, c, a) > 0.0 && fileArea2(c, a, b) > 0.0;
+    }
+
+    bool FloorIndex::Build(FloorHeights const& floor, Stage const& stage, std::string& error)
+    {
+        floor_ = &floor;
+        std::size_t const pieces = stage.pieces.size();
+        std::size_t const runs = floor.runRow.size();
+        if (floor.pieceRuns.size() != pieces + 1 || floor.runCol.size() != runs || floor.runLen.size() != runs ||
+            floor.pieceRuns[pieces] != runs)
+        {
+            error = "the heights file is not this stage's: it holds " +
+                    std::to_string(floor.pieceRuns.empty() ? 0 : floor.pieceRuns.size() - 1) +
+                    " pieces, the stage " + std::to_string(pieces);
+            return false;
+        }
+        double const cell = MeshStage::param(stage, "cell", floor.cellSize);
+        if (!(floor.cellSize > 0.0) || !(floor.cellHeight > 0.0) || std::fabs(cell - floor.cellSize) > 1e-9)
+        {
+            error = "the heights file is not this stage's: its cells are " + std::to_string(floor.cellSize) +
+                    " yd, the stage's " + std::to_string(cell);
+            return false;
+        }
+        cellStart_.assign(runs + 1, 0);
+        for (std::size_t r = 0; r < runs; ++r)
+            cellStart_[r + 1] = cellStart_[r] + floor.runLen[r];
+        row0_.assign(pieces, 0);
+        rowOff_.assign(pieces + 1, 0);
+        rowRun_.clear();
+        bool ok = cellStart_[runs] == floor.heights.size();
+        for (std::size_t p = 0; ok && p < pieces; ++p)
+        {
+            std::uint32_t const first = floor.pieceRuns[p];
+            std::uint32_t const last = floor.pieceRuns[p + 1];
+            rowOff_[p] = static_cast<std::uint32_t>(rowRun_.size());
+            ok = first <= last && last <= runs;
+            if (!ok || first == last)
+                continue;
+            for (std::uint32_t r = first + 1; r < last; ++r)
+                ok = ok && floor.runRow[r] >= floor.runRow[r - 1];
+            row0_[p] = floor.runRow[first];
+            std::uint32_t run = first;
+            for (std::int64_t row = floor.runRow[first]; row <= static_cast<std::int64_t>(floor.runRow[last - 1]) + 1;
+                 ++row)
+            {
+                while (run < last && floor.runRow[run] < row)
+                    ++run;
+                rowRun_.push_back(run);
+            }
+        }
+        rowOff_[pieces] = static_cast<std::uint32_t>(rowRun_.size());
+        if (!ok)
+            error = "the heights file is not this stage's: its runs are not in the order of piece and row";
+        return ok;
+    }
+
+    void FloorIndex::Judge(std::uint32_t piece, float const* a, float const* b, float const* c, bool const border[3],
+                           std::vector<JudgedCell>& out) const
+    {
+        out.clear();
+        std::uint32_t const base = rowOff_[piece];
+        std::int64_t const span = static_cast<std::int64_t>(rowOff_[piece + 1] - base) - 1; // rows of the piece
+        if (span < 1)
+            return;
+        FloorHeights const& fl = *floor_;
+        float const* const corner[3] = { a, b, c };
+        double const cell = fl.cellSize;
+        double const minX = std::min({ a[0], b[0], c[0] });
+        double const maxX = std::max({ a[0], b[0], c[0] });
+        // one row and one column more on each side than the centres can reach: every candidate is weighed exactly
+        std::int64_t const r0 =
+            std::max(static_cast<std::int64_t>(std::floor(minX / cell)) - fl.x0 - 1, row0_[piece]);
+        std::int64_t const r1 =
+            std::min(static_cast<std::int64_t>(std::floor(maxX / cell)) - fl.x0 + 1, row0_[piece] + span - 1);
+        for (std::int64_t row = r0; row <= r1; ++row)
+        {
+            float place[2] = { CentreX(row), 0.0f };
+            double const x = place[0];
+            if (x < minX || x > maxX)
+                continue;
+            // the triangle's reach along this row's line
+            double lo = 1e300;
+            double hi = -1e300;
+            for (int k = 0; k < 3; ++k)
+            {
+                float const* const p = corner[k];
+                float const* const q = corner[(k + 1) % 3];
+                double const px = p[0];
+                double const qx = q[0];
+                if (x < std::min(px, qx) || x > std::max(px, qx))
+                    continue;
+                if (px == qx)
+                {
+                    lo = std::min(lo, static_cast<double>(std::min(p[1], q[1])));
+                    hi = std::max(hi, static_cast<double>(std::max(p[1], q[1])));
+                    continue;
+                }
+                double const y = p[1] + (x - px) / (qx - px) * (static_cast<double>(q[1]) - p[1]);
+                lo = std::min(lo, y);
+                hi = std::max(hi, y);
+            }
+            if (lo > hi)
+                continue;
+            std::int64_t const c0 = static_cast<std::int64_t>(std::floor(lo / cell)) - fl.y0 - 1;
+            std::int64_t const c1 = static_cast<std::int64_t>(std::floor(hi / cell)) - fl.y0 + 1;
+            std::uint32_t first = rowRun_[base + (row - row0_[piece])];
+            std::uint32_t const last = rowRun_[base + (row - row0_[piece]) + 1];
+            // the row's first run that ends beyond c0 (its runs are in the order of column and do not touch)
+            for (std::uint32_t count = last - first; count > 0;)
+            {
+                std::uint32_t const half = count / 2;
+                std::uint32_t const mid = first + half;
+                if (static_cast<std::int64_t>(fl.runCol[mid]) + fl.runLen[mid] <= c0)
+                {
+                    first = mid + 1;
+                    count -= half + 1;
+                }
+                else
+                    count = half;
+            }
+            for (std::uint32_t run = first; run < last && fl.runCol[run] <= c1; ++run)
+            {
+                std::int64_t const from = std::max<std::int64_t>(c0, fl.runCol[run]);
+                std::int64_t const to = std::min<std::int64_t>(c1, fl.runCol[run] + fl.runLen[run] - 1);
+                for (std::int64_t col = from; col <= to; ++col)
+                {
+                    place[1] = CentreY(col);
+                    int side[3];
+                    side[0] = orient2d(a, b, place);
+                    if (side[0] < 0)
+                        continue;
+                    side[1] = orient2d(b, c, place);
+                    if (side[1] < 0)
+                        continue;
+                    side[2] = orient2d(c, a, place);
+                    if (side[2] < 0)
+                        continue;
+                    JudgedCell j;
+                    j.slot = cellStart_[run] + static_cast<std::uint32_t>(col - fl.runCol[run]);
+                    j.row = static_cast<std::int32_t>(row);
+                    j.col = static_cast<std::int32_t>(col);
+                    j.exempt = 0;
+                    int const zeros = (side[0] == 0) + (side[1] == 0) + (side[2] == 0);
+                    if (zeros >= 2)
+                    {
+                        j.where = 2; // corner k lies between edge k - 1 and edge k
+                        j.index = side[0] == 0 && side[2] == 0 ? 0 : side[0] == 0 ? 1 : 2;
+                    }
+                    else if (zeros == 1)
+                    {
+                        j.where = 1;
+                        j.index = side[0] == 0 ? 0 : side[1] == 0 ? 1 : 2;
+                        j.exempt = border[j.index] ? 1 : 0;
+                    }
+                    else
+                    {
+                        j.where = 0;
+                        j.index = 0;
+                        for (int e = 0; e < 3 && !j.exempt; ++e)
+                        {
+                            if (!border[e])
+                                continue;
+                            float const* const p = corner[e];
+                            float const* const q = corner[(e + 1) % 3];
+                            double const y = place[1];
+                            double const area = (p[0] - x) * (q[1] - y) - (q[0] - x) * (p[1] - y);
+                            if (area < THIN_AREA && !fileTakes(p, q, place))
+                            {
+                                j.exempt = 1;
+                                j.index = static_cast<std::uint8_t>(e);
+                            }
+                        }
+                    }
+                    j.error = std::fabs(surfaceAt(a, b, c, place) - Height(j.slot));
+                    out.push_back(j);
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------------------
+    // The fit
+
+    namespace
+    {
+        constexpr double ERROR_STEP = 1.0 / 1024.0;       // yd: two pairs of triangles are compared in these steps
+        constexpr std::int64_t ERROR_CAP = 1ll << 20;     // steps
+        // yd: the fit works to the tolerance less this, so a reader whose arithmetic rounds otherwise still finds
+        // every place within the tolerance
+        constexpr double FIT_MARGIN = 1e-6;
+
+        // A triangle against its floor. The first two are whole numbers that depend on the triangle alone.
+        struct Score
+        {
+            std::int64_t max = 0;           // the largest error of a judged place, in steps
+            std::uint64_t sum = 0;          // the squared errors, summed
+            double worst = 0.0;             // yd: the largest error over the tolerance where a point may go
+            std::uint32_t slot = NO_CELL;   // its cell
+            std::int32_t row = 0;
+            std::int32_t col = 0;
+            std::uint8_t where = 0;         // as JudgedCell's, on the triangle as it was weighed
+            std::uint8_t index = 0;
+        };
+
+        // Which of two sets of n triangles (up to 3) is nearer the floor: -1 the first, 1 the second, 0 neither.
+        // The worst errors from the largest down, then the squares.
+        int nearer(Score const* a, Score const* b, int n)
+        {
+            std::int64_t ma[3] = {};
+            std::int64_t mb[3] = {};
+            std::uint64_t sa = 0;
+            std::uint64_t sb = 0;
+            for (int k = 0; k < n; ++k)
+            {
+                ma[k] = a[k].max;
+                mb[k] = b[k].max;
+                sa += a[k].sum;
+                sb += b[k].sum;
+            }
+            std::sort(ma, ma + n, std::greater<std::int64_t>());
+            std::sort(mb, mb + n, std::greater<std::int64_t>());
+            for (int k = 0; k < n; ++k)
+                if (ma[k] != mb[k])
+                    return ma[k] < mb[k] ? -1 : 1;
+            return sa < sb ? -1 : sa > sb ? 1 : 0;
+        }
+
+        struct Worst
+        {
+            double error;
+            std::uint32_t t;
+            std::uint32_t version;
+
+            bool operator<(Worst const& o) const { return error != o.error ? error < o.error : t > o.t; }
+        };
+
+        // Triangle t = (a, b, c) from its free edge a -> b and its neighbour u = (b, a, d) across it
+        struct Quad
+        {
+            std::uint32_t u;
+            int f; // u's edge b -> a
+            std::uint32_t a;
+            std::uint32_t b;
+            std::uint32_t c;
+            std::uint32_t d;
+            bool bca; // the four outer edges: loop segments or not
+            bool bbc;
+            bool bad;
+            bool bdb;
+        };
+
+        class Fit
+        {
+        public:
+            Fit(Stage& out, FloorIndex const& floor, PieceMesh& mesh, TrianglesParams const& params, double tolerance,
+                FitCounts& counts)
+                : out_(out), floor_(floor), mesh_(mesh), counts_(counts), limit_(tolerance - FIT_MARGIN),
+                  pairs_(params.lookAhead > 1)
+            {
+            }
+
+            // The piece the mesh was just built for
+            void Piece(std::uint32_t piece)
+            {
+                piece_ = piece;
+                score_.clear();
+                version_.clear();
+                edges_.clear();
+                blocked_.clear();
+                heap_ = std::priority_queue<Worst>();
+                inner_.clear();
+                base_ = static_cast<std::uint32_t>(out_.flags.size());
+                if (!floor_.Rows(piece))
+                    return;
+                std::uint32_t const n = mesh_.Triangles();
+                score_.resize(n);
+                version_.assign(n, 0);
+                for (std::uint32_t t = 0; t < n; ++t)
+                {
+                    if (!mesh_.Inside(t))
+                        continue;
+                    Evaluate(t);
+                    edges_.insert(edges_.end(), { t * 3u, t * 3u + 1, t * 3u + 2 });
+                }
+                Improve();
+                while (!heap_.empty())
+                {
+                    Worst const top = heap_.top();
+                    heap_.pop();
+                    if (top.version != version_[top.t])
+                        continue;
+                    if ((pairs_ && Pair(top.t)) || Insert(top.t))
+                        Improve();
+                }
+                Thin();
+                // (nothing is left on the heap: a point is taken out only where every place stays within)
+                while (!heap_.empty())
+                {
+                    Worst const top = heap_.top();
+                    heap_.pop();
+                    if (top.version == version_[top.t] && Insert(top.t))
+                        Improve();
+                }
+                counts_.blocked += blocked_.size();
+            }
+
+            // After the piece's triangles are in the stage (from `firstTri` on): the points taken out again leave
+            // the point table, and the piece's inner points close up
+            void Compact(std::size_t firstTri)
+            {
+                std::vector<std::uint32_t> map(inner_.size());
+                std::uint32_t kept = 0;
+                for (std::size_t i = 0; i < inner_.size(); ++i)
+                {
+                    map[i] = base_ + kept;
+                    kept += inner_[i].alive;
+                }
+                if (kept == inner_.size())
+                    return;
+                for (std::size_t k = firstTri; k < out_.tris.size(); ++k)
+                    if (out_.tris[k] >= base_)
+                        out_.tris[k] = map[out_.tris[k] - base_];
+                for (std::size_t i = 0; i < inner_.size(); ++i)
+                    if (inner_[i].alive)
+                        std::copy_n(out_.points.begin() + (base_ + i) * std::size_t(3), 3,
+                                    out_.points.begin() + map[i] * std::size_t(3));
+                out_.points.resize((base_ + kept) * std::size_t(3));
+                out_.flags.resize(base_ + kept);
+                inner_.clear();
+            }
+
+        private:
+            static constexpr int MAX_RING = 16;
+
+            struct Inner
+            {
+                std::uint32_t vertex; // in the mesh
+                std::uint8_t alive;
+                std::uint8_t queued;
+            };
+
+            struct Way // the best way to join a part of a ring
+            {
+                bool ok;
+                std::int64_t max;
+                std::uint64_t sum;
+                int split;
+            };
+
+            // Every inner point tried once more, the last first; a point whose neighbour went is tried again
+            void Thin()
+            {
+                if (!blocked_.empty())
+                    return;
+                queue_.clear();
+                for (std::uint32_t i = 0; i < inner_.size(); ++i)
+                {
+                    queue_.push_back(i);
+                    inner_[i].queued = 1;
+                }
+                while (!queue_.empty())
+                {
+                    std::uint32_t const i = queue_.back();
+                    queue_.pop_back();
+                    inner_[i].queued = 0;
+                    if (inner_[i].alive && TakeOut(i))
+                        Improve();
+                }
+            }
+
+            // The point taken out where the ring round it can be joined without it within the tolerance: of all
+            // ways to join the ring, the one whose worst error is smallest (then the squares)
+            bool TakeOut(std::uint32_t i)
+            {
+                if (!mesh_.Round(inner_[i].vertex, round_) || round_.size() > MAX_RING)
+                    return false;
+                ++counts_.removeTries;
+                int const k = static_cast<int>(round_.size());
+                std::uint32_t ring[MAX_RING];
+                bool border[MAX_RING];
+                for (int j = 0; j < k; ++j)
+                {
+                    std::uint32_t const t = round_[j] / 3u;
+                    int const e = next3(static_cast<int>(round_[j] % 3u));
+                    ring[j] = mesh_.Point(t, e);
+                    border[j] = mesh_.Border(t, e);
+                }
+                // best[a][b]: the ring's points a .. b closed by the line from b back to a
+                Way best[MAX_RING][MAX_RING];
+                for (int span = 1; span < k; ++span)
+                {
+                    for (int a = 0; a + span < k; ++a)
+                    {
+                        int const b = a + span;
+                        Way& way = best[a][b];
+                        way = { span == 1, 0, 0, -1 };
+                        for (int m = a + 1; m < b; ++m)
+                        {
+                            if (!best[a][m].ok || !best[m][b].ok ||
+                                orient2d(At(ring[a]), At(ring[m]), At(ring[b])) <= 0 ||
+                                !fileTakes(At(ring[a]), At(ring[m]), At(ring[b])))
+                                continue;
+                            Score const s = Eval(ring[a], ring[m], ring[b], m == a + 1 && border[a],
+                                                 b == m + 1 && border[m], a == 0 && b == k - 1 && border[k - 1], false);
+                            if (s.slot != NO_CELL)
+                                continue; // a place over the tolerance
+                            std::int64_t const max = std::max({ s.max, best[a][m].max, best[m][b].max });
+                            std::uint64_t const sum = s.sum + best[a][m].sum + best[m][b].sum;
+                            if (!way.ok || max < way.max || (max == way.max && sum < way.sum))
+                                way = { true, max, sum, m };
+                        }
+                    }
+                }
+                if (!best[0][k - 1].ok)
+                    return false;
+                fill_.clear();
+                int todo[MAX_RING * 2][2] = { { 0, k - 1 } };
+                for (int n = 1; n > 0;)
+                {
+                    int const a = todo[--n][0];
+                    int const b = todo[n][1];
+                    if (b - a < 2)
+                        continue;
+                    int const m = best[a][b].split;
+                    fill_.insert(fill_.end(), { static_cast<std::uint8_t>(a), static_cast<std::uint8_t>(m),
+                                                static_cast<std::uint8_t>(b) });
+                    todo[n][0] = a;
+                    todo[n++][1] = m;
+                    todo[n][0] = m;
+                    todo[n++][1] = b;
+                }
+                mesh_.Remove(round_, fill_);
+                inner_[i].alive = 0;
+                ++counts_.removed;
+                for (int j = 0; j < k; ++j)
+                {
+                    if (ring[j] < base_)
+                        continue;
+                    Inner& beside = inner_[ring[j] - base_];
+                    if (!beside.alive || beside.queued)
+                        continue;
+                    beside.queued = 1;
+                    queue_.push_back(ring[j] - base_);
+                }
+                for (std::uint32_t const slot : round_)
+                {
+                    Evaluate(slot / 3u);
+                    edges_.insert(edges_.end(), { slot / 3u * 3u, slot / 3u * 3u + 1, slot / 3u * 3u + 2 });
+                }
+                return true;
+            }
+
+            float const* At(std::uint32_t point) const { return &out_.points[point * std::size_t(3)]; }
+
+            // The score of the triangle of three points. `fresh`: it is in the mesh now, so the places set aside
+            // in it are tried again; otherwise they are passed over.
+            Score Eval(std::uint32_t i0, std::uint32_t i1, std::uint32_t i2, bool b0, bool b1, bool b2, bool fresh)
+            {
+                bool const border[3] = { b0, b1, b2 };
+                floor_.Judge(piece_, At(i0), At(i1), At(i2), border, cells_);
+                counts_.scanned += cells_.size();
+                Score s;
+                for (JudgedCell const& c : cells_)
+                {
+                    if (c.where == 2 || c.exempt)
+                        continue;
+                    std::int64_t const steps =
+                        std::min(ERROR_CAP, static_cast<std::int64_t>(c.error / ERROR_STEP + 0.5));
+                    s.max = std::max(s.max, steps);
+                    s.sum += static_cast<std::uint64_t>(steps * steps);
+                    if (!(c.error > limit_))
+                        continue;
+                    if (!blocked_.empty())
+                    {
+                        if (fresh)
+                            blocked_.erase(c.slot);
+                        else if (blocked_.count(c.slot))
+                            continue;
+                    }
+                    if (s.slot != NO_CELL && (c.error < s.worst || (c.error == s.worst && c.slot > s.slot)))
+                        continue;
+                    s.worst = c.error;
+                    s.slot = c.slot;
+                    s.row = c.row;
+                    s.col = c.col;
+                    s.where = c.where;
+                    s.index = c.index;
+                }
+                return s;
+            }
+
+            void Set(std::uint32_t t, Score const& score)
+            {
+                score_[t] = score;
+                ++version_[t];
+                if (score.slot != NO_CELL)
+                    heap_.push({ score.worst, t, version_[t] });
+            }
+
+            void Evaluate(std::uint32_t t, bool fresh = true)
+            {
+                if (score_.size() < mesh_.Triangles())
+                {
+                    score_.resize(mesh_.Triangles());
+                    version_.resize(mesh_.Triangles(), 0);
+                }
+                if (!mesh_.Inside(t))
+                {
+                    Set(t, Score());
+                    return;
+                }
+                Set(t, Eval(mesh_.Point(t, 0), mesh_.Point(t, 1), mesh_.Point(t, 2), mesh_.Border(t, 0),
+                            mesh_.Border(t, 1), mesh_.Border(t, 2), fresh));
+            }
+
+            bool QuadOf(std::uint32_t t, int e, Quad& q) const
+            {
+                if (!mesh_.Inside(t) || mesh_.Border(t, e))
+                    return false;
+                q.u = mesh_.Neighbour(t, e);
+                if (q.u == NO_TRIANGLE || !mesh_.Inside(q.u))
+                    return false;
+                q.a = mesh_.Point(t, e);
+                q.b = mesh_.Point(t, next3(e));
+                q.c = mesh_.Point(t, prev3(e));
+                q.f = -1;
+                for (int k = 0; k < 3; ++k)
+                    if (mesh_.Neighbour(q.u, k) == t && mesh_.Point(q.u, k) == q.b)
+                        q.f = k;
+                if (q.f < 0)
+                    return false;
+                q.d = mesh_.Point(q.u, prev3(q.f));
+                q.bca = mesh_.Border(t, prev3(e));
+                q.bbc = mesh_.Border(t, next3(e));
+                q.bad = mesh_.Border(q.u, next3(q.f));
+                q.bdb = mesh_.Border(q.u, prev3(q.f));
+                return true;
+            }
+
+            // the quad's other two triangles, (c, a, d) and (d, b, c), have an area
+            bool Convex(Quad const& q) const
+            {
+                return orient2d(At(q.c), At(q.a), At(q.d)) > 0 && orient2d(At(q.d), At(q.b), At(q.c)) > 0;
+            }
+
+            // The edges on the list, and those a flip makes doubtful: flipped where the other pair of triangles is
+            // nearer the floor, or as near and the circle rule clearly asks for it
+            void Improve()
+            {
+                while (!edges_.empty())
+                {
+                    std::uint32_t const slot = edges_.back();
+                    edges_.pop_back();
+                    std::uint32_t const t = slot / 3u;
+                    int const e = static_cast<int>(slot % 3u);
+                    Quad q;
+                    if (t >= score_.size() || !QuadOf(t, e, q))
+                        continue;
+                    Score const now[2] = { score_[t], score_[q.u] };
+                    bool const circle = mesh_.Circle(t, e);
+                    // on its floor exactly and no call from the circle rule: nothing to gain
+                    if (!circle && !now[0].max && !now[1].max)
+                        continue;
+                    if (!Convex(q) || !fileTakes(At(q.c), At(q.a), At(q.d)) || !fileTakes(At(q.d), At(q.b), At(q.c)))
+                        continue;
+                    Score const then[2] = { Eval(q.c, q.a, q.d, q.bca, q.bad, false, false),
+                                            Eval(q.d, q.b, q.c, q.bdb, q.bbc, false, false) };
+                    int const better = nearer(then, now, 2);
+                    if (better > 0 || (better == 0 && !circle) || !mesh_.Flip(t, e))
+                        continue;
+                    ++(better < 0 ? counts_.floorFlips : counts_.circleFlips);
+                    // the flip leaves t = (c, a, d) and u = (d, b, c)
+                    if (blocked_.empty())
+                    {
+                        Set(t, then[0]);
+                        Set(q.u, then[1]);
+                    }
+                    else
+                    {
+                        Evaluate(t);
+                        Evaluate(q.u);
+                    }
+                    edges_.insert(edges_.end(), { t * 3u, t * 3u + 1, q.u * 3u, q.u * 3u + 1 });
+                }
+            }
+
+            // Two flips together: an edge of t, then an outer edge of the two triangles that makes. Taken where
+            // the three triangles they leave are nearer the floor than the three they replace.
+            bool Pair(std::uint32_t t)
+            {
+                for (int e = 0; e < 3; ++e)
+                {
+                    Quad q;
+                    if (!QuadOf(t, e, q) || !Convex(q))
+                        continue;
+                    ++counts_.pairTries;
+                    // after the first flip: x[0] = (c, a, d) in t and x[1] = (d, b, c) in u
+                    Score const first[2] = { Eval(q.c, q.a, q.d, q.bca, q.bad, false, false),
+                                             Eval(q.d, q.b, q.c, q.bdb, q.bbc, false, false) };
+                    bool const takes[2] = { fileTakes(At(q.c), At(q.a), At(q.d)),
+                                            fileTakes(At(q.d), At(q.b), At(q.c)) };
+                    struct Outer
+                    {
+                        int x;              // the triangle of the two it belongs to
+                        std::uint32_t from; // the edge from -> to, the triangle's third corner
+                        std::uint32_t to;
+                        std::uint32_t apex;
+                        std::uint32_t tri; // where the edge is in the mesh now
+                        int edge;
+                        bool borderIn;  // the triangle's edge apex -> from
+                        bool borderOut; // and to -> apex
+                    };
+                    Outer const outer[4] = { { 0, q.c, q.a, q.d, t, prev3(e), false, q.bad },
+                                             { 0, q.a, q.d, q.c, q.u, next3(q.f), q.bca, false },
+                                             { 1, q.d, q.b, q.c, q.u, prev3(q.f), false, q.bbc },
+                                             { 1, q.b, q.c, q.d, t, next3(e), q.bdb, false } };
+                    for (int k = 0; k < 4; ++k)
+                    {
+                        Outer const& o = outer[k];
+                        Quad w; // w.u lies across the outer edge, w.d is its third corner
+                        if (!takes[1 - o.x] || !QuadOf(o.tri, o.edge, w))
+                            continue;
+                        if (orient2d(At(o.apex), At(o.from), At(w.d)) <= 0 ||
+                            orient2d(At(w.d), At(o.to), At(o.apex)) <= 0 ||
+                            !fileTakes(At(o.apex), At(o.from), At(w.d)) || !fileTakes(At(w.d), At(o.to), At(o.apex)))
+                            continue;
+                        Score const before[3] = { score_[t], score_[q.u], score_[w.u] };
+                        Score const after[3] = { first[1 - o.x],
+                                                 Eval(o.apex, o.from, w.d, o.borderIn, w.bad, false, false),
+                                                 Eval(w.d, o.to, o.apex, w.bdb, o.borderOut, false, false) };
+                        if (nearer(after, before, 3) >= 0)
+                            continue;
+                        // the first flip leaves t's edges 0 and 1 as c -> a and a -> d, u's as d -> b and b -> c
+                        mesh_.Flip(t, e);
+                        mesh_.Flip(o.x ? q.u : t, k % 2);
+                        ++counts_.pairs;
+                        for (std::uint32_t const tri : { t, q.u, w.u })
+                        {
+                            Evaluate(tri);
+                            edges_.insert(edges_.end(), { tri * 3u, tri * 3u + 1, tri * 3u + 2 });
+                        }
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            // The worst place of t becomes a point. Where the file's arithmetic lets none go there, the place is
+            // set aside and t weighed again without it.
+            bool Insert(std::uint32_t t)
+            {
+                Score const sc = score_[t];
+                float const place[3] = { floor_.CentreX(sc.row), floor_.CentreY(sc.col),
+                                         static_cast<float>(floor_.Height(sc.slot)) };
+                int beside = -1; // the edge of t whose triangle with the place the file would not take
+                bool ok = true;
+                Quad q;
+                if (sc.where == 0)
+                {
+                    int thin = 0;
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        if (fileTakes(At(mesh_.Point(t, k)), At(mesh_.Point(t, next3(k))), place))
+                            continue;
+                        ++thin;
+                        beside = k;
+                    }
+                    // one thin triangle: the edge beside the place is split instead, as if the place lay on it
+                    ok = thin == 0 || (thin == 1 && QuadOf(t, beside, q) && orient2d(place, At(q.a), At(q.d)) > 0 &&
+                                       orient2d(At(q.d), At(q.b), place) > 0 && fileTakes(place, At(q.a), At(q.d)) &&
+                                       fileTakes(At(q.d), At(q.b), place));
+                }
+                else
+                    ok = QuadOf(t, sc.index, q) && fileTakes(At(q.a), place, At(q.c)) &&
+                         fileTakes(place, At(q.b), At(q.c)) && fileTakes(At(q.b), place, At(q.d)) &&
+                         fileTakes(place, At(q.a), At(q.d));
+                std::uint32_t const before = mesh_.Triangles();
+                Place where = Place::Inside;
+                std::string why;
+                mesh_.Changed().clear();
+                std::uint32_t const point = static_cast<std::uint32_t>(out_.flags.size());
+                if (!ok || !mesh_.Insert(point, place[0], place[1], t, where, why))
+                {
+                    blocked_.insert(sc.slot);
+                    Evaluate(t, false);
+                    return false;
+                }
+                out_.points.insert(out_.points.end(), { place[0], place[1], place[2] });
+                out_.flags.push_back(0);
+                inner_.push_back({ mesh_.Vertices() - 1, 1, 0 });
+                // the three triangles of a place inside t keep t's edges as their edge 0: t, then the two new ones
+                if (where == Place::Inside && beside >= 0)
+                    mesh_.Flip(beside == 0 ? t : before + static_cast<std::uint32_t>(beside) - 1u, 0);
+                ++(where == Place::Inside ? counts_.inside : counts_.onEdge);
+                counts_.besideEdge += where == Place::Inside && beside >= 0 ? 1 : 0;
+                changed_.assign(mesh_.Changed().begin(), mesh_.Changed().end());
+                std::sort(changed_.begin(), changed_.end());
+                changed_.erase(std::unique(changed_.begin(), changed_.end()), changed_.end());
+                for (std::uint32_t const tri : changed_)
+                {
+                    Evaluate(tri);
+                    edges_.insert(edges_.end(), { tri * 3u, tri * 3u + 1, tri * 3u + 2 });
+                }
+                return true;
+            }
+
+            Stage& out_;
+            FloorIndex const& floor_;
+            PieceMesh& mesh_;
+            FitCounts& counts_;
+            double limit_;
+            bool pairs_;
+            std::uint32_t piece_ = 0;
+            std::vector<Score> score_;           // per triangle of the mesh
+            std::vector<std::uint32_t> version_; // per triangle: a heap entry of an older one is void
+            std::priority_queue<Worst> heap_;    // the triangles with a place over the tolerance
+            std::vector<std::uint32_t> edges_;   // triangle * 3 + edge: to be looked at
+            std::vector<std::uint32_t> changed_;
+            std::vector<JudgedCell> cells_;
+            std::set<std::uint32_t> blocked_; // cells over the tolerance where no point can go as the mesh is
+            std::uint32_t base_ = 0;          // the stage's points before the piece's inner ones
+            std::vector<Inner> inner_;        // the piece's inner points, in the stage's order from base_
+            std::vector<std::uint32_t> queue_;
+            std::vector<std::uint32_t> round_;
+            std::vector<std::uint8_t> fill_;
+        };
+    }
+
+    bool triangulate(Stage const& points, FloorHeights const* floor, TrianglesParams const& params,
+                     TrianglesResult& result, std::string& error)
     {
         result = TrianglesResult();
         Stage& out = result.stage;
@@ -994,13 +1881,39 @@ namespace MMAP::MeshTriangles
         TrianglesReport& rep = result.report;
         rep.pieces = points.pieces.size();
         rep.points = points.flags.size();
+        double tolerance = 0.0;
+        FloorIndex index;
+        if (floor)
+        {
+            double const before = MeshStage::param(points, "heightTolerance", 0.0);
+            tolerance = params.heightTolerance > 0.0 ? params.heightTolerance : before;
+            if (!(tolerance > 0.0))
+            {
+                error = "no height tolerance: the points stage names none and none is given";
+                return false;
+            }
+            if (tolerance < before - 1e-9)
+            {
+                error = "the height tolerance " + std::to_string(tolerance) +
+                        " yd is smaller than the points stage's " + std::to_string(before) +
+                        ": its borders cannot meet it";
+                return false;
+            }
+            if (!index.Build(*floor, points, error))
+                return false;
+        }
         PieceMesh mesh;
+        Fit fit(out, index, mesh, params, tolerance, rep.fit);
         for (std::uint32_t p = 0; p < points.pieces.size(); ++p)
         {
             if (!mesh.Build(out, p, error))
                 return false;
+            if (floor)
+                fit.Piece(p);
             std::size_t const first = out.tris.size();
             mesh.Emit(out.tris);
+            if (floor)
+                fit.Compact(first);
             out.triPiece.resize(out.tris.size() / 3, p);
             // the stage file judges a triangle's area in doubles on absolute coordinates: one that is too thin
             // for that is named here instead of refused by the writer
@@ -1022,12 +1935,36 @@ namespace MMAP::MeshTriangles
         }
         rep.triangles = out.triPiece.size();
         rep.innerPoints = out.flags.size() - points.flags.size();
+        if (floor)
+        {
+            bool named = false;
+            for (auto& [name, value] : out.params)
+            {
+                if (name != "heightTolerance")
+                    continue;
+                value = tolerance;
+                named = true;
+            }
+            if (!named)
+                out.params.push_back({ "heightTolerance", tolerance });
+            out.params.push_back({ "lookAhead", params.lookAhead > 1 ? 2.0 : 1.0 });
+        }
         result.check = checkCover(points, out);
         for (char const* const name : { "edges", "links" })
             if (std::string const* text = MeshStage::field(points, name))
                 out.fields.push_back({ name, *text });
         out.fields.push_back({ "report", rep.Json() });
         out.fields.push_back({ "check", result.check.Json() });
+        if (floor)
+        {
+            result.floor = checkFloor(out, *floor, tolerance);
+            out.fields.push_back({ "floor", result.floor.Json() });
+        }
         return true;
+    }
+
+    bool triangulate(Stage const& points, TrianglesResult& result, std::string& error)
+    {
+        return triangulate(points, nullptr, TrianglesParams(), result, error);
     }
 }

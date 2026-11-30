@@ -18,6 +18,7 @@
 #ifndef MESH_TRIANGLES_H
 #define MESH_TRIANGLES_H
 
+#include "MeshPoints.h"
 #include "MeshStage.h"
 #include <cstddef>
 #include <cstdint>
@@ -26,9 +27,10 @@
 #include <vector>
 
 // Stage 3 of the staged mesh build (pathing PA123, PA.25 item 3): every floor piece of the points stage as triangles.
-// This part (PA123a) is the constrained triangulation and its cover check; the floor fit (inner points where the
-// floor's height needs them) works on the same mesh. No game types; the selftest is
-// tests/mesh-triangles-selftest.cpp (the hub's tools/selftests.js).
+// First the constrained triangulation (PA123a), then the floor fit on the same mesh (PA123b, below the mesh): inner
+// points where the floor's height needs them, and of two ways to join the same points the one nearer the floor.
+// Each has a check of its own. No game types; the selftest is tests/mesh-triangles-selftest.cpp (the hub's
+// tools/selftests.js).
 //
 // What it reads: a stage's pieces and loops (the points stage's in the run; the borders stage's are the same thing
 // with more points). Outer loops run counter-clockwise and holes clockwise seen from above, so the piece lies left of
@@ -83,7 +85,8 @@ namespace MMAP::MeshTriangles
     // are no points of the stage), so every triangle has three neighbours but at the frame's own edges; Inside()
     // tells the piece's triangles from the rest. An edge of triangle t is e = 0..2, from corner e to corner
     // (e + 1) % 3, counter-clockwise; Neighbour(t, e) lies across it. Triangle numbers stay valid: a change
-    // rewrites triangles in place and appends new ones (Changed() lists both).
+    // rewrites triangles in place and appends new ones (Changed() lists both); the two numbers Remove sets free
+    // stay behind as no triangle (not Inside, no neighbours).
     class PieceMesh
     {
     public:
@@ -92,6 +95,8 @@ namespace MMAP::MeshTriangles
         bool Build(MeshStage::Stage const& stage, std::uint32_t piece, std::string& error);
 
         std::uint32_t Triangles() const { return static_cast<std::uint32_t>(in_.size()); }
+        // points of the mesh, the frame's three included; the one Insert just took is Vertices() - 1
+        std::uint32_t Vertices() const { return static_cast<std::uint32_t>(point_.size()); }
         bool Inside(std::uint32_t t) const { return in_[t] == 1; }
         // the stage's point index of a corner, FRAME_POINT for a corner of the frame
         std::uint32_t Point(std::uint32_t t, int corner) const { return point_[v_[t * 3u + corner]]; }
@@ -109,11 +114,23 @@ namespace MMAP::MeshTriangles
         // the mesh or outside the piece. No edge is flipped: see Delaunay.
         bool Insert(std::uint32_t point, float x, float y, std::uint32_t hint, Place& where, std::string& error);
 
+        // The triangles round a vertex Insert put in, counter-clockwise, each as triangle * 3 + the vertex's
+        // corner. The corner after it is a point of the ring round the vertex, the edge from there the ring's.
+        bool Round(std::uint32_t vertex, std::vector<std::uint32_t>& round) const;
+
+        // That vertex taken out again: the triangles of `round` give way to `fill`, two fewer, three places on
+        // the ring each (0 is the ring point of round[0]), counter-clockwise and with an area: the caller's part.
+        // The new triangles take the first numbers of `round`.
+        void Remove(std::vector<std::uint32_t> const& round, std::vector<std::uint8_t> const& fill);
+
         // Whether the edge may be flipped: free (no loop segment), and the two triangles' four corners a strictly
         // convex quad, so both new triangles have an area
         bool CanFlip(std::uint32_t t, int e) const;
         // The two triangles across the edge joined the other way; false (nothing changed) where CanFlip is
         bool Flip(std::uint32_t t, int e);
+
+        // Whether the circle rule clearly asks for the edge's flip (a free edge; the quad's shape is CanFlip's)
+        bool Circle(std::uint32_t t, int e) const;
 
         // The circle rule restored round the given triangles (free edges only, flips that are clear only)
         void Delaunay(std::vector<std::uint32_t> const& triangles);
@@ -162,7 +179,7 @@ namespace MMAP::MeshTriangles
         std::vector<std::uint32_t> v_;     // per triangle: three vertices, counter-clockwise
         std::vector<std::uint32_t> n_;     // per triangle and edge: the triangle across
         std::vector<std::uint8_t> own_;    // per triangle and edge: loop segments running along it in its direction
-        std::vector<std::uint8_t> in_;     // per triangle: 1 inside the piece, 0 outside
+        std::vector<std::uint8_t> in_;     // per triangle: 1 inside the piece, 0 outside, 2 given up by Remove
         std::vector<std::uint32_t> local_; // per stage point: its vertex while a piece is built
         std::vector<std::uint32_t> ids_;
         std::vector<std::uint32_t> stack_;
@@ -170,12 +187,131 @@ namespace MMAP::MeshTriangles
         std::vector<std::uint32_t> corridor_;
         std::vector<std::uint32_t> upper_;
         std::vector<std::uint32_t> lower_;
+        std::vector<std::uint32_t> ring_;
+        std::vector<std::uint32_t> beyond_;
         std::vector<Rim> rim_;
         std::vector<std::pair<std::uint64_t, std::uint32_t>> edges_;
         std::vector<std::pair<std::uint32_t, std::uint32_t>> order_;
         std::vector<Job> work_;
         std::uint64_t rng_ = 0;
         std::uint32_t last_ = 0;
+    };
+
+    // -----------------------------------------------------------------------------------------------------------
+    // The floor fit (PA123b, PA.25 item 3): a piece's triangles within heightTolerance of its floor, from the
+    // border points and as few inner points as the method finds.
+    //
+    // The floor is the borders stage's heights file: the height of every cell of every piece. The place judged is
+    // a cell's centre as a stage file can hold it: float32 of (x0 + row + 0.5) * cell and (y0 + col + 0.5) * cell.
+    // The rule (checkFloor asserts it from the stage and the heights alone; the later stages are held to it):
+    //   - A triangle is judged at the centres of its own piece's cells that lie on it, by exact turns: strictly
+    //     inside, on an edge or at a corner. The surface's height there is surfaceAt, the error its distance from
+    //     the cell's height. Two pieces over each other each read their own cells.
+    //   - Exempt, counted with its largest error and never a fault: a centre on a border segment or at a loop
+    //     point, and a centre so near a border segment of its triangle that the triangle between them has no area
+    //     in a stage file's arithmetic (fileTakes). No point can go there: a border keeps its points, so two pieces
+    //     and two tiles still meet.
+    //   - Counted, not judged: a cell of the piece that none of its triangles covers, and a centre under them
+    //     that is no cell of the piece (stage 2 moved the border there).
+    //   - Every other centre lies within heightTolerance of its triangle.
+    //
+    // The fit, piece by piece on the constrained triangulation:
+    //   1. Flips. An edge between two triangles is flipped when the other pair is nearer the floor: the smaller
+    //      worst error of the two triangles, then the smaller worst error of the better one, then the smaller sum
+    //      of squared errors (errors in steps of 1/1024 yd, so these are whole numbers). Where both pairs are equal
+    //      the circle rule decides. A flip never makes a triangle a stage file refuses.
+    //   2. While a judged place is further off than the tolerance, the worst one of the piece is dealt with: first
+    //      two flips together are tried round its triangle (lookAhead; a stair's foot and top are often out of a
+    //      single flip's reach), and where none brings the three triangles nearer the floor the place becomes a
+    //      point with its cell's height, followed by the flips of 1 round it.
+    //   3. Every inner point is then tried once more, the last first: it is taken out where the ring of points
+    //      round it can be joined without it and every judged place stays within the tolerance (of all ways to
+    //      join the ring, up to 16 points, the one with the smallest worst error). A point whose neighbour went is
+    //      tried again. What is left is what the method needs: the points of 2 follow the worst places, which lie
+    //      along a stair's foot and top, and once enough of them stand on such a line most can go.
+    // Why it ends: in 2 a point stays, and a cell that is a point is exact, so there are at most as many points as
+    // cells; in 3 every try either takes a point out or ends, and a new try comes only from a point taken out.
+    // Between two points the triangulations of the same points are finitely many, and every flip lowers, in
+    // this order, the list of all triangles' worst errors sorted from the largest, the sum of all squared errors,
+    // and for an equal floor the circle rule's own measure (Lawson); a triangle's numbers do not depend on how it
+    // is held, so no triangulation comes back. A place where the file's arithmetic lets no point go is set aside
+    // until its triangle changes; one left over fails the floor check.
+    inline constexpr std::uint32_t NO_CELL = 0xffffffffu;
+
+    // The height of triangle a, b, c (x, y, z each) at a place (x, y) on it: the corners' heights weighed by the
+    // areas the place makes with the opposite sides, so it stays between the lowest and the highest corner however
+    // thin the triangle is. The same number whichever corner the triangle starts from.
+    double surfaceAt(float const* a, float const* b, float const* c, float const* place);
+
+    // Whether a stage file takes the triangle whichever corner it starts from: an area above 0 in the writer's and
+    // the reader's arithmetic (storedArea2)
+    bool fileTakes(float const* a, float const* b, float const* c);
+
+    struct JudgedCell
+    {
+        std::uint32_t slot; // the cell: its index in the heights file's heights
+        std::int32_t row;
+        std::int32_t col;
+        std::uint8_t where;  // 0 strictly inside, 1 on an edge between its ends, 2 at a corner
+        std::uint8_t index;  // the edge (from corner index) or the corner
+        std::uint8_t exempt; // 1: on a border edge, or too near one for a point (the rule); corners: the caller's
+        double error;        // yd, from the surface to the cell's height
+    };
+
+    // The heights file by piece and row
+    class FloorIndex
+    {
+    public:
+        // False with `error` set where the heights file is not this stage's (pieces, cell size, run order)
+        bool Build(MeshStage::FloorHeights const& floor, MeshStage::Stage const& stage, std::string& error);
+
+        bool Rows(std::uint32_t piece) const { return rowOff_[piece + 1] > rowOff_[piece]; } // it has cells
+        float CentreX(std::int64_t row) const
+        {
+            return static_cast<float>((static_cast<double>(floor_->x0 + row) + 0.5) * floor_->cellSize);
+        }
+        float CentreY(std::int64_t col) const
+        {
+            return static_cast<float>((static_cast<double>(floor_->y0 + col) + 0.5) * floor_->cellSize);
+        }
+        double Height(std::uint32_t slot) const // world z of a cell
+        {
+            return static_cast<double>(floor_->z0 + floor_->heights[slot]) * floor_->cellHeight;
+        }
+
+        // The judged places of triangle a, b, c (x, y, z each; counter-clockwise) of a piece, in the order of row
+        // and column. `border`: edge e (from corner e) is a loop segment.
+        void Judge(std::uint32_t piece, float const* a, float const* b, float const* c, bool const border[3],
+                   std::vector<JudgedCell>& out) const;
+
+    private:
+        MeshStage::FloorHeights const* floor_ = nullptr;
+        std::vector<std::uint32_t> cellStart_; // per run: the slot of its first cell
+        std::vector<std::int64_t> row0_;       // per piece: its first row
+        std::vector<std::uint32_t> rowOff_;    // per piece: where its rows start in rowRun_ (pieces + 1)
+        std::vector<std::uint32_t> rowRun_;    // per piece and row of its span, and one more: the row's first run
+    };
+
+    struct TrianglesParams
+    {
+        double heightTolerance = 0.0; // yd: how far a judged place may lie from its triangle; 0: the points
+                                      // stage's own (a smaller one is refused: its borders could not meet it)
+        int lookAhead = 2;            // flips tried together before a place becomes a point: 1 or 2
+    };
+
+    struct FitCounts
+    {
+        std::uint64_t inside = 0;      // inner points put inside a triangle
+        std::uint64_t onEdge = 0;      // and on an edge between two
+        std::uint64_t besideEdge = 0;  // of the first: the edge beside it was split, as the file's arithmetic asks
+        std::uint64_t floorFlips = 0;  // edges flipped for the floor
+        std::uint64_t circleFlips = 0; // edges flipped for the circle rule, the floor being equal
+        std::uint64_t pairs = 0;       // two flips taken together
+        std::uint64_t pairTries = 0;   // first flips of a pair tried
+        std::uint64_t removed = 0;     // inner points taken out again (innerPoints counts what is left)
+        std::uint64_t removeTries = 0;
+        std::uint64_t blocked = 0;     // places over the tolerance where no point could go (the check counts them)
+        std::uint64_t scanned = 0;     // cell centres weighed: the work
     };
 
     struct TrianglesReport
@@ -185,6 +321,7 @@ namespace MMAP::MeshTriangles
         std::uint64_t innerPoints = 0; // added by the floor fit
         std::uint64_t triangles = 0;
         MeshCounts mesh;               // summed over the pieces (longestCorridor: the longest)
+        FitCounts fit;
 
         std::string Json() const;
     };
@@ -215,22 +352,77 @@ namespace MMAP::MeshTriangles
         std::string Json() const;
     };
 
+    // What the floor check counts for the pieces of one area id
+    struct FloorArea
+    {
+        std::uint64_t loopPoints = 0; // corners of the pieces' loops
+        std::uint64_t innerPoints = 0;
+        std::uint64_t triangles = 0;
+        std::uint64_t judged = 0;
+        std::uint64_t over = 0;
+        std::uint64_t exempt = 0;
+        std::uint64_t uncovered = 0;
+        std::uint64_t gained = 0;
+        double max = 0.0;       // yd: the largest error of a judged place
+        double exemptMax = 0.0; // and of an exempt one
+    };
+
+    struct FloorCheck
+    {
+        double tolerance = 0.0;
+        std::uint64_t structure = 0;  // the heights file is not this stage's, a triangle of no piece
+        std::uint64_t misplaced = 0;  // inner points not at the centre of a cell of their piece with its height
+        std::uint64_t over = 0;       // judged places further from their triangle than the tolerance
+        std::uint64_t judged = 0;     // (no fault, as all below)
+        std::uint64_t exempt = 0;     // places no point can go: on a border segment, at a loop point, exemptThin
+        std::uint64_t exemptOver = 0; // of them further off than the tolerance
+        std::uint64_t exemptThin = 0; // of them beside a border segment, within the file's arithmetic
+        double exemptMax = 0.0;       // yd
+        std::uint64_t uncovered = 0;  // cells of a piece under none of its triangles
+        std::uint64_t gained = 0;     // centres under a piece's triangles that are no cell of it
+        std::uint64_t innerPoints = 0;
+        // inner points within one cell (seen from above) of a border segment of their piece whose height at the
+        // place nearest the point is further than the tolerance from the point's: what the strict rule costs
+        // beside borders that are themselves off the floor
+        std::uint64_t nearBadBorder = 0;
+        MeshPoints::Histogram error;      // of the judged places, yd
+        FloorArea byArea[17];             // by the piece's area id (ids above 16 with 16)
+        std::string first;                // the first fault in words
+        std::vector<std::uint32_t> blame; // points near a fault
+
+        bool Ok() const { return !structure && !misplaced && !over; }
+
+        std::string Json() const;
+    };
+
     struct TrianglesResult
     {
         MeshStage::Stage stage; // the triangles stage, header fields included
         TrianglesReport report;
         TrianglesCheck check;
+        FloorCheck floor; // with a heights file only
     };
 
     // The triangles stage of a tile: the stage's points, flags, pieces and loops as they are, every piece's
     // triangles (triPiece ascending, the same bytes for the same input), the header's params and its fields edges
-    // and links copied, report and check added. False with `error` set where a piece cannot be triangulated (the
-    // tile fails; no piece is skipped). The check's verdict is in result.check.
+    // and links copied, report and check added. With the heights file the floor fit runs: inner points are
+    // appended (flags 0, at a cell's centre with its height), the header's heightTolerance and lookAhead are the
+    // fit's, and the field floor holds checkFloor's verdict (result.floor). False with `error` set where a piece
+    // cannot be triangulated (the tile fails; no piece is skipped) or the tolerance or the heights file is not
+    // this stage's. The checks' verdicts are in result.check and result.floor.
+    bool triangulate(MeshStage::Stage const& points, MeshStage::FloorHeights const* floor,
+                     TrianglesParams const& params, TrianglesResult& result, std::string& error);
+
+    // The triangulation alone, without a floor
     bool triangulate(MeshStage::Stage const& points, TrianglesResult& result, std::string& error);
 
     // The rules above, checked from the points stage and the triangles stage alone: no part of the triangulation
     // is used but orient2d
     TrianglesCheck checkCover(MeshStage::Stage const& points, MeshStage::Stage const& triangles);
+
+    // The floor rule, checked from the triangles stage and the heights file alone. Of the fit it uses nothing; of
+    // the stage's code the rule's own definitions: orient2d, surfaceAt and fileTakes.
+    FloorCheck checkFloor(MeshStage::Stage const& triangles, MeshStage::FloorHeights const& floor, double tolerance);
 }
 
 #endif
