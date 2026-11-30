@@ -994,16 +994,20 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
         if (told.fetch_add(1, std::memory_order_relaxed) < 20)
         {
             // the mover is the unit's movement generator at the call (MovementGeneratorType), which a spell's or a
-            // script's own search does not change
+            // script's own search does not change; the victim, whom a chase follows, and its place (G504)
             Unit const* mover = _source->ToUnit();
+            Unit const* victim = mover ? mover->GetVictim() : nullptr;
             LOG_ERROR(
                 "movement",
                 "PathGenerator::BuildCornerPath: {} corner search of {} nodes, status {}, length limit {} yd, "
-                "mover {}, forced end {}, way {} yd, on floor {:#04x} of map {} from ({}, {}, {}) to ({}, {}, {})",
+                "mover {}, forced end {}, way {} yd, on floor {:#04x} of map {} from ({}, {}, {}) to ({}, {}, {}); "
+                "victim {} at ({}, {}, {})",
                 _source->GetGUID().ToString(), answer.counters.nodesMade, uint32(answer.status), _lengthLimit,
                 mover ? uint32(mover->GetMotionMaster()->GetCurrentMovementGeneratorType()) : 0u, _forceDestination,
                 answer.mapLength, kinds, _source->GetMapId(), startPos.x, startPos.y, startPos.z, endPos.x, endPos.y,
-                endPos.z);
+                endPos.z, victim ? victim->GetGUID().ToString() : std::string("none"),
+                victim ? victim->GetPositionX() : 0.0f, victim ? victim->GetPositionY() : 0.0f,
+                victim ? victim->GetPositionZ() : 0.0f);
         }
     }
 
@@ -1025,6 +1029,8 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
         else
         {
             _searchStatus = DT_FAILURE | DT_INVALID_PARAM;
+            // The first 20 are told in full; every one is counted by CornerSearchHook (mod-playerbots' monitor row
+            // "CornerPath::FindPath refused <kind>", G503)
             static std::atomic<uint32> logged{0};
             if (logged.fetch_add(1, std::memory_order_relaxed) < 20)
             {
