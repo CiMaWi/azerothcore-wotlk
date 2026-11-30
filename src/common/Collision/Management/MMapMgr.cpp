@@ -278,8 +278,9 @@ namespace MMAP
                  "({} ms)",
                  mapId, tileCount, loadMs, tables->cornerFloor.PolygonCount(), tables->cornerFloor.Bytes() / 1024,
                  GetMSTimeDiffToNow(startMs) - loadMs);
-        tables->Floor(WALKER_FLOOR);
-        tables->Floor(WALKER_SWIMMER_FLOOR);
+        // built here, where the map's creation waits anyway: the first search on them finds them made
+        (void)tables->Floor(WALKER_FLOOR);
+        (void)tables->Floor(WALKER_SWIMMER_FLOOR);
         if (std::size_t const mixed = tables->floors.MixedPolygons())
             LOG_ERROR("maps",
                       "MMAP: map {:03} has {} polygons of several kinds or of a kind that is not NavTerrain's: on "
