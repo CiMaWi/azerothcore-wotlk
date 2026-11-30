@@ -289,13 +289,13 @@ namespace MMAP
         return tables;
     }
 
-    ManagedNavMeshQuery MMapMgr::CreateNavMeshQuery(dtNavMesh const* navMesh, uint16 maxNodes)
+    ManagedNavMeshQuery MMapMgr::CreateNavMeshQuery(dtNavMesh const* navMesh)
     {
         // allocate mesh query
         dtNavMeshQuery* query = dtAllocNavMeshQuery();
         ASSERT(query);
 
-        if (dtStatusFailed(query->init(navMesh, maxNodes)))
+        if (dtStatusFailed(query->init(navMesh, SURFACE_QUERY_NODES)))
         {
             dtFreeNavMeshQuery(query);
             return nullptr;

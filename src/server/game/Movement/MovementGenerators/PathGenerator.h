@@ -38,23 +38,9 @@ inline constexpr double CORNER_PATH_WATER_ENTRY_YARDS = 40.0;
 // How far from its polygon a corner search's start or end may lie (pathing PA107: today's bound)
 inline constexpr float CORNER_PATH_PLACE_YARDS = 7.0f;
 
-// 74*4.0f=296y number_of_points*interval = max_path_len
-// this is way more than actual evade range
-// I think we can safely cut those down even more
-#ifdef MOD_PLAYERBOTS
-// Bots travel long-distance to quests; the default 74-poly cap forces
-// repeated re-pathfinding mid-route and produces partial paths short of
-// the destination. 148 covers most quest movements end-to-end.
-#define MAX_PATH_LENGTH         148
-#define MAX_POINT_PATH_LENGTH   148
-#else
-#define MAX_PATH_LENGTH         74
-#define MAX_POINT_PATH_LENGTH   74
-#endif
-
+// The most yards between two points of a world path between its turns (PathGenerator::CornerSearch); callers count
+// on that step (chase's ShortenPathUntilDist, the flee's slope check)
 #define SMOOTH_PATH_STEP_SIZE   4.0f
-#define SMOOTH_PATH_SLOP        0.3f
-#define DISALLOW_TIME_AFTER_FAIL    3 // secs
 #define VERTEX_SIZE       3
 #define INVALID_POLYREF   0
 
@@ -96,28 +82,14 @@ class PathGenerator
         // when set, it skips paths with too high slopes (doesn't work with StraightPath enabled)
         void SetSlopeCheck(bool checkSlope) { _slopeCheck = checkSlope; }
         void SetUseStraightPath(bool useStraightPath) { _useStraightPath = useStraightPath; }
-        // The longest way the caller wants, in yards (flee, charge, a random walk). For a unit of the corner search
-        // it is the search's cost bound (CornerSearch, below); for any other the old search's point limit.
-        void SetPathLengthLimit(float distance)
-        {
-            _pointPathLimit = std::min<uint32>(uint32(distance/SMOOTH_PATH_STEP_SIZE), MAX_POINT_PATH_LENGTH);
-            _lengthLimit = distance;
-        }
+        // The longest way the caller wants, in yards (flee, charge, a random walk): the corner search's cost bound
+        // (CornerSearch, below), on the world's mesh and on a deck's.
+        void SetPathLengthLimit(float distance) { _lengthLimit = distance; }
         void SetUseRaycast(bool useRaycast) { _useRaycast = useRaycast; }
-        // Adjust per-terrain Detour traversal cost on the active query
-        // filter. Persists across CalculatePath calls until overwritten.
-        void SetNavTerrainCost(NavTerrain terrain, float cost)
-        {
-            _filter.setAreaCost(static_cast<uint8>(terrain), cost);
-        }
         // Replace the active filter's exclude bitmask. Caller may pass
         // a single NavTerrain or an OR'd combination (NavTerrain values
         // implicitly convert through uint16).
         void SetExcludeFlags(uint16 flags) { _filter.setExcludeFlags(flags); }
-        // On, the world's search uses the map's wide query (MMapData::GetWideNavMeshQuery: a node pool that spans a
-        // long walk); off, the map's query of 1,024 nodes, every caller's default. Set before CalculatePath; no effect
-        // on a vessel's search, which has its own query.
-        void SetWideSearch(bool wide);
 
         // The search on a vessel's mesh (MMapMgr::GetVesselNavMesh), the only one: vessel mode wraps it with the turn
         // from the world into the vessel's coordinates and back, a probe calls it with a query of its own. start,
@@ -150,7 +122,9 @@ class PathGenerator
         // on the map's whole mesh: turns only at corners, water at CORNER_PATH_WATER_ENTRY_YARDS per entry, what the
         // unit's filter leaves out is a wall. The filter's floor, the kinds of polygon it lets pass, has its pieces
         // (MMAP::MeshTables::Floor), so two places that no way joins cost no search, whatever the filter. A vessel's
-        // deck and SetUseRaycast stay Detour's. What CalculatePath answers:
+        // deck has its own corner search (FindVesselPath); SetUseRaycast asks Detour's ray, which searches no way. A
+        // map without tables (path finding off) gives the straight line, as a map without a mesh. Detour's search is
+        // gone (pathing PA115d3): no corridor, no smoothing, no node pool of its own. What CalculatePath answers:
         // - a way: PATHFIND_NORMAL, GetSearchStatus DT_SUCCESS. The points are the unit's place, the way's turns and
         //   its end, with a point every SMOOTH_PATH_STEP_SIZE between two of them (SetUseStraightPath: none between)
         //   at the mesh's height (Acore::NavHeights), then put on the ground by NormalizePath. Any length. With
@@ -254,8 +228,9 @@ class PathGenerator
         [[nodiscard]] Movement::PointsArray const& GetPath() const { return _pathPoints; }
 
         [[nodiscard]] PathType GetPathType() const { return _type; }
-        // The Detour status of the last CalculatePath's polygon search (findPath on the world's mesh), 0 when it ran
-        // none: DT_OUT_OF_NODES or DT_PARTIAL_RESULT say why a path fell short of its end.
+        // The status of the last CalculatePath's corner search in Detour's words (CornerSearch, above), 0 when it ran
+        // none: DT_PARTIAL_RESULT no way joins the two, DT_OUT_OF_NODES the node limit, DT_BUFFER_TOO_SMALL no way
+        // within the length limit, DT_SLOPE_TOO_STEEP the slope check, DT_INVALID_PARAM bad input.
         [[nodiscard]] dtStatus GetSearchStatus() const { return _searchStatus; }
 
         // shortens the path until the destination is the specified distance from the target point
@@ -290,7 +265,6 @@ class PathGenerator
 
         void Clear()
         {
-            _polyLength = 0;
             _pathPoints.clear();
         }
 
@@ -299,16 +273,12 @@ class PathGenerator
         PathGenerator(dtNavMesh const* navMesh, dtNavMeshQuery const* navMeshQuery, dtQueryFilterExt const& filter);
         [[nodiscard]] bool IsVesselSearch() const { return !_source; }
 
-        dtPolyRef _pathPolyRefs[MAX_PATH_LENGTH];   // array of detour polygon references
-        uint32 _polyLength;                         // number of polygons in the path
-
         Movement::PointsArray _pathPoints;  // our actual (x,y,z) path to the target
         PathType _type;                     // tells what kind of path this is
 
         bool _useStraightPath;  // type of path will be generated (do not use it for movement paths)
         bool _forceDestination; // when set, we will always arrive at given point
         bool _slopeCheck;       // when set, it skips paths with too high slopes (doesn't work with _useStraightPath)
-        uint32 _pointPathLimit; // limit point path size; min(this, MAX_POINT_PATH_LENGTH)
         bool _useRaycast;       // use raycast if true for a straight line path
 
         G3D::Vector3 _startPosition;        // {x, y, z} of current location
@@ -333,10 +303,7 @@ class PathGenerator
         void NormalizePath();
 
         [[nodiscard]] bool InRange(G3D::Vector3 const& p1, G3D::Vector3 const& p2, float r, float h) const;
-        [[nodiscard]] float Dist3DSqr(G3D::Vector3 const& p1, G3D::Vector3 const& p2) const;
-        bool InRangeYZX(float const* v1, float const* v2, float r, float h) const;
 
-        dtPolyRef GetPathPolyByPosition(dtPolyRef const* polyPath, uint32 polyPathSize, float const* Point, float* Distance = nullptr) const;
         dtPolyRef GetPolyByLocation(float const* Point, float* Distance) const;
         [[nodiscard]] bool HaveTile(G3D::Vector3 const& p) const;
 
@@ -347,8 +314,8 @@ class PathGenerator
         bool CalculateVesselPath(G3D::Vector3 const& start, G3D::Vector3 const& dest);
         PathType BuildVesselPath(G3D::Vector3 const& start, G3D::Vector3 const& end, Movement::PointsArray& points);
 
-        void BuildPolyPath(G3D::Vector3 const& startPos, G3D::Vector3 const& endPos);
-        void BuildPointPath(float const* startPoint, float const* endPoint);
+        // Detour's ray (SetUseRaycast) as this path
+        void BuildRayPath(G3D::Vector3 const& startPos, G3D::Vector3 const& endPos);
         void BuildShortcut();
         // The corner search's answer as this path (IsCornerSearch; what it gives is said at CornerSearch)
         void BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 const& endPos);
@@ -359,17 +326,6 @@ class PathGenerator
         [[nodiscard]] NavTerrain GetNavTerrain(float x, float y, float z) const;
         void CreateFilter();
         void UpdateFilter();
-
-        // smooth path aux functions
-        uint32 FixupCorridor(dtPolyRef* path, uint32 npath, uint32 maxPath, dtPolyRef const* visited, uint32 nvisited);
-        bool GetSteerTarget(float const* startPos, float const* endPos, float minTargetDist, dtPolyRef const* path, uint32 pathSize, float* steerPos,
-                            unsigned char& steerPosFlag, dtPolyRef& steerPosRef);
-        dtStatus FindSmoothPath(float const* startPos, float const* endPos,
-                              dtPolyRef const* polyPath, uint32 polyPathSize,
-                              float* smoothPath, int* smoothPathSize, uint32 smoothPathMaxSize);
-        dtStatus RepairSmoothPath(float const* startPos, float const* endPos, float* smoothPath, uint32& smoothPathSize,
-                                  dtStatus smoothResult);
-        dtStatus FindCornerPath(float const* startPos, float const* endPos, float* path, uint32& pathSize);
 
         void AddFarFromPolyFlags(bool startFarFromPoly, bool endFarFromPoly);
 };

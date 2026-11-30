@@ -122,17 +122,8 @@ bool ChaseMovementGenerator<T>::DispatchSplineToPosition(T* owner, float x, floa
     auto isPathUsable = [&]()
     {
         uint32 pathType = i_path->GetPathType();
-        if (pathType & PATHFIND_NOPATH)
-            return false;
-
-        // For pets, treat incomplete paths as failures to avoid clipping through geometry
-        // Players and Player-controlled units have more erratic movement, skip failure
-        if (cOwner && (cOwner->IsPet() || cOwner->IsControlledByPlayer())
-            && !GetTarget()->IsCharmedOwnedByPlayerOrPlayer())
-            if (pathType & PATHFIND_INCOMPLETE)
-                return false;
-
-        return true;
+        // a chase's path is never PATHFIND_INCOMPLETE: the corner search gives a way or none (pathing PA115d1)
+        return !(pathType & PATHFIND_NOPATH);
     };
 
     bool pathFailed = !i_path->CalculatePath(x, y, z, forceDest) || !isPathUsable();

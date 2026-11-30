@@ -65,9 +65,6 @@ public:
     // off. A map's mesh holds every tile from the map's creation and is never changed (pathing PA115a).
     MMAP::MeshTables const* GetMeshTables() const { return _meshTables.get(); }
     dtNavMeshQuery const* GetNavMeshQuery();
-    // The same with a node pool of MMAP::WIDE_SEARCH_NODES, for the searches that ask it
-    // (PathGenerator::SetWideSearch), made on the first request: a map where none does holds no such query.
-    dtNavMeshQuery const* GetWideNavMeshQuery();
     // The query on a vessel's mesh (MMapMgr::GetVesselNavMesh) for this map, made on the first request. A vessel
     // sails from map to map, so the query is taken from the map the asking unit is on, at each request.
     dtNavMeshQuery const* GetVesselNavMeshQuery(uint32 displayId, std::shared_ptr<dtNavMesh const> const& navMesh);
@@ -86,7 +83,6 @@ protected:
     std::shared_ptr<MMAP::MeshTables const> _meshTables;
     // navMeshQuery is not thread safe and needs its own instance per map
     MMAP::ManagedNavMeshQuery _navMeshQuery;
-    MMAP::ManagedNavMeshQuery _wideNavMeshQuery;
     // the same holds on a vessel's mesh: one query per map and vessel model (display id)
     std::unordered_map<uint32, VesselNavMeshQuery> _vesselNavMeshQueries;
 };
