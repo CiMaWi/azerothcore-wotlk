@@ -4408,8 +4408,8 @@ int Run(Options const& options)
             ask("outward to the same end", f.outward, true, field.to, Status::FOUND);
             ask("to an island, without the pieces", f.isle, false, field.isle, Status::NO_CONNECTION);
             // FindNearestEnds (pathing PA115b): on past the first end to the cheapest `most`, in the order of their
-            // cost, each at the cost of the way to it alone; an end dearer than the first by more than the spread is
-            // left out; with the pieces the island's end is not waited for (the search does not flood the field)
+            // cost, each at the cost of the way to it alone; the first at any cost, a further end only within the
+            // reach; with the pieces the island's end is not waited for (the search does not flood the field)
             {
                 settings.maxNodes = static_cast<std::size_t>(f.outward + f.outward / 2);
                 Pieces const pieces = BuildPieces(*field.mesh->nav, *settings.filter);
@@ -4443,13 +4443,14 @@ int Run(Options const& options)
                         FindNearestEnds(*field.mesh->nav, settings, field.from, ends, 4, 10.0, &pieces);
                     Check(within.status == Status::FOUND && within.ends.size() == 1 && within.ends[0].end == 2 &&
                               within.counters.nodesMade < all.counters.nodesMade,
-                          label + ", four ends outward, spread 10 yd: " + tell(within));
+                          label + ", four ends outward, reach 10 yd: " + tell(within));
                     std::vector<Place> const goalAndIsle = {field.to, field.isle};
                     NearestEnds const two =
                         FindNearestEnds(*field.mesh->nav, settings, field.from, goalAndIsle, 2, 0.0, &pieces);
                     Check(two.status == Status::FOUND && two.ends.size() == 1 && atGoal(two.ends[0]) &&
                               two.ends[0].end == 0,
-                          label + ", the goal and the island outward, most 2: " + tell(two));
+                          label + ", the goal and the island outward, most 2, reach 0 (the first at any cost): " +
+                              tell(two));
                     NearestEnds const isle =
                         FindNearestEnds(*field.mesh->nav, settings, field.from, {field.isle}, 4, 1.0e9, &pieces);
                     Check(isle.status == Status::NO_CONNECTION && isle.ends.empty() && isle.counters.nodesMade == 0,

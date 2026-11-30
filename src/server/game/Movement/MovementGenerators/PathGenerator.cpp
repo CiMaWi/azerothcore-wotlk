@@ -1225,7 +1225,7 @@ PathGenerator::Piece PathGenerator::SamePiece(WorldObject const* unit, G3D::Vect
 
 PathGenerator::WalkEnds PathGenerator::NearestByWalk(Map const* map, G3D::Vector3 const& from,
                                                      std::vector<G3D::Vector3> const& ends, std::size_t most,
-                                                     float spreadYards, bool steepStart)
+                                                     float reachYards, bool steepStart)
 {
     namespace CP = Acore::CornerPath;
 
@@ -1284,7 +1284,7 @@ PathGenerator::WalkEnds PathGenerator::NearestByWalk(Map const* map, G3D::Vector
     settings.waterRule = CP::WaterRule::FLAT;
     settings.maxNodes = CORNER_PATH_MAX_NODES;
     CP::NearestEnds const nearest =
-        CP::FindNearestEnds(*mesh, settings, start, places, most, spreadYards, &tables->cornerFloor, &tables->rims);
+        CP::FindNearestEnds(*mesh, settings, start, places, most, reachYards, &tables->cornerFloor, &tables->rims);
     answer.nodes = nearest.counters.nodesMade;
     if (nearest.status != CP::Status::FOUND && nearest.status != CP::Status::NO_CONNECTION)
     {

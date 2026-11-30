@@ -190,7 +190,7 @@ class PathGenerator
         // The ends a bot's walk from one point reaches first (pathing PA115b; PA.23 item 4: a route's end node is
         // picked by walked distance): one Acore::CornerPath::FindNearestEnds outward from `from` over the bots' floor
         // (MMAP::CORNER_FLOOR_*) of the map's whole mesh, to at most `most` of `ends`, the nearest first by the
-        // search's cost, after the first only those whose cost is within `spreadYards` of its own. The places are
+        // search's cost: the nearest at any cost, the others only within `reachYards` of `from`. The places are
         // CalculatePath's (a polygon of the floor within CORNER_PATH_PLACE_YARDS; with steepStart also the steep
         // polygon under `from`); an end without one is left out. The search leaves `from`: of the walk from an end
         // back to `from` it reads a one-way link the wrong way round, and that walk's own search judges it.
@@ -212,7 +212,7 @@ class PathGenerator
         };
         [[nodiscard]] static WalkEnds NearestByWalk(Map const* map, G3D::Vector3 const& from,
                                                     std::vector<G3D::Vector3> const& ends, std::size_t most,
-                                                    float spreadYards, bool steepStart);
+                                                    float reachYards, bool steepStart);
 
         // result getters
         [[nodiscard]] G3D::Vector3 const& GetStartPosition() const { return _startPosition; }

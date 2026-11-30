@@ -602,9 +602,9 @@ public:
 
     // To the cheapest of the ends. With `estimate` and one end the open list is ordered towards it; else outward.
     // With `several` (FindNearestEnds, outward only): on past the first end to the `most` cheapest, each written there
-    // as it leaves the list, while the cost stays within the first one's plus `spread`.
+    // as it leaves the list: the first at any cost, the others while the cost stays within `reach`.
     Answer Run(Place const& start, Place const* ends, std::size_t count, bool estimate, Pieces const* pieces,
-               NearestEnds* several = nullptr, std::size_t most = 1, double spread = 0.0)
+               NearestEnds* several = nullptr, std::size_t most = 1, double reach = 0.0)
     {
         Answer answer;
         View view;
@@ -710,7 +710,7 @@ public:
                 Trace(index, start, ends, way);
                 several->ends.push_back({way.end, way.mapLength, way.cost});
                 if (several->ends.size() == 1)
-                    bound = key + spread;
+                    bound = std::max(key, reach);
                 if (several->ends.size() >= std::min(most, joined))
                     break;
                 continue;
@@ -2090,7 +2090,7 @@ Answer FindNearest(dtNavMesh const& mesh, Settings const& settings, Place const&
 }
 
 NearestEnds FindNearestEnds(dtNavMesh const& mesh, Settings const& settings, Place const& start,
-                            std::vector<Place> const& ends, std::size_t most, double spread, Pieces const* pieces,
+                            std::vector<Place> const& ends, std::size_t most, double reach, Pieces const* pieces,
                             Rims const* rims)
 {
     NearestEnds nearest;
@@ -2101,7 +2101,7 @@ NearestEnds FindNearestEnds(dtNavMesh const& mesh, Settings const& settings, Pla
     }
     Search search(mesh, settings, rims);
     Answer const answer =
-        search.Run(start, ends.data(), ends.size(), false, pieces, &nearest, most, std::max(0.0, spread));
+        search.Run(start, ends.data(), ends.size(), false, pieces, &nearest, most, std::max(0.0, reach));
     nearest.status = nearest.ends.empty() ? answer.status : Status::FOUND;
     nearest.counters = answer.counters;
     return nearest;

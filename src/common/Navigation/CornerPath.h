@@ -364,11 +364,12 @@ struct NearestEnds
 };
 
 // Outward like FindNearest and on past the first end: the `most` cheapest ends in the order of their cost, each at the
-// cost FindNearest answers for it alone. After the first end the search goes on only while the cost stays within that
-// end's plus `spread` yards: a dearer end is left out. With pieces, an end that lies apart from the start is not
-// waited for: the search stops once every end it can reach is in. `most` 0 is BAD_INPUT.
+// cost FindNearest answers for it alone. The cheapest end is given at any cost; for further ends the search goes on
+// only while the cost stays within `reach` yards, so an end dearer than both the first and the reach is left out.
+// With pieces, an end that lies apart from the start is not waited for: the search stops once every end it can
+// reach is in. `most` 0 is BAD_INPUT.
 NearestEnds FindNearestEnds(dtNavMesh const& mesh, Settings const& settings, Place const& start,
-                            std::vector<Place> const& ends, std::size_t most, double spread,
+                            std::vector<Place> const& ends, std::size_t most, double reach,
                             Pieces const* pieces = nullptr, Rims const* rims = nullptr);
 
 // What the entries into water of one way cost under the settings' rule (rule 6), in yards: `entries` of them, on a way
