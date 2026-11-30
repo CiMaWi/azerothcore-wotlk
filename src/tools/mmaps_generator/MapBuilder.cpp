@@ -727,6 +727,8 @@ namespace MMAP
             inputs.push_back({ stages[i].get(), datas[i].get() });
         MeshTiles::TilesCheck const check = MeshTiles::checkTiles(inputs, base);
         printf("tiles check: %s %s%s\n", check.Json().c_str(), check.Ok() ? "ok" : "FAULT ", check.first.c_str());
+        for (std::string const& row : check.rows)
+            printf("tiles check fault: %s\n", row.c_str());
         return ok && check.Ok();
     }
 

@@ -20,6 +20,7 @@
 #include "DetourNavMesh.h"
 #include "DetourNavMeshBuilder.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -61,6 +62,109 @@ namespace MMAP::MeshTiles
             double const dz = double(detour[1]) - double(world[2]);
             return std::sqrt(dx * dx + dy * dy + dz * dz);
         }
+
+        // a float's step at the magnitude of v
+        double floatStep(double v)
+        {
+            float const f = float(std::fabs(v));
+            return double(std::nextafter(f, std::numeric_limits<float>::infinity())) - double(f);
+        }
+
+        // a Detour vertex at a world point: within GRID_TOLERANCE plus one float step on each axis
+        bool onGrid(float const* detour, float const* world)
+        {
+            float const d[3] = { detour[2], detour[0], detour[1] };
+            for (int i = 0; i < 3; ++i)
+            {
+                double const step = floatStep(std::max(std::fabs(double(d[i])), std::fabs(double(world[i]))));
+                if (std::fabs(double(d[i]) - double(world[i])) > GRID_TOLERANCE + step)
+                    return false;
+            }
+            return true;
+        }
+
+        // Detour's sides: 0 x+, 2 z+, 4 x-, 6 z-; a side's line lies across Detour x (0, 4) or z (2, 6)
+        int lineAxis(int side)
+        {
+            return side == 0 || side == 4 ? 0 : 2;
+        }
+
+        int alongAxis(int side)
+        {
+            return side == 0 || side == 4 ? 2 : 0;
+        }
+
+        // a polygon edge on a side of its tile, along the side's line from u0 < u1, with its heights there
+        struct LineEdge
+        {
+            int poly = 0;
+            float u0 = 0.0f;
+            float u1 = 0.0f;
+            float z0 = 0.0f;
+            float z1 = 0.0f;
+            bool portal = false;
+
+            LineEdge(float const* va, float const* vb, int side, int polyIndex, bool isPortal)
+                : poly(polyIndex), u0(va[alongAxis(side)]), u1(vb[alongAxis(side)]), z0(va[1]), z1(vb[1]),
+                  portal(isPortal)
+            {
+                if (u0 > u1)
+                {
+                    std::swap(u0, u1);
+                    std::swap(z0, z1);
+                }
+            }
+
+            double height(double u) const
+            {
+                return u1 > u0 ? double(z0) + (double(z1) - double(z0)) * (u - double(u0)) / (double(u1) - double(u0))
+                               : double(z0);
+            }
+        };
+
+        // the overlap of two edges on one line, and whether floor continues from a to b there within the climb
+        struct Overlap
+        {
+            double lo = 0.0;
+            double hi = 0.0;
+            bool within = false;
+        };
+
+        Overlap overlap(LineEdge const& a, LineEdge const& b, double climb)
+        {
+            Overlap o;
+            o.lo = std::max(double(a.u0), double(b.u0));
+            o.hi = std::min(double(a.u1), double(b.u1));
+            if (o.hi - o.lo <= 0.001)
+                return o;
+            double const d0 = b.height(o.lo) - a.height(o.lo);
+            double const d1 = b.height(o.hi) - a.height(o.hi);
+            o.within = d0 * d1 < 0.0 || (std::fabs(d0) <= climb + 0.001 && std::fabs(d1) <= climb + 0.001);
+            return o;
+        }
+
+        double unionLength(std::vector<std::pair<double, double>> spans)
+        {
+            std::sort(spans.begin(), spans.end());
+            double sum = 0.0;
+            double lo = 0.0;
+            double hi = 0.0;
+            bool open = false;
+            for (auto const& [a, b] : spans)
+            {
+                if (open && a <= hi)
+                {
+                    hi = std::max(hi, b);
+                    continue;
+                }
+                if (open)
+                    sum += hi - lo;
+                lo = a;
+                hi = b;
+                open = true;
+            }
+            return open ? sum + hi - lo : sum;
+        }
     }
 
     std::string TileReport::Json() const
@@ -77,10 +181,13 @@ namespace MMAP::MeshTiles
         for (char c : first)
             quoted += c == '"' || c == '\\' ? std::string("\\") + c : std::string(1, c);
         return "{\"ok\":" + std::string(Ok() ? "true" : "false") + ",\"tiles\":" + count(tiles) + ",\"notLoaded\":" +
-               count(notLoaded) + ",\"corners\":" + count(corners) + ",\"inner\":" + count(inner) + ",\"portals\":" +
-               count(portals) + ",\"links\":" + count(links) + ",\"joined\":" + count(joined) + ",\"open\":" +
+               count(notLoaded) + ",\"corners\":" + count(corners) + ",\"inner\":" + count(inner) + ",\"lost\":" +
+               count(lost) + ",\"lostYards\":" + number(lostYards) + ",\"split\":" + count(split) +
+               ",\"splitYards\":" + number(splitYards) + ",\"links\":" + count(links) + ",\"joined\":" +
+               count(joined) + ",\"walls\":" + count(walls) + ",\"wallYards\":" + number(wallYards) +
+               ",\"stacked\":" + count(stacked) + ",\"stackedYards\":" + number(stackedYards) + ",\"open\":" +
                count(open) + ",\"polygons\":" + count(polygons) + ",\"linksJoined\":" + count(linksJoined) +
-               ",\"first\":\"" + quoted + "\"}";
+               ",\"gridError\":" + number(gridError) + ",\"first\":\"" + quoted + "\"}";
     }
 
     bool buildTile(MeshStage::Stage const& st, TileParams const& params, std::vector<std::uint8_t>& data,
@@ -176,7 +283,7 @@ namespace MMAP::MeshTiles
             float const decoded[3] = { bmin[0] + float(iv[0]) * cs, bmin[1] + float(iv[1]) * ch,
                                        bmin[2] + float(iv[2]) * cs };
             double const off = distance(decoded, w);
-            if (off > GRID_TOLERANCE)
+            if (!onGrid(decoded, w))
             {
                 error = "off-grid: point " + std::to_string(pointOf[v]) + " lies " + number(off) +
                         " yd from its vertex";
@@ -339,6 +446,8 @@ namespace MMAP::MeshTiles
         {
             if (check.first.empty())
                 check.first = words;
+            if (check.rows.size() < TilesCheck::MAX_ROWS)
+                check.rows.push_back(words);
             ++counter;
         };
 
@@ -374,7 +483,32 @@ namespace MMAP::MeshTiles
             ++check.tiles;
         }
 
+        // every loaded tile's polygon edges on each of its sides
         dtNavMesh const* const view = mesh;
+        std::unordered_map<dtMeshTile const*, std::array<std::vector<LineEdge>, 8>> lines;
+        for (auto const& [st, tile] : loaded)
+        {
+            std::array<std::vector<LineEdge>, 8>& own = lines[tile];
+            dtMeshHeader const* const header = tile->header;
+            float const at[8] = { header->bmax[0], 0.0f, header->bmax[2], 0.0f, header->bmin[0], 0.0f, header->bmin[2],
+                                  0.0f };
+            for (int i = 0; i < header->offMeshBase; ++i)
+            {
+                dtPoly const& poly = tile->polys[i];
+                for (int j = 0; j < poly.vertCount; ++j)
+                {
+                    float const* va = &tile->verts[poly.verts[j] * 3];
+                    float const* vb = &tile->verts[poly.verts[(j + 1) % poly.vertCount] * 3];
+                    for (int side = 0; side < 8; side += 2)
+                    {
+                        int const c = lineAxis(side);
+                        if (std::fabs(va[c] - at[side]) <= 0.01f && std::fabs(vb[c] - at[side]) <= 0.01f)
+                            own[std::size_t(side)].emplace_back(va, vb, side, i, (poly.neis[j] & DT_EXT_LINK) != 0);
+                    }
+                }
+            }
+        }
+
         for (auto const& [st, tile] : loaded)
         {
             std::string const name = MeshStage::fileName(st->map, st->tileX, st->tileY);
@@ -393,8 +527,11 @@ namespace MMAP::MeshTiles
                 std::vector<std::uint32_t> const& corners = st->polys[std::size_t(i)].corners;
                 bool same = poly.vertCount == corners.size();
                 for (int j = 0; same && j < poly.vertCount; ++j)
-                    same = distance(vertex(poly, j), &st->points[std::size_t(corners[std::size_t(j)]) * 3]) <=
-                           GRID_TOLERANCE;
+                {
+                    float const* w = &st->points[std::size_t(corners[std::size_t(j)]) * 3];
+                    same = onGrid(vertex(poly, j), w);
+                    check.gridError = std::max(check.gridError, distance(vertex(poly, j), w));
+                }
                 if (!same)
                     fault(check.corners, name + ": polygon " + std::to_string(i) +
                                              " does not hold the stage's corners in order");
@@ -430,17 +567,39 @@ namespace MMAP::MeshTiles
                         continue;
                     }
 
-                    // a portal: the neighbour tile on its side, when loaded, holds exactly one partner with its ends
+                    // a portal: judged against the neighbour tile's edges on the shared side, when it is loaded
                     static int const step[8][2] = { { 1, 0 }, { 1, 1 }, { 0, 1 }, { -1, 1 },
                                                     { -1, 0 }, { -1, -1 }, { 0, -1 }, { 1, -1 } };
                     int const sideOf = int(nei & 0xff);
-                    if (sideOf > 7 || !view->getTileAt(header->x + step[sideOf][0], header->y + step[sideOf][1], 0))
+                    dtMeshTile const* const next =
+                        sideOf > 7 ? nullptr
+                                   : view->getTileAt(header->x + step[sideOf][0], header->y + step[sideOf][1], 0);
+                    auto const nextLines = next ? lines.find(next) : lines.end();
+                    if (nextLines == lines.end())
                     {
                         ++check.open;
                         continue;
                     }
+                    std::vector<LineEdge> const& across = nextLines->second[std::size_t((sideOf + 4) & 7)];
+                    LineEdge const edge(vertex(poly, j), vertex(poly, nj), sideOf, i, true);
+                    double const climb = double(header->walkableClimb);
+                    double const length = double(edge.u1) - double(edge.u0);
+
+                    // where floor continues across within the climb
+                    std::vector<std::pair<double, double>> continues;
+                    for (LineEdge const& o : across)
+                    {
+                        Overlap const over = overlap(edge, o, climb);
+                        if (over.within)
+                            continues.emplace_back(over.lo, over.hi);
+                    }
+
+                    // Detour's links, each to the first portal edge of its polygon on the line that overlaps this one
                     int partners = 0;
                     bool exact = true;
+                    bool beyond = false;
+                    bool unmatched = false;
+                    std::vector<std::pair<double, double>> linked;
                     for (unsigned int l = poly.firstLink; l != DT_NULL_LINK; l = tile->links[l].next)
                     {
                         dtLink const& link = tile->links[l];
@@ -450,6 +609,29 @@ namespace MMAP::MeshTiles
                         dtMeshTile const* otherTile = nullptr;
                         dtPoly const* other = nullptr;
                         view->getTileAndPolyByRefUnsafe(link.ref, &otherTile, &other);
+                        int const k = int(other - otherTile->polys);
+                        LineEdge const* partner = nullptr;
+                        for (LineEdge const& o : across)
+                        {
+                            if (o.poly == k && o.portal &&
+                                std::min(edge.u1, o.u1) - std::max(edge.u0, o.u0) >= 0.02f - 0.0001f)
+                            {
+                                partner = &o;
+                                break;
+                            }
+                        }
+                        if (!partner || otherTile != next)
+                        {
+                            unmatched = true;
+                            exact = false;
+                            continue;
+                        }
+                        Overlap const over = overlap(edge, *partner, climb);
+                        if (over.within)
+                            linked.emplace_back(over.lo, over.hi);
+                        else
+                            beyond = true;
+
                         bool ends = false;
                         for (int m = 0; m < other->vertCount && !ends; ++m)
                         {
@@ -459,16 +641,39 @@ namespace MMAP::MeshTiles
                             float const* b = vertex(poly, nj);
                             float const aw[3] = { a[2], a[0], a[1] };
                             float const bw[3] = { b[2], b[0], b[1] };
-                            ends = distance(oa, bw) <= GRID_TOLERANCE && distance(ob, aw) <= GRID_TOLERANCE;
+                            ends = onGrid(oa, bw) && onGrid(ob, aw);
                         }
                         exact = exact && ends && link.bmin == 0 && link.bmax == 255;
                     }
+                    double const lost = unionLength(continues) - unionLength(linked);
+                    std::string const where = name + ": polygon " + std::to_string(i) + " edge " + std::to_string(j) +
+                                              " from " + number(edge.u0) + " to " + number(edge.u1) + " at " +
+                                              number(edge.z0) + ".." + number(edge.z1);
+
                     if (partners == 1 && exact)
                         ++check.joined;
+                    else if (continues.empty() && !partners)
+                    {
+                        ++check.walls;
+                        check.wallYards += length;
+                    }
+                    else if (lost > 0.02)
+                    {
+                        check.lostYards += lost;
+                        fault(check.lost, where + ": " + number(lost) + " yd of floor across not linked (" +
+                                              std::to_string(partners) + " partner(s))");
+                    }
+                    else if (beyond && !unmatched)
+                    {
+                        ++check.stacked;
+                        check.stackedYards += length;
+                    }
                     else
-                        fault(check.portals, name + ": polygon " + std::to_string(i) + " edge " + std::to_string(j) +
-                                                 " has " + std::to_string(partners) + " partner(s)" +
-                                                 (exact ? "" : ", not with its own ends"));
+                    {
+                        check.splitYards += length;
+                        fault(check.split, where + " has " + std::to_string(partners) +
+                                               " partner(s), not one with its ends");
+                    }
                 }
             }
 

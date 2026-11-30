@@ -14,11 +14,17 @@
 //   3. inputs the writer refuses: a directed edge twice, more corners than
 //      Detour's cap, a point off the vertex grid, a point outside the tile's
 //      u16 grid, an area of 0;
-//   4. mutants the check refuses: the neighbour's edge split in two (two
-//      partners, neither with the same ends), a polygon whose corners are read
-//      against another corner 0, a link whose start lies on no floor, a tile
-//      edge whose points lack the edge flag (a border where the neighbour has a
-//      portal).
+//   4. mutants the check refuses (floor across within the climb not linked):
+//      the neighbour's edge split in two (Detour links one polygon's first
+//      edge only), a tile edge whose points lack the edge flag (a border where
+//      the neighbour has a portal); and a polygon whose corners are read
+//      against another corner 0, a link whose start lies on no floor;
+//   5. what the check passes: a floor that ends on the shared side with none
+//      across (a wall, no link), two floors 14 cells apart on both tiles (each
+//      joined to its own, and by Detour's rule of twice the climb to the other
+//      too: stacked), and beyond world 8192 a point Detour decodes one float
+//      step off (more than 0.001 yd in all, within 0.001 yd plus a step on
+//      each axis).
 // Nothing is written.
 
 #include "DetourNavMesh.h"
@@ -208,8 +214,8 @@ int main()
     MeshTiles::TilesCheck const check = MeshTiles::checkTiles({ { &a.st, &dataA }, { &b.st, &dataB } }, params(false));
     expect(check.Ok(), "the two tiles pass the check: " + check.Json());
     expect(check.tiles == 2 && check.polygons == 5, "both tiles loaded, 5 polygons: " + check.Json());
-    expect(check.joined == 4 && check.open == 0, "4 portal edges joined, each stacked floor to its own: " +
-                                                     check.Json());
+    expect(check.joined == 4 && check.open == 0 && check.walls == 0 && check.stacked == 0,
+           "4 portal edges joined, each stacked floor to its own: " + check.Json());
     expect(check.linksJoined == 1, "the link joins: " + check.Json());
     MeshTiles::TilesCheck const alone = MeshTiles::checkTiles({ { &a.st, &dataA } }, params(false));
     expect(alone.Ok() && alone.open == 2 && alone.joined == 0, "alone, tile A's portals are open: " + alone.Json());
@@ -263,7 +269,8 @@ int main()
         expect(build(split, params(false), data, error), "the split neighbour builds");
         MeshTiles::TilesCheck const c = MeshTiles::checkTiles({ { &a.st, &dataA }, { &split.st, &data } },
                                                               params(false));
-        expect(!c.Ok() && c.portals >= 1, "a portal edge whose neighbour is split is refused: " + c.Json());
+        expect(!c.Ok() && c.lost == 1 && c.lostYards > 0.9 && c.lostYards < 1.1,
+               "a portal edge whose neighbour is split is refused, half its length lost: " + c.Json());
     }
     {
         Scene turned = sceneA();
@@ -287,7 +294,73 @@ int main()
         expect(build(s, params(false), data, error, &r) && r.sideUnflagged == 1 && r.portals == 1,
                "an unflagged tile edge is a border: " + r.Json());
         MeshTiles::TilesCheck const c = MeshTiles::checkTiles({ { &s.st, &data }, { &b.st, &dataB } }, params(false));
-        expect(!c.Ok() && c.portals == 1, "the neighbour's portal without a partner is refused: " + c.Json());
+        expect(!c.Ok() && c.lost == 1 && c.rows.size() == 1,
+               "the neighbour's portal without a partner is refused: " + c.Json());
+    }
+
+    // 5. what the check passes
+    {
+        Scene wall = sceneA();
+        wall.poly(0, { { 200, 0, LOW }, { 230, 0, LOW }, { 230, 15, LOW }, { 200, 15, LOW } });
+        std::vector<std::uint8_t> data;
+        expect(build(wall, params(false), data, error), "the tile with a wall builds: " + error);
+        MeshTiles::TilesCheck const c = MeshTiles::checkTiles({ { &wall.st, &data }, { &b.st, &dataB } },
+                                                              params(false));
+        expect(c.Ok() && c.walls == 1 && c.joined == 4 && c.wallYards > 1.9 && c.wallYards < 2.1,
+               "a floor ending on the shared side with none across is a wall: " + c.Json());
+    }
+    {
+        Scene upperA = sceneA();
+        Scene upperB = sceneB(false);
+        for (long long k : { LOW, LOW + 14 })
+        {
+            upperA.poly(0, { { 300, 0, k }, { 330, 0, k }, { 330, 15, k }, { 300, 15, k } });
+            upperB.poly(0, { { 300, -15, k }, { 330, -15, k }, { 330, 0, k }, { 300, 0, k } });
+        }
+        std::vector<std::uint8_t> dA;
+        std::vector<std::uint8_t> dB;
+        expect(build(upperA, params(false), dA, error) && build(upperB, params(false), dB, error),
+               "the tiles with floors 14 cells apart build: " + error);
+        MeshTiles::TilesCheck const c = MeshTiles::checkTiles({ { &upperA.st, &dA }, { &upperB.st, &dB } },
+                                                              params(false));
+        expect(c.Ok() && c.stacked == 4 && c.joined == 4,
+               "floors 14 cells apart: each joined to its own and linked to the other (stacked): " + c.Json());
+    }
+    {
+        // the largest decoding error along world x (tile XX 48) and world y (tile YY 29), found as buildTile decodes
+        Scene distant(29);
+        float const cs = CELL * 0.5f;
+        float const bmaxX = float(32 - 29) * TILE;
+        float const bminX = bmaxX - TILE;
+        float const bminZ = float(32 - 48) * TILE - TILE;
+        auto decodeError = [cs](double world, float bmin)
+        {
+            float const w = float(world);
+            long long const iv = std::llround((double(w) - double(bmin)) / double(cs));
+            return std::fabs(double(bmin + float(iv) * cs) - double(w));
+        };
+        std::pair<double, long long> worstX = { 0.0, 0 };
+        std::pair<double, long long> worstY = { 0.0, 0 };
+        for (long long w = 0; w + 10 <= 8000; ++w)
+            worstX = std::max(worstX, std::make_pair(decodeError(double(GX0 + w) * CS, bminZ), w));
+        for (long long u = 0; u + 10 <= 8000; ++u)
+            worstY = std::max(worstY, std::make_pair(decodeError(double(2 * 8000 + u) * CS, bminX), 2 * 8000 + u));
+        double const off = std::hypot(worstX.first, worstY.first);
+        expect(off > MeshTiles::GRID_TOLERANCE, "a point beyond world 8192 decodes more than 0.001 yd off: " +
+                                                    std::to_string(off));
+        long long const w = worstX.second;
+        long long const gy = worstY.second;
+        distant.poly(distant.piece(1), { { w, gy, LOW }, { w + 10, gy, LOW }, { w + 10, gy + 10, LOW } });
+        std::vector<std::uint8_t> data;
+        MeshTiles::TileReport r;
+        bool const built = build(distant, params(false), data, error, &r);
+        expect(built && r.gridError > MeshTiles::GRID_TOLERANCE,
+               "a point decoded one float step off on an axis is on the grid: " + error + " " + r.Json());
+        if (built)
+        {
+            MeshTiles::TilesCheck const c = MeshTiles::checkTiles({ { &distant.st, &data } }, params(false));
+            expect(c.Ok() && c.gridError > MeshTiles::GRID_TOLERANCE, "and its corners read back: " + c.Json());
+        }
     }
 
     std::printf("mesh-tiles: %d passed, %d failed\n", passed, failed);

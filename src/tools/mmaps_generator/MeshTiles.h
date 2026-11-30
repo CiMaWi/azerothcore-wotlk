@@ -31,7 +31,9 @@
 // No game types: the caller gives the map navmesh's origin and the tile's links.
 namespace MMAP::MeshTiles
 {
-    inline constexpr double GRID_TOLERANCE = 0.001; // yd: the most a point or a read-back corner may lie off
+    // yd: the most a point or a read-back corner may lie off its place on each axis, plus one float step of the
+    // coordinate (beyond world 8192 a float's step is 0.00098 yd, and decoding in floats may land one step off)
+    inline constexpr double GRID_TOLERANCE = 0.001;
 
     struct TileLink
     {
@@ -83,23 +85,37 @@ namespace MMAP::MeshTiles
         std::uint64_t notLoaded = 0;  // a tile Detour refuses
         std::uint64_t corners = 0;    // a polygon whose corners are not the stage's, in order from corner 0
         std::uint64_t inner = 0;      // an inner edge not linked both ways
-        std::uint64_t portals = 0;    // a portal edge toward a loaded tile without exactly one partner of its ends
+        std::uint64_t lost = 0;       // a portal edge where floor continues across within the climb, not linked there
+        std::uint64_t split = 0;      // any other portal edge without one partner of its ends (the tiles cut it apart)
         std::uint64_t links = 0;      // a link not joined at an end whose tile is loaded
-        std::uint64_t joined = 0;     // portal edges joined (no fault)
+        std::uint64_t joined = 0;     // portal edges joined to one partner of their ends (no fault)
+        std::uint64_t walls = 0;      // portal edges with no floor across within the climb, and no link (no fault)
+        std::uint64_t stacked = 0;    // portal edges also linked to floor beyond the climb (no fault: Detour links
+                                      // portal edges whose heights differ up to twice the climb)
         std::uint64_t open = 0;       // portal edges toward a tile not loaded (no fault)
         std::uint64_t polygons = 0;   // (no fault)
         std::uint64_t linksJoined = 0; // (no fault)
+        double lostYards = 0.0;       // the length not linked
+        double splitYards = 0.0;      // the edges' lengths (along the tile's side), as the next three
+        double wallYards = 0.0;
+        double stackedYards = 0.0;
+        double gridError = 0.0;       // the largest distance of a read-back corner from the stage's point
         std::string first;            // the first fault in words
+        std::vector<std::string> rows; // the first faults in words, up to MAX_ROWS
 
-        bool Ok() const { return !notLoaded && !corners && !inner && !portals && !links; }
+        static constexpr std::size_t MAX_ROWS = 20;
+
+        bool Ok() const { return !notLoaded && !corners && !inner && !lost && !split && !links; }
 
         std::string Json() const;
     };
 
     // The tiles read back as a server reads them, one navmesh at the origin of `params` (its links unused): every
     // polygon has the stage's corners in order within GRID_TOLERANCE, every inner edge is linked both ways, every
-    // portal edge toward a loaded tile links to exactly one edge of the neighbour with the same ends (stacked floors
-    // included), every link is joined at its ends.
+    // link is joined at its ends. A portal edge toward a loaded tile is judged against the neighbour's polygon edges
+    // on the shared side: wherever one overlaps it at a height within the walkable climb (floor continues), Detour's
+    // links must cover that overlap (else `lost`); an edge with one partner of its ends is `joined`, one with no
+    // floor across and no link a `wall`; one also linked to floor beyond the climb `stacked`; the rest `split`.
     TilesCheck checkTiles(std::vector<TileInput> const& tiles, TileParams const& params);
 }
 
