@@ -28,8 +28,9 @@
 //      the fans with its own plane arithmetic;
 //   5. mutants the checks must refuse: a dent, a polygon wound the other way, a
 //      polygon without area (G497's three), a missing polygon, a merge across a
-//      border, a bad corner 0 (a fan without area; a fan off the floor), more
-//      corners than the cap, a fold-back, a dropped border point, a moved point.
+//      border, a polygon over a hole, a bad corner 0 (a fan without area; a fan
+//      off the floor), more corners than the cap, a fold-back, a dropped border
+//      point, a moved point.
 // Options: --seed N, --scenes N, --tile DIR MMMXXYY and --set DIR (merge
 // triangles stage files at the caps 6, 8, 12 and none and check them; the
 // heights file comes from DIR/../borders), --cap N (one cap only), --tolerance
@@ -1101,6 +1102,22 @@ void mutants()
             PolygonsCheck const r = checked(tri2, s);
             check(!r.Ok() && r.cover + r.missingSegments > 0, "mutant: a merge across a border is refused (" +
                                                                   r.first + ")");
+        }
+    }
+    {
+        // a room with a pillar as one polygon over the pillar's hole
+        Hand room(o, C013);
+        room.piece({ rect(0, 0, 40, 30), rect(15, 10, 25, 20, true) });
+        FloorHeights const flr = floorOf(room, flat);
+        Stage trir;
+        if (trianglesOf("mutants, a room with a pillar", room.st, flr, tol, trir))
+        {
+            Merged const mr = merged("mutants, a room with a pillar", trir, flr, 0);
+            Stage s = mr.r.stage;
+            s.polys.assign(1, { 0, room.st.pieces[0].loops[0] });
+            PolygonsCheck const r = checked(trir, s);
+            check(!r.Ok() && r.cover + r.missingSegments > 0 && r.areaFaults > 0,
+                  "mutant: a polygon over a hole is refused (" + r.first + ")");
         }
     }
     {
