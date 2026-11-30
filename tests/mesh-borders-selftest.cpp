@@ -1811,6 +1811,46 @@ MeshStage::Stage smallStage()
     return st;
 }
 
+// Two neighbouring map tiles beside the corner they share with two more (pathing PA121d), each built from what the
+// generator loads for it (MeshBorders::takesSquare): one ground sheet of terrain squares over the four tiles, of it
+// the squares the tile takes. The cells the two share hold the same floors, beside the corner too.
+void tileInputs()
+{
+    for (int perEdge : { 4000, 8000 })
+    {
+        Rules const r = rulesFor(perEdge);
+        int const cells = 48;
+        std::int64_t const corner = 11ll * perEdge; // the cell line of the shared corner, in x and in z
+        double const square = TILE / 128.0;
+        auto tile = [&](int tileX, std::int64_t x0)
+        {
+            FloorParams const p = paramsFor(r, cells + 2, x0, corner - cells - 1, 1000);
+            int const squares = MeshBorders::inputSquares(p);
+            Geo geo;
+            for (int gx = 11 * 128 - 6; gx < 11 * 128 + 6; ++gx)
+            {
+                for (int gz = 11 * 128 - 6; gz < 11 * 128 + 6; ++gz)
+                {
+                    if (!MeshBorders::takesSquare(gx / 128 - tileX, gz / 128 - 10, gx % 128, gz % 128, squares))
+                        continue;
+                    geo.flat(gx * square, gz * square, (gx + 1) * square, (gz + 1) * square, 0.0);
+                }
+            }
+            return std::make_pair(build(geo, p), squares);
+        };
+        auto const [a, squaresA] = tile(10, corner - cells - 1);
+        auto const [b, squaresB] = tile(11, corner - 1);
+        long long shared = 0;
+        long long const differ = a.ok && b.ok ? sharedCellsDiffering(a.floor, b.floor, shared) : -1;
+        std::string const at = " at " + std::to_string(perEdge);
+        check(squaresA == 1 && squaresB == 1, "tile inputs" + at + ": the margin reaches one terrain square");
+        check(differ == 0 && shared == 2ll * (cells + 2), "tile inputs" + at + ": two neighbours give the same floors "
+                                                          "in the cells they share, beside their shared corner too (" +
+                                                              std::to_string(differ) + " of " +
+                                                              std::to_string(shared) + " differ)");
+    }
+}
+
 void writer(std::string const& writeTo)
 {
     MeshStage::Stage const st = smallStage();
@@ -3349,6 +3389,7 @@ int main(int argc, char** argv)
         stepFaceScenes(perEdge);
     limits();
     randomScenes(seed, scenes);
+    tileInputs();
     writer(writeTo);
     pieceScenes(writeTile);
     handTables();

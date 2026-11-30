@@ -1477,6 +1477,13 @@ namespace MMAP
         // counts its heights from the lowest vertex it is given, so the far end of a large model would make the tile
         // higher than it is.
         int const margin = MeshBorders::floorMargin(fp);
+        if (MeshBorders::inputSquares(fp) > 1)
+        {
+            printf("borders %s: REFUSED the margin (%d cells) reaches beyond the one terrain square of each "
+                   "neighbouring tile that is loaded\n",
+                   name.c_str(), margin);
+            return false;
+        }
         double const lowX = double(fp.cellX0 - margin) * fp.cellSize;
         double const highX = double(fp.cellX0 + fp.cells + margin) * fp.cellSize;
         double const lowZ = double(fp.cellZ0 - margin) * fp.cellSize;
@@ -1516,8 +1523,9 @@ namespace MMAP
         int loadedLiquid = 0;
         {
             MeshData meshData;
-            m_terrainBuilder->loadMap(mapID, tileX, tileY, meshData);
-            m_terrainBuilder->loadVMap(mapID, tileY, tileX, meshData);
+            // what the table and the margin reach of the eight tiles around, corners too (MeshBorders::takesSquare)
+            m_terrainBuilder->loadMapAround(mapID, tileX, tileY, meshData);
+            m_terrainBuilder->loadVMap(mapID, tileY, tileX, meshData, 1);
             TerrainBuilder::cleanVertices(meshData.solidVerts, meshData.solidTris);
             TerrainBuilder::cleanVertices(meshData.liquidVerts, meshData.liquidTris);
             m_terrainBuilder->loadOffMeshConnections(mapID, tileX, tileY, meshData, config.OffMeshConnections());

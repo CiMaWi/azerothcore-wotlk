@@ -32,7 +32,12 @@ namespace MMAP
         RIGHT   = 2,
         LEFT    = 3,
         BOTTOM  = 4,
-        ENTIRE  = 5
+        ENTIRE  = 5,
+        // one square at a corner of a map tile (the corner of its TOP or BOTTOM row and LEFT or RIGHT column)
+        TOP_LEFT     = 6,
+        TOP_RIGHT    = 7,
+        BOTTOM_LEFT  = 8,
+        BOTTOM_RIGHT = 9
     };
 
     enum Grid
@@ -82,7 +87,11 @@ namespace MMAP
         TerrainBuilder(TerrainBuilder const& tb) = delete;
 
         void loadMap(uint32 mapID, uint32 tileX, uint32 tileY, MeshData& meshData);
-        bool loadVMap(uint32 mapID, uint32 tileX, uint32 tileY, MeshData& meshData);
+        // the tile, a strip of each tile beside it and a corner square of each tile at its corners (stage 1's input,
+        // MeshBorders::takesSquare with one square)
+        void loadMapAround(uint32 mapID, uint32 tileX, uint32 tileY, MeshData& meshData);
+        // `around` > 0: the spawns of the vmap tiles that far around it too, each once
+        bool loadVMap(uint32 mapID, uint32 tileX, uint32 tileY, MeshData& meshData, int around = 0);
         void loadOffMeshConnections(uint32 mapID, uint32 tileX, uint32 tileY, MeshData& meshData, std::vector<std::string> const& offMeshLines);
 
         [[nodiscard]] bool usesLiquids() const { return !m_skipLiquid; }

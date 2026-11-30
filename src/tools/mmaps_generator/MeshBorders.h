@@ -155,6 +155,17 @@ namespace MMAP::MeshBorders
     // filter's reach and a link
     int floorMargin(FloorParams const& params);
 
+    // The terrain squares (128 along a map tile's edge) of each neighbouring map tile that a tile's table and the
+    // windows' margin beyond it reach (the generator loads one; more is refused)
+    int inputSquares(FloorParams const& params);
+
+    // Whether a tile's input holds the square (sx, sz) (0 to 127 from the low cell side) of the map tile (dx, dz)
+    // from it (each -1, 0 or 1), `squares` from inputSquares: the tile itself whole, a strip of each tile beside it
+    // and a corner of each tile at its corners, so that two neighbours see the same geometry in the cells they share
+    // (pathing PA121d: without the corners one of them has no floor beside the corner they share). The vmap tiles
+    // of all nine are loaded for the same reason.
+    bool takesSquare(int dx, int dz, int sx, int sz, int squares);
+
     // The tile's floor. False with `error` set when a limit of Recast's structures would be passed (a window's
     // spans, the floors of one column, the tile's height in cells): nothing is cut short silently.
     bool buildTileFloor(FloorInput const& input, FloorParams const& params, TileFloor& floor, FloorStats& stats,

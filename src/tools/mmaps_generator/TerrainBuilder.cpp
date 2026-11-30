@@ -125,6 +125,15 @@ namespace MMAP
                 loopEnd = V8_SIZE_SQ;
                 loopInc = 1;
                 break;
+            case TOP_LEFT:
+            case TOP_RIGHT:
+            case BOTTOM_LEFT:
+            case BOTTOM_RIGHT:
+                loopStart = (portion == TOP_LEFT || portion == TOP_RIGHT ? 0 : V8_SIZE_SQ - V8_SIZE) +
+                            (portion == TOP_LEFT || portion == BOTTOM_LEFT ? 0 : V8_SIZE - 1);
+                loopEnd = loopStart + 1;
+                loopInc = 1;
+                break;
         }
     }
 
@@ -137,6 +146,22 @@ namespace MMAP
             loadMap(mapID, tileX - 1, tileY, meshData, RIGHT);
             loadMap(mapID, tileX, tileY + 1, meshData, TOP);
             loadMap(mapID, tileX, tileY - 1, meshData, BOTTOM);
+        }
+    }
+
+    /**************************************************************************/
+    void TerrainBuilder::loadMapAround(uint32 mapID, uint32 tileX, uint32 tileY, MeshData& meshData)
+    {
+        if (loadMap(mapID, tileX, tileY, meshData, ENTIRE))
+        {
+            loadMap(mapID, tileX + 1, tileY, meshData, LEFT);
+            loadMap(mapID, tileX - 1, tileY, meshData, RIGHT);
+            loadMap(mapID, tileX, tileY + 1, meshData, TOP);
+            loadMap(mapID, tileX, tileY - 1, meshData, BOTTOM);
+            loadMap(mapID, tileX + 1, tileY + 1, meshData, TOP_LEFT);
+            loadMap(mapID, tileX - 1, tileY + 1, meshData, TOP_RIGHT);
+            loadMap(mapID, tileX + 1, tileY - 1, meshData, BOTTOM_LEFT);
+            loadMap(mapID, tileX - 1, tileY - 1, meshData, BOTTOM_RIGHT);
         }
     }
 
@@ -674,7 +699,7 @@ namespace MMAP
     }
 
     /**************************************************************************/
-    bool TerrainBuilder::loadVMap(uint32 mapID, uint32 tileX, uint32 tileY, MeshData& meshData)
+    bool TerrainBuilder::loadVMap(uint32 mapID, uint32 tileX, uint32 tileY, MeshData& meshData, int around)
     {
         std::string const mapFileName = VMapMgr2::getMapFileName(mapID);
         std::unique_ptr<StaticMapTree> staticTree = std::make_unique<StaticMapTree>(mapID, m_vmapsPath);
@@ -682,6 +707,12 @@ namespace MMAP
             return false;
 
         staticTree->LoadMapTile(tileX, tileY);
+        // a spawn in several of these tiles is loaded once (the tree counts its references)
+        for (int dy = -around; dy <= around; ++dy)
+            for (int dx = -around; dx <= around; ++dx)
+                if ((dx || dy) && int(tileX) + dx >= 0 && int(tileX) + dx < 64 && int(tileY) + dy >= 0 &&
+                    int(tileY) + dy < 64)
+                    staticTree->LoadMapTile(uint32(int(tileX) + dx), uint32(int(tileY) + dy));
 
         bool retval = false;
 

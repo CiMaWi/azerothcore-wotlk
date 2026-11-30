@@ -581,6 +581,18 @@ namespace MMAP::MeshBorders
         return std::max(params.walkableRadius, faces) + params.ledgeReach + 1;
     }
 
+    int inputSquares(FloorParams const& params)
+    {
+        double const square = static_cast<double>(533.3333f) / 128.0;
+        return static_cast<int>(std::ceil((floorMargin(params) + 1) * params.cellSize / square - 1e-9));
+    }
+
+    bool takesSquare(int dx, int dz, int sx, int sz, int squares)
+    {
+        auto reaches = [squares](int d, int s) { return d == 0 || (d > 0 ? s < squares : s >= 128 - squares); };
+        return reaches(dx, sx) && reaches(dz, sz);
+    }
+
     std::uint32_t TileFloor::Neighbour(std::uint32_t floor, int x, int z, int dir) const
     {
         std::uint8_t const to = link[floor * std::size_t(4) + static_cast<std::size_t>(dir)];
