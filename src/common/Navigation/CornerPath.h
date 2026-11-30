@@ -8,7 +8,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <unordered_map>
 #include <vector>
 
 #include "DetourNavMesh.h"
@@ -20,7 +19,8 @@
 // case there.
 //
 // The pair includes Detour and the standard library only, and keeps nothing between calls: any thread may call it for
-// a mesh that nobody changes during the call.
+// a mesh that nobody changes during the call. What a caller may build once per mesh and hand to every call (Pieces,
+// Rims) is only read by a call, so any number of threads may share one.
 //
 // Axes and lengths. Positions are Detour's: (x, y, z) = world (y, height, x). "On the map" means Detour (x, z). Every
 // length here is measured on the map, in yards; heights never count. Lengths are doubles: world coordinates reach
@@ -30,7 +30,9 @@
 //
 //  1. Floor. A polygon is floor when the filter passes it (dtQueryFilter::passFilter; getCost is never called). Every
 //     other polygon is a wall, like a missing one. A polygon without area is floor like any other: a way runs along
-//     its line.
+//     its line. One exception, for the start only: a polygon that Settings::startFilter passes may be named for the
+//     start (steep ground under a unit). The way leaves it into floor and is never in it again: for every other
+//     purpose it is a wall. An end is always floor.
 //
 //  2. A way is a row of floor polygons P0 .. Pn and a line of straight pieces drawn through them in that order. P0 is
 //     the polygon named for the start, Pn the one named for the end. Pi+1 follows Pi only through a link of Pi that
@@ -99,6 +101,7 @@
 //
 //  9. No connection. Status::NO_CONNECTION means that no way (rule 2) exists. It is answered from the pieces, before
 //     any search, when the caller hands them in and they hold both ends apart; else after the search has run dry.
+//     For a start that is no floor (rule 1) the floor polygons its links name stand for it in the pieces.
 //     There is no limit that answers "no connection": a search that gives up answers Status::LIMIT.
 //
 // What the rules lean on: two things about the mesh, which Detour's own searches need as well.
@@ -175,6 +178,8 @@ struct Settings
 {
     // Which polygons are floor (rule 1). Required.
     dtQueryFilter const* filter = nullptr;
+    // Optional: which polygons that are no floor may still be named for the start (rule 1). Null: only floor.
+    dtQueryFilter const* startFilter = nullptr;
     // The polygon flags that mean water (NAV_WATER of MapDefines.h; on generated tiles flags == area).
     unsigned short waterFlags = 0x08;
     // Yards per entry into water (rule 6): the price of every entry under the flat rule, and what the other rules
@@ -254,7 +259,10 @@ struct Answer
 };
 
 // Which polygons no way can join: the pieces of the floor under one filter, for the tiles the mesh held when they were
-// built. An explicit object of the caller, who rebuilds it when the mesh gains or loses a tile; nothing here is global.
+// built. An explicit object of the caller, built once per mesh and filter (one table per polygon slot of the loaded
+// tiles, a few bytes each); nothing here is global. It stays true for the tiles it was built with: a tile loaded
+// since is not seen (its polygons are "not known apart"), but it may join two pieces that the table holds apart, so
+// the caller rebuilds the table when the mesh gains or loses a tile. It refers to the mesh and must not outlive it.
 class Pieces
 {
 public:
@@ -263,21 +271,64 @@ public:
     // Two floor polygons that no chain of links joins are apart.
     bool Apart(dtPolyRef from, dtPolyRef to) const;
 
-    std::size_t PolygonCount() const { return _piece.size(); }
+    // The floor polygons it holds.
+    std::size_t PolygonCount() const { return _floor; }
+
+    // Whether it was built under a filter of these include and exclude flags. A search uses the pieces only then, as
+    // the floor of another filter is cut into other pieces.
+    bool BuiltFor(dtQueryFilter const& filter) const;
 
 private:
     friend Pieces BuildPieces(dtNavMesh const& mesh, dtQueryFilter const& filter);
 
-    std::unordered_map<dtPolyRef, std::uint32_t> _piece;
+    // The polygon's place in _piece; NO_SLOT for one of a tile that was not loaded, or not this one, at the build.
+    std::size_t Slot(dtPolyRef ref) const;
+
+    dtNavMesh const* _mesh = nullptr;
+    unsigned short _include = 0;
+    unsigned short _exclude = 0;
+    std::vector<unsigned int> _salt;    // per tile slot of the mesh: the salt of the tile it held at the build
+    std::vector<std::uint32_t> _first;  // per tile slot, and one more: where the slot's polygons start in _piece
+    std::vector<std::uint32_t> _piece;  // per polygon: its piece, or NO_PIECE when it is no floor
+    std::size_t _floor = 0;
 };
 
 // Floods the floor once through its links.
 Pieces BuildPieces(dtNavMesh const& mesh, dtQueryFilter const& filter);
 
-// The way of the lowest cost from start to goal. The estimate is the straight distance on the map.
-// pieces: optional; they must have been built for this mesh and settings.filter.
+// What every search reads of a tile before it walks its polygons, built once per mesh: which of the tile's vertices
+// end an edge on its border, and on which border (the search takes such a vertex on the grid's line; the header's
+// last paragraph above). The same for every filter. A tile loaded since, or in the place of one it was built with,
+// is not held, and a search reads that tile itself; so a stale object costs time, never an answer. It refers to the
+// mesh and must not outlive it.
+class Rims
+{
+public:
+    // Per vertex of the tile: the borders it ends an edge on, a bit each. Null for a tile this object does not hold.
+    std::uint8_t const* Of(dtMeshTile const* tile) const;
+
+    // The tiles it holds.
+    std::size_t TileCount() const { return _tiles; }
+
+private:
+    friend Rims BuildRims(dtNavMesh const& mesh);
+
+    dtNavMesh const* _mesh = nullptr;
+    std::vector<unsigned int> _salt;    // per tile slot of the mesh: the salt of the tile it held at the build
+    std::vector<std::uint32_t> _first;  // per tile slot, and one more: where the slot's vertices start in _sides
+    std::vector<std::uint8_t> _sides;   // per vertex: the borders it ends an edge on
+    std::size_t _tiles = 0;
+};
+
+// Reads every tile the mesh holds.
+Rims BuildRims(dtNavMesh const& mesh);
+
+// The way of the lowest cost from start to goal. The estimate is the straight distance on the map; when the goal lies
+// in water, a place in a dry polygon adds what the next entry would cost it (every way on from there makes one).
+// pieces: optional; they must have been built for this mesh, and are used when settings.filter has their flags.
+// rims: optional; built for this mesh. Without them the search reads each tile it walks on itself.
 Answer FindPath(dtNavMesh const& mesh, Settings const& settings, Place const& start, Place const& goal,
-                Pieces const* pieces = nullptr);
+                Pieces const* pieces = nullptr, Rims const* rims = nullptr);
 
 // Outward from start, with no estimate, to the end that is cheapest to reach; it stops at the first end it reaches.
 // Ends that are not good places are left out. BAD_INPUT when the start is bad or no end is good; NO_CONNECTION when
@@ -285,7 +336,7 @@ Answer FindPath(dtNavMesh const& mesh, Settings const& settings, Place const& st
 // as in FindPath; under GOAL_FREE each end is priced by its own polygon (an end in water has one entry free, a dry
 // one none), and the ends may be of both kinds.
 Answer FindNearest(dtNavMesh const& mesh, Settings const& settings, Place const& start, std::vector<Place> const& ends,
-                   Pieces const* pieces = nullptr);
+                   Pieces const* pieces = nullptr, Rims const* rims = nullptr);
 
 // What the entries into water of one way cost under the settings' rule (rule 6), in yards: `entries` of them, on a way
 // whose end lies in water or not. An answer's cost is its mapLength plus this.

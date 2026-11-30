@@ -48,7 +48,13 @@
 //   - Opening a node cuts each doorway of its polygon to the wedge. Where the cut keeps a doorway's own end, the way
 //     may turn there: a new root behind the doorway, which sees the half plane on that end's side.
 //   - The open list is ordered by the cost so far plus the straight distance through the node's interval to the goal.
-//     An end is a node of its own with its full cost, and the search stops when one is taken from the list.
+//     An end is a node of its own with its full cost, and the search stops when one is taken from the list. With the
+//     goal in water a node in a dry polygon adds the price of the entry that every way on from it makes (Toll): the
+//     estimate stays below what the rest costs, and a step into water lowers it by what the step costs. Without it
+//     every dry place nearer than one entry's price to the way's ellipse would be opened in vain.
+//   - A start that is floor by Settings::startFilter only (rule 1) is opened like floor, and nothing leads back into
+//     it: every doorway into it fails the filter. A way that left a convex polygon never gains by coming back into it,
+//     so the answer is the one over a mesh where that polygon were floor.
 //   - The outward form has no goal to aim at. Its list is ordered by the cost so far plus the distance from the root
 //     to the node's interval: no way through the node costs less, and no node behind it lies below it. So the nodes
 //     leave the list in the order of their cost, and the first end taken from it is the cheapest of all ends.
@@ -459,6 +465,33 @@ struct Rim
     std::vector<std::uint8_t> sides;  // per vertex of the tile: the borders it ends an edge on, a bit each
 };
 
+// Per vertex of the tile (sides holds one byte for each, all 0): the borders of the tile it ends an edge on.
+void ReadRim(dtMeshTile const* tile, std::uint8_t* sides)
+{
+    for (int p = 0; p < tile->header->polyCount; ++p)
+    {
+        dtPoly const& poly = tile->polys[p];
+        if (poly.getType() == DT_POLYTYPE_OFFMESH_CONNECTION)
+            continue;
+        for (int j = 0; j < poly.vertCount; ++j)
+        {
+            if (!(poly.neis[j] & DT_EXT_LINK))
+                continue;
+            for (unsigned short vertex : {poly.verts[j], poly.verts[(j + 1) % poly.vertCount]})
+                sides[vertex] |= static_cast<std::uint8_t>(1u << ((poly.neis[j] & 7) / 2));
+        }
+    }
+}
+
+// The slot of a tile in its mesh, or -1 when the mesh does not hold it there.
+int SlotOf(dtNavMesh const& mesh, dtMeshTile const* tile)
+{
+    if (!tile || !tile->header || mesh.getMaxTiles() <= 0)
+        return -1;
+    std::ptrdiff_t const slot = tile - mesh.getTile(0);
+    return slot >= 0 && slot < mesh.getMaxTiles() ? static_cast<int>(slot) : -1;
+}
+
 enum class Side : std::uint8_t
 {
     ALL,
@@ -562,7 +595,10 @@ struct Soak
 class Search
 {
 public:
-    Search(dtNavMesh const& mesh, Settings const& settings) : _mesh(mesh), _settings(settings) {}
+    Search(dtNavMesh const& mesh, Settings const& settings, Rims const* rims)
+        : _mesh(mesh), _settings(settings), _known(rims)
+    {
+    }
 
     // To the cheapest of the ends. With `estimate` and one end the open list is ordered towards it; else outward.
     Answer Run(Place const& start, Place const* ends, std::size_t count, bool estimate, Pieces const* pieces)
@@ -571,7 +607,7 @@ public:
         View view;
         bool const counted =
             _settings.waterRule != WaterRule::AT_MOST || _settings.waterEntriesCounted <= MOST_ENTRIES_COUNTED;
-        if (!_settings.filter || !counted || !Good(start, view))
+        if (!_settings.filter || !counted || !Good(start, view, true))
         {
             answer.status = Status::BAD_INPUT;
             return answer;
@@ -580,7 +616,7 @@ public:
         for (std::size_t i = 0; i < count; ++i)
         {
             View there;
-            if (Good(ends[i], there))
+            if (Good(ends[i], there, false))
                 _ends.push_back(
                     {ends[i].ref, Into(there, MapOf(ends[i].pos)), static_cast<std::uint32_t>(i), there.wet});
         }
@@ -589,11 +625,27 @@ public:
             answer.status = Status::BAD_INPUT;
             return answer;
         }
-        if (pieces)
+        if (pieces && pieces->BuiltFor(*_settings.filter))
         {
+            // the pieces the way starts in: the start's own, or for a start that is no floor (rule 1) those of the
+            // floor it links to, which the way leaves into
+            std::vector<dtPolyRef> starts;
+            if (_settings.filter->passFilter(start.ref, view.tile, view.poly))
+                starts.push_back(start.ref);
+            else
+                for (unsigned int l = view.poly->firstLink; l != DT_NULL_LINK; l = view.tile->links[l].next)
+                {
+                    dtMeshTile const* tile = nullptr;
+                    dtPoly const* poly = nullptr;
+                    dtPolyRef const ref = view.tile->links[l].ref;
+                    _mesh.getTileAndPolyByRefUnsafe(ref, &tile, &poly);
+                    if (_settings.filter->passFilter(ref, tile, poly))
+                        starts.push_back(ref);
+                }
             bool apart = true;
-            for (Target const& end : _ends)
-                apart = apart && pieces->Apart(start.ref, end.ref);
+            for (dtPolyRef const ref : starts)
+                for (Target const& end : _ends)
+                    apart = apart && pieces->Apart(ref, end.ref);
             if (apart)
             {
                 answer.status = Status::NO_CONNECTION;
@@ -602,6 +654,7 @@ public:
         }
         _estimate = estimate && _ends.size() == 1;
         _goal = _ends.front().at;
+        _goalWet = _ends.front().wet;
         _penalty = std::max(0.0, _settings.waterEntryPenalty);
         Prices();
 
@@ -618,7 +671,7 @@ public:
         seed.a = seed.b = from;
         seed.atRoot = true;
         _table.At(Key{{KEY_AT_ROOT, start.ref, 0, 0}}, 0, fresh);
-        Push(seed, Ahead(from));
+        Push(seed, Ahead(from, view.wet, 0));
 
         while (!_open.empty())
         {
@@ -737,14 +790,18 @@ private:
         Fill(view, ref, tile, poly);
     }
 
-    // A good place (the header's Place): its polygon is floor, no connection, and holds it within PLACE_SLACK.
-    bool Good(Place const& place, View& view)
+    // A good place (the header's Place): its polygon is floor (a start's may pass Settings::startFilter instead), no
+    // connection, and holds it within PLACE_SLACK.
+    bool Good(Place const& place, View& view, bool start)
     {
         dtMeshTile const* tile = nullptr;
         dtPoly const* poly = nullptr;
         if (!place.ref || dtStatusFailed(_mesh.getTileAndPolyByRef(place.ref, &tile, &poly)) || !tile || !poly)
             return false;
-        if (poly->getType() == DT_POLYTYPE_OFFMESH_CONNECTION || !_settings.filter->passFilter(place.ref, tile, poly))
+        if (poly->getType() == DT_POLYTYPE_OFFMESH_CONNECTION)
+            return false;
+        if (!_settings.filter->passFilter(place.ref, tile, poly) &&
+            !(start && _settings.startFilter && _settings.startFilter->passFilter(place.ref, tile, poly)))
             return false;
         Fill(view, place.ref, tile, poly);
         if (view.count < 3)
@@ -806,35 +863,28 @@ private:
         return {Spot(tile, poly->verts[index]), &tile->verts[poly->verts[index] * 3], ref, index};
     }
 
-    Rim const& RimOf(dtMeshTile const* tile)
+    // Per vertex of the tile, the borders it ends an edge on: from the caller's Rims when they hold the tile, else read
+    // here once per search.
+    std::uint8_t const* SidesOf(dtMeshTile const* tile)
     {
-        if (_rim && _rim->tile == tile)
-            return *_rim;
-        for (std::unique_ptr<Rim> const& known : _rims)
-            if (known->tile == tile)
-            {
-                _rim = known.get();
-                return *_rim;
-            }
-        _rims.push_back(std::make_unique<Rim>());
-        Rim& rim = *_rims.back();
-        rim.tile = tile;
-        rim.sides.assign(static_cast<std::size_t>(tile->header->vertCount), 0);
-        for (int p = 0; p < tile->header->polyCount; ++p)
+        if (_rimTile == tile)
+            return _rimSides;
+        std::uint8_t const* sides = _known ? _known->Of(tile) : nullptr;
+        for (std::size_t i = 0; !sides && i < _rims.size(); ++i)
+            if (_rims[i]->tile == tile)
+                sides = _rims[i]->sides.data();
+        if (!sides)
         {
-            dtPoly const& poly = tile->polys[p];
-            if (poly.getType() == DT_POLYTYPE_OFFMESH_CONNECTION)
-                continue;
-            for (int j = 0; j < poly.vertCount; ++j)
-            {
-                if (!(poly.neis[j] & DT_EXT_LINK))
-                    continue;
-                for (unsigned short vertex : {poly.verts[j], poly.verts[(j + 1) % poly.vertCount]})
-                    rim.sides[vertex] |= static_cast<std::uint8_t>(1u << ((poly.neis[j] & 7) / 2));
-            }
+            _rims.push_back(std::make_unique<Rim>());
+            Rim& rim = *_rims.back();
+            rim.tile = tile;
+            rim.sides.assign(static_cast<std::size_t>(tile->header->vertCount), 0);
+            ReadRim(tile, rim.sides.data());
+            sides = rim.sides.data();
         }
-        _rim = &rim;
-        return rim;
+        _rimTile = tile;
+        _rimSides = sides;
+        return sides;
     }
 
     // Where the search takes a vertex to be: where its tile holds it, and a vertex that ends an edge on the tile's
@@ -845,7 +895,7 @@ private:
     Vec Spot(dtMeshTile const* tile, unsigned short vertex)
     {
         Vec at = MapOf(&tile->verts[vertex * 3]);
-        std::uint8_t const sides = RimOf(tile).sides[vertex];
+        std::uint8_t const sides = SidesOf(tile)[vertex];
         if (!sides)
             return at;
         dtNavMeshParams const* grid = _mesh.getParams();
@@ -1301,7 +1351,18 @@ private:
         return last != 0;
     }
 
-    double Ahead(Vec at) const { return _estimate ? Dist(at, _goal) : 0.0; }
+    // What the entry costs that every way on from a place in a polygon of this kind makes, for a way of this layer:
+    // with the goal in water, one from a dry polygon; else nothing. Never more than the rest of the way costs.
+    double Toll(bool wet, std::uint32_t layer) const
+    {
+        return _estimate && _goalWet && !wet ? _price[std::min(layer, _most)] : 0.0;
+    }
+
+    // The estimate from a place in a polygon of this kind, for a way of this layer.
+    double Ahead(Vec at, bool wet, std::uint32_t layer) const
+    {
+        return _estimate ? Dist(at, _goal) + Toll(wet, layer) : 0.0;
+    }
 
     std::uint32_t Push(Node const& node, double key)
     {
@@ -1401,7 +1462,7 @@ private:
         node.atRoot = true;
         bool fresh = false;
         _table.At(Key{{KEY_AT_ROOT | made, door.to, 0, 0}}, 0, fresh);
-        Push(node, cost + reach + Ahead(at.at));
+        Push(node, cost + reach + Ahead(at.at, door.wet, had));
     }
 
     // The row round a corner (rule 4) steps over a tile border in place, and the two tiles may hold the corner at two
@@ -1431,7 +1492,7 @@ private:
         node.atRoot = true;
         bool fresh = false;
         _table.At(Key{{KEY_AT_ROOT | made, door.to, 0, 0}}, 0, fresh);
-        Push(node, cost + reach + Ahead(twin.at));
+        Push(node, cost + reach + Ahead(twin.at, door.wet, Layer(from.had, step.pens)));
     }
 
     // Rule 5: to the connection's end, onto it, along it and off: a root at its far end, which sees all round.
@@ -1471,7 +1532,7 @@ private:
         next.entryOff = entryOff;
         bool fresh = false;
         _table.At(Key{{KEY_AT_ROOT | made, hop.land, 0, 0}}, 0, fresh);
-        Push(next, cost + Ahead(at));
+        Push(next, cost + Ahead(at, hop.landWet, Layer(had, more)));
     }
 
     // Opens a node: the ends and the connections its root sees in the polygon, and the doorways that lead on.
@@ -1556,7 +1617,7 @@ private:
                 next.wedge = node.wedge;
                 next.a = next.b = root.at;
                 next.atRoot = true;
-                Push(next, cost + Ahead(root.at));
+                Push(next, cost + Ahead(root.at, door.wet, Layer(root.had, pens)));
                 continue;
             }
             Vec const va = view.v[door.edge];
@@ -1587,7 +1648,9 @@ private:
         next.wedge = cut.wedge;
         next.a = cut.a;
         next.b = cut.b;
-        double const ahead = _estimate ? Through(root.at, cut.a, cut.b, _goal) : DistToSegment(root.at, cut.a, cut.b);
+        double const ahead = _estimate
+                                 ? Through(root.at, cut.a, cut.b, _goal) + Toll(door.wet, Layer(root.had, next.pens))
+                                 : DistToSegment(root.at, cut.a, cut.b);
         std::uint32_t const made = Push(next, cost + ahead);
         if (cut.ownA && Turns(view, door.a))
             Turn(made, view, door, door.a, true, root, cost, Layer(root.had, next.pens));
@@ -1789,8 +1852,10 @@ private:
 
     dtNavMesh const& _mesh;
     Settings const& _settings;
+    Rims const* _known = nullptr;  // the caller's
     bool _estimate = false;
     Vec _goal;
+    bool _goalWet = false;
     double _penalty = 0.0;
     std::vector<double> _price;  // per layer: what the next entry costs (Prices)
     std::vector<double> _sum;    // per layer: what the entries before it have cost
@@ -1808,8 +1873,9 @@ private:
     std::vector<Spoke> _spokes;
     std::vector<Sector> _sectors;
     std::vector<Seat> _seats;
-    std::vector<std::unique_ptr<Rim>> _rims;
-    Rim const* _rim = nullptr;
+    std::vector<std::unique_ptr<Rim>> _rims;  // the tiles that _known does not hold, read by this search
+    dtMeshTile const* _rimTile = nullptr;     // the tile asked for last, and its sides
+    std::uint8_t const* _rimSides = nullptr;
     Table _table;
 };
 }  // namespace
@@ -1832,37 +1898,83 @@ double WaterCost(Settings const& settings, std::size_t entries, bool endInWater)
     }
 }
 
+namespace
+{
+constexpr std::size_t NO_SLOT = ~static_cast<std::size_t>(0);
+constexpr std::uint32_t NO_PIECE = NONE;
+
+// Per tile slot of the mesh: the salt of the tile it holds, and where the slot's items (so many per tile) start in one
+// table; first holds one more, the table's size.
+template <typename Count>
+void SlotTable(dtNavMesh const& mesh, Count count, std::vector<unsigned int>& salt, std::vector<std::uint32_t>& first)
+{
+    std::size_t const slots = static_cast<std::size_t>(std::max(0, mesh.getMaxTiles()));
+    salt.assign(slots, 0);
+    first.assign(slots + 1, 0);
+    for (std::size_t t = 0; t < slots; ++t)
+    {
+        dtMeshTile const* tile = mesh.getTile(static_cast<int>(t));
+        bool const loaded = tile && tile->header;
+        salt[t] = loaded ? tile->salt : 0;
+        first[t + 1] = first[t] + (loaded ? static_cast<std::uint32_t>(count(tile)) : 0);
+    }
+}
+}  // namespace
+
+std::size_t Pieces::Slot(dtPolyRef ref) const
+{
+    if (!_mesh || !ref)
+        return NO_SLOT;
+    unsigned int salt = 0;
+    unsigned int slot = 0;
+    unsigned int index = 0;
+    _mesh->decodePolyId(ref, salt, slot, index);
+    if (slot >= _salt.size() || _salt[slot] != salt || index >= _first[slot + 1] - _first[slot])
+        return NO_SLOT;
+    return _first[slot] + index;
+}
+
 bool Pieces::Apart(dtPolyRef from, dtPolyRef to) const
 {
-    auto const first = _piece.find(from);
-    auto const second = _piece.find(to);
-    return first != _piece.end() && second != _piece.end() && first->second != second->second;
+    std::size_t const first = Slot(from);
+    std::size_t const second = Slot(to);
+    if (first == NO_SLOT || second == NO_SLOT)
+        return false;
+    std::uint32_t const one = _piece[first];
+    std::uint32_t const other = _piece[second];
+    return one != NO_PIECE && other != NO_PIECE && one != other;
+}
+
+bool Pieces::BuiltFor(dtQueryFilter const& filter) const
+{
+    return _mesh && filter.getIncludeFlags() == _include && filter.getExcludeFlags() == _exclude;
 }
 
 Pieces BuildPieces(dtNavMesh const& mesh, dtQueryFilter const& filter)
 {
     Pieces pieces;
-    std::vector<dtPolyRef> floor;
-    for (int t = 0; t < mesh.getMaxTiles(); ++t)
+    pieces._mesh = &mesh;
+    pieces._include = filter.getIncludeFlags();
+    pieces._exclude = filter.getExcludeFlags();
+    SlotTable(mesh, [](dtMeshTile const* tile) { return tile->header->polyCount; }, pieces._salt, pieces._first);
+
+    // every floor polygon starts as a piece of its own; a link between two of them makes their pieces one
+    std::vector<std::uint32_t>& head = pieces._piece;
+    head.assign(pieces._first.back(), NO_PIECE);
+    for (std::size_t t = 0; t + 1 < pieces._first.size(); ++t)
     {
-        dtMeshTile const* tile = mesh.getTile(t);
-        if (!tile || !tile->header)
+        if (pieces._first[t + 1] == pieces._first[t])
             continue;
+        dtMeshTile const* tile = mesh.getTile(static_cast<int>(t));
         dtPolyRef const base = mesh.getPolyRefBase(tile);
         for (int p = 0; p < tile->header->polyCount; ++p)
-        {
-            dtPolyRef const ref = base | static_cast<dtPolyRef>(p);
-            if (!filter.passFilter(ref, tile, &tile->polys[p]))
-                continue;
-            pieces._piece.emplace(ref, static_cast<std::uint32_t>(floor.size()));
-            floor.push_back(ref);
-        }
+            if (filter.passFilter(base | static_cast<dtPolyRef>(p), tile, &tile->polys[p]))
+            {
+                std::uint32_t const at = pieces._first[t] + static_cast<std::uint32_t>(p);
+                head[at] = at;
+                ++pieces._floor;
+            }
     }
-
-    // every polygon starts as a piece of its own; a link between two of them makes their pieces one
-    std::vector<std::uint32_t> head(floor.size(), 0);
-    for (std::size_t i = 0; i < head.size(); ++i)
-        head[i] = static_cast<std::uint32_t>(i);
     auto const headOf = [&head](std::uint32_t i)
     {
         while (head[i] != i)
@@ -1872,34 +1984,67 @@ Pieces BuildPieces(dtNavMesh const& mesh, dtQueryFilter const& filter)
         }
         return i;
     };
-    for (std::size_t i = 0; i < floor.size(); ++i)
+    for (std::size_t t = 0; t + 1 < pieces._first.size(); ++t)
     {
-        dtMeshTile const* tile = nullptr;
-        dtPoly const* poly = nullptr;
-        mesh.getTileAndPolyByRefUnsafe(floor[i], &tile, &poly);
-        for (unsigned int l = poly->firstLink; l != DT_NULL_LINK; l = tile->links[l].next)
+        dtMeshTile const* tile = mesh.getTile(static_cast<int>(t));
+        for (std::uint32_t at = pieces._first[t]; at < pieces._first[t + 1]; ++at)
         {
-            auto const other = pieces._piece.find(tile->links[l].ref);
-            if (other != pieces._piece.end())
-                head[headOf(static_cast<std::uint32_t>(i))] = headOf(other->second);
+            if (head[at] == NO_PIECE)
+                continue;
+            dtPoly const& poly = tile->polys[at - pieces._first[t]];
+            for (unsigned int l = poly.firstLink; l != DT_NULL_LINK; l = tile->links[l].next)
+            {
+                std::size_t const other = pieces.Slot(tile->links[l].ref);
+                if (other != NO_SLOT && head[other] != NO_PIECE)
+                    head[headOf(at)] = headOf(static_cast<std::uint32_t>(other));
+            }
         }
     }
-    for (std::size_t i = 0; i < floor.size(); ++i)
-        pieces._piece[floor[i]] = headOf(static_cast<std::uint32_t>(i));
+    for (std::uint32_t at = 0; at < head.size(); ++at)
+        if (head[at] != NO_PIECE)
+            head[at] = headOf(at);
     return pieces;
 }
 
-Answer FindPath(dtNavMesh const& mesh, Settings const& settings, Place const& start, Place const& goal,
-                Pieces const* pieces)
+std::uint8_t const* Rims::Of(dtMeshTile const* tile) const
 {
-    Search search(mesh, settings);
+    if (!_mesh)
+        return nullptr;
+    int const slot = SlotOf(*_mesh, tile);
+    if (slot < 0 || static_cast<std::size_t>(slot) >= _salt.size() || _salt[slot] != tile->salt ||
+        _first[slot + 1] - _first[slot] != static_cast<std::uint32_t>(tile->header->vertCount))
+        return nullptr;
+    return _sides.data() + _first[slot];
+}
+
+Rims BuildRims(dtNavMesh const& mesh)
+{
+    Rims rims;
+    rims._mesh = &mesh;
+    SlotTable(mesh, [](dtMeshTile const* tile) { return tile->header->vertCount; }, rims._salt, rims._first);
+    rims._sides.assign(rims._first.back(), 0);
+    for (std::size_t t = 0; t < rims._salt.size(); ++t)
+    {
+        dtMeshTile const* tile = mesh.getTile(static_cast<int>(t));
+        if (!tile || !tile->header)
+            continue;
+        ReadRim(tile, rims._sides.data() + rims._first[t]);
+        ++rims._tiles;
+    }
+    return rims;
+}
+
+Answer FindPath(dtNavMesh const& mesh, Settings const& settings, Place const& start, Place const& goal,
+                Pieces const* pieces, Rims const* rims)
+{
+    Search search(mesh, settings, rims);
     return search.Run(start, &goal, 1, true, pieces);
 }
 
 Answer FindNearest(dtNavMesh const& mesh, Settings const& settings, Place const& start, std::vector<Place> const& ends,
-                   Pieces const* pieces)
+                   Pieces const* pieces, Rims const* rims)
 {
-    Search search(mesh, settings);
+    Search search(mesh, settings, rims);
     return search.Run(start, ends.data(), ends.size(), false, pieces);
 }
 }  // namespace Acore::CornerPath

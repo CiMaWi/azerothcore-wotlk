@@ -57,6 +57,7 @@
 #include "DetourNavMesh.h"
 #include "DetourNavMeshBuilder.h"
 #include "DetourNavMeshQuery.h"
+#include "MapHeights.h"
 
 namespace
 {
@@ -1027,7 +1028,8 @@ Case Outward(std::string name, BuiltMesh const& mesh, Place const& start, std::v
     return c;
 }
 
-Answer Ask(Case const& c)
+// With the mesh's Rims handed in (as a server hands them), or with the search reading each tile itself.
+Answer Ask(Case const& c, bool withRims = true)
 {
     Settings settings;
     settings.filter = &FilterOf(c.filter);
@@ -1040,9 +1042,11 @@ Answer Ask(Case const& c)
     if (c.pieces)
         pieces = BuildPieces(*c.mesh->nav, *settings.filter);
     Pieces const* handed = c.pieces ? &pieces : nullptr;
+    Rims const rims = withRims ? BuildRims(*c.mesh->nav) : Rims();
+    Rims const* rimsHanded = withRims ? &rims : nullptr;
     if (c.outward)
-        return FindNearest(*c.mesh->nav, settings, c.start, c.ends, handed);
-    return FindPath(*c.mesh->nav, settings, c.start, c.ends.front(), handed);
+        return FindNearest(*c.mesh->nav, settings, c.start, c.ends, handed, rimsHanded);
+    return FindPath(*c.mesh->nav, settings, c.start, c.ends.front(), handed, rimsHanded);
 }
 
 // Whether the links, taken both ways, join the case's start to none of its ends: then the pieces hold them apart,
@@ -4428,6 +4432,220 @@ int Run(Options const& options)
                               label + ", " + what + ": " + told);
                 }
             settings.waterRule = WaterRule::FLAT;
+        }
+    }
+
+    // ----- a goal in water (pathing PA115a1): every way to it from dry floor still makes an entry, so a dry place's
+    // estimate holds what that entry costs. The answer stays the one the outward search gives, under every water
+    // rule, and the search to the goal makes no more nodes than it did with the straight distance alone.
+    {
+        MeshPlan plan("pond field", 512, 0.0f, 0.0f, 0.0f);
+        int dry = -1;
+        int wet = -1;
+        for (int c = 0; c < 30; ++c)
+            for (int r = 0; r < 30; ++r)
+            {
+                bool const pond = c >= 24 && c < 28 && r >= 24 && r < 28;
+                int const poly = plan.Rect(c * 4, r * 4, c * 4 + 4, r * 4 + 4, 0, pond ? WATER : GROUND);
+                dry = c == 0 && r == 0 ? poly : dry;
+                wet = c == 26 && r == 26 ? poly : wet;
+            }
+        std::unique_ptr<BuiltMesh> const built = plan.Build();
+        Check(built != nullptr, "pond field: built");
+        if (built)
+        {
+            BuiltMesh const& m = *built;
+            Place const from = At(m, dry, 1, 1);
+            Place const to = At(m, wet, 105, 105);
+            Settings settings;
+            settings.filter = &FilterOf(FilterKind::BOTS);
+            settings.maxNodes = 1000000;
+            double const straight = 104.0 * std::sqrt(2.0);
+            // the nodes the search made to this goal with the straight distance alone (core 7eeb2c6c2)
+            static constexpr std::pair<WaterRule, std::uint64_t> BEFORE[4] = {{WaterRule::FLAT, 11186},
+                                                                              {WaterRule::AT_MOST, 11186},
+                                                                              {WaterRule::HALVING, 11186},
+                                                                              {WaterRule::GOAL_FREE, 238}};
+            for (auto const& [rule, before] : BEFORE)
+            {
+                settings.waterRule = rule;
+                Answer const a = FindPath(*m.nav, settings, from, to);
+                Answer const b = FindNearest(*m.nav, settings, from, {to});
+                double const want = straight + (rule == WaterRule::GOAL_FREE ? 0.0 : PENALTY);
+                std::string const told = std::string("pond field, a goal in water, under ") + Name(rule) + ": " +
+                                         Name(a.status) + ", cost " + Num(a.cost) + " (outward " + Num(b.cost) +
+                                         ", wanted " + Num(want) + "), " + std::to_string(a.counters.nodesMade) +
+                                         " nodes (outward " + std::to_string(b.counters.nodesMade) +
+                                         ", before the estimate held the entry " + std::to_string(before) + ")";
+                std::cout << "corner-path: " << told << "\n";
+                Check(a.status == Status::FOUND && b.status == Status::FOUND && std::fabs(a.cost - want) <= 0.01 &&
+                          std::fabs(b.cost - want) <= 0.01 && a.waterEntries.size() == 1 &&
+                          a.counters.nodesMade <= before,
+                      told);
+            }
+        }
+    }
+
+    // ----- the caller's Rims (pathing PA115a1): every case gives the same answer, with the same work, with them as
+    // without them
+    for (Case const& c : cases)
+    {
+        Answer const with = Ask(c, true);
+        Answer const without = Ask(c, false);
+        Check(with.status == without.status && std::fabs(with.cost - without.cost) <= 1e-9 &&
+                  with.points.size() == without.points.size() && with.counters.nodesMade == without.counters.nodesMade,
+              c.name + ": the same answer with the caller's rims as without them");
+    }
+
+    // ----- Pieces and Rims of a mesh that has lost a tile and loaded it again (the tile's salt has changed): neither
+    // holds the new tile, the pieces call nothing apart for it, and the answer is the fresh one
+    {
+        MeshPlan plan("stale tables", 32, 0.0f, 0.0f, 0.0f);
+        int const west = plan.Rect(4, 0, 32, 10);
+        int const east = plan.Rect(32, 0, 60, 10);
+        plan.Rect(32, 10, 40, 20, 0, STEEP);
+        plan.Rect(32, 20, 60, 30);
+        std::unique_ptr<BuiltMesh> const built = plan.Build();
+        Check(built != nullptr, "stale tables: built");
+        if (built)
+        {
+            dtNavMesh& nav = *built->nav;
+            Settings settings;
+            settings.filter = &FilterOf(FilterKind::BOTS);
+            settings.maxNodes = 100000;
+            Pieces const pieces = BuildPieces(nav, *settings.filter);
+            Rims const rims = BuildRims(nav);
+            Place const from = At(*built, east, 56, 5);
+            Place goal = At(*built, west, 6, 5);
+            Answer const fresh = FindPath(nav, settings, from, goal, &pieces, &rims);
+            dtMeshTile const* old = nullptr;
+            dtPoly const* oldPoly = nullptr;
+            nav.getTileAndPolyByRefUnsafe(goal.ref, &old, &oldPoly);
+            int const size = old->dataSize;
+            unsigned char* copy = static_cast<unsigned char*>(dtAlloc(static_cast<std::size_t>(size), DT_ALLOC_PERM));
+            std::memcpy(copy, old->data, static_cast<std::size_t>(size));
+            unsigned int salt = 0;
+            unsigned int slot = 0;
+            unsigned int poly = 0;
+            nav.decodePolyId(goal.ref, salt, slot, poly);
+            dtTileRef again = 0;
+            bool const reloaded = dtStatusSucceed(nav.removeTile(nav.getTileRef(old), nullptr, nullptr)) &&
+                                  dtStatusSucceed(nav.addTile(copy, size, DT_TILE_FREE_DATA, 0, &again));
+            Check(reloaded, "stale tables: the west tile is removed and loaded again");
+            if (reloaded)
+            {
+                dtMeshTile const* tile = nav.getTileByRef(again);
+                goal.ref = nav.getPolyRefBase(tile) | static_cast<dtPolyRef>(poly);
+                Answer const later = FindPath(nav, settings, from, goal, &pieces, &rims);
+                Check(tile->salt != salt && !rims.Of(tile) && !pieces.Apart(from.ref, goal.ref) &&
+                          later.status == Status::FOUND && fresh.status == Status::FOUND &&
+                          std::fabs(later.cost - fresh.cost) <= 1e-9 && later.points.size() == fresh.points.size(),
+                      "stale tables: the reloaded tile is not held, and the way is the fresh one (cost " +
+                          Num(later.cost) + ", fresh " + Num(fresh.cost) + ")");
+            }
+        }
+    }
+
+    // ----- a start on steep ground (pathing PA115a1; PA107's start rule): the polygon under the unit fails the bots'
+    // filter. Settings::startFilter lets the way start there; it leaves into floor and goes round the second steep
+    // polygon beside it. An end must be floor. The pieces stand for such a start by the floor it links to.
+    //
+    //   z=20 +----+----+----+----+
+    //        | T1 | T2 | T3 | T4 |
+    //   z=10 +----+----+----+----+         isle at (100..104, 100..104)
+    //        | L  | S1 | S2 | R  |   S1, S2 steep
+    //   z=0  +----+----+----+----+
+    //       x=0   10   20   30   40
+    {
+        MeshPlan plan("steep start", 512, 0.0f, 0.0f, 0.0f);
+        int const left = plan.Rect(0, 0, 10, 10);
+        int const s1 = plan.Rect(10, 0, 20, 10, 0, STEEP);
+        int const s2 = plan.Rect(20, 0, 30, 10, 0, STEEP);
+        int const right = plan.Rect(30, 0, 40, 10);
+        for (int x = 0; x < 40; x += 10)
+            plan.Rect(x, 10, x + 10, 20);
+        int const isle = plan.Rect(100, 100, 104, 104);
+        std::unique_ptr<BuiltMesh> const built = plan.Build();
+        Check(built != nullptr, "steep start: built");
+        if (built)
+        {
+            BuiltMesh const& m = *built;
+            Place const steep = At(m, s1, 15, 5);
+            Place const goal = At(m, right, 35, 5);
+            Settings settings;
+            settings.filter = &FilterOf(FilterKind::BOTS);
+            settings.maxNodes = 100000;
+            Pieces const pieces = BuildPieces(*m.nav, *settings.filter);
+            Pieces const allPieces = BuildPieces(*m.nav, FilterOf(FilterKind::ALL));
+            Check(FindPath(*m.nav, settings, steep, goal).status == Status::BAD_INPUT,
+                  "steep start, without a start filter: BAD_INPUT");
+            settings.startFilter = &FilterOf(FilterKind::ALL);
+            double const want = 10.0 + 2.0 * std::sqrt(50.0);
+            for (bool outward : {false, true})
+            {
+                Answer const a = outward ? FindNearest(*m.nav, settings, steep, {goal}, &pieces)
+                                         : FindPath(*m.nav, settings, steep, goal, &pieces);
+                bool const turns = a.points.size() == 4 && Dist(m.MapOf(a.points[1].pos), {20, 10}) <= 1e-4 &&
+                                   Dist(m.MapOf(a.points[2].pos), {30, 10}) <= 1e-4;
+                Check(a.status == Status::FOUND && std::fabs(a.cost - want) <= 1e-4 && turns && !a.polys.empty() &&
+                          a.polys.front() == m.polys[static_cast<std::size_t>(s1)],
+                      std::string("steep start") + (outward ? ", outward" : "") + ": " + Name(a.status) + ", cost " +
+                          Num(a.cost) + " (wanted " + Num(want) + "), " + std::to_string(a.points.size()) +
+                          " points, turns at (20, 10) and (30, 10) wanted");
+            }
+            Answer const off = FindPath(*m.nav, settings, steep, At(m, isle, 102, 102), &pieces);
+            Check(off.status == Status::NO_CONNECTION && off.counters.nodesMade == 0,
+                  "steep start, to an island, with the pieces: NO_CONNECTION before any search (" +
+                      std::to_string(off.counters.nodesMade) + " nodes)");
+            Check(FindPath(*m.nav, settings, steep, At(m, s2, 25, 5)).status == Status::BAD_INPUT,
+                  "steep start, to an end on steep ground: BAD_INPUT");
+            settings.startFilter = nullptr;
+            // pieces built under another filter are not used: the search runs and finds no way by itself
+            Answer const other = FindPath(*m.nav, settings, At(m, left, 5, 5), At(m, isle, 102, 102), &allPieces);
+            Answer const own = FindPath(*m.nav, settings, At(m, left, 5, 5), At(m, isle, 102, 102), &pieces);
+            Check(other.status == Status::NO_CONNECTION && other.counters.nodesMade > 0 &&
+                      own.status == Status::NO_CONNECTION && own.counters.nodesMade == 0 &&
+                      !allPieces.BuiltFor(*settings.filter) && pieces.BuiltFor(*settings.filter),
+                  "pieces of another filter are not used (" + std::to_string(other.counters.nodesMade) +
+                      " nodes searched), the filter's own answer before any search");
+        }
+    }
+
+    // ----- the ground's heights along a piece (MapHeights.h, pathing PA115a1), on a tile with a detail mesh and on
+    // the same tile without one: a ramp from h 0 at x 0 to h 10 at x 20, then flat ground at h 10 to x 30
+    {
+        MeshPlan plan("heights", 512, 0.0f, 0.0f, 0.0f);
+        int const ramp = plan.Poly({{0, 0, 0}, {0, 10, 0}, {20, 10, 10}, {20, 0, 10}});
+        int const top = plan.Rect(20, 0, 30, 10, 10);
+        std::unique_ptr<BuiltMesh> const built = plan.Build();
+        Check(built != nullptr, "heights: built");
+        if (built)
+        {
+            BuiltMesh const& m = *built;
+            Place const a = At(m, ramp, 2, 5, 1.0f);
+            Place const b = At(m, top, 28, 5, 10.0f);
+            dtPolyRef const row[2] = {m.polys[static_cast<std::size_t>(ramp)], m.polys[static_cast<std::size_t>(top)]};
+            dtMeshTile const* tile = nullptr;
+            dtPoly const* poly = nullptr;
+            m.nav->getTileAndPolyByRefUnsafe(row[0], &tile, &poly);
+            int const details = tile->header->detailMeshCount;
+            double const slope = 18.0 * std::sqrt(1.25) + 8.0;
+            for (bool detail : {true, false})
+            {
+                tile->header->detailMeshCount = detail ? details : 0;
+                Acore::NavHeights::PieceHeights const h = Acore::NavHeights::Piece(*m.nav, a.pos, b.pos, row, 2);
+                bool atEdge = false;
+                for (auto const& cut : h.cuts)
+                    atEdge =
+                        atEdge || (std::fabs(cut.first - 18.0 / 26.0) <= 1e-6 && std::fabs(cut.second - 10.0) <= 1e-4);
+                Check(details > 0 && std::fabs(h.mapYards - 26.0) <= 1e-6 && std::fabs(h.slopeYards - slope) <= 1e-4 &&
+                          h.gapYards <= 1e-6 && atEdge && std::fabs(h.cuts.front().second - 1.0) <= 1e-4 &&
+                          std::fabs(h.cuts.back().second - 10.0) <= 1e-4,
+                      std::string("heights, ") + (detail ? "with" : "without") + " a detail mesh: slope " +
+                          Num(h.slopeYards) + " yd (wanted " + Num(slope) + "), " + std::to_string(h.cuts.size()) +
+                          " cuts");
+            }
+            tile->header->detailMeshCount = details;
         }
     }
 
