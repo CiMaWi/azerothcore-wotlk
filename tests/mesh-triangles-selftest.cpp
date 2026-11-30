@@ -1805,6 +1805,106 @@ void fitScenes()
     }
 }
 
+// A cell centre a hair beside an edge: the turn is exact and has a sign, but the stage file's arithmetic (doubles
+// on absolute coordinates) finds no area between them. It takes an edge from the tile's low y, where float32 steps
+// are fine, to several yards up, where the products are coarse, so the edge is searched for and not written down.
+// Three scenes on it: the edge a border segment (the centre is exempt, counted as thin), the edge free (it is
+// split beside the centre), and the centre on a free edge whose far triangle is a hair wide (no point can go
+// there: the place is set aside, the fit ends and the floor check names it).
+void hairScenes()
+{
+    Hand const h(ORIGINS[0], C013);
+    int const row = 2000;
+    float const place[2] = { static_cast<float>((static_cast<double>(h.kx + row) + 0.5) * C013),
+                             static_cast<float>((static_cast<double>(h.ky) + 0.5) * C013) };
+    float const step = std::nextafter(place[0], 0.0f) - place[0];
+    float const a[2] = { place[0] - step, 0.0f };
+    float b[2] = {};
+    float g[2] = {};
+    bool found = false;
+    for (int n = 8; n < 2000 && !found; ++n)
+    {
+        b[0] = static_cast<float>(place[0] + static_cast<double>(n) * step);
+        b[1] = static_cast<float>((n + 1.0) * place[1]);
+        if (MeshTriangles::orient2d(a, b, place) <= 0 || MeshTriangles::fileTakes(a, b, place))
+            continue;
+        // a point beyond the centre on the line from a through it, left of a -> b by a hair the file still takes
+        for (int k = 1; k < 64 && k < n && !found; k = k * 2 + 1)
+        {
+            g[0] = static_cast<float>(place[0] + static_cast<double>(k) * step);
+            g[1] = static_cast<float>((k + 1.0) * place[1]);
+            found = MeshTriangles::orient2d(a, g, place) == 0 && MeshTriangles::orient2d(a, b, g) > 0 &&
+                    MeshTriangles::fileTakes(a, b, g);
+        }
+    }
+    check(found, "hair: a centre left of an edge by a turn the stage file's arithmetic does not see was found");
+    if (!found)
+        return;
+    float const reach = b[1] + 8.0f; // how far the scenes' other points lie from the edge
+    float const west[2] = { place[0] - reach, b[1] / 2 };
+    float const east[2] = { place[0] + reach, b[1] / 2 };
+    auto stageOf = [&h](std::vector<float const*> const& loop)
+    {
+        Stage st = h.st;
+        MeshStage::Piece pc;
+        pc.area = GROUND;
+        pc.loops.emplace_back();
+        for (float const* const p : loop)
+        {
+            pc.loops.back().push_back(static_cast<std::uint32_t>(st.flags.size()));
+            st.points.insert(st.points.end(), { p[0], p[1], 0.0f });
+            st.flags.push_back(0);
+        }
+        st.pieces.push_back(std::move(pc));
+        return st;
+    };
+    // the piece's one cell, 8 height cells over its border
+    FloorHeights fl;
+    fl.map = h.st.map;
+    fl.tileX = h.st.tileX;
+    fl.tileY = h.st.tileY;
+    fl.cells = 4000;
+    fl.cellSize = C013;
+    fl.cellHeight = C013;
+    fl.x0 = h.kx;
+    fl.y0 = h.ky;
+    fl.z0 = 0;
+    fl.pieceRuns = { 0, 1 };
+    fl.runRow.push_back(static_cast<std::uint16_t>(row));
+    fl.runCol.push_back(0);
+    fl.runLen.push_back(1);
+    fl.heights.push_back(8);
+    {
+        // the edge is a border segment: the centre lies inside the piece, and no point can go there
+        float const far0[2] = { west[0], 0.0f };
+        float const far1[2] = { west[0], b[1] };
+        Fitted const f = fitted("hair beside a border", stageOf({ a, b, far1, far0 }), fl, 0.5);
+        check(f.ok && f.r.floor.exempt == 1 && f.r.floor.exemptThin == 1 && f.r.floor.exemptOver == 1 &&
+                  f.r.floor.judged == 0 && f.r.report.innerPoints == 0,
+              "hair beside a border: the centre is exempt as beside the border, and no point is put (" +
+                  brief(f.r.floor) + ")");
+    }
+    {
+        // the edge is free, between two triangles: the centre becomes a point and the edge beside it is split
+        Fitted const f = fitted("hair beside a free edge", stageOf({ a, east, b, west }), fl, 0.5);
+        check(f.ok && f.r.report.fit.besideEdge == 1 && f.r.report.innerPoints == 1 && f.r.floor.judged == 1 &&
+                  f.r.floor.exempt == 0,
+              "hair beside a free edge: the centre is a point, the edge beside it split (" + f.r.report.Json() + ")");
+    }
+    {
+        // the centre on a free edge, the triangle beyond it a hair wide: no point can go there
+        TrianglesParams tp;
+        tp.heightTolerance = 0.5;
+        TrianglesResult r;
+        std::string error;
+        bool const ok = MeshTriangles::triangulate(stageOf({ a, b, g, west }), &fl, tp, r, error);
+        check(ok && r.check.Ok() && r.report.fit.blocked == 1 && r.report.innerPoints == 0 && !r.floor.Ok() &&
+                  r.floor.over == 1 && r.floor.misplaced == 0,
+              "hair on a free edge: the place is set aside, the fit ends and the floor check names it (" + error +
+                  " " + brief(r.floor) + ")");
+    }
+}
+
 // random scenes with their floors: stage 1's borders (every cell corner: no centre lies on one) and stage 2's
 void fitRandom(std::uint64_t seed, int scenes)
 {
@@ -2045,6 +2145,7 @@ int main(int argc, char** argv)
     mutants();
     randomScenes(seed, scenes);
     fitScenes();
+    hairScenes();
     fitRandom(seed, scenes);
     std::cout << "mesh-triangles: " << passed << " passed, " << failed << " failed\n";
     return failed ? 1 : 0;
