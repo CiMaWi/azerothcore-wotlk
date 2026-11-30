@@ -665,8 +665,9 @@ namespace MMAP::MeshTiles
                     }
                     else if (beyond && !unmatched)
                     {
-                        ++check.stacked;
                         check.stackedYards += length;
+                        fault(check.stacked, where + " is also linked to floor beyond the climb (" +
+                                                 std::to_string(partners) + " partner(s))");
                     }
                     else
                     {

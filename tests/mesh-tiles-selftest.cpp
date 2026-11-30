@@ -21,10 +21,12 @@
 //      against another corner 0, a link whose start lies on no floor;
 //   5. what the check passes: a floor that ends on the shared side with none
 //      across (a wall, no link), two floors 14 cells apart on both tiles (each
-//      joined to its own, and by Detour's rule of twice the climb to the other
-//      too: stacked), and beyond world 8192 a point Detour decodes one float
-//      step off (more than 0.001 yd in all, within 0.001 yd plus a step on
-//      each axis).
+//      joined to its own alone: our Detour links tile edges within one climb,
+//      where upstream's overlapSlabs took twice the climb and linked each to
+//      the other floor too, which the check refuses as stacked; this case
+//      fails against upstream's rule), and beyond world 8192 a point Detour
+//      decodes one float step off (more than 0.001 yd in all, within 0.001 yd
+//      plus a step on each axis).
 // Nothing is written.
 
 #include "DetourNavMesh.h"
@@ -323,8 +325,8 @@ int main()
                "the tiles with floors 14 cells apart build: " + error);
         MeshTiles::TilesCheck const c = MeshTiles::checkTiles({ { &upperA.st, &dA }, { &upperB.st, &dB } },
                                                               params(false));
-        expect(c.Ok() && c.stacked == 4 && c.joined == 4,
-               "floors 14 cells apart: each joined to its own and linked to the other (stacked): " + c.Json());
+        expect(c.Ok() && c.stacked == 0 && c.joined == 8 && c.walls == 0,
+               "floors 14 cells apart: each joined to its own alone, none to the other (stacked): " + c.Json());
     }
     {
         // the largest decoding error along world x (tile XX 48) and world y (tile YY 29), found as buildTile decodes

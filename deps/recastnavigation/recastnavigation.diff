@@ -384,3 +384,34 @@ index e93a97629..ba49bb018 100644
  			const float* endPts = &params->offMeshConVerts[i*2*3];
  			dtVcopy(&con->pos[0], &endPts[0]);
 -- 
+
+From: azerothcore-wotlk plan/pathing
+Date: Tue, 1 Dec 2026
+Subject: [PATCH] Tile-border links within one climb (pathing PA124b review)
+
+overlapSlabs joins two portal edges on a tile border when both ends of their overlap lie
+within the walkable climb (or the edges cross). Upstream took either end within twice the
+climb, which linked stacked floors up to two climbs apart: a move the mesh does not carry.
+Our tiles meet at shared points, so a real join has the same heights on both sides.
+
+---
+diff --git a/Detour/Source/DetourNavMesh.cpp b/Detour/Source/DetourNavMesh.cpp
+index ca53625bf..3e31b01fb 100644
+--- a/Detour/Source/DetourNavMesh.cpp
++++ b/Detour/Source/DetourNavMesh.cpp
+@@ -56,9 +56,11 @@ inline bool overlapSlabs(const float* amin, const float* amax,
+ 	if (dmin*dmax < 0)
+ 		return true;
+ 		
+-	// Check for overlap at endpoints.
+-	const float thr = dtSqr(py*2);
+-	if (dmin*dmin <= thr || dmax*dmax <= thr)
++	// Check for overlap at endpoints: both ends within the climb (pathing PA124b; upstream takes either end within
++	// twice the climb, which links stacked floors up to two climbs apart: a move the mesh does not carry. Our tiles
++	// meet at shared points, so a real join has the same heights on both sides.)
++	const float thr = dtSqr(py);
++	if (dmin*dmin <= thr && dmax*dmax <= thr)
+ 		return true;
+ 		
+ 	return false;
+-- 

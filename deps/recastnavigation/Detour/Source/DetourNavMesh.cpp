@@ -56,9 +56,11 @@ inline bool overlapSlabs(const float* amin, const float* amax,
 	if (dmin*dmax < 0)
 		return true;
 		
-	// Check for overlap at endpoints.
-	const float thr = dtSqr(py*2);
-	if (dmin*dmin <= thr || dmax*dmax <= thr)
+	// Check for overlap at endpoints: both ends within the climb (pathing PA124b; upstream takes either end within
+	// twice the climb, which links stacked floors up to two climbs apart: a move the mesh does not carry. Our tiles
+	// meet at shared points, so a real join has the same heights on both sides.)
+	const float thr = dtSqr(py);
+	if (dmin*dmin <= thr && dmax*dmax <= thr)
 		return true;
 		
 	return false;

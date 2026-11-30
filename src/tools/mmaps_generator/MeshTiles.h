@@ -90,8 +90,8 @@ namespace MMAP::MeshTiles
         std::uint64_t links = 0;      // a link not joined at an end whose tile is loaded
         std::uint64_t joined = 0;     // portal edges joined to one partner of their ends (no fault)
         std::uint64_t walls = 0;      // portal edges with no floor across within the climb, and no link (no fault)
-        std::uint64_t stacked = 0;    // portal edges also linked to floor beyond the climb (no fault: Detour links
-                                      // portal edges whose heights differ up to twice the climb)
+        std::uint64_t stacked = 0;    // a portal edge also linked to floor beyond the climb: a move the mesh does
+                                      // not carry (our Detour links tile edges within one climb, PA124b review)
         std::uint64_t open = 0;       // portal edges toward a tile not loaded (no fault)
         std::uint64_t polygons = 0;   // (no fault)
         std::uint64_t linksJoined = 0; // (no fault)
@@ -105,7 +105,7 @@ namespace MMAP::MeshTiles
 
         static constexpr std::size_t MAX_ROWS = 20;
 
-        bool Ok() const { return !notLoaded && !corners && !inner && !lost && !split && !links; }
+        bool Ok() const { return !notLoaded && !corners && !inner && !lost && !split && !stacked && !links; }
 
         std::string Json() const;
     };
@@ -115,7 +115,8 @@ namespace MMAP::MeshTiles
     // link is joined at its ends. A portal edge toward a loaded tile is judged against the neighbour's polygon edges
     // on the shared side: wherever one overlaps it at a height within the walkable climb (floor continues), Detour's
     // links must cover that overlap (else `lost`); an edge with one partner of its ends is `joined`, one with no
-    // floor across and no link a `wall`; one also linked to floor beyond the climb `stacked`; the rest `split`.
+    // floor across and no link a `wall`; one also linked to floor beyond the climb `stacked` (a fault); the rest
+    // `split`.
     TilesCheck checkTiles(std::vector<TileInput> const& tiles, TileParams const& params);
 }
 

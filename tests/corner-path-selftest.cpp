@@ -4513,6 +4513,9 @@ int Run(Options const& options)
             auto const ask = [&](std::string const& what, Place const& from, Place const& to, double cost,
                                  std::vector<XZ> const& through, std::uint64_t most)
             {
+                // bounded as the fields are: a 16-bit leftover that misroutes a link ends in LIMIT, not in a search of
+                // the whole tile's states (gigabytes)
+                settings.maxNodes = static_cast<std::size_t>(most + most / 2);
                 Answer const a = FindPath(*m.nav, settings, from, to);
                 std::string told = std::string(Name(a.status)) + ", cost " + Num(a.cost) + " (" + Num(cost) + "), " +
                                    std::to_string(a.counters.nodesMade) + " nodes (at most " + std::to_string(most) +
