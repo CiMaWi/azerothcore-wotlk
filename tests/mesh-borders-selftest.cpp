@@ -1308,6 +1308,64 @@ void stepFaceScenes(int perEdge)
         elements.push_back(e);
     }
     {
+        // chains (review of PA121c2): a face at 55 degrees whose two halves each rise above one step, parted by a
+        // 0.3 yd ledge, then by a 40 degree band at 30 degrees to the grid: neither half is a step. Shown only: four
+        // 0.6 yd faces at 55 degrees with treads of 0.02 yd, and a hillside of 0.5 yd faces at 58 and 46 degrees by
+        // turns, 3 yd in all (each steep face lies within one step between two floors, so the rule frees it: G502)
+        double const t = std::tan(rad(55.0));
+        double const half = step + r.cs * std::sqrt(2.0) * t + 2.0 * r.cs;
+        double const u1 = half / t;
+        for (int variant = 0; variant < 4; ++variant)
+        {
+            FaceElement e;
+            e.p0 = { { -2.4, base } };
+            double u = 0.0;
+            double h = base;
+            auto rise = [&](double run, double up)
+            {
+                e.p0.push_back({ u, h });
+                u += run;
+                h += up;
+            };
+            if (variant < 2)
+            {
+                e.name = variant ? "a face at 55 degrees, each half above one step, a 40 degree band between"
+                                 : "a face at 55 degrees, each half above one step, a 0.3 yd ledge between";
+                rise(u1, half);
+                rise(0.3, variant ? 0.3 * std::tan(rad(40.0)) : 0.0);
+                rise(u1, half);
+                e.expect = 1;
+            }
+            else if (variant == 2)
+            {
+                e.name = "four 0.6 yd faces at 55 degrees with treads of 0.02 yd";
+                for (int stair = 0; stair < 4; ++stair)
+                {
+                    rise(0.6 / t, 0.6);
+                    if (stair < 3)
+                        rise(0.02, 0.0);
+                }
+                e.expect = 2;
+            }
+            else
+            {
+                e.name = "a hillside of 0.5 yd faces at 58 and 46 degrees by turns, 3 yd";
+                for (int turn = 0; turn < 6; ++turn)
+                    rise(0.5 / std::tan(rad(turn % 2 ? 46.0 : 58.0)), 0.5);
+                e.expect = 2;
+            }
+            e.p0.push_back({ u, h });
+            e.p0.push_back({ u + 2.4, h });
+            e.p1 = e.p0;
+            e.cx = 70.0;
+            e.cz = 8.0 + 10.0 * variant;
+            e.dir = variant == 1 ? 30.0 : 0.0;
+            e.run0 = e.run1 = u;
+            e.rise0 = e.rise1 = h - base;
+            elements.push_back(e);
+        }
+    }
+    {
         // a face of 55 degrees from 0.4 yd at one end to 3.2 yd at the other, along x
         double const t = std::tan(rad(55.0));
         FaceElement e;
