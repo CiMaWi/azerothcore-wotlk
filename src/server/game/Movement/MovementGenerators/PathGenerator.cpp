@@ -360,7 +360,7 @@ bool PathGenerator::CalculateVesselPath(G3D::Vector3 const& start, G3D::Vector3 
     }
 
     Movement::PointsArray points;
-    PathType const type = FindVesselPath(navMesh.get(), navMeshQuery, deckFilter, startOffset, endOffset, points, _pointPathLimit, _useStraightPath, _useRaycast);
+    PathType const type = FindVesselPath(navMesh.get(), navMeshQuery, deckFilter, startOffset, endOffset, points, _lengthLimit, _useStraightPath, _useRaycast);
 
     // The polygon path kept from earlier calls is one on the world's mesh, and this call ran on another mesh: it is
     // dropped, so the next call on the world's mesh starts afresh. The vessel search keeps none.
@@ -369,11 +369,12 @@ bool PathGenerator::CalculateVesselPath(G3D::Vector3 const& start, G3D::Vector3 
     if ((type & PATHFIND_NOPATH) || points.size() < 2)
     {
         // As on the ground, no path still carries the two ends, since callers read GetPath() before the type. It is
-        // an answer, not a line to walk: the type says no path.
+        // an answer, not a line to walk: the type says no path (and PATHFIND_SHORT with it: none within the
+        // caller's length limit).
         _pathPoints.resize(2);
         _pathPoints[0] = start;
         _pathPoints[1] = dest;
-        _type = PATHFIND_NOPATH;
+        _type = PathType(PATHFIND_NOPATH | (type & PATHFIND_SHORT));
         return true;
     }
 
@@ -391,16 +392,16 @@ bool PathGenerator::CalculateVesselPath(G3D::Vector3 const& start, G3D::Vector3 
 }
 
 PathType PathGenerator::FindVesselPath(dtNavMesh const* navMesh, dtNavMeshQuery const* navMeshQuery, dtQueryFilterExt const& filter,
-    G3D::Vector3 const& start, G3D::Vector3 const& end, Movement::PointsArray& points, uint32 pointPathLimit, bool useStraightPath, bool useRaycast)
+    G3D::Vector3 const& start, G3D::Vector3 const& end, Movement::PointsArray& points, float lengthLimit, bool useStraightPath, bool useRaycast)
 {
     points.clear();
     if (!navMesh || !navMeshQuery)
         return PATHFIND_NOPATH;
 
-    // The search runs in a path object of its own, without an owner: it shares the world's polygon lookup and
-    // smoothing (GetPolyByLocation, FindSmoothPath) and cannot reach a world lookup. The slope check stays off.
+    // The search runs in a path object of its own, without an owner: it shares the world's place rule and corner
+    // search (CornerPlaceOf, Acore::CornerPath::FindPath) and cannot reach a world lookup. The slope check stays off.
     PathGenerator search(navMesh, navMeshQuery, filter);
-    search._pointPathLimit = std::min<uint32>(pointPathLimit, MAX_POINT_PATH_LENGTH);
+    search._lengthLimit = lengthLimit;
     search._useStraightPath = useStraightPath;
     search._useRaycast = useRaycast;
     return search.BuildVesselPath(start, end, points);
@@ -464,124 +465,49 @@ bool PathGenerator::FindVesselRandomPoint(dtNavMeshQuery const* navMeshQuery, dt
         randomRef == INVALID_POLYREF)
         return false;
 
+    // Detour draws the point anywhere in a polygon its flood entered inside the circle: on a polygon larger than the
+    // circle it lies beyond the radius. Such a point is pulled back along the straight line from the centre's deck
+    // point: to the radius, or to where Detour's ray along the deck stops before it. The point is then within the
+    // radius and joined to the centre whatever the polygons' size (pathing PA115d2).
+    float const flat = dtVdist2D(closest, randomPoint);
+    if (flat > radius)
+    {
+        constexpr int RAY_POLYS = 64;
+        float target[VERTEX_SIZE];
+        dtVlerp(target, closest, randomPoint, radius / flat);
+
+        float hit = 0.0f;
+        float hitNormal[VERTEX_SIZE] = {0.0f, 0.0f, 0.0f};
+        dtPolyRef rayPolys[RAY_POLYS];
+        int rayCount = 0;
+        dtStatus const rayResult =
+            navMeshQuery->raycast(startRef, closest, target, &filter, &hit, hitNormal, rayPolys, &rayCount, RAY_POLYS);
+        if (dtStatusFailed(rayResult))
+            return false;
+
+        if (hit != FLT_MAX)
+            dtVlerp(randomPoint, closest, target, hit * 0.99f);
+        else
+            dtVcopy(randomPoint, target);
+
+        // the height is the deck's where the point now lies: the ray's last polygon, or the nearest one when the
+        // ray crossed more polygons than its list holds
+        bool const whole = rayCount > 0 && !dtStatusDetail(rayResult, DT_BUFFER_TOO_SMALL);
+        dtPolyRef const lastPoly = whole ? rayPolys[rayCount - 1] : INVALID_POLYREF;
+        if (lastPoly == INVALID_POLYREF)
+        {
+            float onDeck[VERTEX_SIZE] = {0.0f, 0.0f, 0.0f};
+            if (FindVesselPoly(navMeshQuery, filter, randomPoint, onDeck) == INVALID_POLYREF)
+                return false;
+
+            dtVcopy(randomPoint, onDeck);
+        }
+        else if (dtStatusFailed(navMeshQuery->getPolyHeight(lastPoly, randomPoint, &randomPoint[1])))
+            navMeshQuery->closestPointOnPolyBoundary(lastPoly, randomPoint, randomPoint);
+    }
+
     point = G3D::Vector3(randomPoint[2], randomPoint[0], randomPoint[1]);
     return true;
-}
-
-// The search on a vessel's mesh, in offsets. Where the world's search (BuildPolyPath, BuildPointPath) looks at the
-// world or draws a straight line, this one answers as follows:
-// - An end is on the deck when the world's two search boxes (3 x 5 x 3 yd, then 3 x 50 x 3 yd) find a deck polygon
-//   and it is no farther than the 7 yd the world calls near. Otherwise there is no path (rule 2), and the same for
-//   the start. The world gives a player or a flyer a straight line over a hole, and a far end an incomplete path
-//   toward the closest polygon or, to a unit that swims, flies or falls, a straight line; none of these exists here,
-//   and neither does a far-from-polygon flag.
-// - An end on the deck but beside its polygon (up to 3 yd, the box: the margin the mesh keeps from a rail, the dock
-//   beside a gangway) is moved onto the polygon: the path ends on the deck and stays PATHFIND_NORMAL, as the world's
-//   does for an end as close to its mesh, without the world's last step off the polygon.
-// - Heights are the deck's as the mesh gives them, since no ground lookup follows (the world's search lifts each
-//   point by half a yard and then drops it onto the ground). The end keeps the height asked for when that is within
-//   the mesh's own step height of the surface: the caller's foot is more exact than the mesh.
-// - A deck can have surfaces no polygon joins (a castle, an envelope's top). An end on another surface than the
-//   start gives PATHFIND_INCOMPLETE and a path to the closest polygon of the start's surface, as in the world.
-// - No slope check: what is walkable aboard is the mesh's decision, and the check's water test asks the world.
-// - No forced destination: the path's end is never replaced by the point asked for, nor the path by a straight line.
-// - A path longer than the length limit is cut at the limit and is PATHFIND_INCOMPLETE | PATHFIND_SHORT, where the
-//   world returns a straight line.
-// - A smoothing that runs out of points (it goes back and forth at a sharp turn) gives the corridor's corners, where
-//   the world answers no path.
-// - With the ray cast (how far a straight line goes, Map::CheckCollisionAndGetValidCoords) the line runs on the
-//   mesh from a start on the deck toward the end, on the deck or not, and stops where the deck ends: two points,
-//   PATHFIND_NORMAL when it reaches an end on the deck, else PATHFIND_INCOMPLETE.
-PathType PathGenerator::BuildVesselPath(G3D::Vector3 const& start, G3D::Vector3 const& end, Movement::PointsArray& points)
-{
-    float distToStartPoly, distToEndPoly;
-    float startPoint[VERTEX_SIZE] = { start.y, start.z, start.x };
-    float endPoint[VERTEX_SIZE] = { end.y, end.z, end.x };
-
-    dtPolyRef const startPoly = GetPolyByLocation(startPoint, &distToStartPoly);
-    dtPolyRef const endPoly = GetPolyByLocation(endPoint, &distToEndPoly);
-
-    bool const startOnDeck = startPoly != INVALID_POLYREF && distToStartPoly <= 7.0f;
-    bool const endOnDeck = endPoly != INVALID_POLYREF && distToEndPoly <= 7.0f;
-
-    // rule 2
-    if (!startOnDeck || (!endOnDeck && !_useRaycast))
-        return PATHFIND_NOPATH;
-
-    if (endOnDeck)
-    {
-        dtMeshTile const* tile = _navMesh->getTile(0);
-        float const stepHeight = tile && tile->header ? tile->header->walkableClimb : 0.0f;
-
-        float closestPoint[VERTEX_SIZE];
-        bool overPoly = false;
-        if (dtStatusSucceed(_navMeshQuery->closestPointOnPoly(endPoly, endPoint, closestPoint, &overPoly)) &&
-            (!overPoly || std::fabs(endPoint[1] - closestPoint[1]) > stepHeight))
-            dtVcopy(endPoint, closestPoint);
-    }
-
-    if (_useRaycast)
-    {
-        float hit = 0.0f;
-        float hitNormal[VERTEX_SIZE] = { 0.0f, 0.0f, 0.0f };
-
-        dtStatus const rayResult = _navMeshQuery->raycast(startPoly, startPoint, endPoint, &_filter, &hit, hitNormal, _pathPolyRefs, (int*)&_polyLength, MAX_PATH_LENGTH);
-        if (!_polyLength || dtStatusFailed(rayResult))
-            return PATHFIND_NOPATH;
-
-        // raycast() sets hit to FLT_MAX if the ray reaches the end; else walk back a bit from the hit, as the
-        // world's search does, to stay inside the polygon
-        bool const stopped = hit != FLT_MAX;
-        float lastPoint[VERTEX_SIZE];
-        if (stopped)
-            dtVlerp(lastPoint, startPoint, endPoint, hit * 0.99f);
-        else
-            dtVcopy(lastPoint, endPoint);
-
-        dtPolyRef const lastPoly = _pathPolyRefs[_polyLength - 1];
-        if ((stopped || !endOnDeck) && dtStatusFailed(_navMeshQuery->getPolyHeight(lastPoly, lastPoint, &lastPoint[1])))
-            _navMeshQuery->closestPointOnPolyBoundary(lastPoly, lastPoint, lastPoint);
-
-        points.resize(2);
-        points[0] = start;
-        points[1] = G3D::Vector3(lastPoint[2], lastPoint[0], lastPoint[1]);
-        return (stopped || !endOnDeck) ? PATHFIND_INCOMPLETE : PATHFIND_NORMAL;
-    }
-
-    dtStatus const pathResult = _navMeshQuery->findPath(startPoly, endPoly, startPoint, endPoint, &_filter, _pathPolyRefs, (int*)&_polyLength, MAX_PATH_LENGTH);
-    if (!_polyLength || dtStatusFailed(pathResult))
-        return PATHFIND_NOPATH;
-
-    PathType type = _pathPolyRefs[_polyLength - 1] == endPoly ? PATHFIND_NORMAL : PATHFIND_INCOMPLETE;
-
-    float pathPoints[MAX_POINT_PATH_LENGTH * VERTEX_SIZE];
-    uint32 pointCount = 0;
-    dtStatus pointResult = DT_FAILURE;
-    if (_useStraightPath)
-        pointResult = _navMeshQuery->findStraightPath(startPoint, endPoint, _pathPolyRefs, _polyLength, pathPoints, nullptr, nullptr, (int*)&pointCount, _pointPathLimit);
-    else
-    {
-        pointResult = FindSmoothPath(startPoint, endPoint, _pathPolyRefs, _polyLength, pathPoints, (int*)&pointCount,
-                                     _pointPathLimit);
-        pointResult = RepairSmoothPath(startPoint, endPoint, pathPoints, pointCount, pointResult);
-    }
-
-    // Start and end on one polygon very close to each other: the first point is the start, append the end.
-    if (pointCount == 1 && _polyLength == 1)
-    {
-        dtVcopy(&pathPoints[1 * VERTEX_SIZE], endPoint);
-        pointCount++;
-    }
-    else if (pointCount < 2 || dtStatusFailed(pointResult))
-        return PATHFIND_NOPATH;
-    else if (pointCount >= _pointPathLimit)
-        type = PathType(PATHFIND_INCOMPLETE | PATHFIND_SHORT);
-
-    points.resize(pointCount);
-    for (uint32 i = 0; i < pointCount; ++i)
-        points[i] = G3D::Vector3(pathPoints[i * VERTEX_SIZE + 2], pathPoints[i * VERTEX_SIZE], pathPoints[i * VERTEX_SIZE + 1]);
-
-    return type;
 }
 
 dtPolyRef PathGenerator::GetPathPolyByPosition(dtPolyRef const* polyPath, uint32 polyPathSize, float const* point, float* distance) const
@@ -1075,9 +1001,151 @@ static bool LiquidPlaceOf(dtNavMesh const* mesh, dtNavMeshQuery const* query, fl
     return false;
 }
 
+// The points of a corner search's answer after its first, in game order: the way's turns and its end, and with
+// stepped between two of them a point every SMOOTH_PATH_STEP_SIZE on the map, as FindCornerPath steps a corridor's
+// corners (callers count on that step). Heights are the mesh's along each straight piece, lift above it.
+static void AppendCornerPoints(dtNavMesh const& mesh, Acore::CornerPath::Answer const& answer, bool stepped, float lift,
+                               Movement::PointsArray& points)
+{
+    namespace CP = Acore::CornerPath;
+
+    for (std::size_t i = 0; i + 1 < answer.points.size(); ++i)
+    {
+        CP::PathPoint const& from = answer.points[i];
+        CP::PathPoint const& to = answer.points[i + 1];
+        bool const hop = from.kind == CP::PointKind::CONNECTION_START && to.kind == CP::PointKind::CONNECTION_END;
+        if (!hop && stepped && from.firstPoly <= to.firstPoly && to.firstPoly < answer.polys.size())
+        {
+            Acore::NavHeights::PieceHeights const ground = Acore::NavHeights::Piece(
+                mesh, from.pos, to.pos, &answer.polys[from.firstPoly], to.firstPoly - from.firstPoly + 1);
+            uint32 const steps = uint32(std::ceil(ground.mapYards / SMOOTH_PATH_STEP_SIZE));
+            std::size_t cut = 0;
+            for (uint32 step = 1; step < steps; ++step)
+            {
+                double const t = double(step) / double(steps);
+                float point[VERTEX_SIZE];
+                dtVlerp(point, from.pos, to.pos, float(t));
+                points.emplace_back(point[2], point[0],
+                                    CornerPieceHeight(ground.cuts, cut, t, from.pos[1], to.pos[1]) + lift);
+            }
+        }
+
+        points.emplace_back(to.pos[2], to.pos[0], to.pos[1] + lift);
+    }
+}
+
 bool PathGenerator::CornerPlace(float const* point, dtQueryFilter const& filter, dtPolyRef& ref, float* onPoly) const
 {
     return CornerPlaceOf(_navMeshQuery, point, filter, ref, onPoly);
+}
+
+// The search on a vessel's mesh, in offsets: the corner search (pathing PA115d2), as in the world but without tables
+// (a deck is a handful of polygons) and without the world's lookups. Where the world's search looks at the world or
+// draws a straight line, this one answers as follows:
+// - An end is on the deck when the search's two boxes (3 x 5 x 3 yd, then 3 x 50 x 3 yd) find a deck polygon no
+//   farther than CORNER_PATH_PLACE_YARDS, the world's bound. Otherwise there is no path (rule 2), and the same for
+//   the start. No line over a hole, no liquid place and no far-from-polygon flag exist here.
+// - An end on the deck but beside its polygon (up to 3 yd, the box: the margin the mesh keeps from a rail, the dock
+//   beside a gangway) is moved onto the polygon: the path ends on the deck and is PATHFIND_NORMAL.
+// - Heights are the deck's as the mesh gives them, since no ground lookup follows: no lift and no NormalizePath. The
+//   end keeps the height asked for when that is within the mesh's own step height of the surface: the caller's foot
+//   is more exact than the mesh.
+// - A deck can have surfaces no polygon joins (a castle, an envelope's top). An end on another surface than the
+//   start is no path, as every "no way" of the corner search: no partial answer, never PATHFIND_INCOMPLETE.
+// - No slope check: what is walkable aboard is the mesh's decision, and the check's water test asks the world.
+// - No forced destination: the path's end is never replaced by the point asked for, nor the path by a straight line.
+// - A length limit is the search's cost bound, as in the world: no way within it is PATHFIND_NOPATH |
+//   PATHFIND_SHORT.
+// - Water costs as in the world, once per entry (the filter's area costs are not read).
+// - With the ray cast (how far a straight line goes, Map::CheckCollisionAndGetValidCoords) Detour's ray runs on the
+//   mesh from a start on the deck toward the end, on the deck or not, and stops where the deck ends: two points,
+//   PATHFIND_NORMAL when it reaches an end on the deck, else PATHFIND_INCOMPLETE.
+PathType PathGenerator::BuildVesselPath(G3D::Vector3 const& start, G3D::Vector3 const& end, Movement::PointsArray& points)
+{
+    namespace CP = Acore::CornerPath;
+
+    float const startPoint[VERTEX_SIZE] = { start.y, start.z, start.x };
+    float endPoint[VERTEX_SIZE] = { end.y, end.z, end.x };
+
+    CP::Place from;
+    CP::Place goal;
+    bool const startOnDeck = CornerPlaceOf(_navMeshQuery, startPoint, _filter, from.ref, from.pos);
+    bool const endOnDeck = CornerPlaceOf(_navMeshQuery, endPoint, _filter, goal.ref, goal.pos);
+
+    // rule 2
+    if (!startOnDeck || (!endOnDeck && !_useRaycast))
+        return PATHFIND_NOPATH;
+
+    if (endOnDeck)
+    {
+        dtMeshTile const* tile = _navMesh->getTile(0);
+        float const stepHeight = tile && tile->header ? tile->header->walkableClimb : 0.0f;
+
+        float closestPoint[VERTEX_SIZE];
+        bool overPoly = false;
+        if (dtStatusSucceed(_navMeshQuery->closestPointOnPoly(goal.ref, endPoint, closestPoint, &overPoly)) &&
+            (!overPoly || std::fabs(endPoint[1] - closestPoint[1]) > stepHeight))
+            dtVcopy(endPoint, closestPoint);
+    }
+
+    if (_useRaycast)
+    {
+        float hit = 0.0f;
+        float hitNormal[VERTEX_SIZE] = { 0.0f, 0.0f, 0.0f };
+
+        dtStatus const rayResult = _navMeshQuery->raycast(from.ref, startPoint, endPoint, &_filter, &hit, hitNormal, _pathPolyRefs, (int*)&_polyLength, MAX_PATH_LENGTH);
+        if (!_polyLength || dtStatusFailed(rayResult))
+            return PATHFIND_NOPATH;
+
+        // raycast() sets hit to FLT_MAX if the ray reaches the end; else walk back a bit from the hit, as the
+        // world's search does, to stay inside the polygon
+        bool const stopped = hit != FLT_MAX;
+        float lastPoint[VERTEX_SIZE];
+        if (stopped)
+            dtVlerp(lastPoint, startPoint, endPoint, hit * 0.99f);
+        else
+            dtVcopy(lastPoint, endPoint);
+
+        dtPolyRef const lastPoly = _pathPolyRefs[_polyLength - 1];
+        if ((stopped || !endOnDeck) && dtStatusFailed(_navMeshQuery->getPolyHeight(lastPoly, lastPoint, &lastPoint[1])))
+            _navMeshQuery->closestPointOnPolyBoundary(lastPoly, lastPoint, lastPoint);
+
+        points.resize(2);
+        points[0] = start;
+        points[1] = G3D::Vector3(lastPoint[2], lastPoint[0], lastPoint[1]);
+        return (stopped || !endOnDeck) ? PATHFIND_INCOMPLETE : PATHFIND_NORMAL;
+    }
+
+    CP::Settings settings;
+    settings.filter = &_filter;
+    settings.waterFlags = NAV_WATER;
+    settings.waterEntryPenalty = CORNER_PATH_WATER_ENTRY_YARDS;
+    settings.waterRule = CP::WaterRule::FLAT;
+    settings.maxNodes = CORNER_PATH_MAX_NODES;
+    // a caller's length limit is the cost bound, and water costs nothing then (BuildCornerPath)
+    if (_lengthLimit > 0.0f)
+    {
+        settings.maxCost = _lengthLimit;
+        settings.waterEntryPenalty = 0.0;
+    }
+
+    CP::Answer const answer = CP::FindPath(*_navMesh, settings, from, goal);
+    if (answer.status == CP::Status::TOO_LONG)
+        return PathType(PATHFIND_NOPATH | PATHFIND_SHORT);
+
+    if (answer.status != CP::Status::FOUND || answer.points.size() < 2)
+        return PATHFIND_NOPATH;
+
+    // The points: the place asked from, the start's point on the deck where it lies beside that, the way's turns
+    // with a point every SMOOTH_PATH_STEP_SIZE between them, and the end as decided above
+    points.push_back(start);
+    float const* first = answer.points.front().pos;
+    if (dtVdist2DSqr(first, startPoint) > 0.01f)
+        points.emplace_back(first[2], first[0], first[1]);
+
+    AppendCornerPoints(*_navMesh, answer, !_useStraightPath, 0.0f, points);
+    points.back() = G3D::Vector3(endPoint[2], endPoint[0], endPoint[1]);
+    return PATHFIND_NORMAL;
 }
 
 void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 const& endPos)
@@ -1179,11 +1247,19 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
     {
         static std::atomic<uint32> told{0};
         if (told.fetch_add(1, std::memory_order_relaxed) < 20)
-            LOG_ERROR("movement",
-                      "PathGenerator::BuildCornerPath: {} corner search of {} nodes, status {}, length limit {} yd, on "
-                      "floor {:#04x} of map {} from ({}, {}, {}) to ({}, {}, {})",
-                      _source->GetGUID().ToString(), answer.counters.nodesMade, uint32(answer.status), _lengthLimit,
-                      kinds, _source->GetMapId(), startPos.x, startPos.y, startPos.z, endPos.x, endPos.y, endPos.z);
+        {
+            // the mover is the unit's movement generator at the call (MovementGeneratorType), which a spell's or a
+            // script's own search does not change
+            Unit const* mover = _source->ToUnit();
+            LOG_ERROR(
+                "movement",
+                "PathGenerator::BuildCornerPath: {} corner search of {} nodes, status {}, length limit {} yd, "
+                "mover {}, forced end {}, way {} yd, on floor {:#04x} of map {} from ({}, {}, {}) to ({}, {}, {})",
+                _source->GetGUID().ToString(), answer.counters.nodesMade, uint32(answer.status), _lengthLimit,
+                mover ? uint32(mover->GetMotionMaster()->GetCurrentMovementGeneratorType()) : 0u, _forceDestination,
+                answer.mapLength, kinds, _source->GetMapId(), startPos.x, startPos.y, startPos.z, endPos.x, endPos.y,
+                endPos.z);
+        }
     }
 
     if (answer.status != CP::Status::FOUND || answer.points.size() < 2)
@@ -1238,29 +1314,7 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
     if (dtVdist2DSqr(first, startPoint) > 0.01f)
         _pathPoints.emplace_back(first[2], first[0], first[1] + lift);
 
-    for (std::size_t i = 0; i + 1 < answer.points.size(); ++i)
-    {
-        CP::PathPoint const& from = answer.points[i];
-        CP::PathPoint const& to = answer.points[i + 1];
-        bool const hop = from.kind == CP::PointKind::CONNECTION_START && to.kind == CP::PointKind::CONNECTION_END;
-        if (!hop && !_useStraightPath && from.firstPoly <= to.firstPoly && to.firstPoly < answer.polys.size())
-        {
-            Acore::NavHeights::PieceHeights const ground = Acore::NavHeights::Piece(
-                *_navMesh, from.pos, to.pos, &answer.polys[from.firstPoly], to.firstPoly - from.firstPoly + 1);
-            uint32 const steps = uint32(std::ceil(ground.mapYards / SMOOTH_PATH_STEP_SIZE));
-            std::size_t cut = 0;
-            for (uint32 step = 1; step < steps; ++step)
-            {
-                double const t = double(step) / double(steps);
-                float point[VERTEX_SIZE];
-                dtVlerp(point, from.pos, to.pos, float(t));
-                _pathPoints.emplace_back(point[2], point[0],
-                                         CornerPieceHeight(ground.cuts, cut, t, from.pos[1], to.pos[1]) + lift);
-            }
-        }
-
-        _pathPoints.emplace_back(to.pos[2], to.pos[0], to.pos[1] + lift);
-    }
+    AppendCornerPoints(*_navMesh, answer, !_useStraightPath, lift, _pathPoints);
 
     NormalizePath();
 
