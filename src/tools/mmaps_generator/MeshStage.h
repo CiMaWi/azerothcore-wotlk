@@ -69,6 +69,36 @@ namespace MMAP::MeshStage
     bool serialize(Stage const& stage, std::vector<std::uint8_t>& bytes, std::string& error);
 
     bool writeFile(std::string const& path, Stage const& stage, std::string& error);
+
+    // The borders stage's sidecar, <MMMXXYY>.mfloor beside the stage file: the floor's heights inside every piece,
+    // which the later stages and the score read (a borders file holds loop points only). Its format is described
+    // with the stage file's, in the hub's tools/nav/lib/mesh-stage.js. Piece i is the stage file's piece i; its cells
+    // are runs along a row, in the order of row and column; row r and column c are the cell from world x
+    // (x0 + r) * cellSize and world y (y0 + c) * cellSize, and a height h is world z (z0 + h) * cellHeight.
+    struct FloorHeights
+    {
+        int map = 0;
+        int tileX = 0;
+        int tileY = 0;
+        int cells = 0;           // along the tile's edge
+        double cellSize = 0.0;   // yd
+        double cellHeight = 0.0; // yd
+        std::int64_t x0 = 0;     // the tile's first row on the map's grid (along world x)
+        std::int64_t y0 = 0;     // its first column (along world y)
+        std::int64_t z0 = 0;     // the grid height of height 0
+        std::vector<std::uint32_t> pieceRuns; // pieces + 1: piece i's runs are pieceRuns[i] .. pieceRuns[i + 1] - 1
+        std::vector<std::uint16_t> runRow;
+        std::vector<std::uint16_t> runCol;
+        std::vector<std::uint16_t> runLen;
+        std::vector<std::uint16_t> heights;   // per cell, run after run
+    };
+
+    // <MMMXXYY>.mfloor
+    std::string floorFileName(int map, int tileX, int tileY);
+
+    bool serializeFloor(FloorHeights const& floor, std::vector<std::uint8_t>& bytes, std::string& error);
+
+    bool writeFloorFile(std::string const& path, FloorHeights const& floor, std::string& error);
 }
 
 #endif

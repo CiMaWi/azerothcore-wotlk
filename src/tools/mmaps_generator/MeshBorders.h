@@ -22,6 +22,7 @@
 #include <string>
 #include <vector>
 #include "MeshRules.h"
+#include "MeshStage.h"
 
 // Stage 1 of the staged mesh build (pathing PA121, PA.25): a map tile's borders at fine cells. No game types; its
 // selftest is tests/mesh-borders-selftest.cpp (the hub's tools/selftests.js).
@@ -117,6 +118,123 @@ namespace MMAP::MeshBorders
     // spans, the floors of one column, the tile's height in cells): nothing is cut short silently.
     bool buildTileFloor(FloorInput const& input, FloorParams const& params, TileFloor& floor, FloorStats& stats,
                         std::string& error);
+
+    // The pieces and their loops (the stage's back half). Rules:
+    //   - Two floors are joined where each links the other (a link one way only is a border; they are counted).
+    //   - A piece is floor of one kind joined so, with one floor in a column at most. It is cut only where it would
+    //     lie over itself: a floor is left for another piece when its column already holds one of the piece, or when
+    //     the floor, followed straight on along its links for up to selfReach columns, comes over or under one
+    //     (the floor the bot's radius took off an edge counts, so a cut runs where the real floors meet and no strip
+    //     of one storey is left on the storey below). Pieces grow breadth first from the lowest column index and
+    //     floor, so the cut is the same in every run.
+    //   - A point is a cell corner and the floors that meet there: those joined round the corner and, where a floor
+    //     has none beside it at the corner, the one diagonally across it within the climb (the nearest, both ways).
+    //     Its height is the lowest of them (each cell's height is its highest place, so the lowest cell is the
+    //     nearest to the ground at the corner). All pieces that meet there use this one point; floors above each
+    //     other meet at points of their own.
+    //   - A loop keeps its piece on the right in the table's plan (x right, z up), which is counter-clockwise for an
+    //     outer loop in world x, y; every cell corner on the way is a point (nothing is simplified) and a loop has
+    //     no length limit. Where a piece touches itself at a point its loop passes the point twice, never through
+    //     itself (the walk turns towards its piece, so what lies beyond the corner stays on the same loop: a hole
+    //     that reaches another loop at a corner is walked as part of it). So within one piece a place has one
+    //     point, two loops share no point, no cell side is used twice and no loop crosses.
+    //   - Flags: a junction where the sides round the point (a piece, floor beyond the tile's edge by its kind, or
+    //     nothing) change three times or more; the tile's edge on the tile's edge lines. The tile's edge is a
+    //     border. A link's end is flagged where it lies on a loop's point.
+    //   - With an apron (the table holds one cell more on every side than the tile), a point on the tile's edge is
+    //     made from the floors on both sides, so two neighbouring tiles write the same point there.
+    inline constexpr std::uint32_t NO_PIECE = 0xffffffffu;      // a floor of no piece: on the apron
+    inline constexpr std::uint32_t DROPPED_PIECE = 0xfffffffeu; // a floor of an island the run drops
+
+    struct LinkInput // a link of the mapped inputs, in world yards (x, y, z)
+    {
+        float from[3];
+        float to[3];
+    };
+
+    struct BorderParams
+    {
+        int map = 0;
+        int tileX = 0;           // XX = floor(32 - world x / 533.33)
+        int tileY = 0;           // YY = floor(32 - world y / 533.33)
+        int apron = 0;           // cells of the table beyond the tile's edge on every side: 1 for a map tile
+        int walkableClimb = 0;   // cells, as the floor's
+        int selfReach = 1;       // columns a floor is followed to see whether the piece would lie over itself there
+        // An island is floor joined by links of any kind that does not reach the tile's edge. Islands of fewer
+        // cells are dropped (0 keeps every floor) or only counted (smallIslandCells).
+        std::uint32_t minIslandCells = 0;
+        std::uint32_t smallIslandCells = 0;
+        std::vector<LinkInput> const* links = nullptr; // written into the header; an end on a loop's point is flagged
+        double linkHeight = 1.0; // yd a link's end may lie off the point's height
+    };
+
+    struct EdgeDigest // the points two neighbouring tiles share along one edge
+    {
+        std::uint32_t points = 0;
+        std::uint64_t hash = 0; // of the points' x, y, z bits, whatever their order
+    };
+
+    struct BorderStats
+    {
+        std::uint64_t cells = 0;         // the tile's floors in pieces
+        std::uint64_t cellsByArea[17] = {};
+        std::uint64_t steps = 0;         // cell sides on a border
+        std::uint32_t pieces = 0;
+        std::uint32_t loops = 0;
+        std::uint32_t points = 0;
+        std::uint32_t junctions = 0;
+        std::uint32_t edgePoints = 0;
+        std::uint32_t linkEnds = 0;      // link ends that lie on a loop's point
+        std::uint32_t cuts = 0;          // pieces beyond one per floor of one kind joined by links
+        std::uint32_t islands = 0;       // floors joined by links of any kind
+        std::uint32_t smallIslands = 0;  // those below smallIslandCells that do not reach the tile's edge
+        std::uint64_t smallIslandCells = 0;
+        std::uint32_t droppedIslands = 0;
+        std::uint64_t droppedCells = 0;
+        std::uint64_t oneWayLinks = 0;
+        std::uint32_t stackedCorners = 0; // points whose floors wind over themselves round the corner
+        EdgeDigest edges[4];              // by direction: 0 lower world y, 1 higher world x, 2 higher y, 3 lower x
+        double pieceSeconds = 0.0;
+        double loopSeconds = 0.0;
+    };
+
+    struct Borders
+    {
+        MeshStage::Stage stage;                 // the stage file's content: points, flags, pieces, header fields
+        std::vector<std::uint32_t> pieceOf;     // per floor of the table: its piece, NO_PIECE or DROPPED_PIECE
+        std::vector<std::uint32_t> pointCorner; // per point: its corner px + pz * (size + 1) in the table's cells
+        BorderStats stats;
+    };
+
+    // The pieces, loops and points of a tile's floor. False with `error` set when a count passes what the tables
+    // hold or a piece's loops are not one outer loop and its holes.
+    bool buildBorders(TileFloor const& floor, BorderParams const& params, Borders& borders, std::string& error);
+
+    // The heights inside the pieces, for the stage's sidecar file (MeshStage::FloorHeights)
+    bool floorHeights(TileFloor const& floor, BorderParams const& params, Borders const& borders,
+                      MeshStage::FloorHeights& heights, std::string& error);
+
+    // The stage's own check of a whole tile, made from the loops' points alone and compared with the floor.
+    struct BorderCheck
+    {
+        std::uint64_t openLoops = 0;       // loops that are no closed walk of single cell sides
+        std::uint64_t crossings = 0;       // pieces whose loops cross, lie outside their outer loop, inside another
+                                           // hole or the wrong way round, or use a cell side twice
+        std::uint64_t doubledPoints = 0;   // places where one piece has two points
+        std::uint64_t floorMismatch = 0;   // pieces whose loops do not enclose their cells, row for row
+        std::uint64_t unsharedBorders = 0; // cell sides between two pieces that are not the same two points on both
+        std::uint64_t unpieced = 0;        // floors of the tile in no piece
+        std::uint64_t sharedSteps = 0;     // cell sides between two pieces (no fault)
+        std::string first;                 // the first fault in words
+
+        bool Ok() const
+        {
+            return !openLoops && !crossings && !doubledPoints && !floorMismatch && !unsharedBorders && !unpieced;
+        }
+    };
+
+    BorderCheck checkBorders(TileFloor const& floor, BorderParams const& params, Borders const& borders,
+                             MeshStage::FloorHeights const& heights);
 }
 
 #endif

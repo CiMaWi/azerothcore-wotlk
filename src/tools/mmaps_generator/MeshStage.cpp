@@ -404,4 +404,104 @@ namespace MMAP::MeshStage
         }
         return true;
     }
+
+    std::string floorFileName(int map, int tileX, int tileY)
+    {
+        std::string name = fileName(map, tileX, tileY);
+        return name.substr(0, name.size() - 7) + ".mfloor";
+    }
+
+    bool serializeFloor(FloorHeights const& fl, std::vector<std::uint8_t>& bytes, std::string& error)
+    {
+        constexpr std::uint32_t FLOOR_MAGIC = 0x524c464du; // 'MFLR'
+        bytes.clear();
+        if (fl.map < 0 || fl.map > 999 || fl.tileX < 0 || fl.tileX > 63 || fl.tileY < 0 || fl.tileY > 63 ||
+            fl.cells <= 0 || fl.cells > 0xffff || !(fl.cellSize > 0.0) || !(fl.cellHeight > 0.0))
+        {
+            error = "header: the floor's map, tile or cells are none";
+            return false;
+        }
+        std::size_t const runs = fl.runRow.size();
+        if (fl.pieceRuns.empty() || fl.pieceRuns.front() != 0 || fl.pieceRuns.back() != runs ||
+            fl.runCol.size() != runs || fl.runLen.size() != runs || runs > 0xfffffffeu ||
+            fl.heights.size() > 0xfffffffeu)
+        {
+            error = "bad-index: the floor's run tables do not fit each other";
+            return false;
+        }
+        std::size_t cells = 0;
+        for (std::size_t p = 0; p + 1 < fl.pieceRuns.size(); ++p)
+        {
+            if (fl.pieceRuns[p + 1] < fl.pieceRuns[p])
+            {
+                error = "bad-index: the floor's piece table falls";
+                return false;
+            }
+            for (std::size_t r = fl.pieceRuns[p]; r < fl.pieceRuns[p + 1]; ++r)
+            {
+                bool const first = r == fl.pieceRuns[p];
+                if (!fl.runLen[r] || fl.runRow[r] >= fl.cells || fl.runCol[r] + fl.runLen[r] > fl.cells ||
+                    (!first && (fl.runRow[r] < fl.runRow[r - 1] ||
+                                (fl.runRow[r] == fl.runRow[r - 1] &&
+                                 fl.runCol[r] <= fl.runCol[r - 1] + fl.runLen[r - 1]))))
+                {
+                    error = "bad-run: run " + std::to_string(r) + " of piece " + std::to_string(p) +
+                            " is empty, off the tile, out of order or touches the run before it";
+                    return false;
+                }
+                cells += fl.runLen[r];
+            }
+        }
+        if (cells != fl.heights.size())
+        {
+            error = "bad-run: the runs hold " + std::to_string(cells) + " cells, the heights " +
+                    std::to_string(fl.heights.size());
+            return false;
+        }
+
+        std::string const header =
+            "{\"format\":\"mesh-floor\",\"version\":" + std::to_string(VERSION) + ",\"map\":" +
+            std::to_string(fl.map) + ",\"tile\":[" + std::to_string(fl.tileX) + "," + std::to_string(fl.tileY) +
+            "],\"cells\":" + std::to_string(fl.cells) + ",\"cell\":" + number(fl.cellSize) + ",\"cellHeight\":" +
+            number(fl.cellHeight) + ",\"x0\":" + std::to_string(fl.x0) + ",\"y0\":" + std::to_string(fl.y0) +
+            ",\"z0\":" + std::to_string(fl.z0) + "}";
+        bytes.reserve(64 + header.size() + fl.pieceRuns.size() * 4 + runs * 6 + fl.heights.size() * 2);
+        put32(bytes, FLOOR_MAGIC);
+        put32(bytes, VERSION);
+        put32(bytes, static_cast<std::uint32_t>(header.size()));
+        bytes.insert(bytes.end(), header.begin(), header.end());
+        pad4(bytes);
+        put32(bytes, static_cast<std::uint32_t>(fl.pieceRuns.size() - 1));
+        put32(bytes, static_cast<std::uint32_t>(runs));
+        put32(bytes, static_cast<std::uint32_t>(fl.heights.size()));
+        for (std::uint32_t v : fl.pieceRuns)
+            put32(bytes, v);
+        for (std::vector<std::uint16_t> const* table : { &fl.runRow, &fl.runCol, &fl.runLen, &fl.heights })
+        {
+            for (std::uint16_t v : *table)
+            {
+                bytes.push_back(static_cast<std::uint8_t>(v & 0xff));
+                bytes.push_back(static_cast<std::uint8_t>(v >> 8));
+            }
+            pad4(bytes);
+        }
+        put32(bytes, END);
+        return true;
+    }
+
+    bool writeFloorFile(std::string const& path, FloorHeights const& floor, std::string& error)
+    {
+        std::vector<std::uint8_t> bytes;
+        if (!serializeFloor(floor, bytes, error))
+            return false;
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<char const*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        out.close();
+        if (!out)
+        {
+            error = "the floor file " + path + " could not be written";
+            return false;
+        }
+        return true;
+    }
 }

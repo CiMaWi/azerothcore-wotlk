@@ -22,15 +22,27 @@
 //      them: the floor is the same for every size of memory window (so no window leaves a line); a tile that
 //      overlaps the first one gives the same floors in the shared cells (so two neighbours agree along their edge);
 //      a window margin that is too small is caught by the same comparison (the mutant);
-//   6. the stage file's writer: the bytes of a small stage read back field by field, and what the writer refuses.
+//   6. the stage file's writer: the bytes of a small stage read back field by field, and what the writer refuses;
+//   7. the pieces, loops and points of the built scenes, with the answer worked out by rule: the exit's four (a room
+//      with a pillar is one piece with one hole; a bridge over a road two pieces with points of their own; a ramp
+//      that winds over itself is cut across, into three; a pond's shore is the same points for water and ground),
+//      open ground, a hollow block's small islands (counted, dropped only on request), floors stacked four high, a
+//      link's end; and every rule of the stage worked out again the slow way from the floor's table (borderFault);
+//   8. tables made by hand for what geometry does not build to order: cells corner to corner, a piece that touches
+//      its hole, a floor that comes back to its own corner higher up, a link one way only;
+//   9. the random scenes again: the same slow check on each, the same borders from another window size and from a
+//      second run, two tiles side by side writing the same points along their edge, and the stage's own check of
+//      whole tiles (MeshBorders::checkBorders) against five faults made on purpose.
 // Run by the hub's tools/selftests.js (tests/selftests.json).
 //
 // Arguments: --seed N (of the random scenes; printed), --scenes N (how many), --write FILE (also writes the small
-// stage of 6 there, for `node tools/nav/lib/mesh-stage.js info FILE`), --bench CELLS (instead of the tests: one
+// stage of 6 there, for `node tools/nav/lib/mesh-stage.js info FILE`), --write-tile DIR (the pond's stage file and
+// heights file of 7 there), --bench CELLS (instead of the tests: one
 // synthetic map tile of CELLS cells along its edge, 4000 or 8000, with the time and the peak memory of its floor),
 // --window N (the bench's memory window in cells).
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -39,8 +51,12 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <iterator>
+#include <map>
 #include <numeric>
+#include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "MeshBorders.h"
@@ -1330,13 +1346,16 @@ Geo benchScene(Rules const& r, std::uint64_t seed, std::int64_t x0, std::int64_t
     return geo;
 }
 
+void benchBorders(TileFloor const& floor, Rules const& r);
+
 int bench(int cells, int window)
 {
     Rules const r = rulesFor(cells);
     std::int64_t const x0 = static_cast<std::int64_t>(cells);       // world y 533.33 to 1066.67
     std::int64_t const z0 = -17 * static_cast<std::int64_t>(cells); // world x -9066.67 to -8533.33
     Geo const geo = benchScene(r, 121, x0, z0);
-    FloorParams p = paramsFor(r, cells, x0, z0, window);
+    // the tile and the cell round it that the borders read
+    FloorParams p = paramsFor(r, cells + 2, x0 - 1, z0 - 1, window);
     auto const start = std::chrono::steady_clock::now();
     Built const b = build(geo, p);
     double const seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
@@ -1367,7 +1386,1183 @@ int bench(int cells, int window)
                 "%.0f MB, peak commit %.0f MB, the tile's table %.0f MB\n",
                 seconds, b.stats.rasterSeconds, b.stats.filterSeconds, b.stats.compactSeconds, b.stats.tableSeconds,
                 peakMb, commitMb, static_cast<double>(tableBytes) / 1048576.0);
+    benchBorders(b.floor, r);
     return 0;
+}
+
+// ---- 7 to 9: the pieces, their loops and their points ----
+
+using MeshBorders::BorderCheck;
+using MeshBorders::BorderParams;
+using MeshBorders::Borders;
+using MeshBorders::DROPPED_PIECE;
+using MeshBorders::NO_FLOOR;
+using MeshBorders::NO_PIECE;
+
+struct Tile
+{
+    Built built;
+    BorderParams params;
+    Borders borders;
+    MeshStage::FloorHeights heights;
+    BorderCheck check;
+    std::string error;
+    bool ok = false;
+};
+
+BorderParams borderParams(Rules const& r, int apron)
+{
+    BorderParams p;
+    p.map = 0;
+    p.tileX = 31;
+    p.tileY = 31;
+    p.apron = apron;
+    p.walkableClimb = r.climb;
+    p.selfReach = r.radius + r.reach + 1;
+    return p;
+}
+
+void bordersOf(Tile& t)
+{
+    t.ok = false;
+    if (!MeshBorders::buildBorders(t.built.floor, t.params, t.borders, t.error) ||
+        !MeshBorders::floorHeights(t.built.floor, t.params, t.borders, t.heights, t.error))
+        return;
+    t.check = MeshBorders::checkBorders(t.built.floor, t.params, t.borders, t.heights);
+    t.ok = true;
+}
+
+// a tile of `cells` cells from (x0, z0) of the map's grid: its floor with the apron round it, and its borders
+Tile tileOf(Geo const& geo, Rules const& r, int cells, std::int64_t x0, std::int64_t z0, int window,
+            BorderParams const& params)
+{
+    Tile t;
+    t.params = params;
+    t.built = build(geo, paramsFor(r, cells + 2 * params.apron, x0 - params.apron, z0 - params.apron, window));
+    if (!t.built.ok)
+        t.error = t.built.error;
+    else
+        bordersOf(t);
+    return t;
+}
+
+struct PieceFacts
+{
+    long long pieces = 0;
+    long long holes = 0;
+    long long cut = 0;       // floors of one kind joined by links that had to be cut
+    long long shared = 0;    // cell sides between two pieces
+    long long touches = 0;   // places a piece's loops pass twice
+    long long junctions = 0;
+    long long levels = 0;    // places with more than one point: floors above each other
+    long long dropped = 0;   // floors of dropped islands
+};
+
+// The stage's rules worked out again the slow way from the floor's table: every floor of the tile in one piece; a
+// piece of one kind, one floor in a column, joined by links, never beside or across a corner from itself without a
+// step or a shared point; no cut where none is needed; the loops exactly the sides of the piece's cells in the plan,
+// the outer loop first and counter-clockwise in world x, y, every hole clockwise and inside it, no loop through
+// itself; a point at its corner, at the lowest of the floors that meet there, one point for them all and none for
+// two such sets; the flags; a border between two pieces the same two points on both sides; the heights file the
+// pieces' cells; two loops of a piece share no point. Returns the first fault in words.
+std::string borderFault(Tile const& tile, PieceFacts& facts)
+{
+    TileFloor const& f = tile.built.floor;
+    Borders const& b = tile.borders;
+    MeshStage::Stage const& st = b.stage;
+    int const size = f.size;
+    int const apron = tile.params.apron;
+    int const climb = tile.params.walkableClimb;
+    int const reach = std::max(1, tile.params.selfReach);
+    std::uint32_t const n = f.Floors();
+    std::uint32_t const pieces = static_cast<std::uint32_t>(st.pieces.size());
+    std::uint32_t const across = static_cast<std::uint32_t>(size) + 1;
+    static int const DX[4] = { -1, 0, 1, 0 };
+    static int const DZ[4] = { 0, 1, 0, -1 };
+    static int const QX[4] = { -1, 0, 0, -1 };
+    static int const QZ[4] = { -1, -1, 0, 0 };
+    auto inTable = [size](int x, int z) { return x >= 0 && z >= 0 && x < size && z < size; };
+    auto own = [size, apron](int x, int z)
+    {
+        return x >= apron && z >= apron && x < size - apron && z < size - apron;
+    };
+    auto colOf = [size](int x, int z)
+    {
+        return static_cast<std::size_t>(x) + static_cast<std::size_t>(z) * static_cast<std::size_t>(size);
+    };
+    std::vector<int> fx(n);
+    std::vector<int> fz(n);
+    for (int z = 0; z < size; ++z)
+        for (int x = 0; x < size; ++x)
+            for (std::uint32_t i = f.first[colOf(x, z)]; i < f.first[colOf(x, z) + 1]; ++i)
+            {
+                fx[i] = x;
+                fz[i] = z;
+            }
+    auto mutual = [&](std::uint32_t i, int dir) -> std::uint32_t
+    {
+        std::uint32_t const to = f.Neighbour(i, fx[i], fz[i], dir);
+        return to != NO_FLOOR && f.Neighbour(to, fx[to], fz[to], dir ^ 2) == i ? to : NO_FLOOR;
+    };
+    auto kept = [&](std::uint32_t i) { return b.pieceOf[i] < pieces; };
+    auto pieceAt = [&](int x, int z, std::uint32_t piece) -> std::uint32_t
+    {
+        if (!inTable(x, z))
+            return NO_FLOOR;
+        for (std::uint32_t i = f.first[colOf(x, z)]; i < f.first[colOf(x, z) + 1]; ++i)
+            if (b.pieceOf[i] == piece)
+                return i;
+        return NO_FLOOR;
+    };
+    if (b.pieceOf.size() != n || b.pointCorner.size() != st.flags.size() || st.points.size() != st.flags.size() * 3)
+        return "the borders' tables do not fit the floor";
+
+    // the floors that meet at a corner, in sets that share a point
+    struct Meet
+    {
+        std::uint32_t floor;
+        int quad;
+        int set;
+    };
+    auto meets = [&](int px, int pz) -> std::vector<Meet>
+    {
+        std::vector<Meet> m;
+        for (int q = 0; q < 4; ++q)
+        {
+            if (!inTable(px + QX[q], pz + QZ[q]))
+                continue;
+            std::size_t const c = colOf(px + QX[q], pz + QZ[q]);
+            for (std::uint32_t i = f.first[c]; i < f.first[c + 1]; ++i)
+                m.push_back({ i, q, static_cast<int>(m.size()) });
+        }
+        auto setOf = [&m](int k)
+        {
+            while (m[static_cast<std::size_t>(k)].set != k)
+                k = m[static_cast<std::size_t>(k)].set;
+            return k;
+        };
+        auto join = [&m, &setOf](int a, int c)
+        {
+            a = setOf(a);
+            c = setOf(c);
+            if (a != c)
+                m[static_cast<std::size_t>(std::max(a, c))].set = std::min(a, c);
+        };
+        int const count = static_cast<int>(m.size());
+        std::vector<char> beside(m.size(), 0);
+        for (int a = 0; a < count; ++a)
+        {
+            for (int c = 0; c < count; ++c)
+            {
+                Meet const& ma = m[static_cast<std::size_t>(a)];
+                Meet const& mc = m[static_cast<std::size_t>(c)];
+                if (((ma.quad + 1) & 3) != mc.quad)
+                    continue;
+                int dir = 0;
+                while (DX[dir] != QX[mc.quad] - QX[ma.quad] || DZ[dir] != QZ[mc.quad] - QZ[ma.quad])
+                    ++dir;
+                if (mutual(ma.floor, dir) != mc.floor)
+                    continue;
+                join(a, c);
+                beside[static_cast<std::size_t>(a)] = 1;
+                beside[static_cast<std::size_t>(c)] = 1;
+            }
+        }
+        auto pick = [&](int a)
+        {
+            int best = -1;
+            int bestGap = climb + 1;
+            for (int c = 0; c < count; ++c)
+            {
+                Meet const& ma = m[static_cast<std::size_t>(a)];
+                Meet const& mc = m[static_cast<std::size_t>(c)];
+                int const gap = std::abs(static_cast<int>(f.height[mc.floor]) - static_cast<int>(f.height[ma.floor]));
+                if (mc.quad != ((ma.quad + 2) & 3) || beside[static_cast<std::size_t>(c)] || gap >= bestGap)
+                    continue;
+                best = c;
+                bestGap = gap;
+            }
+            return best;
+        };
+        for (int a = 0; a < count; ++a)
+        {
+            if (beside[static_cast<std::size_t>(a)])
+                continue;
+            int const c = pick(a);
+            if (c >= 0 && pick(c) == a)
+                join(a, c);
+        }
+        for (int a = 0; a < count; ++a)
+            m[static_cast<std::size_t>(a)].set = setOf(a);
+        return m;
+    };
+    auto sameSet = [&](std::uint32_t i, std::uint32_t j, int px, int pz)
+    {
+        int si = -1;
+        int sj = -2;
+        for (Meet const& mt : meets(px, pz))
+        {
+            si = mt.floor == i ? mt.set : si;
+            sj = mt.floor == j ? mt.set : sj;
+        }
+        return si == sj;
+    };
+
+    // 1. the pieces
+    std::vector<std::uint32_t> joined(n);
+    std::vector<std::uint32_t> ofKind(n);
+    std::iota(joined.begin(), joined.end(), 0u);
+    std::iota(ofKind.begin(), ofKind.end(), 0u);
+    auto rootOf = [](std::vector<std::uint32_t>& parent, std::uint32_t a)
+    {
+        while (parent[a] != a)
+            a = parent[a] = parent[parent[a]];
+        return a;
+    };
+    long long keptFloors = 0;
+    for (std::uint32_t i = 0; i < n; ++i)
+    {
+        std::uint32_t const p = b.pieceOf[i];
+        if (!own(fx[i], fz[i]))
+        {
+            if (p != NO_PIECE)
+                return "a floor of the apron is in a piece";
+            continue;
+        }
+        if (p == DROPPED_PIECE)
+        {
+            ++facts.dropped;
+            continue;
+        }
+        if (p >= pieces)
+            return "a floor of the tile is in no piece";
+        ++keptFloors;
+        if (f.area[i] != st.pieces[p].area)
+            return "piece " + std::to_string(p) + " holds floor of two kinds";
+        for (std::uint32_t j = f.first[colOf(fx[i], fz[i])]; j < i; ++j)
+            if (b.pieceOf[j] == p)
+                return "piece " + std::to_string(p) + " holds two floors of one column";
+        for (int dir = 0; dir < 4; ++dir)
+        {
+            std::uint32_t const to = mutual(i, dir);
+            std::uint32_t const beside = pieceAt(fx[i] + DX[dir], fz[i] + DZ[dir], p);
+            if (beside != NO_FLOOR && beside != to)
+                return "piece " + std::to_string(p) + " lies beside itself without a step";
+            if (to == NO_FLOOR || !own(fx[to], fz[to]) || !kept(to))
+                continue;
+            if (b.pieceOf[to] == p)
+                joined[rootOf(joined, i)] = rootOf(joined, to);
+            if (f.area[to] == f.area[i])
+                ofKind[rootOf(ofKind, i)] = rootOf(ofKind, to);
+        }
+        for (int q = 0; q < 4; ++q)
+        {
+            int const px = fx[i] - QX[q];
+            int const pz = fz[i] - QZ[q];
+            std::uint32_t const acrossIt = pieceAt(px + QX[(q + 2) & 3], pz + QZ[(q + 2) & 3], p);
+            if (acrossIt != NO_FLOOR && !sameSet(i, acrossIt, px, pz))
+                return "piece " + std::to_string(p) + " meets itself at a corner in two points";
+        }
+    }
+    {
+        std::vector<std::uint32_t> pieceRoot(pieces, NO_FLOOR);
+        std::vector<std::uint32_t> kindPiece(n, NO_PIECE); // by a kind's root: its piece, DROPPED_PIECE for several
+        std::vector<char> needsCut(n, 0);
+        for (std::uint32_t i = 0; i < n; ++i)
+        {
+            if (!own(fx[i], fz[i]) || !kept(i))
+                continue;
+            std::uint32_t const p = b.pieceOf[i];
+            std::uint32_t const root = rootOf(joined, i);
+            if (pieceRoot[p] != NO_FLOOR && pieceRoot[p] != root)
+                return "piece " + std::to_string(p) + " is not one floor joined by links";
+            pieceRoot[p] = root;
+            std::uint32_t const kindRoot = rootOf(ofKind, i);
+            kindPiece[kindRoot] = kindPiece[kindRoot] == NO_PIECE || kindPiece[kindRoot] == p ? p : DROPPED_PIECE;
+        }
+        // where a floor of one kind would lie over itself: its own floor in the column, or on the way straight on
+        auto ofKindAt = [&](int x, int z, std::uint32_t kindRoot, std::uint32_t but) -> bool
+        {
+            if (!inTable(x, z) || !own(x, z))
+                return false;
+            for (std::uint32_t j = f.first[colOf(x, z)]; j < f.first[colOf(x, z) + 1]; ++j)
+                if (j != but && kept(j) && rootOf(ofKind, j) == kindRoot)
+                    return true;
+            return false;
+        };
+        for (std::uint32_t i = 0; i < n; ++i)
+        {
+            if (!own(fx[i], fz[i]) || !kept(i))
+                continue;
+            std::uint32_t const kindRoot = rootOf(ofKind, i);
+            bool cut = ofKindAt(fx[i], fz[i], kindRoot, i);
+            for (int dir = 0; dir < 4 && !cut; ++dir)
+            {
+                std::uint32_t cur = i;
+                for (int step = 0; step < reach && !cut; ++step)
+                {
+                    std::uint32_t const next = mutual(cur, dir);
+                    cut = ofKindAt(fx[cur] + DX[dir], fz[cur] + DZ[dir], kindRoot, next);
+                    if (next == NO_FLOOR)
+                        break;
+                    cur = next;
+                }
+            }
+            for (int q = 0; q < 4 && !cut; ++q)
+            {
+                int const px = fx[i] - QX[q];
+                int const pz = fz[i] - QZ[q];
+                int const ox = px + QX[(q + 2) & 3];
+                int const oz = pz + QZ[(q + 2) & 3];
+                if (!inTable(ox, oz) || !own(ox, oz))
+                    continue;
+                for (std::uint32_t j = f.first[colOf(ox, oz)]; j < f.first[colOf(ox, oz) + 1]; ++j)
+                    cut = cut || (kept(j) && rootOf(ofKind, j) == kindRoot && !sameSet(i, j, px, pz));
+            }
+            needsCut[kindRoot] = needsCut[kindRoot] || cut ? 1 : 0;
+        }
+        for (std::uint32_t i = 0; i < n; ++i)
+        {
+            if (kindPiece[i] == NO_PIECE)
+                continue;
+            facts.cut += needsCut[i] ? 1 : 0;
+            if (kindPiece[i] == DROPPED_PIECE && !needsCut[i])
+                return "a floor of one kind is cut where it does not lie over itself (cell " +
+                       std::to_string(fx[i] - apron) + ", " + std::to_string(fz[i] - apron) + ")";
+        }
+    }
+    facts.pieces += pieces;
+
+    // 2. the loops: exactly the sides of each piece's cells in the plan, each walked once with the cell on the right
+    struct Side
+    {
+        std::uint32_t floor;
+        std::uint32_t from = 0xffffffffu; // the points the loop has there
+        std::uint32_t to = 0xffffffffu;
+        bool walked = false;
+    };
+    std::map<std::array<std::uint32_t, 3>, Side> sides; // by piece and the two corners
+    auto cornerOf = [across](int px, int pz)
+    {
+        return static_cast<std::uint32_t>(px) + static_cast<std::uint32_t>(pz) * across;
+    };
+    auto sideKey = [&](std::uint32_t i, int dir) -> std::array<std::uint32_t, 3>
+    {
+        int const x = fx[i];
+        int const z = fz[i];
+        int const ends[4][4] = { { x, z, x, z + 1 }, { x, z + 1, x + 1, z + 1 }, { x + 1, z + 1, x + 1, z },
+                                 { x + 1, z, x, z } };
+        return { b.pieceOf[i], cornerOf(ends[dir][0], ends[dir][1]), cornerOf(ends[dir][2], ends[dir][3]) };
+    };
+    for (std::uint32_t i = 0; i < n; ++i)
+    {
+        if (!own(fx[i], fz[i]) || !kept(i))
+            continue;
+        for (int dir = 0; dir < 4; ++dir)
+            if (pieceAt(fx[i] + DX[dir], fz[i] + DZ[dir], b.pieceOf[i]) == NO_FLOOR)
+                sides[sideKey(i, dir)].floor = i;
+    }
+    std::map<std::pair<std::uint32_t, std::uint32_t>, std::uint32_t> named;     // corner and lowest floor: point
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> nameOf(st.flags.size(), { 0xffffffffu, 0xffffffffu });
+    std::map<std::pair<std::uint32_t, std::uint32_t>, std::uint32_t> pieceHas;  // piece and corner: point
+    std::map<std::pair<std::uint32_t, std::uint32_t>, int> visits;              // piece and corner
+    std::map<std::pair<std::uint32_t, std::uint32_t>, std::size_t> loopAt;      // piece and corner: its loop
+    std::map<std::pair<std::uint32_t, std::uint32_t>, bool> straight;
+    std::map<std::uint32_t, std::set<std::uint32_t>> atCorner;
+    auto pointFault = [&](std::uint32_t i, std::uint32_t corner, std::uint32_t point) -> std::string
+    {
+        int const px = static_cast<int>(corner % across);
+        int const pz = static_cast<int>(corner / across);
+        std::vector<Meet> const m = meets(px, pz);
+        int set = -1;
+        for (Meet const& mt : m)
+            set = mt.floor == i ? mt.set : set;
+        std::uint32_t lowest = 0xffffffffu;
+        int low = 0x7fffffff;
+        std::uint32_t at[4] = { NO_FLOOR, NO_FLOOR, NO_FLOOR, NO_FLOOR };
+        bool twice = false;
+        for (Meet const& mt : m)
+        {
+            if (mt.set != set)
+                continue;
+            lowest = std::min(lowest, mt.floor);
+            low = std::min(low, static_cast<int>(f.height[mt.floor]));
+            twice = twice || at[mt.quad] != NO_FLOOR;
+            at[mt.quad] = mt.floor;
+        }
+        std::string const where = " at corner " + std::to_string(px - apron) + ", " + std::to_string(pz - apron);
+        std::pair<std::uint32_t, std::uint32_t> const name(corner, lowest);
+        auto const known = named.find(name);
+        if (known != named.end())
+            return known->second == point ? "" : "the floors that meet" + where + " have two points";
+        if (nameOf[point].first != 0xffffffffu)
+            return "one point serves two sets of floors" + where;
+        named[name] = point;
+        nameOf[point] = name;
+        atCorner[corner].insert(point);
+        float const wx = static_cast<float>(static_cast<double>(f.cellZ0 + pz) * f.cellSize);
+        float const wy = static_cast<float>(static_cast<double>(f.cellX0 + px) * f.cellSize);
+        float const wz = static_cast<float>(static_cast<double>(f.cellY0 + low) * f.cellHeight);
+        if (st.points[point * 3ull] != wx || st.points[point * 3ull + 1] != wy || st.points[point * 3ull + 2] != wz)
+            return "a point is not at its corner and the lowest floor's height" + where;
+        if (twice)
+            return "";
+        std::uint32_t label[4];
+        for (int q = 0; q < 4; ++q)
+            label[q] = at[q] == NO_FLOOR || b.pieceOf[at[q]] == DROPPED_PIECE ? 0xffffffffu
+                       : b.pieceOf[at[q]] == NO_PIECE ? 0x80000000u | f.area[at[q]]
+                                                      : b.pieceOf[at[q]];
+        int changes = 0;
+        for (int q = 0; q < 4; ++q)
+        {
+            int const next = (q + 1) & 3;
+            bool same = label[q] == label[next];
+            if (same && label[q] != 0xffffffffu)
+            {
+                int dir = 0;
+                while (DX[dir] != QX[next] - QX[q] || DZ[dir] != QZ[next] - QZ[q])
+                    ++dir;
+                same = mutual(at[q], dir) == at[next];
+            }
+            changes += same ? 0 : 1;
+        }
+        int const expect = (changes >= 3 ? 1 : 0) |
+                           (px == apron || pz == apron || px == size - apron || pz == size - apron ? 2 : 0);
+        facts.junctions += changes >= 3 ? 1 : 0;
+        if ((st.flags[point] & 3) != expect)
+            return "a point's flags are " + std::to_string(st.flags[point]) + ", by rule " + std::to_string(expect) +
+                   where;
+        return "";
+    };
+    for (std::uint32_t p = 0; p < pieces; ++p)
+    {
+        std::string const name = "piece " + std::to_string(p);
+        auto const& loops = st.pieces[p].loops;
+        if (loops.empty())
+            return name + " has no loop";
+        facts.holes += static_cast<long long>(loops.size()) - 1;
+        for (std::size_t l = 0; l < loops.size(); ++l)
+        {
+            std::vector<std::uint32_t> const& loop = loops[l];
+            double area2 = 0.0;
+            for (std::size_t k = 0; k < loop.size(); ++k)
+            {
+                std::uint32_t const a = loop[k];
+                std::uint32_t const c = loop[(k + 1) % loop.size()];
+                std::uint32_t const before = loop[(k + loop.size() - 1) % loop.size()];
+                if (a >= st.flags.size() || c >= st.flags.size())
+                    return name + " names a point the table does not hold";
+                area2 += static_cast<double>(st.points[a * 3ull]) * st.points[c * 3ull + 1] -
+                         static_cast<double>(st.points[c * 3ull]) * st.points[a * 3ull + 1];
+                auto const side = sides.find({ p, b.pointCorner[a], b.pointCorner[c] });
+                if (side == sides.end() || side->second.walked)
+                    return name + " has a loop step that is no side of its cells, or walks one twice";
+                side->second.walked = true;
+                side->second.from = a;
+                side->second.to = c;
+                for (std::uint32_t point : { a, c })
+                {
+                    std::pair<std::uint32_t, std::uint32_t> const place(p, b.pointCorner[point]);
+                    auto const has = pieceHas.find(place);
+                    if (has != pieceHas.end() && has->second != point)
+                        return name + " has two points at one place";
+                    pieceHas[place] = point;
+                    std::string const fault = pointFault(side->second.floor, b.pointCorner[point], point);
+                    if (!fault.empty())
+                        return fault;
+                }
+                std::pair<std::uint32_t, std::uint32_t> const place(p, b.pointCorner[a]);
+                ++visits[place];
+                if (!loopAt.try_emplace(place, l).second && loopAt[place] != l)
+                    return name + " has two loops that share a point";
+                if (b.pointCorner[before] + b.pointCorner[c] == 2 * b.pointCorner[a])
+                    straight[place] = true;
+            }
+            if ((area2 > 0.0) != (l == 0) || area2 == 0.0)
+                return name + ": loop " + std::to_string(l) + " is wound the wrong way for its place";
+            if (!l)
+                continue;
+            // a hole lies inside the outer loop: a cell of the piece beside it does
+            auto const first = sides.find({ p, b.pointCorner[loop[0]], b.pointCorner[loop[1]] });
+            int const cx = fx[first->second.floor];
+            int const cz = fz[first->second.floor];
+            int crossings = 0;
+            for (std::size_t k = 0; k < loops[0].size(); ++k)
+            {
+                std::uint32_t const a = b.pointCorner[loops[0][k]];
+                std::uint32_t const c = b.pointCorner[loops[0][(k + 1) % loops[0].size()]];
+                if (a % across == c % across && static_cast<int>(a % across) > cx &&
+                    static_cast<int>(std::min(a, c) / across) == cz)
+                    ++crossings;
+            }
+            if (crossings % 2 == 0)
+                return name + ": hole " + std::to_string(l) + " lies outside the outer loop";
+        }
+    }
+    for (auto const& [key, side] : sides)
+        if (!side.walked)
+            return "piece " + std::to_string(key[0]) + " has a side of its cells that no loop walks";
+    for (auto const& [place, count] : visits)
+    {
+        if (count < 2)
+            continue;
+        ++facts.touches;
+        if (straight.count(place))
+            return "piece " + std::to_string(place.first) + " has a loop that passes through itself";
+    }
+    for (std::size_t k = 0; k < nameOf.size(); ++k)
+        if (nameOf[k].first == 0xffffffffu)
+            return "point " + std::to_string(k) + " is on no loop";
+    for (auto const& [corner, points] : atCorner)
+        facts.levels += points.size() > 1 ? 1 : 0;
+
+    // 3. a step between two pieces is the same two points on both sides
+    long long shared = 0;
+    for (std::uint32_t i = 0; i < n; ++i)
+    {
+        if (!own(fx[i], fz[i]) || !kept(i))
+            continue;
+        for (int dir = 0; dir < 4; ++dir)
+        {
+            std::uint32_t const to = mutual(i, dir);
+            if (to == NO_FLOOR || !own(fx[to], fz[to]) || !kept(to) || b.pieceOf[to] == b.pieceOf[i])
+                continue;
+            ++shared;
+            auto const mine = sides.find(sideKey(i, dir));
+            auto const theirs = sides.find(sideKey(to, dir ^ 2));
+            if (mine == sides.end() || theirs == sides.end() || mine->second.from != theirs->second.to ||
+                mine->second.to != theirs->second.from)
+                return "pieces " + std::to_string(b.pieceOf[i]) + " and " + std::to_string(b.pieceOf[to]) +
+                       " do not share their border's points";
+        }
+    }
+    shared /= 2;
+    facts.shared += shared;
+
+    // 4. the heights file: each piece's cells and their heights
+    MeshStage::FloorHeights const& h = tile.heights;
+    if (h.pieceRuns.size() != pieces + 1ull || h.cells != size - 2 * apron || h.x0 != f.cellZ0 + apron ||
+        h.y0 != f.cellX0 + apron || h.z0 != f.cellY0)
+        return "the heights are not of this tile";
+    std::size_t cell = 0;
+    for (std::uint32_t p = 0; p < pieces; ++p)
+    {
+        for (std::uint32_t run = h.pieceRuns[p]; run < h.pieceRuns[p + 1]; ++run)
+        {
+            for (int k = 0; k < h.runLen[run]; ++k)
+            {
+                std::uint32_t const i = pieceAt(h.runCol[run] + k + apron, h.runRow[run] + apron, p);
+                if (i == NO_FLOOR || cell >= h.heights.size() || h.heights[cell] != f.height[i])
+                    return "the heights do not hold piece " + std::to_string(p) + "'s cells";
+                ++cell;
+            }
+        }
+    }
+    if (static_cast<long long>(cell) != keptFloors || cell != h.heights.size())
+        return "the heights hold " + std::to_string(cell) + " cells, the pieces " + std::to_string(keptFloors);
+
+    // 5. the stage's own check of whole tiles agrees
+    if (!tile.check.Ok())
+        return "the stage's own check: " + tile.check.first;
+    if (static_cast<long long>(tile.check.sharedSteps) != shared)
+        return "the stage's own check counts " + std::to_string(tile.check.sharedSteps) +
+               " shared sides, there are " + std::to_string(shared);
+    return "";
+}
+
+bool sameBorders(Tile const& a, Tile const& b)
+{
+    MeshStage::Stage const& sa = a.borders.stage;
+    MeshStage::Stage const& sb = b.borders.stage;
+    if (sa.points != sb.points || sa.flags != sb.flags || sa.pieces.size() != sb.pieces.size() ||
+        a.borders.pieceOf != b.borders.pieceOf || a.heights.heights != b.heights.heights ||
+        a.heights.runCol != b.heights.runCol || sa.fields != sb.fields)
+        return false;
+    for (std::size_t p = 0; p < sa.pieces.size(); ++p)
+        if (sa.pieces[p].area != sb.pieces[p].area || sa.pieces[p].loops != sb.pieces[p].loops)
+            return false;
+    return true;
+}
+
+// a loop's corners in the tile's cells: lowest and highest x and z
+std::array<int, 4> loopBox(Tile const& t, std::vector<std::uint32_t> const& loop)
+{
+    int const across = t.built.floor.size + 1;
+    std::array<int, 4> box = { 1 << 30, 1 << 30, -1, -1 };
+    for (std::uint32_t point : loop)
+    {
+        int const px = static_cast<int>(t.borders.pointCorner[point]) % across - t.params.apron;
+        int const pz = static_cast<int>(t.borders.pointCorner[point]) / across - t.params.apron;
+        box = { std::min(box[0], px), std::min(box[1], pz), std::max(box[2], px), std::max(box[3], pz) };
+    }
+    return box;
+}
+
+void pieceScenes(std::string const& writeDir)
+{
+    Rules const r = rulesFor(4000);
+    int const cells = 180;
+    auto cellOf = [&r](double yards) { return static_cast<int>(std::floor(yards / r.cs)); };
+    PieceFacts facts;
+    auto scene = [&](std::string const& name, Geo const& geo, BorderParams const& params) -> Tile
+    {
+        facts = PieceFacts();
+        Tile t = tileOf(geo, r, cells, 0, 0, cells + 2 * params.apron, params);
+        check(t.ok, name + ": the borders are built (" + t.error + ")");
+        if (!t.ok)
+            return t;
+        std::string const fault = borderFault(t, facts);
+        check(fault.empty(), name + ": the pieces, loops and points by rule (" + fault + ")");
+        std::vector<std::uint8_t> bytes;
+        std::vector<std::uint8_t> floorBytes;
+        std::string error;
+        bool const written = MeshStage::serialize(t.borders.stage, bytes, error) &&
+                             MeshStage::serializeFloor(t.heights, floorBytes, error);
+        check(written, name + ": the stage file and its heights file take them (" + error + ")");
+        t.ok = fault.empty() && written;
+        return t;
+    };
+    BorderParams const bp = borderParams(r, 1);
+
+    {
+        // open ground beyond the tile: one piece whose loop is the tile's edge, every corner a point on the edge
+        Geo geo;
+        geo.flat(-5.0, -5.0, 30.0, 30.0, 3.37);
+        std::vector<MeshBorders::LinkInput> links(1);
+        float const cs = static_cast<float>(r.cs);
+        float const from[3] = { 0.0f, 5.0f * cs + 0.01f, 3.4f };
+        float const to[3] = { 12.0f, 12.0f, 3.4f };
+        std::copy(from, from + 3, links[0].from);
+        std::copy(to, to + 3, links[0].to);
+        BorderParams withLink = bp;
+        withLink.links = &links;
+        Tile const t = scene("open ground", geo, withLink);
+        if (t.ok)
+        {
+            MeshBorders::BorderStats const* const stats = &t.borders.stats;
+            auto const& loops = t.borders.stage.pieces[0].loops;
+            bool edge = stats->pieces == 1 && loops.size() == 1 && loops[0].size() == 4u * cells &&
+                        stats->junctions == 0 && stats->edgePoints == 4u * cells;
+            for (int s = 0; s < 4; ++s)
+                edge = edge && stats->edges[s].points == static_cast<std::uint32_t>(cells) + 1;
+            check(edge, "open ground: one piece, its loop the tile's edge cell by cell, shared with all four "
+                        "neighbours");
+            int flagged = 0;
+            for (std::size_t k = 0; k < t.borders.stage.flags.size(); ++k)
+                flagged += t.borders.stage.flags[k] == 6 && t.borders.pointCorner[k] == 6u + 183u ? 1 : 0;
+            check(stats->linkEnds == 1 && flagged == 1 && t.borders.stage.fields.size() == 3 &&
+                      t.borders.stage.fields[0].first == "links",
+                  "open ground: a link's end on the loop is flagged, the one inside the piece is not, the header "
+                  "holds the link");
+        }
+    }
+    {
+        // The exit's room with a pillar: one piece, one outer loop, one hole, as wide as the pillar and the bot's
+        // radius on every side. The hollow block also keeps the floor it encloses and its top, the smallest pieces
+        // a tile holds: counted, and dropped only where the run says so.
+        Geo geo;
+        geo.flat(2.03, 2.03, 22.03, 22.03, 1.11);
+        geo.box(11.27, 11.27, 12.27, 12.27, 0.61, 9.0);
+        Tile const t = scene("room with a pillar", geo, bp);
+        if (t.ok)
+        {
+            auto const& loops = t.borders.stage.pieces[0].loops;
+            int const p0 = cellOf(11.27) - r.radius;
+            int const p1 = cellOf(12.27) + r.radius + 1;
+            int const lo = cellOf(2.03) + 1 + r.radius;
+            int const hi = cellOf(22.03) - r.radius;
+            check(t.borders.stats.pieces == 1 && loops.size() == 2, "room with a pillar: one piece, one outer loop "
+                                                                    "and one hole");
+            check(loops.size() == 2 && loopBox(t, loops[1]) == std::array<int, 4>{ p0, p0, p1, p1 } &&
+                      loopBox(t, loops[0]) == std::array<int, 4>{ lo, lo, hi, hi } &&
+                      loops[0].size() == 4u * static_cast<unsigned>(hi - lo) && t.borders.stats.junctions == 0 &&
+                      t.borders.stats.edgePoints == 0,
+                  "room with a pillar: the outer loop is the room and the hole the pillar, each the bot's radius "
+                  "off the wall");
+        }
+        Geo block;
+        block.flat(2.03, 2.03, 22.03, 22.03, 1.11);
+        block.box(11.27, 11.27, 12.93, 12.93, 0.61, 9.0);
+        BorderParams counting = bp;
+        counting.smallIslandCells = 10;
+        Tile const kept = scene("room with a hollow block", block, counting);
+        if (kept.ok)
+            check(kept.borders.stats.pieces == 3 && kept.borders.stats.loops == 4 &&
+                      kept.borders.stats.islands == 3 && kept.borders.stats.smallIslands == 2 &&
+                      kept.borders.stats.smallIslandCells == 18 && kept.borders.stats.droppedCells == 0,
+                  "room with a hollow block: the two patches of nine cells are pieces, and counted as small");
+        BorderParams dropping = bp;
+        dropping.minIslandCells = 10;
+        Tile const dropped = scene("room with a hollow block, small islands dropped", block, dropping);
+        if (dropped.ok)
+            check(dropped.borders.stats.pieces == 1 && dropped.borders.stats.loops == 2 &&
+                      dropped.borders.stats.droppedIslands == 2 && dropped.borders.stats.droppedCells == 18 &&
+                      facts.dropped == 18,
+                  "room with a hollow block: a run that drops islands under ten cells drops the two and counts "
+                  "them");
+    }
+    {
+        // the exit's bridge over a road: two pieces, and where the deck's loop lies over the road's the two have
+        // points of their own
+        Geo geo;
+        geo.flat(-5.0, -5.0, 30.0, 30.0, 0.4);
+        geo.box(-5.0, 10.03, 30.0, 13.03, 4.1, 4.6);
+        Tile const t = scene("bridge over a road", geo, bp);
+        if (t.ok)
+        {
+            auto const& pieces = t.borders.stage.pieces;
+            check(pieces.size() == 2 && pieces[0].loops.size() == 1 && pieces[1].loops.size() == 1 &&
+                      pieces[0].loops[0].size() == 4u * cells && pieces[1].loops[0].size() == 2u * (cells + 13),
+                  "bridge over a road: two pieces, the road under the deck unbroken");
+            check(facts.levels == 28 && facts.shared == 0 && t.check.sharedSteps == 0 &&
+                      t.borders.stats.cuts == 0 && t.borders.stats.junctions == 4,
+                  "bridge over a road: deck and road share no point; where both reach the tile's edge each has "
+                  "its own (" + std::to_string(facts.levels) + " places), and the deck's four corners there are "
+                  "junctions (the deck, the floor beyond the edge, nothing)");
+        }
+    }
+    {
+        // The exit's ramp that winds over itself: three floors over the first landing, so three pieces; each cut
+        // runs across the ramp where it comes over the floor below (no strip of the upper turn is left on the
+        // lower one), and both sides of a cut share its points.
+        Geo geo;
+        double const in = 3.0;
+        double const out = 6.2;
+        double const c = 12.0;
+        double const rise = 1.5;
+        for (int k = 0; k < 8; ++k)
+        {
+            double const h = 1.0 + rise * k;
+            switch (k % 4)
+            {
+                case 0:
+                    geo.flat(c - out, c - out, c - in, c - in, h);
+                    geo.sheet(c - in, c - out, c + in, c - in, h, h, h + rise, h + rise);
+                    break;
+                case 1:
+                    geo.flat(c + in, c - out, c + out, c - in, h);
+                    geo.sheet(c + in, c - in, c + out, c + in, h, h + rise, h + rise, h);
+                    break;
+                case 2:
+                    geo.flat(c + in, c + in, c + out, c + out, h);
+                    geo.sheet(c - in, c + in, c + in, c + out, h + rise, h + rise, h, h);
+                    break;
+                default:
+                    geo.flat(c - out, c + in, c - in, c + out, h);
+                    geo.sheet(c - out, c - in, c - in, c + in, h + rise, h, h, h + rise);
+                    break;
+            }
+        }
+        geo.flat(c - out, c - out, c - in, c - in, 1.0 + rise * 8);
+        Tile const t = scene("winding ramp", geo, bp);
+        if (t.ok)
+        {
+            int const width = cellOf(c - in) - cellOf(c - out) + 1;
+            check(t.borders.stats.pieces == 3 && t.borders.stats.cuts == 2 && facts.cut == 1 &&
+                      t.borders.stats.loops == 3,
+                  "winding ramp: cut into three pieces, none with a hole (" +
+                      std::to_string(t.borders.stats.pieces) + " pieces, " + std::to_string(t.borders.stats.cuts) +
+                      " cuts)");
+            check(facts.shared > 0 && facts.shared <= 2 * width,
+                  "winding ramp: the two cuts run across the ramp (" + std::to_string(facts.shared) +
+                      " cell sides, the ramp is " + std::to_string(width) + " cells wide)");
+            // the floors of the upper turn that the lower turn's piece holds over the first landing
+            auto overLanding = [&](Tile const& tile)
+            {
+                TileFloor const& f = tile.built.floor;
+                int const corner = cellOf(c - out) + 8 + tile.params.apron;
+                std::uint32_t const lower = tile.borders.pieceOf[firstAt(f, corner, corner)];
+                long long count = 0;
+                for (int z = tile.params.apron; z < cellOf(c - in) + tile.params.apron; ++z)
+                    for (int x = tile.params.apron; x <= cellOf(c - in) + tile.params.apron; ++x)
+                        for (int k = 0; k < floorsAt(f, x, z); ++k)
+                        {
+                            std::uint32_t const i = firstAt(f, x, z) + static_cast<std::uint32_t>(k);
+                            count += tile.borders.pieceOf[i] == lower && yardsOf(f, i) > 4.0 ? 1 : 0;
+                        }
+                return count;
+            };
+            BorderParams plain = bp;
+            plain.selfReach = 1;
+            Tile const strip = scene("winding ramp, cut only in the column", geo, plain);
+            if (strip.ok)
+                check(overLanding(t) == 0 && overLanding(strip) > 0,
+                      "winding ramp: the cut runs where the upper turn comes over the landing; without the reach "
+                      "a strip of the upper turn stays with the lower one over the landing's edge (" +
+                          std::to_string(overLanding(strip)) + " cells; with it " + std::to_string(overLanding(t)) +
+                          ")");
+        }
+    }
+    {
+        // the exit's pond: the shore is the same points for water and ground, in the water's loop and in the hole
+        // of the bank; the bed under the water is a piece of its own with its own points
+        Geo geo;
+        double const rim = 5.03;
+        double const bedY = 2.03;
+        double const level = 4.07;
+        geo.flat(-5.0, -5.0, 30.0, 4.0, rim);
+        geo.flat(-5.0, 20.0, 30.0, 30.0, rim);
+        geo.flat(-5.0, 4.0, 4.0, 20.0, rim);
+        geo.flat(20.0, 4.0, 30.0, 20.0, rim);
+        double const outer[4][3] = { { 4.0, rim, 4.0 }, { 4.0, rim, 20.0 }, { 20.0, rim, 20.0 },
+                                     { 20.0, rim, 4.0 } };
+        double const inner[4][3] = { { 9.0, bedY, 9.0 }, { 9.0, bedY, 15.0 }, { 15.0, bedY, 15.0 },
+                                     { 15.0, bedY, 9.0 } };
+        for (int k = 0; k < 4; ++k)
+        {
+            int const next = (k + 1) % 4;
+            geo.face(outer[k], outer[next], inner[next]);
+            geo.face(outer[k], inner[next], inner[k]);
+        }
+        geo.flat(9.0, 9.0, 15.0, 15.0, bedY);
+        geo.liquid(4.0, 4.0, 20.0, 20.0, level, MeshRules::AREA_WATER);
+        Tile const t = scene("pond", geo, bp);
+        if (t.ok)
+        {
+            auto const& pieces = t.borders.stage.pieces;
+            MeshStage::Piece const* bank = nullptr;
+            MeshStage::Piece const* water = nullptr;
+            MeshStage::Piece const* bed = nullptr;
+            for (MeshStage::Piece const& piece : pieces)
+            {
+                if (piece.area == MeshRules::AREA_WATER)
+                    water = &piece;
+                else if (piece.loops.size() == 2)
+                    bank = &piece;
+                else
+                    bed = &piece;
+            }
+            check(pieces.size() == 3 && bank && water && bed && water->loops.size() == 1 && bed->loops.size() == 1,
+                  "pond: the bank with one hole, the water and the bed are three pieces");
+            if (pieces.size() == 3 && bank && water && bed)
+            {
+                std::vector<std::uint32_t> shore = water->loops[0];
+                std::vector<std::uint32_t> hole = bank->loops[1];
+                std::sort(shore.begin(), shore.end());
+                std::sort(hole.begin(), hole.end());
+                std::vector<std::uint32_t> under;
+                std::vector<std::uint32_t> bedLoop = bed->loops[0];
+                std::sort(bedLoop.begin(), bedLoop.end());
+                std::set_intersection(shore.begin(), shore.end(), bedLoop.begin(), bedLoop.end(),
+                                      std::back_inserter(under));
+                check(shore == hole && static_cast<std::size_t>(facts.shared) == shore.size() &&
+                          t.check.sharedSteps == shore.size() && shore.size() > 300,
+                      "pond: the shore is the same points for water and ground (" + std::to_string(shore.size()) +
+                          " points, each cell side shared)");
+                check(under.empty() && t.borders.stats.cuts == 0, "pond: the bed under the water has points of "
+                                                                  "its own");
+            }
+
+            // what the stage's own check catches on a whole tile: one fault each
+            auto broken = [&t](auto const& breakIt)
+            {
+                Tile bad = t;
+                breakIt(bad);
+                return MeshBorders::checkBorders(bad.built.floor, bad.params, bad.borders, bad.heights);
+            };
+            std::size_t bankAt = 0;
+            std::size_t waterAt = 0;
+            for (std::size_t k = 0; k < pieces.size(); ++k)
+            {
+                bankAt = pieces[k].loops.size() == 2 ? k : bankAt;
+                waterAt = pieces[k].area == MeshRules::AREA_WATER ? k : waterAt;
+            }
+            BorderCheck const turnedHole = broken([bankAt](Tile& bad)
+            {
+                auto& hole = bad.borders.stage.pieces[bankAt].loops[1];
+                std::reverse(hole.begin(), hole.end());
+            });
+            BorderCheck const noHole = broken([bankAt](Tile& bad)
+            {
+                bad.borders.stage.pieces[bankAt].loops.pop_back();
+            });
+            BorderCheck const swapped = broken([waterAt](Tile& bad)
+            {
+                auto& loop = bad.borders.stage.pieces[waterAt].loops[0];
+                std::swap(loop[1], loop[2]);
+            });
+            auto ownShore = [waterAt](Tile& bad)
+            {
+                // the water gets a point of its own on the shore
+                MeshStage::Stage& st = bad.borders.stage;
+                std::uint32_t const old = st.pieces[waterAt].loops[0][0];
+                st.pieces[waterAt].loops[0][0] = static_cast<std::uint32_t>(st.flags.size());
+                for (int k = 0; k < 3; ++k)
+                    st.points.push_back(st.points[old * 3ull + static_cast<std::size_t>(k)]);
+                st.flags.push_back(st.flags[old]);
+                bad.borders.pointCorner.push_back(bad.borders.pointCorner[old]);
+            };
+            BorderCheck const twoShores = broken(ownShore);
+            BorderCheck const lostFloor = broken([](Tile& bad)
+            {
+                for (std::uint32_t& piece : bad.borders.pieceOf)
+                {
+                    if (piece == NO_PIECE)
+                        continue;
+                    piece = NO_PIECE;
+                    break;
+                }
+            });
+            Tile bad = t;
+            ownShore(bad);
+            PieceFacts ignored;
+            check(turnedHole.crossings > 0 && noHole.floorMismatch > 0 && swapped.openLoops > 0 &&
+                      twoShores.unsharedBorders > 0 && lostFloor.unpieced > 0 && !borderFault(bad, ignored).empty(),
+                  "pond: the stage's check of whole tiles catches a hole turned round, a hole left out, a loop out "
+                  "of step, a shore of two sets of points and a floor in no piece");
+
+            if (!writeDir.empty())
+            {
+                std::string error;
+                bool const ok =
+                    MeshStage::writeFile(writeDir + "/" + MeshStage::fileName(0, 31, 31), t.borders.stage, error) &&
+                    MeshStage::writeFloorFile(writeDir + "/" + MeshStage::floorFileName(0, 31, 31), t.heights, error);
+                std::cout << (ok ? "wrote the pond's stage and heights files to " + writeDir : "FAIL writing: " + error)
+                          << "\n";
+            }
+        }
+    }
+    {
+        // floors stacked four high: four pieces, each the tile's edge at its own height
+        Geo geo;
+        geo.flat(-5.0, -5.0, 30.0, 30.0, 0.3);
+        for (double h : { 2.6, 6.1, 9.6 })
+            geo.box(-5.0, -5.0, 30.0, 30.0, h - 0.4, h);
+        Tile const t = scene("stacked floors", geo, bp);
+        if (t.ok)
+            check(t.borders.stats.pieces == 4 && t.borders.stats.points == 16u * cells &&
+                      facts.levels == 4ll * cells,
+                  "stacked floors: four pieces, each with its own points over the same places");
+    }
+}
+
+// A floor's table made by hand, a letter a cell ('.' none): the letter is the floor's height in steps of three
+// cells, the climb is four, so neighbours a letter apart are joined
+Tile handTile(std::vector<std::string> const& rows)
+{
+    Tile t;
+    TileFloor& f = t.built.floor;
+    f.size = static_cast<int>(rows.size());
+    f.cellSize = 0.5;
+    f.cellHeight = 0.25;
+    f.first.push_back(0);
+    for (std::string const& row : rows)
+    {
+        for (char cell : row)
+        {
+            if (cell != '.')
+            {
+                f.height.push_back(static_cast<std::uint16_t>((cell - 'a') * 3));
+                f.area.push_back(MeshRules::AREA_GROUND);
+            }
+            f.first.push_back(f.Floors());
+        }
+    }
+    f.link.assign(f.height.size() * 4, MeshBorders::LINK_NONE);
+    int const dx[4] = { -1, 0, 1, 0 };
+    int const dz[4] = { 0, 1, 0, -1 };
+    for (int z = 0; z < f.size; ++z)
+    {
+        for (int x = 0; x < f.size; ++x)
+        {
+            for (int dir = 0; dir < 4; ++dir)
+            {
+                int const nx = x + dx[dir];
+                int const nz = z + dz[dir];
+                if (nx < 0 || nz < 0 || nx >= f.size || nz >= f.size || !floorsAt(f, x, z) || !floorsAt(f, nx, nz))
+                    continue;
+                std::uint32_t const i = firstAt(f, x, z);
+                if (std::abs(static_cast<int>(f.height[i]) - static_cast<int>(f.height[firstAt(f, nx, nz)])) <= 4)
+                    f.link[i * 4ull + static_cast<std::size_t>(dir)] = 0;
+            }
+        }
+    }
+    t.params.walkableClimb = 4;
+    t.params.tileX = 31;
+    t.params.tileY = 31;
+    return t;
+}
+
+void handTables()
+{
+    PieceFacts facts;
+    auto made = [&facts](std::string const& name, Tile& t)
+    {
+        facts = PieceFacts();
+        bordersOf(t);
+        std::string const fault = t.ok ? borderFault(t, facts) : t.error;
+        check(fault.empty(), name + ": the pieces, loops and points by rule (" + fault + ")");
+        return fault.empty();
+    };
+    {
+        Tile t = handTile({ "a.", ".a" });
+        if (made("two cells corner to corner", t))
+            check(t.borders.stats.pieces == 2 && t.borders.stats.points == 7 && t.borders.stats.junctions == 1 &&
+                      facts.levels == 0,
+                  "two cells corner to corner: two pieces that share the corner's point, a junction");
+    }
+    {
+        Tile t = handTile({ ".aaa", ".a.a", "..aa", "...." });
+        if (made("a piece that touches itself round a hole", t))
+            check(t.borders.stats.pieces == 1 && t.borders.stats.loops == 1 && facts.touches == 1 &&
+                      t.borders.stage.pieces[0].loops[0].size() == 16 && t.borders.stats.points == 15 &&
+                      t.borders.stats.junctions == 1,
+                  "a piece that touches itself round a hole: one piece and one loop, which walks the hole too and "
+                  "passes the corner twice, never through itself");
+    }
+    {
+        Tile t = handTile({ ".bcd", ".a.e", "..gf", "...." });
+        if (made("a floor that comes back to its own corner higher up", t))
+            check(t.borders.stats.pieces == 2 && t.borders.stats.cuts == 1 && facts.levels == 1 &&
+                      facts.touches == 0,
+                  "a floor that comes back to its own corner higher up: cut there, the corner has two points");
+    }
+    {
+        Tile t = handTile({ "aa", ".." });
+        t.built.floor.link[1 * 4 + 0] = MeshBorders::LINK_NONE;
+        if (made("a link one way only", t))
+            check(t.borders.stats.pieces == 2 && t.borders.stats.oneWayLinks == 1 && facts.shared == 0,
+                  "a link one way only: a border, and counted");
+    }
+}
+
+void randomPieces(std::uint64_t seed, int scenes)
+{
+    int const perEdges[3] = { 4000, 2000, 8000 };
+    PieceFacts facts;
+    long long faults = 0;
+    long long windowRed = 0;
+    long long again = 0;
+    long long edgeRed = 0;
+    long long edgePoints = 0;
+    long long islands = 0;
+    for (int s = 0; s < scenes; ++s)
+    {
+        Rules const r = rulesFor(perEdges[s % 3]);
+        Rng rng(seed * 1000003ull + static_cast<std::uint64_t>(s));
+        int const cells = 96 + rng.below(64);
+        std::int64_t const x0 = rng.below(140000) - 70000;
+        std::int64_t const z0 = rng.below(140000) - 70000;
+        double const base = rng.range(-60.0, 300.0);
+        Geo const geo = randomScene(rng.next(), r, cells, x0, z0, base);
+        std::string const name = "pieces of scene " + std::to_string(s) + " (" + std::to_string(r.perEdge) + ")";
+        BorderParams bp = borderParams(r, 1);
+        bp.minIslandCells = s % 2 ? 0 : 20;
+        bp.smallIslandCells = 3600;
+
+        Tile const whole = tileOf(geo, r, cells, x0, z0, cells + 2, bp);
+        std::string fault = whole.ok ? borderFault(whole, facts) : whole.error;
+        if (!fault.empty())
+        {
+            ++faults;
+            std::cout << "FAIL " << name << ": " << fault << "\n";
+            continue;
+        }
+        islands += whole.borders.stats.smallIslands;
+
+        // the same borders from another window size, and from a second run
+        Tile const windowed = tileOf(geo, r, cells, x0, z0, 37, bp);
+        windowRed += windowed.ok && sameBorders(whole, windowed) ? 0 : 1;
+        Tile const second = tileOf(geo, r, cells, x0, z0, cells + 2, bp);
+        again += second.ok && sameBorders(whole, second) ? 0 : 1;
+
+        // two tiles side by side write the same points along their edge: counted and hashed in each header, and
+        // the points themselves
+        int const half = cells / 2;
+        Tile const left = tileOf(geo, r, half, x0, z0, 41, bp);
+        Tile const right = tileOf(geo, r, half, x0 + half, z0, half + 2, bp);
+        bool same = left.ok && right.ok && left.check.Ok() && right.check.Ok() &&
+                    left.borders.stats.edges[2].points == right.borders.stats.edges[0].points &&
+                    left.borders.stats.edges[2].hash == right.borders.stats.edges[0].hash;
+        if (same)
+        {
+            auto onEdge = [half](Tile const& t, int px)
+            {
+                std::set<std::array<float, 3>> points;
+                for (std::size_t k = 0; k < t.borders.pointCorner.size(); ++k)
+                    if (static_cast<int>(t.borders.pointCorner[k]) % (half + 3) == px)
+                        points.insert({ t.borders.stage.points[k * 3], t.borders.stage.points[k * 3 + 1],
+                                        t.borders.stage.points[k * 3 + 2] });
+                return points;
+            };
+            std::set<std::array<float, 3>> const a = onEdge(left, half + 1);
+            std::set<std::array<float, 3>> const b = onEdge(right, 1);
+            std::vector<std::array<float, 3>> both;
+            std::set_intersection(a.begin(), a.end(), b.begin(), b.end(), std::back_inserter(both));
+            same = both.size() == left.borders.stats.edges[2].points;
+            edgePoints += static_cast<long long>(both.size());
+        }
+        if (!same)
+        {
+            ++edgeRed;
+            std::cout << "FAIL " << name << ": two tiles side by side differ along their edge\n";
+        }
+    }
+    check(faults == 0, "random scenes: the pieces, loops and points by rule, and the stage's own check agrees");
+    check(windowRed == 0 && again == 0, "random scenes: the borders are the same for another window size and in a "
+                                        "second run (" + std::to_string(windowRed) + " and " +
+                                            std::to_string(again) + " of " + std::to_string(scenes) + " differ)");
+    check(edgeRed == 0 && edgePoints > 0, "random scenes: two tiles side by side write the same points along "
+                                          "their edge (" + std::to_string(edgePoints) + " points)");
+    check(facts.shared > 0 && facts.junctions > 0 && facts.levels > 0 && facts.holes > 0 && facts.dropped > 0,
+          "random scenes: they hold shared borders, junctions, floors above each other, holes and dropped islands");
+    std::cout << "random pieces: " << facts.pieces << " pieces, " << facts.holes << " holes, " << facts.cut
+              << " floors cut, " << facts.shared << " shared cell sides, " << facts.junctions << " junctions, "
+              << facts.touches << " touches, " << facts.levels << " places with floors above each other, "
+              << facts.dropped << " cells dropped, " << islands << " islands under 3600 cells\n";
+}
+
+// the bench's borders: the tile's pieces, loops and points, its heights, the stage's own check and both files' bytes
+void benchBorders(TileFloor const& floor, Rules const& r)
+{
+    BorderParams bp = borderParams(r, 1);
+    bp.tileX = 48;
+    bp.tileY = 30;
+    unsigned const scale = static_cast<unsigned>(r.perEdge / 2000);
+    bp.smallIslandCells = 3600u * scale * scale;
+    Borders borders;
+    MeshStage::FloorHeights heights;
+    std::string error;
+    auto mark = std::chrono::steady_clock::now();
+    auto lap = [&mark]()
+    {
+        auto const now = std::chrono::steady_clock::now();
+        double const seconds = std::chrono::duration<double>(now - mark).count();
+        mark = now;
+        return seconds;
+    };
+    if (!MeshBorders::buildBorders(floor, bp, borders, error))
+    {
+        std::cout << "bench: the borders are refused, " << error << "\n";
+        return;
+    }
+    lap();
+    bool const heightsOk = MeshBorders::floorHeights(floor, bp, borders, heights, error);
+    double const heightsSeconds = lap();
+    BorderCheck const check = MeshBorders::checkBorders(floor, bp, borders, heights);
+    double const checkSeconds = lap();
+    std::vector<std::uint8_t> bytes;
+    std::vector<std::uint8_t> floorBytes;
+    bool const written = heightsOk && MeshStage::serialize(borders.stage, bytes, error) &&
+                         MeshStage::serializeFloor(heights, floorBytes, error);
+    double const writeSeconds = lap();
+    double commitMb = 0.0;
+    double const peakMb = peakMemoryMb(commitMb);
+    MeshBorders::BorderStats const& s = borders.stats;
+    std::printf("bench borders: %u pieces (%u cuts), %u loops, %u points on %llu cell sides, %u junctions, %u on the "
+                "tile's edge; %u islands, %u of them under %u cells (%llu cells); %llu one-way links, %u stacked "
+                "corners\n",
+                s.pieces, s.cuts, s.loops, s.points, static_cast<unsigned long long>(s.steps), s.junctions,
+                s.edgePoints, s.islands, s.smallIslands, bp.smallIslandCells,
+                static_cast<unsigned long long>(s.smallIslandCells), static_cast<unsigned long long>(s.oneWayLinks),
+                s.stackedCorners);
+    std::printf("bench borders: pieces %.1f s, loops and points %.1f s, heights %.1f s, the stage's check %.1f s "
+                "(%s%s), both files' bytes %.1f s (%s%s): stage file %.1f MB, heights file %.1f MB; peak working set "
+                "%.0f MB, peak commit %.0f MB\n",
+                s.pieceSeconds, s.loopSeconds, heightsSeconds, checkSeconds, check.Ok() ? "no fault" : "FAULT: ",
+                check.first.c_str(), writeSeconds, written ? "taken" : "REFUSED: ", written ? "" : error.c_str(),
+                static_cast<double>(bytes.size()) / 1048576.0, static_cast<double>(floorBytes.size()) / 1048576.0,
+                peakMb, commitMb);
 }
 } // namespace
 
@@ -1378,6 +2573,7 @@ int main(int argc, char** argv)
     int benchCells = 0;
     int window = 1000;
     std::string writeTo;
+    std::string writeTile;
     for (int i = 1; i < argc; i += 2)
     {
         std::string const key = argv[i];
@@ -1392,10 +2588,12 @@ int main(int argc, char** argv)
             window = std::atoi(value);
         else if (value && key == "--write")
             writeTo = value;
+        else if (value && key == "--write-tile")
+            writeTile = value;
         else
         {
-            std::cout << "usage: mesh-borders-selftest [--seed N] [--scenes N] [--write FILE] [--bench CELLS "
-                         "[--window N]]\n";
+            std::cout << "usage: mesh-borders-selftest [--seed N] [--scenes N] [--write FILE] "
+                         "[--write-tile DIR] [--bench CELLS [--window N]]\n";
             return 2;
         }
     }
@@ -1406,6 +2604,9 @@ int main(int argc, char** argv)
     limits();
     randomScenes(seed, scenes);
     writer(writeTo);
+    pieceScenes(writeTile);
+    handTables();
+    randomPieces(seed, scenes);
     std::cout << "mesh-borders: " << passed << " passed, " << failed << " failed\n";
     return failed ? 1 : 0;
 }
