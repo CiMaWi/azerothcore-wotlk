@@ -701,6 +701,12 @@ public:
             _open.pop_back();
             if (several && !several->ends.empty() && key > bound)
                 break;  // the list is left in the order of cost and estimate: every end still to come is dearer
+            if (_settings.maxCost > 0.0 && key > _settings.maxCost)
+            {
+                // rule 10: in the same order, every way still to come costs more than the bound
+                answer.status = Status::TOO_LONG;
+                break;
+            }
             if (_nodes[index].step == Step::END)
             {
                 if (!several)
@@ -745,6 +751,14 @@ public:
                                 _table.Bytes();
         answer.counters.polysTouched = _touched;
         return answer;
+    }
+
+    // JudgePlace's answer.
+    PlaceFault Judge(Place const& place, bool start, double& off)
+    {
+        View view;
+        off = 0.0;
+        return _settings.filter ? Fault(place, view, start, off) : PlaceFault::NO_FILTER;
     }
 
 private:
@@ -837,18 +851,26 @@ private:
     // connection, and holds it within PLACE_SLACK.
     bool Good(Place const& place, View& view, bool start)
     {
+        double off = 0.0;
+        return Fault(place, view, start, off) == PlaceFault::NONE;
+    }
+
+    // Why a place is not good, or NONE. off: how far outside its polygon the position lies on the map (0 inside).
+    PlaceFault Fault(Place const& place, View& view, bool start, double& off)
+    {
+        off = 0.0;
         dtMeshTile const* tile = nullptr;
         dtPoly const* poly = nullptr;
         if (!place.ref || dtStatusFailed(_mesh.getTileAndPolyByRef(place.ref, &tile, &poly)) || !tile || !poly)
-            return false;
+            return PlaceFault::NO_POLYGON;
         if (poly->getType() == DT_POLYTYPE_OFFMESH_CONNECTION)
-            return false;
+            return PlaceFault::CONNECTION;
         if (!_settings.filter->passFilter(place.ref, tile, poly) &&
             !(start && _settings.startFilter && _settings.startFilter->passFilter(place.ref, tile, poly)))
-            return false;
+            return PlaceFault::NOT_FLOOR;
         Fill(view, place.ref, tile, poly);
         if (view.count < 3)
-            return false;
+            return PlaceFault::FEW_VERTICES;
         Vec const at = MapOf(place.pos);
         Vec low = view.v[0];
         Vec high = view.v[0];
@@ -859,11 +881,11 @@ private:
             low = {std::min(low.x, a.x), std::min(low.z, a.z)};
             high = {std::max(high.x, a.x), std::max(high.z, a.z)};
             double const length = Dist(a, b);
-            if (length > 0.0 && Cross(b - a, at - a) / length > PLACE_SLACK)
-                return false;
+            if (length > 0.0)
+                off = std::max(off, Cross(b - a, at - a) / length);
         }
-        return at.x >= low.x - PLACE_SLACK && at.x <= high.x + PLACE_SLACK && at.z >= low.z - PLACE_SLACK &&
-               at.z <= high.z + PLACE_SLACK;
+        off = std::max({off, low.x - at.x, at.x - high.x, low.z - at.z, at.z - high.z});
+        return off > PLACE_SLACK ? PlaceFault::OUTSIDE : PlaceFault::NONE;
     }
 
     // The place itself when the polygon holds it, else the polygon's nearest point: the search walks from there.
@@ -2160,6 +2182,16 @@ Answer FindPath(dtNavMesh const& mesh, Settings const& settings, Place const& st
 {
     Search search(mesh, settings, rims);
     return search.Run(start, &goal, 1, true, pieces);
+}
+
+PlaceFault JudgePlace(dtNavMesh const& mesh, Settings const& settings, Place const& place, bool start, double* off)
+{
+    Search search(mesh, settings, nullptr);
+    double outside = 0.0;
+    PlaceFault const fault = search.Judge(place, start, outside);
+    if (off)
+        *off = outside;
+    return fault;
 }
 
 Answer FindNearest(dtNavMesh const& mesh, Settings const& settings, Place const& start, std::vector<Place> const& ends,

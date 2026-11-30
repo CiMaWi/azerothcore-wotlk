@@ -902,6 +902,8 @@ char const* Name(Status status)
             return "BAD_INPUT";
         case Status::LIMIT:
             return "LIMIT";
+        case Status::TOO_LONG:
+            return "TOO_LONG";
     }
     return "?";
 }
@@ -4270,6 +4272,68 @@ int Run(Options const& options)
     }
 
     int const harnessFailed = failed;
+    // ----- the cost bound (rule 10), on every case with a way: a bound at the way's cost leaves the answer; a bound
+    // half a yard below it answers TOO_LONG, with no more nodes than the search without a bound made; a bound below
+    // the straight distance ends at the first node. And a bad place is told by its fault.
+    {
+        int bounded = 0;
+        int straight = 0;
+        for (Case const& c : cases)
+        {
+            if (c.outward || c.wantStatus != Status::FOUND)
+                continue;
+            Settings settings;
+            settings.filter = &FilterOf(c.filter);
+            settings.waterEntryPenalty = c.penalty;
+            settings.waterRule = c.rule;
+            settings.waterEntriesCounted = c.counted;
+            Answer const whole = FindPath(*c.mesh->nav, settings, c.start, c.ends.front());
+            if (whole.status != Status::FOUND)
+                continue;
+            Check(JudgePlace(*c.mesh->nav, settings, c.start, true) == PlaceFault::NONE &&
+                      JudgePlace(*c.mesh->nav, settings, c.ends.front(), false) == PlaceFault::NONE,
+                  "bound, " + c.name + ": the places of a way have no fault");
+            settings.maxCost = whole.cost + 0.01;
+            Answer const within = FindPath(*c.mesh->nav, settings, c.start, c.ends.front());
+            Check(within.status == Status::FOUND && std::fabs(within.cost - whole.cost) < 1e-6 &&
+                      within.points.size() == whole.points.size(),
+                  "bound, " + c.name + ": a bound at the way's cost leaves the way");
+            if (whole.cost <= 1.0)
+                continue;
+            settings.maxCost = whole.cost - 0.5;
+            Answer const beyond = FindPath(*c.mesh->nav, settings, c.start, c.ends.front());
+            Check(beyond.status == Status::TOO_LONG && beyond.points.empty() &&
+                      beyond.counters.nodesMade <= whole.counters.nodesMade,
+                  "bound, " + c.name + ": half a yard below the way's cost is TOO_LONG, with no more nodes");
+            ++bounded;
+            double const line = std::hypot(double(c.start.pos[0]) - c.ends.front().pos[0],
+                                           double(c.start.pos[2]) - c.ends.front().pos[2]);
+            if (line <= 1.0)
+                continue;
+            settings.maxCost = line - 0.5;
+            Answer const close = FindPath(*c.mesh->nav, settings, c.start, c.ends.front());
+            Check(close.status == Status::TOO_LONG && close.counters.nodesMade <= 1,
+                  "bound, " + c.name + ": a bound below the straight distance ends at the first node");
+            ++straight;
+        }
+        Check(bounded >= 20 && straight >= 20, "bound: cases with a way of more than a yard");
+        if (!cases.empty())
+        {
+            Case const& c = cases.front();
+            Settings settings;
+            settings.filter = &FilterOf(c.filter);
+            Place off = c.start;
+            off.pos[0] += 10000.0f;
+            double outside = 0.0;
+            Check(JudgePlace(*c.mesh->nav, settings, off, true, &outside) == PlaceFault::OUTSIDE && outside > 1000.0,
+                  "a place far outside its polygon: OUTSIDE, and how far");
+            off.ref = 0;
+            Check(JudgePlace(*c.mesh->nav, settings, off, true) == PlaceFault::NO_POLYGON, "a place without a polygon");
+            settings.filter = nullptr;
+            Check(JudgePlace(*c.mesh->nav, settings, c.start, true) == PlaceFault::NO_FILTER,
+                  "a place without a filter");
+        }
+    }
     // ----- a fold: from one floor to the other over the edge both are linked to, both ways
     for (int south : {0, 12})
     {

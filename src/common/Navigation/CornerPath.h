@@ -107,6 +107,13 @@
 //     For a start that is no floor (rule 1) the floor polygons its links name stand for it in the pieces.
 //     There is no limit that answers "no connection": a search that gives up answers Status::LIMIT.
 //
+// 10. A cost bound. With Settings::maxCost above 0 the search answers only a way that costs no more. It stops once
+//     the cheapest place it could go on from costs more than the bound together with its estimate, and that estimate
+//     never exceeds what the rest of a way costs. So Status::TOO_LONG is exact: no way of that cost or less exists,
+//     and a dearer one may. It is the bound of a caller that wants no longer way (a way of at most so many yards):
+//     such a search costs what lies within the bound, not the whole piece of floor its two places lie on. Places the
+//     pieces hold apart are NO_CONNECTION as without a bound.
+//
 // What the rules lean on: two things about the mesh, which Detour's own searches need as well.
 //
 // Every polygon is convex on the map. The search takes the straight line between two points of a polygon's border for
@@ -150,7 +157,8 @@ enum class Status : std::uint8_t
     FOUND,          // a way of the lowest cost
     NO_CONNECTION,  // no way exists (rule 9)
     BAD_INPUT,      // no filter, a start or an end that is not a place on the floor, or settings out of range
-    LIMIT           // the search gave up at Settings::maxNodes; nothing is known
+    LIMIT,          // the search gave up at Settings::maxNodes; nothing is known
+    TOO_LONG        // no way costs Settings::maxCost or less (rule 10); a dearer one may exist
 };
 
 // A start or an end: a position and the polygon it lies in. The polygon is named, never looked up by position: two
@@ -194,6 +202,8 @@ struct Settings
     std::uint32_t waterEntriesCounted = 3;
     // 0: no limit. Else the search answers Status::LIMIT once it has made this many nodes without an answer.
     std::size_t maxNodes = 0;
+    // 0: no bound. Else the search answers no way that costs more, and Status::TOO_LONG when there is none (rule 10).
+    double maxCost = 0.0;
 };
 
 enum class PointKind : std::uint8_t
@@ -429,6 +439,22 @@ NearestEnds FindNearestEnds(dtNavMesh const& mesh, Settings const& settings, Pla
                             std::vector<Place> const& ends, std::size_t most, double reach,
                             Pieces const* pieces = nullptr, Rims const* rims = nullptr);
 
+// Why the search does not take a place (Status::BAD_INPUT), for a caller's log.
+enum class PlaceFault : std::uint8_t
+{
+    NONE,          // a good place
+    NO_FILTER,     // the settings name no filter
+    NO_POLYGON,    // the mesh holds no polygon of that reference
+    CONNECTION,    // the polygon is an off-mesh connection
+    NOT_FLOOR,     // the filter does not pass the polygon (nor, for a start, Settings::startFilter)
+    FEW_VERTICES,  // the polygon has fewer than three vertices
+    OUTSIDE        // the position lies more than PLACE_SLACK outside the polygon on the map
+};
+// Judges one place as the search does. off, when given: how far outside its polygon the position lies on the map, in
+// yards (0 inside). A polygon that winds the other way than the mesh's (the header's second property) holds no
+// position: every point inside it is OUTSIDE.
+PlaceFault JudgePlace(dtNavMesh const& mesh, Settings const& settings, Place const& place, bool start,
+                      double* off = nullptr);
 // What the entries into water of one way cost under the settings' rule (rule 6), in yards: `entries` of them, on a way
 // whose end lies in water or not. An answer's cost is its mapLength plus this.
 double WaterCost(Settings const& settings, std::size_t entries, bool endInWater);

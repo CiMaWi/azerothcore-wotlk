@@ -192,6 +192,21 @@ namespace MMAP
 
         dtTileRef tileRef = 0;
 
+        // Detour reads a polygon's detail mesh without asking whether the tile has one (findNearestPoly,
+        // getPolyHeight). A tile that dtCreateNavMeshData wrote has one per polygon that is no off-mesh connection, a
+        // fan where the generator gave none; a tile written any other way without them is not loaded (pathing
+        // PA115d2).
+        dtMeshHeader const* written = (dtMeshHeader const*)data;
+        if (written->detailMeshCount + written->offMeshConCount != written->polyCount)
+        {
+            LOG_ERROR("maps",
+                      "MMAP:loadMap: {:03}{:02}{:02}.mmtile has {} detail meshes for {} polygons, {} of them off-mesh "
+                      "connections: not loaded",
+                      mapId, x, y, written->detailMeshCount, written->polyCount, written->offMeshConCount);
+            dtFree(data);
+            return false;
+        }
+
         // memory allocated for data is now managed by detour, and will be deallocated when the tile is removed
         if (dtStatusSucceed(navMesh->addTile(data, fileHeader.size, DT_TILE_FREE_DATA, 0, &tileRef)))
         {

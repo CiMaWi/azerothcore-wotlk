@@ -96,10 +96,12 @@ class PathGenerator
         // when set, it skips paths with too high slopes (doesn't work with StraightPath enabled)
         void SetSlopeCheck(bool checkSlope) { _slopeCheck = checkSlope; }
         void SetUseStraightPath(bool useStraightPath) { _useStraightPath = useStraightPath; }
+        // The longest way the caller wants, in yards (flee, charge, a random walk). For a unit of the corner search
+        // it is the search's cost bound (CornerSearch, below); for any other the old search's point limit.
         void SetPathLengthLimit(float distance)
         {
             _pointPathLimit = std::min<uint32>(uint32(distance/SMOOTH_PATH_STEP_SIZE), MAX_POINT_PATH_LENGTH);
-            _pathLengthLimited = true;
+            _lengthLimit = distance;
         }
         void SetUseRaycast(bool useRaycast) { _useRaycast = useRaycast; }
         // Adjust per-terrain Detour traversal cost on the active query
@@ -147,9 +149,19 @@ class PathGenerator
         // deck and SetUseRaycast stay Detour's. What CalculatePath answers:
         // - a way: PATHFIND_NORMAL, GetSearchStatus DT_SUCCESS. The points are the unit's place, the way's turns and
         //   its end, with a point every SMOOTH_PATH_STEP_SIZE between two of them (SetUseStraightPath: none between)
-        //   at the mesh's height (Acore::NavHeights), then put on the ground by NormalizePath. Any length: the point
-        //   limit holds only after SetPathLengthLimit (then as before: a shortcut and PATHFIND_SHORT). With
+        //   at the mesh's height (Acore::NavHeights), then put on the ground by NormalizePath. Any length. With
         //   forceDest the asked point replaces the last one (PATHFIND_NORMAL | PATHFIND_NOT_USING_PATH, as before).
+        // - a length limit (SetPathLengthLimit; pathing PA115d2) is the search's cost bound: the caller wants a way
+        //   of so many yards at most, so the search looks no further than that (Acore::CornerPath, rule 10) and
+        //   prices water at nothing, the bound being the way's length on the map. A way within it is answered as
+        //   any way. When none is: PATHFIND_NOPATH | PATHFIND_SHORT, GetSearchStatus DT_BUFFER_TOO_SMALL, and the two
+        //   points nobody may walk (before: a way of more points than the limit was a straight line and
+        //   PATHFIND_SHORT, which flee walked). The search's cost is then what lies within the limit, wherever the
+        //   end's floor leads: a random walk's point under a city's floor cost a search of the whole piece.
+        // - the slope check (SetSlopeCheck: a feared player's flee) reads the way's points once they are on the ground
+        //   (before: the smoothing read the mesh's heights, which may err by its tolerance at both ends of a step).
+        //   The way ends before its first step that is neither swum nor climbed (IsWalkableClimb); a first step too
+        //   steep is PATHFIND_NOPATH, GetSearchStatus DT_SLOPE_TOO_STEEP.
         // - no way: PATHFIND_NOPATH and the two points of a shortcut, as a caller that reads points expects them;
         //   nobody may walk them. Why: no polygon of the floor within CORNER_PATH_PLACE_YARDS of the start (nor, for
         //   a bot, the steep polygon under it, pathing PA107) adds PATHFIND_FARFROMPOLY_START, none at the end
@@ -307,7 +319,7 @@ class PathGenerator
         bool _cornerBot = false;                          // the unit is a bot: the steep start, never the line
         bool _vesselAnswer = false;                       // the last CalculatePath was a vessel's deck's
         CornerSearch _cornerSearch;                       // the last CalculatePath's (GetCornerSearch)
-        bool _pathLengthLimited = false;                  // SetPathLengthLimit was called
+        float _lengthLimit = 0.0f;                        // SetPathLengthLimit's yards; 0: none
 
         dtQueryFilterExt _filter;  // use single filter for all movements, update it when needed
 

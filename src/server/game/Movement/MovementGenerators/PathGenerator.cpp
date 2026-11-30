@@ -1140,6 +1140,13 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
     settings.waterEntryPenalty = CORNER_PATH_WATER_ENTRY_YARDS;
     settings.waterRule = CP::WaterRule::FLAT;
     settings.maxNodes = CORNER_PATH_MAX_NODES;
+    // A caller's length limit (flee, charge, a random walk) is the search's cost bound (pathing PA115d2): no way of
+    // more yards is wanted, so the search looks no further. Water costs nothing then: the bound is the way's length.
+    if (_lengthLimit > 0.0f)
+    {
+        settings.maxCost = _lengthLimit;
+        settings.waterEntryPenalty = 0.0;
+    }
 
     void (*const hook)(CornerSearch const&) = CornerSearchHook;
     std::chrono::steady_clock::time_point began;
@@ -1163,6 +1170,22 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
         hook(_cornerSearch);
     }
 
+    // A search of so many nodes held its map's thread for a tenth of a second or more (2,000,000, the limit, for two
+    // seconds). The first of them by units that are no bots are told, with the caller's length limit: a mover that
+    // picks its own point states one, and its search then ends there (pathing PA115d2). A bot's long walk makes such
+    // searches by its nature; its orders count them.
+    constexpr uint64 TOLD_NODES = 100000;
+    if (!_cornerBot && answer.counters.nodesMade >= TOLD_NODES)
+    {
+        static std::atomic<uint32> told{0};
+        if (told.fetch_add(1, std::memory_order_relaxed) < 20)
+            LOG_ERROR("movement",
+                      "PathGenerator::BuildCornerPath: {} corner search of {} nodes, status {}, length limit {} yd, on "
+                      "floor {:#04x} of map {} from ({}, {}, {}) to ({}, {}, {})",
+                      _source->GetGUID().ToString(), answer.counters.nodesMade, uint32(answer.status), _lengthLimit,
+                      kinds, _source->GetMapId(), startPos.x, startPos.y, startPos.z, endPos.x, endPos.y, endPos.z);
+    }
+
     if (answer.status != CP::Status::FOUND || answer.points.size() < 2)
     {
         // No way is no way: nothing stands in for it but the line of a unit that flies or whose place is stated
@@ -1170,28 +1193,33 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
         AnswerNoCornerWay(true, true, unit && unit->CanFly());
         if (answer.status == CP::Status::NO_CONNECTION)
             _searchStatus = DT_FAILURE | DT_PARTIAL_RESULT;
-        else if (answer.status == CP::Status::LIMIT)
+        else if (answer.status == CP::Status::TOO_LONG)
         {
-            _searchStatus = DT_FAILURE | DT_OUT_OF_NODES;
-            // a search that ran to its limit held its map's thread for a second or two: the first of them are told
-            static std::atomic<uint32> limits{0};
-            if (limits.fetch_add(1, std::memory_order_relaxed) < 20)
-                LOG_ERROR("movement",
-                          "PathGenerator::BuildCornerPath: {} corner search at its node limit ({} nodes) on floor "
-                          "{:#04x} of map {} from ({}, {}, {}) to ({}, {}, {})",
-                          _source->GetGUID().ToString(), answer.counters.nodesMade, kinds, _source->GetMapId(),
-                          startPos.x, startPos.y, startPos.z, endPos.x, endPos.y, endPos.z);
+            // no way within the caller's length limit
+            _searchStatus = DT_FAILURE | DT_BUFFER_TOO_SMALL;
+            _type = PathType(_type | PATHFIND_SHORT);
         }
+        else if (answer.status == CP::Status::LIMIT)
+            _searchStatus = DT_FAILURE | DT_OUT_OF_NODES;
         else
         {
             _searchStatus = DT_FAILURE | DT_INVALID_PARAM;
             static std::atomic<uint32> logged{0};
             if (logged.fetch_add(1, std::memory_order_relaxed) < 20)
+            {
+                // which of the two places the search did not take, and why (Acore::CornerPath::PlaceFault)
+                double startOff = 0.0;
+                double endOff = 0.0;
+                uint32 const startFault = uint32(CP::JudgePlace(*_navMesh, settings, start, true, &startOff));
+                uint32 const endFault = uint32(CP::JudgePlace(*_navMesh, settings, goal, false, &endOff));
                 LOG_ERROR("movement",
                           "PathGenerator::BuildCornerPath: {} corner search status {} on floor {:#04x} of map {} "
-                          "from ({}, {}, {}) to ({}, {}, {})",
+                          "from ({}, {}, {}) to ({}, {}, {}); start polygon {:#x} fault {} ({} yd outside), end "
+                          "polygon {:#x} fault {} ({} yd outside)",
                           _source->GetGUID().ToString(), uint32(answer.status), kinds, _source->GetMapId(), startPos.x,
-                          startPos.y, startPos.z, endPos.x, endPos.y, endPos.z);
+                          startPos.y, startPos.z, endPos.x, endPos.y, endPos.z, uint64(start.ref), startFault, startOff,
+                          uint64(goal.ref), endFault, endOff);
+            }
         }
 
         return;
@@ -1234,20 +1262,40 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
         _pathPoints.emplace_back(to.pos[2], to.pos[0], to.pos[1] + lift);
     }
 
-    // The point limit is a caller's own (flee, charge): a way of more points is answered as before
-    if (_pathLengthLimited && _pathPoints.size() >= _pointPathLimit)
+    NormalizePath();
+
+    // The slope check (a feared player's flee): the way ends before its first step that the unit neither swims nor
+    // climbs. The points are on the ground by now, so the step's heights are the ground's and not the mesh's. A first
+    // step too steep is no way.
+    bool cut = false;
+    if (_slopeCheck)
     {
-        BuildShortcut();
-        _type = PathType(PATHFIND_NORMAL | PATHFIND_SHORT);
-        return;
+        for (std::size_t i = 0; i + 1 < _pathPoints.size() && !cut; ++i)
+        {
+            G3D::Vector3 const& from = _pathPoints[i];
+            G3D::Vector3 const& to = _pathPoints[i + 1];
+            if (IsSwimmableSegment(from.x, from.y, from.z, to.x, to.y, to.z) ||
+                IsWalkableClimb(from.x, from.y, from.z, to.x, to.y, to.z))
+                continue;
+
+            if (i == 0)
+            {
+                BuildShortcut();
+                _type = PATHFIND_NOPATH;
+                _searchStatus = DT_FAILURE | DT_SLOPE_TOO_STEEP;
+                return;
+            }
+
+            _pathPoints.resize(i + 1);
+            cut = true;
+        }
     }
 
-    NormalizePath();
     SetActualEndPosition(_pathPoints.back());
     _type = PATHFIND_NORMAL;
 
     // force the given destination, if needed: it lies within the bound of the way's end
-    if (_forceDestination && !InRange(GetEndPosition(), GetActualEndPosition(), 1.0f, 1.0f))
+    if (!cut && _forceDestination && !InRange(GetEndPosition(), GetActualEndPosition(), 1.0f, 1.0f))
     {
         SetActualEndPosition(GetEndPosition());
         _pathPoints.back() = GetEndPosition();
