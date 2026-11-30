@@ -1,0 +1,295 @@
+// Offline selftest of stage 5 of the staged mesh build, tiles
+// (src/tools/mmaps_generator/MeshTiles.h; pathing PA124b: the polygons stage
+// written as Detour tiles of 32-bit indices, no detail mesh). Written before
+// the stage's runner. It builds its own input, two neighbouring map tiles of
+// polygons stages by hand: a lower floor (a flat polygon, a sloped one of
+// another area whose corner 0 is not its first point) and an upper floor 12 yd
+// above it, both crossing the shared tile edge, and a link from the lower floor
+// to the upper. Then:
+//   1. both tiles are built; every polygon read back has the stage's corners in
+//      order from corner 0 within 0.001 yd; every inner edge is linked both
+//      ways; every portal edge links to exactly the neighbour's edge with the
+//      same ends, the stacked floors each to their own; the link joins;
+//   2. the same bytes twice;
+//   3. inputs the writer refuses: a directed edge twice, more corners than
+//      Detour's cap, a point off the vertex grid, a point outside the tile's
+//      u16 grid, an area of 0;
+//   4. mutants the check refuses: the neighbour's edge split in two (two
+//      partners, neither with the same ends), a polygon whose corners are read
+//      against another corner 0, a link whose start lies on no floor, a tile
+//      edge whose points lack the edge flag (a border where the neighbour has a
+//      portal).
+// Nothing is written.
+
+#include "DetourNavMesh.h"
+#include "MeshStage.h"
+#include "MeshTiles.h"
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <map>
+#include <string>
+#include <tuple>
+#include <vector>
+
+using namespace MMAP;
+
+namespace
+{
+    int passed = 0;
+    int failed = 0;
+
+    void expect(bool ok, std::string const& what)
+    {
+        if (ok)
+            ++passed;
+        else
+        {
+            ++failed;
+            std::printf("FAIL %s\n", what.c_str());
+        }
+    }
+
+    float const TILE = 533.3333f;               // the map tile's edge, as the generator's GRID_SIZE
+    float const CELL = TILE / 4000.0f;          // the stage's cell
+    double const CS = double(CELL * 0.5f);      // Detour's step across: half a cell
+    double const CH = double(CELL);             // and up
+    long long const GX0 = -136000;              // tile XX 48's first half cell along world x
+    float const ORIG[3] = { -32 * TILE, 0.0f, -32 * TILE };
+
+    // A polygons stage of map 0, tile (48, yy), built from points on the global grid of half cells
+    struct Scene
+    {
+        MeshStage::Stage st;
+        std::map<std::tuple<long long, long long, long long>, std::uint32_t> index;
+
+        explicit Scene(int yy)
+        {
+            st.map = 0;
+            st.tileX = 48;
+            st.tileY = yy;
+            st.stage = "polygons";
+            st.params = { { "cell", double(CELL) }, { "cellHeight", double(CELL) }, { "walkableHeight", 12.0 },
+                          { "walkableClimb", 8.0 }, { "walkableRadius", 4.0 } };
+        }
+
+        // w: half cells along world x from the tile's first, gy: global half cells along world y, k: cell heights
+        std::uint32_t point(long long w, long long gy, long long k)
+        {
+            auto const at = index.find({ w, gy, k });
+            if (at != index.end())
+                return at->second;
+            std::uint32_t const i = std::uint32_t(st.points.size() / 3);
+            st.points.insert(st.points.end(),
+                             { float(double(GX0 + w) * CS), float(double(gy) * CS), float(double(k) * CH) });
+            long long const u = gy - (31 - st.tileY) * 8000;
+            bool const edge = u == 0 || u == 8000 || w == 0 || w == 8000;
+            st.flags.push_back(edge ? MeshStage::POINT_TILE_EDGE : 0);
+            index[{ w, gy, k }] = i;
+            return i;
+        }
+
+        std::uint32_t piece(std::uint32_t area)
+        {
+            st.pieces.push_back({ area, {} });
+            return std::uint32_t(st.pieces.size() - 1);
+        }
+
+        // a polygon from corners (w, gy, k), counter-clockwise seen from above
+        void poly(std::uint32_t piece, std::vector<std::tuple<long long, long long, long long>> const& corners)
+        {
+            MeshStage::Poly p;
+            p.piece = piece;
+            for (auto const& [w, gy, k] : corners)
+                p.corners.push_back(point(w, gy, k));
+            st.polys.push_back(p);
+        }
+    };
+
+    long long const LOW = 300;  // the lower floor's height in cells (40 yd)
+    long long const HIGH = 390; // the upper floor's (52 yd)
+
+    // tile (48, 31): world y from 0; its x- side is the shared edge
+    Scene sceneA()
+    {
+        Scene s(31);
+        std::uint32_t const ground = s.piece(1);
+        std::uint32_t const magma = s.piece(2);
+        std::uint32_t const upper = s.piece(1);
+        s.poly(ground, { { 100, 0, LOW }, { 130, 0, LOW }, { 130, 15, LOW }, { 100, 15, LOW } });
+        // sloped, corner 0 the high far corner
+        s.poly(magma, { { 130, 30, LOW + 10 }, { 100, 30, LOW + 10 }, { 100, 15, LOW }, { 130, 15, LOW } });
+        s.poly(upper, { { 100, 0, HIGH }, { 130, 0, HIGH }, { 130, 30, HIGH }, { 100, 30, HIGH } });
+        return s;
+    }
+
+    // tile (48, 32): world y up to 0; its x+ side is the shared edge
+    Scene sceneB(bool splitEdge)
+    {
+        Scene s(32);
+        std::uint32_t const ground = s.piece(1);
+        std::uint32_t const upper = s.piece(1);
+        if (splitEdge)
+            s.poly(ground, { { 100, -30, LOW }, { 130, -30, LOW }, { 130, 0, LOW }, { 115, 0, LOW }, { 100, 0, LOW } });
+        else
+            s.poly(ground, { { 100, -30, LOW }, { 130, -30, LOW }, { 130, 0, LOW }, { 100, 0, LOW } });
+        s.poly(upper, { { 100, -30, HIGH }, { 130, -30, HIGH }, { 130, 0, HIGH }, { 100, 0, HIGH } });
+        return s;
+    }
+
+    MeshTiles::TileParams params(bool link, bool linkOffFloor = false)
+    {
+        MeshTiles::TileParams p;
+        std::copy(ORIG, ORIG + 3, p.orig);
+        p.tileSize = TILE;
+        if (link)
+        {
+            MeshTiles::TileLink l;
+            double const gy = linkOffFloor ? 4000.0 : 22.0;
+            l.from[0] = float(double(GX0 + 115) * CS);
+            l.from[1] = float(gy * CS);
+            l.from[2] = float(double(LOW + 5) * CH);
+            l.to[0] = l.from[0];
+            l.to[1] = float(22.0 * CS);
+            l.to[2] = float(double(HIGH) * CH);
+            l.radius = 1.0f;
+            p.links.push_back(l);
+        }
+        return p;
+    }
+
+    bool build(Scene const& s, MeshTiles::TileParams const& p, std::vector<std::uint8_t>& data, std::string& error,
+               MeshTiles::TileReport* report = nullptr)
+    {
+        MeshTiles::TileReport r;
+        bool const ok = MeshTiles::buildTile(s.st, p, data, r, error);
+        if (report)
+            *report = r;
+        return ok;
+    }
+
+    bool refused(Scene const& s, std::string const& code)
+    {
+        std::vector<std::uint8_t> data;
+        std::string error;
+        bool const ok = build(s, params(false), data, error);
+        if (!ok && error.rfind(code, 0) != 0)
+            std::printf("  refused with: %s\n", error.c_str());
+        return !ok && error.rfind(code, 0) == 0;
+    }
+}
+
+int main()
+{
+    // 1. the two tiles and their read-back
+    Scene const a = sceneA();
+    Scene const b = sceneB(false);
+    std::vector<std::uint8_t> dataA;
+    std::vector<std::uint8_t> dataB;
+    std::string error;
+    MeshTiles::TileReport reportA;
+    MeshTiles::TileReport reportB;
+    bool const builtA = build(a, params(true), dataA, error, &reportA);
+    expect(builtA, "tile A builds: " + error);
+    bool const builtB = build(b, params(false), dataB, error, &reportB);
+    expect(builtB, "tile B builds: " + error);
+    if (!builtA || !builtB)
+    {
+        std::printf("mesh-tiles: %d passed, %d failed\n", passed, failed);
+        return 1;
+    }
+    expect(reportA.polygons == 3 && reportA.inner == 2 && reportA.portals == 2 && reportA.links == 1,
+           "tile A's counts: " + reportA.Json());
+    expect(reportB.polygons == 2 && reportB.inner == 0 && reportB.portals == 2, "tile B's counts: " + reportB.Json());
+    expect(reportA.gridError <= MeshTiles::GRID_TOLERANCE, "tile A's points on the grid");
+    expect(reportA.bytes > 0 && dataA.size() == reportA.bytes, "tile A's bytes");
+
+    MeshTiles::TilesCheck const check = MeshTiles::checkTiles({ { &a.st, &dataA }, { &b.st, &dataB } }, params(false));
+    expect(check.Ok(), "the two tiles pass the check: " + check.Json());
+    expect(check.tiles == 2 && check.polygons == 5, "both tiles loaded, 5 polygons: " + check.Json());
+    expect(check.joined == 4 && check.open == 0, "4 portal edges joined, each stacked floor to its own: " +
+                                                     check.Json());
+    expect(check.linksJoined == 1, "the link joins: " + check.Json());
+    MeshTiles::TilesCheck const alone = MeshTiles::checkTiles({ { &a.st, &dataA } }, params(false));
+    expect(alone.Ok() && alone.open == 2 && alone.joined == 0, "alone, tile A's portals are open: " + alone.Json());
+
+    // the polygon's corner 0 and Detour's area kept
+    {
+        dtMeshHeader const* header = reinterpret_cast<dtMeshHeader const*>(dataA.data());
+        expect(header->magic == DT_NAVMESH_MAGIC && header->version == DT_NAVMESH_VERSION &&
+                   header->detailTriCount == 2 * 3 && header->detailVertCount == 0,
+               "header: Detour's version, a fan per polygon and no detail vertex");
+    }
+
+    // 2. the same bytes twice
+    {
+        std::vector<std::uint8_t> again;
+        expect(build(a, params(true), again, error) && again == dataA, "the same bytes twice");
+    }
+
+    // 3. inputs the writer refuses
+    {
+        Scene s = sceneA();
+        s.st.polys.push_back(s.st.polys[0]);
+        expect(refused(s, "edge-twice"), "a directed edge twice is refused");
+    }
+    {
+        Scene s = sceneA();
+        s.poly(0, { { 200, 10, LOW }, { 210, 10, LOW }, { 220, 12, LOW }, { 228, 16, LOW }, { 232, 20, LOW },
+                    { 232, 26, LOW }, { 226, 32, LOW }, { 214, 34, LOW }, { 200, 30, LOW } });
+        expect(refused(s, "cap"), "a polygon of 9 corners is refused");
+    }
+    {
+        Scene s = sceneA();
+        s.st.points[0] += 0.01f;
+        expect(refused(s, "off-grid"), "a point 0.01 yd off the grid is refused");
+    }
+    {
+        Scene s = sceneA();
+        s.poly(0, { { 100, -2000, LOW }, { 130, -2000, LOW }, { 130, -1990, LOW } });
+        expect(refused(s, "range"), "a point outside the tile's grid is refused");
+    }
+    {
+        Scene s = sceneA();
+        s.st.pieces[1].area = 0;
+        expect(refused(s, "area"), "an area of 0 is refused");
+    }
+
+    // 4. mutants the check refuses
+    {
+        Scene const split = sceneB(true);
+        std::vector<std::uint8_t> data;
+        expect(build(split, params(false), data, error), "the split neighbour builds");
+        MeshTiles::TilesCheck const c = MeshTiles::checkTiles({ { &a.st, &dataA }, { &split.st, &data } },
+                                                              params(false));
+        expect(!c.Ok() && c.portals >= 1, "a portal edge whose neighbour is split is refused: " + c.Json());
+    }
+    {
+        Scene turned = sceneA();
+        auto& corners = turned.st.polys[1].corners;
+        std::rotate(corners.begin(), corners.begin() + 1, corners.end());
+        MeshTiles::TilesCheck const c = MeshTiles::checkTiles({ { &turned.st, &dataA } }, params(false));
+        expect(!c.Ok() && c.corners == 1, "a polygon read against another corner 0 is refused: " + c.Json());
+    }
+    {
+        std::vector<std::uint8_t> data;
+        expect(build(a, params(true, true), data, error), "a tile with a link off the floor builds");
+        MeshTiles::TilesCheck const c = MeshTiles::checkTiles({ { &a.st, &data } }, params(false));
+        expect(!c.Ok() && c.links == 1, "a link whose start lies on no floor is refused: " + c.Json());
+    }
+    {
+        Scene s = sceneA();
+        for (std::uint32_t p : s.st.polys[0].corners)
+            s.st.flags[p] = 0;
+        std::vector<std::uint8_t> data;
+        MeshTiles::TileReport r;
+        expect(build(s, params(false), data, error, &r) && r.sideUnflagged == 1 && r.portals == 1,
+               "an unflagged tile edge is a border: " + r.Json());
+        MeshTiles::TilesCheck const c = MeshTiles::checkTiles({ { &s.st, &data }, { &b.st, &dataB } }, params(false));
+        expect(!c.Ok() && c.portals == 1, "the neighbour's portal without a partner is refused: " + c.Json());
+    }
+
+    std::printf("mesh-tiles: %d passed, %d failed\n", passed, failed);
+    return failed ? 1 : 0;
+}

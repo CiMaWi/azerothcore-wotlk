@@ -128,6 +128,29 @@
       ],
       "args": [],
       "success": "mesh-polygons: \\d+ passed, 0 failed"
+    },
+    {
+      "file": "mesh-tiles-selftest.cpp",
+      "includes": [
+        "src/tools/mmaps_generator",
+        "deps/recastnavigation/Detour/Include"
+      ],
+      "sources": [
+        "src/tools/mmaps_generator/MeshStage.cpp",
+        "src/tools/mmaps_generator/MeshTiles.cpp",
+        "deps/recastnavigation/Detour/Source/DetourAlloc.cpp",
+        "deps/recastnavigation/Detour/Source/DetourAssert.cpp",
+        "deps/recastnavigation/Detour/Source/DetourCommon.cpp",
+        "deps/recastnavigation/Detour/Source/DetourNavMesh.cpp",
+        "deps/recastnavigation/Detour/Source/DetourNavMeshBuilder.cpp",
+        "deps/recastnavigation/Detour/Source/DetourNavMeshQuery.cpp",
+        "deps/recastnavigation/Detour/Source/DetourNode.cpp"
+      ],
+      "flags": [
+        "/O2"
+      ],
+      "args": [],
+      "success": "mesh-tiles: \\d+ passed, 0 failed"
     }
   ]
 }
