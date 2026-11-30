@@ -152,8 +152,10 @@ void PointMovementGenerator<T>::OrderToPoint(T* unit, Movement::MoveSplineInit& 
     }
 
     PathGenerator path(unit);
+    bool const result = path.IsCornerUnit() && path.CalculatePath(i_x, i_y, i_z, _forceDestination);
     if (!path.IsCornerSearch())
     {
+        // no unit of the corner search, or a vessel's deck answered: as before
         init.MoveTo(i_x, i_y, i_z, true);
         return;
     }
@@ -161,7 +163,7 @@ void PointMovementGenerator<T>::OrderToPoint(T* unit, Movement::MoveSplineInit& 
     _cornerPath = true;
     _orderedPoints = 0;
     m_precomputedPath.clear();
-    if (path.CalculatePath(i_x, i_y, i_z, _forceDestination) && !(path.GetPathType() & PATHFIND_NOPATH))
+    if (result && !(path.GetPathType() & PATHFIND_NOPATH))
     {
         m_precomputedPath = path.GetPath();
         OrderPrecomputedPath(init);

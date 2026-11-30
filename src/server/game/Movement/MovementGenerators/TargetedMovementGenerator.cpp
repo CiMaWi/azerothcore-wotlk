@@ -98,6 +98,18 @@ void ChaseMovementGenerator<T>::DistanceYourself(T* owner, float distance)
     }
 }
 
+// The path to the spline (pathing PA115d1): of a corner search's way the piece one move packet carries
+// (MoveSplineInit::PacketReach), and the rest is searched where the piece ends. Any other path whole, as before.
+static void OrderPath(Movement::MoveSplineInit& init, PathGenerator const& path)
+{
+    Movement::PointsArray const& points = path.GetPath();
+    std::size_t const reach = path.IsCornerSearch() ? Movement::MoveSplineInit::PacketReach(points) : points.size();
+    if (reach < points.size())
+        init.MovebyPath(Movement::PointsArray(points.begin(), points.begin() + reach));
+    else
+        init.MovebyPath(points);
+}
+
 template<class T>
 bool ChaseMovementGenerator<T>::DispatchSplineToPosition(T* owner, float x, float y, float z, bool walk, bool cutPath, float maxTarget, bool forceDest, bool target)
 {
@@ -198,7 +210,7 @@ bool ChaseMovementGenerator<T>::DispatchSplineToPosition(T* owner, float x, floa
     i_recalculateTravel = true;
 
     Movement::MoveSplineInit init(owner);
-    init.MovebyPath(i_path->GetPath());
+    OrderPath(init, *i_path);
     if (target)
         init.SetFacing(GetTarget());
     init.SetWalk(walk);
@@ -300,6 +312,13 @@ bool ChaseMovementGenerator<T>::DoUpdate(T* owner, uint32 time_diff)
     // if we're done moving, we want to clean up
     if (owner->HasUnitState(UNIT_STATE_CHASE_MOVE) && owner->movespline->Finalized())
     {
+        // a way that was ordered in part (OrderPath) ended short of its end: the rest is searched from here, whether
+        // or not the target has moved
+        if (i_path && i_path->IsCornerSearch() && !(i_path->GetPathType() & PATHFIND_NOPATH) &&
+            !i_path->GetPath().empty() &&
+            (owner->movespline->FinalDestination() - i_path->GetPath().back()).squaredLength() > 1.0f)
+            _lastTargetPosition.reset();
+
         i_recalculateTravel = false;
         i_path = nullptr;
         owner->ClearUnitState(UNIT_STATE_CHASE_MOVE);
@@ -705,8 +724,11 @@ bool FollowMovementGenerator<T>::DoUpdate(T* owner, uint32 time_diff)
         if (owner->IsHovering())
             owner->UpdateAllowedPositionZ(x, y, z);
 
-        bool success = i_path->CalculatePath(x, y, z, forceDest);
-        if (!success || (i_path->GetPathType() & PATHFIND_NOPATH && !followingMaster))
+        // A pet of the corner search states no place when it follows its master (pathing PA115d1): without a way it
+        // stays, as every follower does, and the teleport below fetches it. A vessel's deck answers as before.
+        bool const stated = forceDest && !(followingMaster && i_path->IsCornerUnit());
+        bool success = i_path->CalculatePath(x, y, z, stated);
+        if (!success || (i_path->GetPathType() & PATHFIND_NOPATH && (!followingMaster || i_path->IsCornerSearch())))
         {
             if (!owner->IsStopped())
                 owner->StopMoving();
@@ -734,7 +756,7 @@ bool FollowMovementGenerator<T>::DoUpdate(T* owner, uint32 time_diff)
         owner->AddUnitState(UNIT_STATE_FOLLOW_MOVE);
 
         Movement::MoveSplineInit init(owner);
-        init.MovebyPath(i_path->GetPath());
+        OrderPath(init, *i_path);
         if (_inheritWalkState)
             init.SetWalk(target->IsWalking());
 

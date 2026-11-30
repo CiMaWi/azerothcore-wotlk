@@ -6,8 +6,11 @@
 #ifndef _ACORE_CORNER_PATH_H
 #define _ACORE_CORNER_PATH_H
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <vector>
 
 #include "DetourNavMesh.h"
@@ -282,6 +285,9 @@ public:
     // the floor of another filter is cut into other pieces.
     bool BuiltFor(dtQueryFilter const& filter) const;
 
+    // The bytes its tables hold.
+    std::size_t Bytes() const;
+
 private:
     friend Pieces BuildPieces(dtNavMesh const& mesh, dtQueryFilter const& filter);
 
@@ -299,6 +305,55 @@ private:
 
 // Floods the floor once through its links.
 Pieces BuildPieces(dtNavMesh const& mesh, dtQueryFilter const& filter);
+
+// The pieces of every floor of one mesh, each built when it is first asked for (pathing PA115d1). It rests on one
+// property of the mesh: a polygon carries at most one flag bit, and that bit is one of `mask`, the polygon's kind.
+// A filter then passes a polygon exactly when the polygon's bit is in include & ~exclude. So those bits are the
+// filter's floor, two filters of the same bits walk the same floor, and a mask of n bits has 2^n floors at most.
+// MixedPolygons counts what breaks the property: on such a polygon a filter and its floor's own filter can differ.
+// A search that wants a floor's pieces is asked with the floor's own filter (SetFlags): the pieces are built for it.
+// Like Pieces it is the caller's object for a mesh that changes no more, and must not outlive it. Any thread may
+// call it: the first to ask for a floor floods the mesh once (BuildPieces) while others asking for that floor wait;
+// afterwards the floor is read with no lock.
+class Floors
+{
+public:
+    // mask: the kinds' bits, all among the low eight.
+    Floors(dtNavMesh const& mesh, unsigned short mask);
+    Floors(Floors const&) = delete;
+    Floors& operator=(Floors const&) = delete;
+
+    // The filter's floor: the kinds it lets pass.
+    unsigned short KindsOf(dtQueryFilter const& filter) const
+    {
+        return static_cast<unsigned short>(filter.getIncludeFlags() & ~filter.getExcludeFlags() & _mask);
+    }
+
+    // Makes filter the floor's own: it includes the kinds and excludes the mask's other bits. Nothing else of it
+    // changes.
+    void SetFlags(unsigned short kinds, dtQueryFilter& filter) const;
+
+    // The floor's pieces, built now if no one has asked for them yet.
+    Pieces const& Of(unsigned short kinds) const;
+
+    // The floor's pieces if they are built, else null: it never builds.
+    Pieces const* Built(unsigned short kinds) const;
+
+    // The polygons that carry several bits of the mask or a bit outside it. Walks every polygon of the mesh.
+    std::size_t MixedPolygons() const;
+
+private:
+    struct Slot
+    {
+        std::once_flag once;
+        std::atomic<bool> built{false};
+        Pieces pieces;
+    };
+
+    dtNavMesh const* _mesh;
+    unsigned short _mask;
+    std::unique_ptr<Slot[]> _slots;  // one per set of kinds: mask + 1
+};
 
 // What every search reads of a tile before it walks its polygons, built once per mesh: which of the tile's vertices
 // end an edge on its border, and on which border (the search takes such a vertex on the grid's line; the header's

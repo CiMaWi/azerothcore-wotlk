@@ -48,6 +48,7 @@
 #include <memory>
 #include <queue>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -4597,6 +4598,124 @@ int Run(Options const& options)
                           a.counters.nodesMade <= before,
                       told);
             }
+        }
+    }
+
+    // ----- the floors of a mesh (pathing PA115d1): a filter's floor is the kinds of polygon it lets pass, and the
+    // pieces of that floor answer for every filter of those kinds. On random meshes, for the floors a walking
+    // creature, a creature or real player that also swims, a swimmer, a walker that stands in water and a bot have: no
+    // polygon is of several kinds; a filter of the floor written another way passes the polygons the floor's own
+    // filter passes; the search asked with the floor's filter and pieces answers as the one asked with the written
+    // filter and none; and two places the pieces hold apart cost it no node.
+    {
+        static constexpr unsigned short MASK = GROUND | MAGMA | SLIME | WATER | STEEP;
+        static constexpr unsigned short FLOORS[5] = {GROUND | STEEP, GROUND | STEEP | WATER | MAGMA, WATER | MAGMA,
+                                                     GROUND | STEEP | WATER, GROUND | WATER};
+        int meshes = 0;
+        int asked = 0;
+        int apart = 0;
+        int ways = 0;
+        std::size_t bytes = 0;
+        std::string fault;
+        int const count = std::min(options.meshes, 500);
+        for (int index = 0; index < count && fault.empty(); ++index)
+        {
+            std::uint64_t const seed = options.seed * 0x9e3779b97f4a7c15ull + static_cast<std::uint64_t>(index);
+            RandomMesh const made = MakeRandom(seed, false);
+            if (!made.mesh)
+                continue;
+            BuiltMesh const& mesh = *made.mesh;
+            std::string const label = "random mesh " + std::to_string(index);
+            Rng rng(seed ^ 0x2545f4914f6cdd1dull);
+            Floors const floors(*mesh.nav, MASK);
+            unsigned short const kinds = FLOORS[index % 5];
+            // the same floor written another way: bits it excludes are included too, and one outside the mask
+            unsigned short const others = static_cast<unsigned short>(MASK & ~kinds);
+            unsigned short const twice = static_cast<unsigned short>(others & rng.Next());
+            dtQueryFilter const written = MakeFilter(static_cast<unsigned short>(kinds | twice | 0x100),
+                                                     static_cast<unsigned short>(twice | (others & rng.Next())));
+            dtQueryFilter own;
+            floors.SetFlags(kinds, own);
+            if (floors.MixedPolygons())
+                fault = label + ": " + std::to_string(floors.MixedPolygons()) + " polygons of several kinds";
+            else if (floors.KindsOf(written) != kinds || floors.KindsOf(own) != kinds || floors.Built(kinds))
+                fault = label + ": the written filter's floor is not the floor, or it is built before it is asked for";
+            std::vector<dtPolyRef> floorPolys;
+            for (dtPolyRef ref : mesh.polys)
+            {
+                dtMeshTile const* tile = nullptr;
+                dtPoly const* poly = PolyOf(*mesh.nav, ref, &tile);
+                if (!poly)
+                    continue;
+                bool const passes = own.passFilter(ref, tile, poly);
+                if (passes != written.passFilter(ref, tile, poly))
+                    fault = label + ": a polygon passes one of the floor's two filters only";
+                if (passes)
+                    floorPolys.push_back(ref);
+            }
+            Pieces const& pieces = floors.Of(kinds);
+            // the pieces count the floor's off-mesh connections too, which the mesh's own list leaves out
+            if (fault.empty() && (floors.Built(kinds) != &pieces || !pieces.BuiltFor(own) || pieces.BuiltFor(written) ||
+                                  pieces.PolygonCount() < floorPolys.size()))
+                fault = label + ": the floor's pieces are not built for its own filter over its polygons (built " +
+                        std::to_string(floors.Built(kinds) == &pieces) + ", for its filter " +
+                        std::to_string(pieces.BuiltFor(own)) + ", for the written one " +
+                        std::to_string(pieces.BuiltFor(written)) + ", " + std::to_string(pieces.PolygonCount()) +
+                        " polygons, " + std::to_string(floorPolys.size()) + " of the mesh's list pass)";
+            bytes = std::max(bytes, pieces.Bytes());
+            ++meshes;
+            for (int q = 0; q < 8 && floorPolys.size() > 1 && fault.empty(); ++q)
+            {
+                Place const from = RandomPlace(rng, mesh, floorPolys[rng.Below(Size(floorPolys))]);
+                Place const to = RandomPlace(rng, mesh, floorPolys[rng.Below(Size(floorPolys))]);
+                Settings settings;
+                settings.maxNodes = 100000;
+                settings.filter = &written;
+                Answer const plain = FindPath(*mesh.nav, settings, from, to);
+                settings.filter = &own;
+                Answer const got = FindPath(*mesh.nav, settings, from, to, &pieces);
+                bool const heldApart = pieces.Apart(from.ref, to.ref);
+                ++asked;
+                apart += heldApart ? 1 : 0;
+                ways += got.status == Status::FOUND ? 1 : 0;
+                if (plain.status != got.status || std::fabs(plain.cost - got.cost) > 1e-9 ||
+                    (heldApart && (plain.status != Status::NO_CONNECTION || got.counters.nodesMade != 0)))
+                    fault = label + ", floor " + std::to_string(kinds) + ", question " + std::to_string(q) + ": " +
+                            Name(plain.status) + " (cost " + Num(plain.cost) + ") by the written filter, " +
+                            Name(got.status) + " (cost " + Num(got.cost) + ", " +
+                            std::to_string(got.counters.nodesMade) + " nodes) by the floor's with its pieces" +
+                            (heldApart ? ", which hold the two apart" : "");
+            }
+        }
+        std::string const told = "floors: " + std::to_string(asked) + " questions on " + std::to_string(meshes) +
+                                 " random meshes, " + std::to_string(ways) + " with a way, " + std::to_string(apart) +
+                                 " held apart by the floor's pieces (0 nodes each); the largest pieces table " +
+                                 std::to_string(bytes) + " bytes";
+        std::cout << "corner-path: " << told << "\n";
+        Check(fault.empty() && asked > 0 && apart > 0 && ways > 0, fault.empty() ? told : fault);
+    }
+
+    // ----- a floor nobody has built, asked for by four threads at once: one table, the same for all
+    {
+        MeshPlan plan("floors, threads", 512, 0.0f, 0.0f, 0.0f);
+        plan.Rect(0, 0, 10, 10);
+        plan.Rect(10, 0, 20, 10, 0, WATER);
+        plan.Rect(20, 0, 30, 10, 0, MAGMA);
+        std::unique_ptr<BuiltMesh> const built = plan.Build();
+        Check(built != nullptr, "floors, threads: built");
+        if (built)
+        {
+            Floors const floors(*built->nav, GROUND | MAGMA | SLIME | WATER | STEEP);
+            Pieces const* seen[4] = {nullptr, nullptr, nullptr, nullptr};
+            std::vector<std::thread> threads;
+            for (int t = 0; t < 4; ++t)
+                threads.emplace_back([&floors, &seen, t]() { seen[t] = &floors.Of(GROUND | WATER); });
+            for (std::thread& thread : threads)
+                thread.join();
+            Check(seen[0] && seen[0] == seen[1] && seen[0] == seen[2] && seen[0] == seen[3] &&
+                      floors.Built(GROUND | WATER) == seen[0] && seen[0]->PolygonCount() == 2 &&
+                      !floors.Built(GROUND) && floors.Of(GROUND).PolygonCount() == 1 && seen[0]->Bytes() > 0,
+                  "floors, threads: one table of two polygons for the four, and no other floor built by it");
         }
     }
 

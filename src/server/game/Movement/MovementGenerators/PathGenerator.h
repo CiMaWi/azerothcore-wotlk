@@ -139,26 +139,38 @@ class PathGenerator
         // performance monitor sets it once at load, before the map threads run; unset, the cost is a null test.
         static void (*CalculatePathTimeHook)(uint32 microseconds);
 
-        // The corner search (pathing PA115a, PA.23). A unit of the corner search, today a bot (the headless player of
-        // CreateFilter) on a map whose mesh has its tables, gets its world path from one Acore::CornerPath::FindPath
+        // The corner search (pathing PA115a, PA115d1, PA.23). Every unit on a map whose mesh has its tables (a unit
+        // of the corner search: creature, pet, player, bot) gets its world path from one Acore::CornerPath::FindPath
         // on the map's whole mesh: turns only at corners, water at CORNER_PATH_WATER_ENTRY_YARDS per entry, what the
-        // filter leaves out is a wall. A vessel's deck and SetUseRaycast stay Detour's. What CalculatePath answers:
+        // unit's filter leaves out is a wall. The filter's floor, the kinds of polygon it lets pass, has its pieces
+        // (MMAP::MeshTables::Floor), so two places that no way joins cost no search, whatever the filter. A vessel's
+        // deck and SetUseRaycast stay Detour's. What CalculatePath answers:
         // - a way: PATHFIND_NORMAL, GetSearchStatus DT_SUCCESS. The points are the unit's place, the way's turns and
         //   its end, with a point every SMOOTH_PATH_STEP_SIZE between two of them (SetUseStraightPath: none between)
         //   at the mesh's height (Acore::NavHeights), then put on the ground by NormalizePath. Any length: the point
         //   limit holds only after SetPathLengthLimit (then as before: a shortcut and PATHFIND_SHORT). With
         //   forceDest the asked point replaces the last one (PATHFIND_NORMAL | PATHFIND_NOT_USING_PATH, as before).
         // - no way: PATHFIND_NOPATH and the two points of a shortcut, as a caller that reads points expects them;
-        //   nobody may walk them. Why: no polygon of the floor within CORNER_PATH_PLACE_YARDS of the start (nor the
-        //   steep polygon under the unit, pathing PA107) adds PATHFIND_FARFROMPOLY_START, none at the end
+        //   nobody may walk them. Why: no polygon of the floor within CORNER_PATH_PLACE_YARDS of the start (nor, for
+        //   a bot, the steep polygon under it, pathing PA107) adds PATHFIND_FARFROMPOLY_START, none at the end
         //   PATHFIND_FARFROMPOLY_END, and no search runs; the search's "no way joins the two" is GetSearchStatus
         //   DT_PARTIAL_RESULT, its node limit DT_OUT_OF_NODES ("nothing is known"), bad input DT_INVALID_PARAM.
         //   An end outside every tile of the map's mesh has no floor either: its FARFROMPOLY bit, no search (pathing
-        //   PA115b; before, a straight line). There is no partial way and forceDest forces none.
+        //   PA115b; before, a straight line). There is no partial way, for no unit.
+        // - the line instead of "no way" (pathing PA115d1): PATHFIND_NORMAL | PATHFIND_NOT_USING_PATH, two points, with
+        //   the FARFROMPOLY bits. A unit that is no bot gets it where the floor does not bind it: it can fly; or an
+        //   end has no place and it swims with both ends in liquid, or falls to a lower end; or the caller states the
+        //   place with forceDest (a script's point, a waypoint, an escort's path, home), and then the line ends at
+        //   the stated point itself. What picks its own point (chase, follow, flee, confused, random) gets "no way"
+        //   and orders nothing. A bot never gets the line: the module owns its swimming and flying (pathing PA115b).
+        // - water deeper than the bound: for a unit that is no bot, an end in liquid without a place stands on the
+        //   liquid polygon of its floor under it. The way then leads along the bed to under the point, and from the
+        //   water the line above goes on (before: the partial way to that polygon).
         // One search per CalculatePath, on the caller's thread, with no lock: the mesh and its tables never change.
         struct CornerSearch
         {
             WorldObject const* source = nullptr;  // the unit asked for (valid during the hook's call)
+            bool bot = false;                     // the unit is a bot (a headless player)
             uint8 status = 0;                     // Acore::CornerPath::Status as a number; 0: no search ran
             uint32 waterEntries = 0;
             uint64 nodes = 0;         // search nodes made
@@ -166,7 +178,11 @@ class PathGenerator
             float mapYards = 0.0f;    // the way's length on the map
             float cost = 0.0f;        // mapYards and the water entries' price
         };
-        [[nodiscard]] bool IsCornerSearch() const { return _cornerTables != nullptr; }
+        // A unit of the corner search: its world paths are corner searches. And whether the last CalculatePath's
+        // answer is the world's: a vessel's deck answers by its own search, and a caller treats that answer as it
+        // always did (before any CalculatePath: as IsCornerUnit).
+        [[nodiscard]] bool IsCornerUnit() const { return _cornerTables != nullptr; }
+        [[nodiscard]] bool IsCornerSearch() const { return _cornerTables != nullptr && !_vesselAnswer; }
         // What the last CalculatePath's corner search answered; status 0 when it ran none
         [[nodiscard]] CornerSearch const& GetCornerSearch() const { return _cornerSearch; }
         // Called, when set, after each corner search on the caller's thread (a module's performance monitor sets it
@@ -287,7 +303,9 @@ class PathGenerator
         dtNavMesh const* _navMesh;              // the nav mesh
         dtNavMeshQuery const* _navMeshQuery;    // the nav mesh query used to find the path
         dtStatus _searchStatus = 0;             // the last world search's status (GetSearchStatus)
-        MMAP::MeshTables const* _cornerTables = nullptr;  // set for a unit of the corner search (IsCornerSearch)
+        MMAP::MeshTables const* _cornerTables = nullptr;  // set for a unit of the corner search (IsCornerUnit)
+        bool _cornerBot = false;                          // the unit is a bot: the steep start, never the line
+        bool _vesselAnswer = false;                       // the last CalculatePath was a vessel's deck's
         CornerSearch _cornerSearch;                       // the last CalculatePath's (GetCornerSearch)
         bool _pathLengthLimited = false;                  // SetPathLengthLimit was called
 
@@ -305,6 +323,10 @@ class PathGenerator
         dtPolyRef GetPathPolyByPosition(dtPolyRef const* polyPath, uint32 polyPathSize, float const* Point, float* Distance = nullptr) const;
         dtPolyRef GetPolyByLocation(float const* Point, float* Distance) const;
         [[nodiscard]] bool HaveTile(G3D::Vector3 const& p) const;
+
+        void AnswerNoCornerWay(bool haveStart, bool haveEnd, bool line);
+        [[nodiscard]] bool KeepsLineOffFloor(G3D::Vector3 const& startPos, G3D::Vector3 const& endPos) const;
+        [[nodiscard]] bool InLiquid(G3D::Vector3 const& point) const;
 
         bool CalculateVesselPath(G3D::Vector3 const& start, G3D::Vector3 const& dest);
         PathType BuildVesselPath(G3D::Vector3 const& start, G3D::Vector3 const& end, Movement::PointsArray& points);

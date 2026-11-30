@@ -232,11 +232,15 @@ bool PathGenerator::CalculatePath(float x, float y, float z, float destX, float 
     _forceDestination = forceDest;
     _searchStatus = 0;
     _cornerSearch = CornerSearch();
+    _vesselAnswer = false;
 
     // Vessel mode is decided at each call: a movement generator keeps its path object over many calls, and its unit
     // boards or leaves between two of them.
     if (CalculateVesselPath(start, dest))
+    {
+        _vesselAnswer = true;
         return true;
+    }
 
     // make sure navMesh works - we can run on map w/o mmap
     // check if the start and end point have a .mmtile loaded (can we pass via not loaded tile on the way?)
@@ -251,14 +255,17 @@ bool PathGenerator::CalculatePath(float x, float y, float z, float destX, float 
     bool const destTile = HaveTile(dest);
     if (!startTile || !destTile)
     {
-        BuildShortcut();
         // A unit of the corner search holds its map's whole mesh: a point outside every tile has no floor, so there is
-        // no way (pathing PA115b; DP.17: a line the mesh does not carry is no answer). Other units keep the line.
+        // no way (pathing PA115b; DP.17: a line the mesh does not carry is no answer) unless the floor does not bind
+        // the unit (AnswerNoCornerWay). On a map without tables the line stays.
         if (_cornerTables && !_useRaycast)
-            _type = PathType(PATHFIND_NOPATH | (startTile ? 0 : PATHFIND_FARFROMPOLY_START) |
-                             (destTile ? 0 : PATHFIND_FARFROMPOLY_END));
+            AnswerNoCornerWay(startTile, destTile, KeepsLineOffFloor(start, dest));
         else
+        {
+            BuildShortcut();
             _type = PathType(PATHFIND_NORMAL | PATHFIND_NOT_USING_PATH);
+        }
+
         return true;
     }
 
@@ -1037,7 +1044,7 @@ namespace
 
 // A place of the corner search by the query given: PathGenerator::CornerPlace's rule
 static bool CornerPlaceOf(dtNavMeshQuery const* query, float const* point, dtQueryFilter const& filter, dtPolyRef& ref,
-                          float* onPoly)
+                          float* onPoly, float bound = CORNER_PATH_PLACE_YARDS)
 {
     // GetPolyByLocation's boxes: the low one first, and what it finds is the answer
     float extents[VERTEX_SIZE] = { 3.0f, 5.0f, 3.0f };
@@ -1045,10 +1052,24 @@ static bool CornerPlaceOf(dtNavMeshQuery const* query, float const* point, dtQue
     {
         ref = INVALID_POLYREF;
         if (dtStatusSucceed(query->findNearestPoly(point, extents, &filter, &ref, onPoly)) && ref != INVALID_POLYREF)
-            return dtVdist(onPoly, point) <= CORNER_PATH_PLACE_YARDS;
+            return dtVdist(onPoly, point) <= bound;
 
         extents[1] = 50.0f;
     }
+
+    ref = INVALID_POLYREF;
+    return false;
+}
+
+// The place of a point in liquid that has none within the bound (BuildCornerPath): the liquid polygon of the floor
+// that the same boxes find under it, however deep the water
+static bool LiquidPlaceOf(dtNavMesh const* mesh, dtNavMeshQuery const* query, float const* point,
+                          dtQueryFilter const& filter, dtPolyRef& ref, float* onPoly)
+{
+    unsigned short flags = 0;
+    if (CornerPlaceOf(query, point, filter, ref, onPoly, FLT_MAX) && dtStatusSucceed(mesh->getPolyFlags(ref, &flags)) &&
+        (flags & (NAV_WATER | NAV_MAGMA | NAV_SLIME)))
+        return true;
 
     ref = INVALID_POLYREF;
     return false;
@@ -1067,30 +1088,53 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
     float const startPoint[VERTEX_SIZE] = { startPos.y, startPos.z, startPos.x };
     float const endPoint[VERTEX_SIZE] = { endPos.y, endPos.z, endPos.x };
 
-    // The start rule (pathing PA107): a polygon of the unit's floor within the bound; else the steep polygon under
-    // the unit within the same bound, which the way leaves for the floor; nothing else is a start. An end is a place
-    // on the floor within the bound. Without one of them no search runs.
-    dtQueryFilterExt steepFilter = _filter;
-    steepFilter.setIncludeFlags(uint16(_filter.getIncludeFlags() | NAV_GROUND_STEEP));
-    steepFilter.setExcludeFlags(uint16(_filter.getExcludeFlags() & ~NAV_GROUND_STEEP));
+    // The unit's floor (pathing PA115d1): the kinds of polygon its filter lets pass, whichever flags say so. The
+    // places and the search are asked with the floor's own filter: it passes the same polygons, and the floor's
+    // pieces are built for it.
+    CP::Floors const& floors = _cornerTables->floors;
+    uint16 const kinds = floors.KindsOf(_filter);
+    dtQueryFilterExt floor = _filter;
+    floors.SetFlags(kinds, floor);
+
+    // The start rule (pathing PA107): a polygon of the unit's floor within the bound; else, for a bot, the steep
+    // polygon under it within the same bound, which the way leaves for the floor; nothing else is a start. An end is
+    // a place on the floor within the bound.
+    dtQueryFilterExt steepFilter = floor;
+    steepFilter.setIncludeFlags(uint16(floor.getIncludeFlags() | NAV_GROUND_STEEP));
+    steepFilter.setExcludeFlags(uint16(floor.getExcludeFlags() & ~NAV_GROUND_STEEP));
     CP::Place start;
     CP::Place goal;
     bool steepStart = false;
-    bool haveStart = CornerPlace(startPoint, _filter, start.ref, start.pos);
-    if (!haveStart)
+    bool haveStart = CornerPlace(startPoint, floor, start.ref, start.pos);
+    if (!haveStart && _cornerBot)
         haveStart = steepStart = CornerPlace(startPoint, steepFilter, start.ref, start.pos);
 
-    bool const haveEnd = CornerPlace(endPoint, _filter, goal.ref, goal.pos);
+    bool haveEnd = CornerPlace(endPoint, floor, goal.ref, goal.pos);
     if (!haveStart || !haveEnd)
     {
-        BuildShortcut();
-        _type = PathType(PATHFIND_NOPATH | (haveStart ? 0 : PATHFIND_FARFROMPOLY_START) |
-                         (haveEnd ? 0 : PATHFIND_FARFROMPOLY_END));
-        return;
+        // Off the floor. A unit the floor does not bind keeps its line (KeepsLineOffFloor; never a bot). Of any other
+        // unit that is no bot, an end in liquid stands on the liquid polygon of its floor under it, however deep the
+        // water: the way leads there along the bed, and once the unit is in the water the line goes on (before, the
+        // partial way to that polygon did this). Without a place after that there is no way, and no search runs.
+        bool const line = KeepsLineOffFloor(startPos, endPos);
+        if (!line && !_cornerBot)
+        {
+            if (!haveStart && InLiquid(startPos))
+                haveStart = LiquidPlaceOf(_navMesh, _navMeshQuery, startPoint, floor, start.ref, start.pos);
+
+            if (!haveEnd && InLiquid(endPos))
+                haveEnd = LiquidPlaceOf(_navMesh, _navMeshQuery, endPoint, floor, goal.ref, goal.pos);
+        }
+
+        if (line || !haveStart || !haveEnd)
+        {
+            AnswerNoCornerWay(haveStart, haveEnd, line);
+            return;
+        }
     }
 
     CP::Settings settings;
-    settings.filter = &_filter;
+    settings.filter = &floor;
     settings.startFilter = steepStart ? &steepFilter : nullptr;
     settings.waterFlags = NAV_WATER;
     settings.waterEntryPenalty = CORNER_PATH_WATER_ENTRY_YARDS;
@@ -1103,9 +1147,10 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
         began = std::chrono::steady_clock::now();
 
     CP::Answer const answer =
-        CP::FindPath(*_navMesh, settings, start, goal, &_cornerTables->cornerFloor, &_cornerTables->rims);
+        CP::FindPath(*_navMesh, settings, start, goal, &_cornerTables->Floor(kinds), &_cornerTables->rims);
 
     _cornerSearch.source = _source;
+    _cornerSearch.bot = _cornerBot;
     _cornerSearch.status = uint8(answer.status);
     _cornerSearch.waterEntries = uint32(answer.waterEntries.size());
     _cornerSearch.nodes = answer.counters.nodesMade;
@@ -1120,23 +1165,33 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
 
     if (answer.status != CP::Status::FOUND || answer.points.size() < 2)
     {
-        // No way is no way: nothing stands in for it, and the two points below are for readers of points only
-        BuildShortcut();
-        _type = PATHFIND_NOPATH;
+        // No way is no way: nothing stands in for it but the line of a unit that flies or whose place is stated
+        Unit const* unit = _source->ToUnit();
+        AnswerNoCornerWay(true, true, unit && unit->CanFly());
         if (answer.status == CP::Status::NO_CONNECTION)
             _searchStatus = DT_FAILURE | DT_PARTIAL_RESULT;
         else if (answer.status == CP::Status::LIMIT)
+        {
             _searchStatus = DT_FAILURE | DT_OUT_OF_NODES;
+            // a search that ran to its limit held its map's thread for a second or two: the first of them are told
+            static std::atomic<uint32> limits{0};
+            if (limits.fetch_add(1, std::memory_order_relaxed) < 20)
+                LOG_ERROR("movement",
+                          "PathGenerator::BuildCornerPath: {} corner search at its node limit ({} nodes) on floor "
+                          "{:#04x} of map {} from ({}, {}, {}) to ({}, {}, {})",
+                          _source->GetGUID().ToString(), answer.counters.nodesMade, kinds, _source->GetMapId(),
+                          startPos.x, startPos.y, startPos.z, endPos.x, endPos.y, endPos.z);
+        }
         else
         {
             _searchStatus = DT_FAILURE | DT_INVALID_PARAM;
             static std::atomic<uint32> logged{0};
             if (logged.fetch_add(1, std::memory_order_relaxed) < 20)
                 LOG_ERROR("movement",
-                          "PathGenerator::BuildCornerPath: {} corner search status {} from ({}, {}, {}) to "
-                          "({}, {}, {})",
-                          _source->GetGUID().ToString(), uint32(answer.status), startPos.x, startPos.y, startPos.z,
-                          endPos.x, endPos.y, endPos.z);
+                          "PathGenerator::BuildCornerPath: {} corner search status {} on floor {:#04x} of map {} "
+                          "from ({}, {}, {}) to ({}, {}, {})",
+                          _source->GetGUID().ToString(), uint32(answer.status), kinds, _source->GetMapId(), startPos.x,
+                          startPos.y, startPos.z, endPos.x, endPos.y, endPos.z);
         }
 
         return;
@@ -1198,6 +1253,47 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
         _pathPoints.back() = GetEndPosition();
         _type = PathType(PATHFIND_NORMAL | PATHFIND_NOT_USING_PATH);
     }
+}
+
+// What a unit of the corner search gets that has no way (the contract at PathGenerator::CornerSearch). line: the floor
+// does not bind the unit here. The two points of "no way" are for readers of points only; the line's are walked.
+void PathGenerator::AnswerNoCornerWay(bool haveStart, bool haveEnd, bool line)
+{
+    BuildShortcut();
+    uint32 const offFloor = (haveStart ? 0 : PATHFIND_FARFROMPOLY_START) | (haveEnd ? 0 : PATHFIND_FARFROMPOLY_END);
+    if (_cornerBot || (!line && !_forceDestination))
+    {
+        _type = PathType(PATHFIND_NOPATH | offFloor);
+        return;
+    }
+
+    // a stated place is the point itself, not the ground under it
+    if (_forceDestination)
+    {
+        SetActualEndPosition(GetEndPosition());
+        _pathPoints.back() = GetEndPosition();
+    }
+
+    _type = PathType(PATHFIND_NORMAL | PATHFIND_NOT_USING_PATH | offFloor);
+}
+
+// Whether the floor does not bind a unit that has no place on it (BuildPolyPath's rule for a unit far from its
+// polygon): it can fly; it falls to a lower end; it swims and both ends are in liquid. Never a bot.
+bool PathGenerator::KeepsLineOffFloor(G3D::Vector3 const& startPos, G3D::Vector3 const& endPos) const
+{
+    Unit const* unit = _source->ToUnit();
+    if (!unit || _cornerBot)
+        return false;
+
+    return unit->CanFly() || (unit->IsFalling() && endPos.z < startPos.z) ||
+           (unit->CanSwim() && InLiquid(startPos) && InLiquid(endPos));
+}
+
+bool PathGenerator::InLiquid(G3D::Vector3 const& point) const
+{
+    auto const liquid = _source->GetMap()->GetLiquidData(_source->GetPhaseMask(), point.x, point.y, point.z,
+                                                         _source->GetCollisionHeight(), {});
+    return (liquid.Status & MAP_LIQUID_STATUS_IN_CONTACT) != 0;
 }
 
 PathGenerator::Piece PathGenerator::SamePiece(WorldObject const* unit, G3D::Vector3 const& first,
@@ -1461,8 +1557,6 @@ void PathGenerator::CreateFilter()
             includeFlags |= (NAV_GROUND | NAV_WATER);
             excludeFlags |= (NAV_MAGMA | NAV_SLIME | NAV_GROUND_STEEP);
             isHeadless = true;
-            // and they walk by the corner search where the map's mesh has its tables (pathing PA115a)
-            _cornerTables = _source->GetMap()->GetMapCollisionData().GetMMapData().GetMeshTables();
         }
         else
         {
@@ -1473,6 +1567,13 @@ void PathGenerator::CreateFilter()
 
     _filter.setIncludeFlags(includeFlags);
     _filter.setExcludeFlags(excludeFlags);
+
+    // Every unit walks by the corner search where the map's mesh has its tables (pathing PA115a, PA115d1), a bot by
+    // two rules of its own (the steep start, never the line off the floor)
+    if (Map const* map = _source->FindMap())
+        _cornerTables = map->GetMapCollisionData().GetMMapData().GetMeshTables();
+
+    _cornerBot = isHeadless;
 
     // Bots bias their routes away from deep water (swim only when necessary). poly.area == poly.flags ==
     // NavTerrain, so NAV_WATER doubles as the water area index. Real players and creatures assign no cost.

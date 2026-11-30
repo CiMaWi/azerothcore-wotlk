@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstring>
 #include <memory>
+#include <mutex>
 
 // The search of CornerPath.h (pathing PA104). How it holds the header's rules:
 //
@@ -2070,6 +2071,60 @@ Pieces BuildPieces(dtNavMesh const& mesh, dtQueryFilter const& filter)
         if (head[at] != NO_PIECE)
             head[at] = headOf(at);
     return pieces;
+}
+
+std::size_t Pieces::Bytes() const
+{
+    return _salt.capacity() * sizeof(unsigned int) + (_first.capacity() + _piece.capacity()) * sizeof(std::uint32_t);
+}
+
+Floors::Floors(dtNavMesh const& mesh, unsigned short mask)
+    : _mesh(&mesh), _mask(static_cast<unsigned short>(mask & 0xff)), _slots(new Slot[std::size_t(mask & 0xff) + 1])
+{
+}
+
+void Floors::SetFlags(unsigned short kinds, dtQueryFilter& filter) const
+{
+    filter.setIncludeFlags(static_cast<unsigned short>(kinds & _mask));
+    filter.setExcludeFlags(static_cast<unsigned short>(_mask & ~kinds));
+}
+
+Pieces const& Floors::Of(unsigned short kinds) const
+{
+    Slot& slot = _slots[kinds & _mask];
+    std::call_once(slot.once,
+                   [this, kinds, &slot]()
+                   {
+                       dtQueryFilter filter;
+                       SetFlags(kinds, filter);
+                       slot.pieces = BuildPieces(*_mesh, filter);
+                       slot.built.store(true, std::memory_order_release);
+                   });
+    return slot.pieces;
+}
+
+Pieces const* Floors::Built(unsigned short kinds) const
+{
+    Slot const& slot = _slots[kinds & _mask];
+    return slot.built.load(std::memory_order_acquire) ? &slot.pieces : nullptr;
+}
+
+std::size_t Floors::MixedPolygons() const
+{
+    std::size_t mixed = 0;
+    for (int t = 0; t < _mesh->getMaxTiles(); ++t)
+    {
+        dtMeshTile const* tile = _mesh->getTile(t);
+        if (!tile || !tile->header)
+            continue;
+        for (int p = 0; p < tile->header->polyCount; ++p)
+        {
+            unsigned int const kinds = tile->polys[p].flags & _mask;
+            if ((tile->polys[p].flags & ~_mask) || (kinds & (kinds - 1)))
+                ++mixed;
+        }
+    }
+    return mixed;
 }
 
 std::uint8_t const* Rims::Of(dtMeshTile const* tile) const

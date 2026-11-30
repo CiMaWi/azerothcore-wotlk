@@ -73,19 +73,42 @@ namespace MMAP
     // PathGenerator::CreateFilter makes): ground and water; magma, slime and steep ground are walls.
     constexpr uint16 CORNER_FLOOR_INCLUDE = NAV_GROUND | NAV_WATER;
     constexpr uint16 CORNER_FLOOR_EXCLUDE = NAV_MAGMA | NAV_SLIME | NAV_GROUND_STEEP;
+    // The kinds of polygon a mesh holds: each polygon carries one of these bits (its NavTerrain). A unit's floor is
+    // the set of kinds its filter lets pass (Acore::CornerPath::Floors; pathing PA115d1).
+    constexpr uint16 NAV_KINDS = NAV_GROUND | NAV_MAGMA | NAV_SLIME | NAV_WATER | NAV_GROUND_STEEP;
+    // The floors every map has at once: a creature that walks, and one that also enters water (a real player's too)
+    constexpr uint16 WALKER_FLOOR = NAV_GROUND | NAV_GROUND_STEEP;
+    constexpr uint16 WALKER_SWIMMER_FLOOR = NAV_GROUND | NAV_GROUND_STEEP | NAV_WATER | NAV_MAGMA;
+    static_assert(CORNER_FLOOR_EXCLUDE == (NAV_KINDS & ~CORNER_FLOOR_INCLUDE),
+                  "the bots' filter must be their floor's own (Acore::CornerPath::Floors::SetFlags)");
 
     // What a map's mesh has besides its tiles once all of them are loaded (MMapMgr::LoadWholeMesh, pathing PA115a),
     // for the corner search: which tile files it took, the tiles' border vertices (the same for every filter) and
-    // the pieces of the corner floor. Made once, before any reader sees the mesh, and never changed afterwards, like
-    // the mesh itself: any thread may read both. It refers to the mesh, so its owner keeps the two together.
+    // the pieces of its floors. Made once the mesh holds its tiles, before any reader sees it; the mesh never changes
+    // afterwards, and of the tables only the floors grow: the bots' floor and the two above are built at once, any
+    // other when a unit first searches on it (one flood of the mesh on that unit's thread, logged). Any thread may
+    // read it. It refers to the mesh, so its owner keeps the two together.
     struct MeshTables
     {
+        MeshTables(dtNavMesh const& mesh, uint32 mapId);
+
+        uint32 const mapId;
         std::bitset<64 * 64> tiles;  // by file name MMMXXYY.mmtile: bit XX * 64 + YY
         uint32 tileCount = 0;
-        Acore::CornerPath::Rims rims;
-        Acore::CornerPath::Pieces cornerFloor;
+        Acore::CornerPath::Rims const rims;
+        Acore::CornerPath::Floors const floors;
+        Acore::CornerPath::Pieces const& cornerFloor;  // the bots' floor: floors' CORNER_FLOOR_INCLUDE
 
         [[nodiscard]] bool HasTile(uint32 x, uint32 y) const { return x < 64 && y < 64 && tiles.test(x * 64 + y); }
+        // The pieces of the floor of these kinds (Acore::CornerPath::Floors::KindsOf)
+        [[nodiscard]] Acore::CornerPath::Pieces const& Floor(uint16 kinds) const
+        {
+            Acore::CornerPath::Pieces const* built = floors.Built(kinds);
+            return built ? *built : BuildFloor(kinds);
+        }
+
+    private:
+        Acore::CornerPath::Pieces const& BuildFloor(uint16 kinds) const;
     };
 
     class MMapMgr

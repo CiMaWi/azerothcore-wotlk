@@ -22,6 +22,7 @@
 #include "MapDefines.h"
 #include "Timer.h"
 #include <algorithm>
+#include <bitset>
 #include <cctype>
 #include <filesystem>
 #include <mutex>
@@ -204,10 +205,29 @@ namespace MMAP
         return false;
     }
 
+    MeshTables::MeshTables(dtNavMesh const& mesh, uint32 mapId)
+        : mapId(mapId),
+          rims(Acore::CornerPath::BuildRims(mesh)),
+          floors(mesh, NAV_KINDS),
+          cornerFloor(floors.Of(CORNER_FLOOR_INCLUDE))
+    {
+    }
+
+    Acore::CornerPath::Pieces const& MeshTables::BuildFloor(uint16 kinds) const
+    {
+        // Two threads that ask for a new floor together both come here: one floods the mesh, the other waits for it
+        uint32 const startMs = getMSTime();
+        Acore::CornerPath::Pieces const& pieces = floors.Of(kinds);
+        LOG_INFO("maps", "MMAP: map {:03} floor {:#04x}: pieces over {} polygons, {} KiB ({} ms)", mapId, kinds,
+                 pieces.PolygonCount(), pieces.Bytes() / 1024, GetMSTimeDiffToNow(startMs));
+        return pieces;
+    }
+
     std::shared_ptr<MeshTables const> MMapMgr::LoadWholeMesh(dtNavMesh* navMesh, uint32 mapId)
     {
         uint32 const startMs = getMSTime();
-        std::shared_ptr<MeshTables> tables = std::make_shared<MeshTables>();
+        std::bitset<64 * 64> tiles;
+        uint32 tileCount = 0;
 
         // the folder is listed once: a map's tiles are the files MMMXXYY.mmtile of its id
         std::string const folder = Acore::StringFormat("{}/mmaps", sConfigMgr->GetOption<std::string>("DataDir", "."));
@@ -226,21 +246,30 @@ namespace MMAP
             if (x >= 64 || y >= 64 || !LoadTile(navMesh, mapId, int32(x), int32(y)))
                 continue;
 
-            tables->tiles.set(x * 64 + y);
-            ++tables->tileCount;
+            tiles.set(x * 64 + y);
+            ++tileCount;
         }
 
+        // the tables after the tiles: they describe the mesh as it stays
         uint32 const loadMs = GetMSTimeDiffToNow(startMs);
-        dtQueryFilter floor;
-        floor.setIncludeFlags(CORNER_FLOOR_INCLUDE);
-        floor.setExcludeFlags(CORNER_FLOOR_EXCLUDE);
-        tables->rims = Acore::CornerPath::BuildRims(*navMesh);
-        tables->cornerFloor = Acore::CornerPath::BuildPieces(*navMesh, floor);
-        if (tables->tileCount)
-            LOG_INFO("maps",
-                     "MMAP: map {:03} holds all its {} tiles ({} ms); corner tables over {} floor polygons ({} ms)",
-                     mapId, tables->tileCount, loadMs, tables->cornerFloor.PolygonCount(),
-                     GetMSTimeDiffToNow(startMs) - loadMs);
+        std::shared_ptr<MeshTables> tables = std::make_shared<MeshTables>(*navMesh, mapId);
+        tables->tiles = tiles;
+        tables->tileCount = tileCount;
+        if (!tileCount)
+            return tables;
+
+        LOG_INFO("maps",
+                 "MMAP: map {:03} holds all its {} tiles ({} ms); corner tables over {} floor polygons, {} KiB "
+                 "({} ms)",
+                 mapId, tileCount, loadMs, tables->cornerFloor.PolygonCount(), tables->cornerFloor.Bytes() / 1024,
+                 GetMSTimeDiffToNow(startMs) - loadMs);
+        tables->Floor(WALKER_FLOOR);
+        tables->Floor(WALKER_SWIMMER_FLOOR);
+        if (std::size_t const mixed = tables->floors.MixedPolygons())
+            LOG_ERROR("maps",
+                      "MMAP: map {:03} has {} polygons of several kinds or of a kind that is not NavTerrain's: on "
+                      "them a unit's floor is not its filter's",
+                      mapId, mixed);
 
         return tables;
     }
