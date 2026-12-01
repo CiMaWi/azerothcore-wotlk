@@ -35,7 +35,7 @@ namespace MMAP::MeshStage
         char const* const FRAME = "world yards: x north, y west, z up; float32";
         char const* const WINDING =
             "counter-clockwise seen from above: outer loops, triangles, polygons; holes clockwise";
-        char const* const STAGES[4] = { "borders", "points", "triangles", "polygons" };
+        char const* const STAGES[5] = { "borders", "points", "triangles", "polygons", "pieces" };
 
         std::string number(double v)
         {
@@ -182,7 +182,7 @@ namespace MMAP::MeshStage
             }
             if (std::none_of(std::begin(STAGES), std::end(STAGES), [&st](char const* s) { return st.stage == s; }))
             {
-                error = "header: stage " + st.stage + " is not borders, points, triangles or polygons";
+                error = "header: stage " + st.stage + " is not borders, points, triangles, polygons or pieces";
                 return false;
             }
             for (auto const& [name, value] : st.params)

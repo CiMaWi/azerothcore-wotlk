@@ -296,6 +296,7 @@ namespace MMAP::MeshTriangles
         double heightTolerance = 0.0; // yd: how far a judged place may lie from its triangle; 0: the points
                                       // stage's own (a smaller one is refused: its borders could not meet it)
         int lookAhead = 2;            // flips tried together before a place becomes a point: 1 or 2
+        std::string in = "points";    // the stage read: points (with stage 1's heights) or pieces (PA143, alone)
     };
 
     struct FitCounts

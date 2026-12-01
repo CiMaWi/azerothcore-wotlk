@@ -18,6 +18,7 @@
 #include "Config.h"
 #include "MapBuilder.h"
 #include "MeshClasses.h"
+#include "MeshPieces.h"
 #include "MeshPoints.h"
 #include "MeshPolygons.h"
 #include "MeshTriangles.h"
@@ -73,7 +74,8 @@ bool handleArgs(int argc, char** argv,
                 char*& dataset,
                 double& borderDistance,
                 double& heightTolerance,
-                int& cornerCap)
+                int& cornerCap,
+                std::vector<std::pair<std::string, std::string>>& stageOptions)
 {
     bool hasCustomConfigPath = false;
     char* param = nullptr;
@@ -125,6 +127,16 @@ bool handleArgs(int argc, char** argv,
             }
             (argv[i - 1][2] == 'b' ? borderDistance : heightTolerance) = yards;
         }
+        else if (strcmp(argv[i], "--in") == 0 || strcmp(argv[i], "--snap") == 0 || strcmp(argv[i], "--gap") == 0 ||
+                 strcmp(argv[i], "--step") == 0 || strcmp(argv[i], "--margin") == 0 ||
+                 strcmp(argv[i], "--real-area") == 0 || strcmp(argv[i], "--straighten") == 0 ||
+                 strcmp(argv[i], "--straighten-steep") == 0 || strcmp(argv[i], "--steep") == 0)
+        {
+            param = argv[++i];
+            if (!param)
+                return false;
+            stageOptions.emplace_back(argv[i - 1] + 2, param);
+        }
         else if (strcmp(argv[i], "--corner-cap") == 0)
         {
             param = argv[++i];
@@ -161,7 +173,9 @@ bool handleArgs(int argc, char** argv,
     // each listed tile's face file (pathing PA140: every source triangle with its origin and class by slope) into
     // <out>/faces from the map data, as stage 1 loads it. --stage classes writes each listed tile's classes by
     // surroundings (pathing PA142: the rules step and hillside) into <out>/classes from the face files in
-    // <out>/faces of the tile and of the tiles round it: no map data and no configuration.
+    // <out>/faces of the tile and of the tiles round it: no map data and no configuration. --stage pieces writes
+    // each listed tile's pieces (pathing PA143: the walkable faces merged) into <out>/pieces from the face and
+    // classes files of the tile and the tiles round it; --stage triangles --in pieces triangulates them.
     // --trace x,y prints the front half's spans of that world column (borders); --border-distance and
     // --height-tolerance are stage 2's tolerances in yards, --height-tolerance also stage 3's and 4's (default: the
     // stage before's); --corner-cap is stage 4's most corners of a polygon (0: none; default: the cap PA124a chose).
@@ -172,8 +186,15 @@ bool handleArgs(int argc, char** argv,
     bool const tileStage = stage && strcmp(stage, "tiles") == 0;
     bool const faces = stage && strcmp(stage, "faces") == 0;
     bool const classes = stage && strcmp(stage, "classes") == 0;
-    if ((stage && ((!borders && !points && !triangles && !polygons && !tileStage && !faces && !classes) || !out ||
-                   !tiles || vessels)) ||
+    bool const pieces = stage && strcmp(stage, "pieces") == 0;
+    // --in is stage 3's (points or pieces), the others the pieces stage's
+    bool stageOptionsFit = true;
+    for (auto const& [name, value] : stageOptions)
+        stageOptionsFit = stageOptionsFit && (name == "in" ? triangles && (value == "points" || value == "pieces")
+                                                           : pieces);
+    if ((stage && ((!borders && !points && !triangles && !polygons && !tileStage && !faces && !classes && !pieces) ||
+                   !out || !tiles || vessels)) ||
+        !stageOptionsFit ||
         (trace && !borders) || (!dataset != !tileStage) || (borderDistance > 0.0 && !points) ||
         (heightTolerance > 0.0 && !points && !triangles && !polygons) || (cornerCap >= 0 && !polygons))
     {
@@ -181,7 +202,9 @@ bool handleArgs(int argc, char** argv,
                "--out, --tiles, --border-distance <yd> and --height-tolerance <yd>, --stage triangles --out, --tiles "
                "and --height-tolerance <yd>, --stage polygons --out, --tiles, --height-tolerance <yd> and "
                "--corner-cap <corners>, --stage tiles --out, --tiles and --dataset <data folder>, --stage faces --out "
-               "and --tiles, --stage classes --out and --tiles; no --vessels.\n");
+               "and --tiles, --stage classes --out and --tiles, --stage pieces --out, --tiles, --snap, --gap, --step, "
+               "--margin <yd>, --real-area <sq yd>, --straighten, --straighten-steep <yd> and --steep "
+               "keep|floor|none; --stage triangles also --in points|pieces; no --vessels.\n");
         return false;
     }
 
@@ -256,8 +279,9 @@ int main(int argc, char** argv)
     double borderDistance = 0.0;
     double heightTolerance = 0.0;
     int cornerCap = -1;
+    std::vector<std::pair<std::string, std::string>> stageOptions;
     bool validParam = handleArgs(argc, argv, configFilePath, silent, vessels, stage, out, tiles, trace, dataset,
-                                 borderDistance, heightTolerance, cornerCap);
+                                 borderDistance, heightTolerance, cornerCap, stageOptions);
     std::vector<std::pair<uint32, uint32>> stageTileList;
     if (validParam && stage && !stageTiles(tiles, mapnum, stageTileList))
     {
@@ -275,6 +299,25 @@ int main(int argc, char** argv)
         for (auto const& [generatorX, generatorY] : stageTileList)
             names.emplace_back(int(generatorY), int(generatorX));
         return MMAP::MeshClasses::runStage(out, mapnum, names, MMAP::MeshClasses::Params(), peakMegabytes) ? 0 : 1;
+    }
+
+    // the pieces stage reads the face and classes files only (pathing PA143)
+    if (stage && strcmp(stage, "pieces") == 0)
+    {
+        MMAP::MeshPieces::Params params;
+        for (auto const& [name, value] : stageOptions)
+        {
+            std::string error;
+            if (!MMAP::MeshPieces::setParam(params, name, value, error))
+            {
+                printf("%s\n", error.c_str());
+                return 1;
+            }
+        }
+        std::vector<std::pair<int, int>> names;
+        for (auto const& [generatorX, generatorY] : stageTileList)
+            names.emplace_back(int(generatorY), int(generatorX));
+        return MMAP::MeshPieces::runStage(out, mapnum, names, params, peakMegabytes) ? 0 : 1;
     }
 
     // stage 2 reads stage 1's files only: no map data and no configuration
@@ -296,6 +339,9 @@ int main(int argc, char** argv)
     {
         MMAP::MeshTriangles::TrianglesParams params;
         params.heightTolerance = heightTolerance;
+        for (auto const& [name, value] : stageOptions)
+            if (name == "in")
+                params.in = value;
         std::vector<std::pair<int, int>> names;
         for (auto const& [generatorX, generatorY] : stageTileList)
             names.emplace_back(int(generatorY), int(generatorX));

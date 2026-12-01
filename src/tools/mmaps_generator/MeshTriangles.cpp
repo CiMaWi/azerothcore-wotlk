@@ -1926,7 +1926,8 @@ namespace MMAP::MeshTriangles
             std::snprintf(buffer, sizeof(buffer), "%.3f", v);
             return std::string(buffer);
         };
-        std::string const in = set + "/points";
+        bool const pieces = params.in == "pieces";
+        std::string const in = set + "/" + params.in;
         std::string const heights = set + "/borders";
         std::string const outDir = set + "/triangles";
         bool ok = true;
@@ -1938,17 +1939,17 @@ namespace MMAP::MeshTriangles
             FloorHeights floor;
             std::string error;
             bool read = MeshStage::readFile(in + "/" + name, points, error) &&
-                        MeshStage::readFloorFile(heights + "/" + MeshStage::floorFileName(map, tileX, tileY), floor,
-                                                 error);
-            if (read && points.stage != "points")
+                        (pieces || MeshStage::readFloorFile(heights + "/" + MeshStage::floorFileName(map, tileX, tileY),
+                                                            floor, error));
+            if (read && points.stage != params.in)
             {
-                error = in + "/" + name + " is a " + points.stage + " stage, not a points stage";
+                error = in + "/" + name + " is a " + points.stage + " stage, not a " + params.in + " stage";
                 read = false;
             }
             double const readSeconds = since(start);
             auto const fitStart = Clock::now();
             TrianglesResult result;
-            if (!read || !triangulate(points, &floor, params, result, error))
+            if (!read || !triangulate(points, pieces ? nullptr : &floor, params, result, error))
             {
                 std::printf("triangles %s: REFUSED %s\n", name.c_str(), error.c_str());
                 ok = false;
