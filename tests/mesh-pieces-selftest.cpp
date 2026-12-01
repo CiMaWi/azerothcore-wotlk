@@ -1077,6 +1077,34 @@ namespace
             check(edge(a) == edge(b) && edge(a).size() >= 4 && a.stats.obstacleArea > 0.0,
                   "an obstacle across a tile edge: the same points on it (" + std::to_string(edge(a).size()) + ", " +
                       std::to_string(edge(b).size()) + ")");
+            // the header: the digest each tile holds for the other is the same (points and hash), a tile with no
+            // neighbour across a line holds none, and faceHash is the tile's own file's
+            auto field = [](MeshPieces::Result const& r, std::string const& name)
+            {
+                for (auto const& [key, text] : r.stage.fields)
+                    if (key == name)
+                        return text;
+                return std::string();
+            };
+            auto entry = [&](MeshPieces::Result const& r, int side)
+            {
+                std::string const text = field(r, "edges");
+                std::size_t at = text.find("{\"to\"");
+                for (int k = 0; k < side; ++k)
+                    at = text.find("{\"to\"", at + 1);
+                std::size_t const end = text.find('}', at);
+                return text.substr(text.find("\"points\"", at), end - text.find("\"points\"", at));
+            };
+            std::string const toWest = entry(a, 1);
+            std::string const toEast = entry(b, 3);
+            char hashText[24];
+            std::snprintf(hashText, sizeof(hashText), "\"%08x\"", MeshClasses::faceHash(s.tiles[{ 32, 32 }].first));
+            check(toWest == toEast && toWest.find("\"points\":0,") == std::string::npos &&
+                      entry(a, 3).find("\"points\":0,") == 0 && field(a, "faceHash") == hashText &&
+                      a.stats.edgeAcross == b.stats.edgeAcross,
+                  "the header's edges: the same digest both ways (" + toWest + " / " + toEast +
+                      "), none where no "
+                      "tile lies; faceHash of the tile's face file");
         }
         {
             // a wall ending on a long floor face, 1.5 degrees off its long edge: the strip's side line splits the

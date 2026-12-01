@@ -1896,7 +1896,7 @@ namespace MMAP::MeshTriangles
             out.params.push_back({ "lookAhead", params.lookAhead > 1 ? 2.0 : 1.0 });
         }
         result.check = checkCover(points, out);
-        for (char const* const name : { "edges", "links" })
+        for (char const* const name : { "edges", "faceHash", "links" })
             if (std::string const* text = MeshStage::field(points, name))
                 out.fields.push_back({ name, *text });
         out.fields.push_back({ "report", rep.Json() });

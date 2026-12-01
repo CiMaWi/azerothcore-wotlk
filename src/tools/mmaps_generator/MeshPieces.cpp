@@ -25,6 +25,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -545,6 +546,10 @@ namespace MMAP::MeshPieces
         u("steepPoints", steepPoints);
         u("steepPlainEdges", steepPlainEdges);
         d("steepPlainLength", steepPlainLength);
+        d("gapArea", gapArea);
+        d("joinArea", joinArea);
+        u("edgePoints", edgePoints);
+        u("edgeAcross", edgeAcross);
         s += ",\"clusterList\":[";
         for (std::size_t i = 0; i < clusterList.size(); ++i)
         {
@@ -1342,6 +1347,20 @@ namespace MMAP::MeshPieces
                         {
                             fc.gap = true;
                             ++stats.gapPairs;
+                            // the strip between the two edges, counted where its centre lies in the box
+                            double sum2 = 0.0;
+                            double cx = 0.0;
+                            double cy = 0.0;
+                            for (std::size_t q = 0; q < 4; ++q)
+                            {
+                                std::array<double, 2> const& u = quad[q];
+                                std::array<double, 2> const& w = quad[(q + 1) & 3];
+                                sum2 += u[0] * w[1] - w[0] * u[1];
+                                cx += u[0] * 0.25;
+                                cy += u[1] * 0.25;
+                            }
+                            if (cx >= boxY[0] && cx < boxY[2] && cy >= boxY[1] && cy < boxY[3])
+                                stats.gapArea += std::abs(sum2) * 0.5;
                             connect(lo.face, up.face);
                         }
                     }
@@ -4229,6 +4248,8 @@ namespace MMAP::MeshPieces
                 row.fb = a <= b ? up : lo;
                 row.x1 = double(j.x1);
                 row.y1 = double(j.y1);
+                stats.joinArea += std::hypot(double(j.x1 - j.x0), double(j.y1 - j.y0)) * 0.5 *
+                                  (std::abs(double(j.upperZ0 - j.lowerZ0)) + std::abs(double(j.upperZ1 - j.lowerZ1)));
                 if (a == b)
                 {
                     seen.push_back(row);
@@ -5276,6 +5297,139 @@ namespace MMAP::MeshPieces
                         stats.steepPoints += ids.size();
         }
 
+        // 11. the header's edge digest, in stage 1's format (MeshBorders.cpp): per side, the stage's points on the
+        // tile's edge across which the neighbour tile holds floor, judged from the neighbour's own faces (those that
+        // cross or touch the line, floor or liquid of a piece's kind, within a step in height), and their hash
+        {
+            auto mixed = [](std::uint64_t v)
+            {
+                v += 0x9e3779b97f4a7c15ull;
+                v = (v ^ (v >> 30)) * 0xbf58476d1ce4e5b9ull;
+                v = (v ^ (v >> 27)) * 0x94d049bb133111ebull;
+                return v ^ (v >> 31);
+            };
+            auto bitsOf = [](float v)
+            {
+                std::uint32_t bits = 0;
+                std::memcpy(&bits, &v, sizeof(bits));
+                return std::uint64_t(bits);
+            };
+            int const toX[4] = { 0, -1, 0, 1 };
+            int const toY[4] = { 1, 0, -1, 0 };
+            // sides 0 and 2 lie on lines of y, 1 and 3 on lines of x
+            double const lineAt[4] = { boxY[1], boxY[2], boxY[3], boxY[0] };
+            double const onLine = 0.01;
+            struct Run
+            {
+                double lo;
+                double hi;
+                double zLo;
+                double zHi;
+            };
+            std::vector<Run> runs[4];
+            for (int s = 0; s < 4; ++s)
+            {
+                Tile const* neighbour = nullptr;
+                for (Tile const& t : files)
+                    if (t.faces->tileX == st.tileX + toX[s] && t.faces->tileY == st.tileY + toY[s])
+                        neighbour = &t;
+                if (!neighbour)
+                    continue;
+                int const across = (s & 1) ? 0 : 1;
+                int const along = 1 - across;
+                FaceFile const& nf = *neighbour->faces;
+                Classes const& nc = *neighbour->classes;
+                for (std::uint32_t k = 0; k < nf.Faces(); ++k)
+                {
+                    std::uint8_t const cls = nc.cls[k];
+                    bool const floorLike =
+                        (cls == MeshFaces::CLASS_FLOOR && !(nf.flags[k] & MeshFaces::FLAG_UNDER_LIQUID)) ||
+                        cls == MeshFaces::CLASS_LIQUID || (cls == MeshFaces::CLASS_STEEP && params.steep != STEEP_NONE);
+                    if (!floorLike)
+                        continue;
+                    float const* v[3];
+                    double d[3];
+                    for (int c = 0; c < 3; ++c)
+                    {
+                        v[c] = &nf.points[std::size_t(nf.tris[k * 3 + c]) * 3];
+                        d[c] = double(v[c][across]) - lineAt[s];
+                    }
+                    if ((d[0] > onLine && d[1] > onLine && d[2] > onLine) ||
+                        (d[0] < -onLine && d[1] < -onLine && d[2] < -onLine))
+                        continue;
+                    std::array<std::array<double, 2>, 6> at;
+                    int n = 0;
+                    for (int c = 0; c < 3; ++c)
+                    {
+                        int const e = (c + 1) % 3;
+                        if (std::abs(d[c]) <= onLine)
+                            at[std::size_t(n++)] = { double(v[c][along]), double(v[c][2]) };
+                        else if (std::abs(d[e]) > onLine && (d[c] < 0.0) != (d[e] < 0.0))
+                        {
+                            double const t = d[c] / (d[c] - d[e]);
+                            at[std::size_t(n++)] = { double(v[c][along]) + t * double(v[e][along] - v[c][along]),
+                                                     double(v[c][2]) + t * double(v[e][2] - v[c][2]) };
+                        }
+                    }
+                    if (n < 2)
+                        continue;
+                    auto const* lo = &at[0];
+                    auto const* hi = &at[0];
+                    for (int c = 1; c < n; ++c)
+                    {
+                        lo = at[std::size_t(c)][0] < (*lo)[0] ? &at[std::size_t(c)] : lo;
+                        hi = at[std::size_t(c)][0] > (*hi)[0] ? &at[std::size_t(c)] : hi;
+                    }
+                    if ((*hi)[0] > (*lo)[0])
+                        runs[s].push_back({ (*lo)[0], (*hi)[0], (*lo)[1], (*hi)[1] });
+                }
+            }
+            std::uint64_t points[4] = { 0, 0, 0, 0 };
+            std::uint64_t hash[4] = { 0, 0, 0, 0 };
+            for (std::uint32_t i = 0; i < st.flags.size(); ++i)
+            {
+                if (!(st.flags[i] & MeshStage::POINT_TILE_EDGE))
+                    continue;
+                ++stats.edgePoints;
+                float const* p = &st.points[std::size_t(i) * 3];
+                for (int s = 0; s < 4; ++s)
+                {
+                    int const across = (s & 1) ? 0 : 1;
+                    if (std::abs(double(p[across]) - lineAt[s]) > onLine)
+                        continue;
+                    double const a = double(p[1 - across]);
+                    bool hit = false;
+                    for (Run const& r : runs[s])
+                    {
+                        if (a < r.lo - snap || a > r.hi + snap)
+                            continue;
+                        double const t = std::clamp((a - r.lo) / (r.hi - r.lo), 0.0, 1.0);
+                        hit = std::abs(r.zLo + t * (r.zHi - r.zLo) - double(p[2])) <= params.step;
+                        if (hit)
+                            break;
+                    }
+                    if (!hit)
+                        continue;
+                    ++points[s];
+                    ++stats.edgeAcross;
+                    hash[s] += mixed(mixed(mixed(bitsOf(p[0])) ^ bitsOf(p[1])) ^ bitsOf(p[2]));
+                }
+            }
+            std::string edges = "[";
+            for (int s = 0; s < 4; ++s)
+            {
+                char text[24];
+                std::snprintf(text, sizeof(text), "%016llx", static_cast<unsigned long long>(hash[s]));
+                edges += std::string(s ? "," : "") + "{\"to\":[" + std::to_string(st.tileX + toX[s]) + "," +
+                         std::to_string(st.tileY + toY[s]) + "],\"points\":" + std::to_string(points[s]) +
+                         ",\"hash\":\"" + text + "\"}";
+            }
+            st.fields.push_back({ "edges", edges + "]" });
+            char faceText[24];
+            std::snprintf(faceText, sizeof(faceText), "\"%08x\"", MeshClasses::faceHash(ownFaces));
+            st.fields.push_back({ "faceHash", faceText });
+        }
+
         // the header
         st.params = { { "cell", params.cell },
                       { "cellHeight", params.cellHeight },
@@ -5757,6 +5911,10 @@ namespace MMAP::MeshPieces
             sum.steepPoints += s.steepPoints;
             sum.steepPlainEdges += s.steepPlainEdges;
             sum.steepPlainLength += s.steepPlainLength;
+            sum.gapArea += s.gapArea;
+            sum.joinArea += s.joinArea;
+            sum.edgePoints += s.edgePoints;
+            sum.edgeAcross += s.edgeAcross;
             sum.piecesSteep += s.piecesSteep;
             sum.areaGround += s.areaGround;
             sum.areaSteep += s.areaSteep;
@@ -5870,8 +6028,15 @@ namespace MMAP::MeshPieces
                       sum.waterFloorArea, (unsigned long long)sum.waterCutFaces, (unsigned long long)sum.waterGone,
                       sum.waterTerrainArea);
         std::printf("pieces %s\n", lineC);
+        char lineD[400];
+        std::snprintf(lineD, sizeof(lineD),
+                      "sum edges: %llu points on the tiles' edges, %llu of them across floor of a neighbour; bridged "
+                      "gaps %llu, %.1f sq yd; join rows' risers %.1f sq yd",
+                      (unsigned long long)sum.edgePoints, (unsigned long long)sum.edgeAcross,
+                      (unsigned long long)sum.gapPairs, sum.gapArea, sum.joinArea);
+        std::printf("pieces %s\n", lineD);
         std::ofstream file(set + "/pieces-report.txt", std::ios::binary);
-        file << report << line << "\n" << lineB << "\n" << lineC << "\n";
+        file << report << line << "\n" << lineB << "\n" << lineC << "\n" << lineD << "\n";
         return ok;
     }
 } // namespace MMAP::MeshPieces

@@ -383,6 +383,10 @@ namespace MMAP::MeshPieces
         std::uint64_t steepPoints = 0;        // loop points of steep pieces
         std::uint64_t steepPlainEdges = 0;    // loop edges of steep pieces with a ground piece across
         double steepPlainLength = 0.0;        // yd seen from above
+        double gapArea = 0.0;                 // sq yd seen from above between the open edges of bridged gaps (4)
+        double joinArea = 0.0;        // sq yd of the riser stretches of the tile's join rows, both floors in pieces
+        std::uint64_t edgePoints = 0; // points of the stage on the tile's edge
+        std::uint64_t edgeAcross = 0; // of them, per side, those a neighbour holds floor across (the digest)
 
         std::string Json() const;
     };
