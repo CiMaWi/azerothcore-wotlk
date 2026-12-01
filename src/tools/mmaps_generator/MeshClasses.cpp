@@ -1,0 +1,1419 @@
+/*
+ * This file is part of the AzerothCore Project. See AUTHORS file for Copyright information
+ *
+ * This program is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License as published by the
+ * Free Software Foundation; either version 2 of the License, or (at your
+ * option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+ * more details.
+ *
+ * You should have received a copy of the GNU General Public License along
+ * with this program. If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#include "MeshClasses.h"
+#include <algorithm>
+#include <charconv>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <map>
+#include <memory>
+#include <unordered_map>
+
+namespace MMAP::MeshClasses
+{
+    namespace
+    {
+        using MeshFaces::FaceFile;
+
+        constexpr std::uint32_t MAGIC = 0x534c434du; // 'MCLS'
+        constexpr std::uint32_t END = 0x444e454du;   // 'MEND'
+        constexpr std::uint32_t VERSION = 1;
+        constexpr double GRID = 1600.0 / 3.0;    // yd, a map tile's side
+        constexpr double LATTICE = GRID / 256.0; // yd: the terrain's corners and square centres lie on this lattice
+        constexpr double LATTICE_OFF = 0.02;     // yd: a terrain corner further from the lattice is off it
+        constexpr double CELL = 2.0;             // yd: the lookup grid's cell
+        constexpr double SIDE = 0.02;            // yd: a floor reaching this far past a face lies on that side of it
+        constexpr double RISE = 0.02;            // yd: the two floors of a step lie at least this far apart in height
+        constexpr double DOWN = -0.17364817766693033; // a unit normal's z from which a face looks down: 100 degrees
+        constexpr double RIM = 0.5;              // yd: a terrain face this near a tile not loaded may miss a neighbour
+        constexpr std::uint32_t NONE = 0xffffffffu;
+        constexpr std::uint8_t KIND_FLOOR = 1; // a floor by the face file
+        constexpr std::uint8_t KIND_STEP = 2;  // a face Step judges
+        char const* const ORIGINS[3] = { "terrain", "wmo", "m2" };
+
+        struct Vec
+        {
+            double x = 0.0;
+            double y = 0.0;
+            double z = 0.0;
+        };
+
+        Vec operator-(Vec const& a, Vec const& b) { return { a.x - b.x, a.y - b.y, a.z - b.z }; }
+        Vec operator+(Vec const& a, Vec const& b) { return { a.x + b.x, a.y + b.y, a.z + b.z }; }
+        Vec operator*(Vec const& a, double s) { return { a.x * s, a.y * s, a.z * s }; }
+        double dot(Vec const& a, Vec const& b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+
+        Vec cross(Vec const& a, Vec const& b)
+        {
+            return { a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x };
+        }
+
+        double clamp01(double v) { return v < 0.0 ? 0.0 : v > 1.0 ? 1.0 : v; }
+
+        struct Tri
+        {
+            Vec v[3];
+        };
+
+        // the point of triangle t nearest to p (Ericson, Real-Time Collision Detection 5.1.5)
+        Vec closestOnTriangle(Vec const& p, Tri const& t)
+        {
+            Vec const& a = t.v[0];
+            Vec const& b = t.v[1];
+            Vec const& c = t.v[2];
+            Vec const ab = b - a;
+            Vec const ac = c - a;
+            Vec const ap = p - a;
+            double const d1 = dot(ab, ap);
+            double const d2 = dot(ac, ap);
+            if (d1 <= 0.0 && d2 <= 0.0)
+                return a;
+            Vec const bp = p - b;
+            double const d3 = dot(ab, bp);
+            double const d4 = dot(ac, bp);
+            if (d3 >= 0.0 && d4 <= d3)
+                return b;
+            double const vc = d1 * d4 - d3 * d2;
+            if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0)
+                return a + ab * (d1 / (d1 - d3));
+            Vec const cp = p - c;
+            double const d5 = dot(ab, cp);
+            double const d6 = dot(ac, cp);
+            if (d6 >= 0.0 && d5 <= d6)
+                return c;
+            double const vb = d5 * d2 - d1 * d6;
+            if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0)
+                return a + ac * (d2 / (d2 - d6));
+            double const va = d3 * d6 - d5 * d4;
+            if (va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0)
+                return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
+            double const sum = va + vb + vc;
+            return a + ab * (vb / sum) + ac * (vc / sum);
+        }
+
+        // where the segment p to q crosses triangle t (not where it lies in its plane)
+        bool segmentCrosses(Vec const& p, Vec const& q, Tri const& t, Vec& at)
+        {
+            Vec const d = q - p;
+            Vec const e1 = t.v[1] - t.v[0];
+            Vec const e2 = t.v[2] - t.v[0];
+            Vec const h = cross(d, e2);
+            double const det = dot(e1, h);
+            if (det * det <= 1e-20 * dot(e1, e1) * dot(e2, e2) * dot(d, d))
+                return false;
+            Vec const s = p - t.v[0];
+            double const u = dot(s, h) / det;
+            if (u < 0.0 || u > 1.0)
+                return false;
+            Vec const k = cross(s, e1);
+            double const v = dot(d, k) / det;
+            if (v < 0.0 || u + v > 1.0)
+                return false;
+            double const along = dot(e2, k) / det;
+            if (along < 0.0 || along > 1.0)
+                return false;
+            at = p + d * along;
+            return true;
+        }
+
+        // the nearest points of two segments (Ericson 5.1.9)
+        void closestOfSegments(Vec const& p1, Vec const& q1, Vec const& p2, Vec const& q2, Vec& c1, Vec& c2)
+        {
+            Vec const d1 = q1 - p1;
+            Vec const d2 = q2 - p2;
+            Vec const r = p1 - p2;
+            double const a = dot(d1, d1);
+            double const e = dot(d2, d2);
+            double const f = dot(d2, r);
+            double s = 0.0;
+            double t = 0.0;
+            if (a > 1e-18 && e > 1e-18)
+            {
+                double const b = dot(d1, d2);
+                double const c = dot(d1, r);
+                double const denom = a * e - b * b;
+                s = denom > 1e-12 * a * e ? clamp01((b * f - c * e) / denom) : 0.0;
+                t = (b * s + f) / e;
+                if (t < 0.0)
+                {
+                    t = 0.0;
+                    s = clamp01(-c / a);
+                }
+                else if (t > 1.0)
+                {
+                    t = 1.0;
+                    s = clamp01((b - c) / a);
+                }
+            }
+            else if (a > 1e-18)
+                s = clamp01(-dot(d1, r) / a);
+            else if (e > 1e-18)
+                t = clamp01(f / e);
+            c1 = p1 + d1 * s;
+            c2 = p2 + d2 * t;
+        }
+
+        // Whether two triangles touch: they come within `reach` of each other or cross. points: where, on b (the
+        // corners of each near the other and the crossings; the nearest points of their edges only without those)
+        bool touching(Tri const& a, Tri const& b, double reach, std::vector<Vec>* points)
+        {
+            double const reach2 = reach * reach;
+            bool any = false;
+            auto add = [&](Vec const& p)
+            {
+                any = true;
+                if (!points)
+                    return;
+                for (Vec const& q : *points)
+                    if (std::fabs(q.x - p.x) < 1e-3 && std::fabs(q.y - p.y) < 1e-3 && std::fabs(q.z - p.z) < 1e-3)
+                        return;
+                points->push_back(p);
+            };
+            auto within = [&](Vec const& p, Vec const& q)
+            {
+                Vec const d = p - q;
+                return dot(d, d) <= reach2;
+            };
+            for (int k = 0; k < 3; ++k)
+            {
+                Vec const q = closestOnTriangle(a.v[k], b);
+                if (within(a.v[k], q))
+                    add(q);
+                if (within(b.v[k], closestOnTriangle(b.v[k], a)))
+                    add(b.v[k]);
+                if (any && !points)
+                    return true;
+            }
+            Vec at;
+            for (int k = 0; k < 3; ++k)
+            {
+                if (segmentCrosses(a.v[k], a.v[(k + 1) % 3], b, at))
+                    add(at);
+                if (segmentCrosses(b.v[k], b.v[(k + 1) % 3], a, at))
+                    add(at);
+                if (any && !points)
+                    return true;
+            }
+            if (any)
+                return true;
+            for (int i = 0; i < 3; ++i)
+                for (int j = 0; j < 3; ++j)
+                {
+                    Vec c1, c2;
+                    closestOfSegments(a.v[i], a.v[(i + 1) % 3], b.v[j], b.v[(j + 1) % 3], c1, c2);
+                    if (within(c1, c2))
+                        add(c2);
+                }
+            return any;
+        }
+
+        // plan view
+        double planCross(Vec const& a, Vec const& b, Vec const& c)
+        {
+            return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+        }
+
+        double planToSegment(Vec const& p, Vec const& a, Vec const& b)
+        {
+            double const dx = b.x - a.x;
+            double const dy = b.y - a.y;
+            double const len2 = dx * dx + dy * dy;
+            double const t = len2 > 0.0 ? clamp01(((p.x - a.x) * dx + (p.y - a.y) * dy) / len2) : 0.0;
+            double const ex = p.x - (a.x + dx * t);
+            double const ey = p.y - (a.y + dy * t);
+            return std::sqrt(ex * ex + ey * ey);
+        }
+
+        bool planInside(Vec const& p, Tri const& t)
+        {
+            double const c0 = planCross(t.v[0], t.v[1], p);
+            double const c1 = planCross(t.v[1], t.v[2], p);
+            double const c2 = planCross(t.v[2], t.v[0], p);
+            if (c0 == 0.0 && c1 == 0.0 && c2 == 0.0)
+                return false; // a face on edge in plan view: its edges decide
+            return (c0 >= 0.0 && c1 >= 0.0 && c2 >= 0.0) || (c0 <= 0.0 && c1 <= 0.0 && c2 <= 0.0);
+        }
+
+        double planToTriangle(Vec const& p, Tri const& t)
+        {
+            if (planInside(p, t))
+                return 0.0;
+            return std::min({ planToSegment(p, t.v[0], t.v[1]), planToSegment(p, t.v[1], t.v[2]),
+                              planToSegment(p, t.v[2], t.v[0]) });
+        }
+
+        double planOfSegments(Vec const& a0, Vec const& a1, Vec const& b0, Vec const& b1)
+        {
+            double const o1 = planCross(a0, a1, b0);
+            double const o2 = planCross(a0, a1, b1);
+            double const o3 = planCross(b0, b1, a0);
+            double const o4 = planCross(b0, b1, a1);
+            bool const aCrosses = (o1 < 0.0 && o2 > 0.0) || (o1 > 0.0 && o2 < 0.0);
+            bool const bCrosses = (o3 < 0.0 && o4 > 0.0) || (o3 > 0.0 && o4 < 0.0);
+            if (aCrosses && bCrosses)
+                return 0.0;
+            return std::min({ planToSegment(a0, b0, b1), planToSegment(a1, b0, b1), planToSegment(b0, a0, a1),
+                              planToSegment(b1, a0, a1) });
+        }
+
+        double planOfTriangles(Tri const& a, Tri const& b)
+        {
+            for (int k = 0; k < 3; ++k)
+                if (planInside(a.v[k], b) || planInside(b.v[k], a))
+                    return 0.0;
+            double best = 1e30;
+            for (int i = 0; i < 3 && best > 0.0; ++i)
+                for (int j = 0; j < 3; ++j)
+                    best = std::min(best, planOfSegments(a.v[i], a.v[(i + 1) % 3], b.v[j], b.v[(j + 1) % 3]));
+            return best;
+        }
+
+        // How far a face rises along its fall line: the longest way straight up its slope, as height (n: its unit
+        // normal). A wall's face: its height where it is highest; a kerb's side that climbs along a street: the kerb's
+        // height, not the street's rise.
+        double fallRise(Tri const& t, Vec const& n)
+        {
+            double const s2 = 1.0 - n.z * n.z;
+            if (s2 < 1e-12)
+                return 0.0;
+            double const s = std::sqrt(s2);
+            Vec const up { -n.z * n.x / s, -n.z * n.y / s, s };
+            Vec const level = cross(n, up);
+            double w[3], h[3];
+            int order[3] = { 0, 1, 2 };
+            for (int k = 0; k < 3; ++k)
+            {
+                Vec const r = t.v[k] - t.v[0];
+                w[k] = dot(r, level);
+                h[k] = dot(r, up);
+            }
+            std::sort(order, order + 3, [&](int a, int b) { return w[a] < w[b]; });
+            double const span = w[order[2]] - w[order[0]];
+            double chord;
+            if (span < 1e-9)
+                chord = std::max({ h[0], h[1], h[2] }) - std::min({ h[0], h[1], h[2] });
+            else
+                chord = std::fabs(h[order[1]] - (h[order[0]] + (h[order[2]] - h[order[0]]) *
+                                                                   (w[order[1]] - w[order[0]]) / span));
+            return chord * s;
+        }
+
+        int tileOf(double v)
+        {
+            double const t = std::floor(32.0 - v / GRID);
+            return t < -1000.0 ? -1000 : t > 1000.0 ? 1000 : int(t);
+        }
+
+        // what is loaded: the tile and those of the eight round it whose files were given
+        struct Region
+        {
+            bool whole = false;
+            int tileX = 0;
+            int tileY = 0;
+            bool loaded[3][3] = {};
+
+            // whether a box in plan view, grown by `by`, reaches a tile that is not loaded
+            bool Unloaded(double xLo, double xHi, double yLo, double yHi, double by) const
+            {
+                if (whole)
+                    return false;
+                for (int tx = tileOf(xHi + by); tx <= tileOf(xLo - by); ++tx)
+                    for (int ty = tileOf(yHi + by); ty <= tileOf(yLo - by); ++ty)
+                    {
+                        int const dx = tx - tileX;
+                        int const dy = ty - tileY;
+                        if (dx < -1 || dx > 1 || dy < -1 || dy > 1 || !loaded[dx + 1][dy + 1])
+                            return true;
+                    }
+                return false;
+            }
+        };
+
+        // the loaded faces the rules look at: the floors and the faces Step judges
+        struct Soup
+        {
+            std::vector<float> xyz; // nine a face: its corners
+            std::vector<std::uint8_t> kind;
+            std::vector<std::uint8_t> steep;   // a face Step judges: steep by its slope (else none)
+            std::vector<std::uint8_t> down;    // it looks down: never a step, it only carries a run
+            std::vector<std::uint32_t> ownAt;  // its place in the tile's own file, else NONE
+
+            std::size_t Count() const { return kind.size(); }
+
+            Vec Corner(std::size_t f, int k) const
+            {
+                float const* p = &xyz[f * 9 + std::size_t(k) * 3];
+                return { double(p[0]), double(p[1]), double(p[2]) };
+            }
+
+            // the face's corners from `origin`
+            Tri At(std::size_t f, Vec const& origin) const
+            {
+                return { { Corner(f, 0) - origin, Corner(f, 1) - origin, Corner(f, 2) - origin } };
+            }
+
+            void Box(std::size_t f, double lo[3], double hi[3]) const
+            {
+                float const* p = &xyz[f * 9];
+                for (int a = 0; a < 3; ++a)
+                {
+                    lo[a] = std::min({ p[a], p[3 + a], p[6 + a] });
+                    hi[a] = std::max({ p[a], p[3 + a], p[6 + a] });
+                }
+            }
+        };
+
+        // the faces by the cells of a grid in plan view their boxes cover
+        struct Lookup
+        {
+            double x0 = 0.0;
+            double y0 = 0.0;
+            int nx = 1;
+            int ny = 1;
+            std::vector<std::uint32_t> start;
+            std::vector<std::uint32_t> item;
+
+            int CellX(double x) const
+            {
+                double const c = std::floor((x - x0) / CELL);
+                return c < 0.0 ? 0 : c > double(nx - 1) ? nx - 1 : int(c);
+            }
+
+            int CellY(double y) const
+            {
+                double const c = std::floor((y - y0) / CELL);
+                return c < 0.0 ? 0 : c > double(ny - 1) ? ny - 1 : int(c);
+            }
+
+            void Build(Soup const& soup, double xLo, double xHi, double yLo, double yHi)
+            {
+                x0 = xLo;
+                y0 = yLo;
+                nx = std::max(1, int(std::ceil((xHi - xLo) / CELL)));
+                ny = std::max(1, int(std::ceil((yHi - yLo) / CELL)));
+                start.assign(std::size_t(nx) * std::size_t(ny) + 1, 0u);
+                for (int pass = 0; pass < 2; ++pass)
+                {
+                    for (std::size_t f = 0; f < soup.Count(); ++f)
+                    {
+                        double lo[3], hi[3];
+                        soup.Box(f, lo, hi);
+                        for (int cy = CellY(lo[1]); cy <= CellY(hi[1]); ++cy)
+                            for (int cx = CellX(lo[0]); cx <= CellX(hi[0]); ++cx)
+                            {
+                                std::size_t const cell = std::size_t(cy) * std::size_t(nx) + std::size_t(cx);
+                                if (pass == 0)
+                                    ++start[cell + 1];
+                                else
+                                    item[start[cell]++] = static_cast<std::uint32_t>(f);
+                            }
+                    }
+                    if (pass == 0)
+                    {
+                        for (std::size_t c = 1; c < start.size(); ++c)
+                            start[c] += start[c - 1];
+                        item.resize(start.back());
+                    }
+                }
+                // the fill moved each cell's start to its end: move them back
+                for (std::size_t c = start.size() - 1; c > 0; --c)
+                    start[c] = start[c - 1];
+                start[0] = 0;
+            }
+        };
+
+        // Step, face by face
+        struct Steps
+        {
+            enum Verdict
+            {
+                NOT,
+                PAIR, // a step between two floors
+                BUMP  // a steep face by the second clause
+            };
+
+            // where a floor touches a face Step judges
+            struct Contact
+            {
+                std::uint32_t floor;
+                float x, y, z;
+            };
+
+            struct Memo
+            {
+                std::uint32_t linkAt = 0;
+                std::uint32_t links = 0;
+                std::uint32_t contactAt = 0;
+                std::uint32_t contacts = 0;
+                bool done = false;
+            };
+
+            struct End
+            {
+                double z;
+                std::uint32_t floor;
+            };
+
+            Params params;
+            Soup soup;
+            Lookup lookup;
+            std::vector<Memo> memo;
+            std::vector<std::uint32_t> linkPool;
+            std::vector<Contact> contactPool;
+            std::vector<std::uint32_t> seen;
+            std::vector<std::uint32_t> visited;
+            std::uint32_t stamp = 0;
+            std::uint32_t visit = 0;
+            std::vector<std::uint32_t> queue;
+            std::vector<Vec> points;
+            std::vector<End> lower;
+            std::vector<End> upper;
+
+            void Prepare()
+            {
+                memo.assign(soup.Count(), Memo());
+                seen.assign(soup.Count(), 0u);
+                visited.assign(soup.Count(), 0u);
+            }
+
+            // the faces Step judges that touch face m, and where the floors touch it
+            void Touches(std::uint32_t m)
+            {
+                Memo& me = memo[m];
+                if (me.done)
+                    return;
+                me.done = true;
+                me.linkAt = static_cast<std::uint32_t>(linkPool.size());
+                me.contactAt = static_cast<std::uint32_t>(contactPool.size());
+                Vec const origin = soup.Corner(m, 0);
+                Tri const face = soup.At(m, origin);
+                double const touch = double(params.touch);
+                double lo[3], hi[3];
+                soup.Box(m, lo, hi);
+                seen[m] = ++stamp;
+                for (int cy = lookup.CellY(lo[1] - touch); cy <= lookup.CellY(hi[1] + touch); ++cy)
+                    for (int cx = lookup.CellX(lo[0] - touch); cx <= lookup.CellX(hi[0] + touch); ++cx)
+                    {
+                        std::size_t const cell = std::size_t(cy) * std::size_t(lookup.nx) + std::size_t(cx);
+                        for (std::uint32_t k = lookup.start[cell]; k < lookup.start[cell + 1]; ++k)
+                        {
+                            std::uint32_t const g = lookup.item[k];
+                            if (seen[g] == stamp)
+                                continue;
+                            seen[g] = stamp;
+                            double gLo[3], gHi[3];
+                            soup.Box(g, gLo, gHi);
+                            if (gLo[0] > hi[0] + touch || gHi[0] < lo[0] - touch || gLo[1] > hi[1] + touch ||
+                                gHi[1] < lo[1] - touch || gLo[2] > hi[2] + touch || gHi[2] < lo[2] - touch)
+                                continue;
+                            Tri const other = soup.At(g, origin);
+                            if (soup.kind[g] == KIND_STEP)
+                            {
+                                if (touching(face, other, touch, nullptr))
+                                    linkPool.push_back(g);
+                                continue;
+                            }
+                            points.clear();
+                            if (!touching(face, other, touch, &points))
+                                continue;
+                            for (Vec const& p : points)
+                                contactPool.push_back({ g, float(p.x + origin.x), float(p.y + origin.y),
+                                                        float(p.z + origin.z) });
+                        }
+                    }
+                me.links = static_cast<std::uint32_t>(linkPool.size()) - me.linkAt;
+                me.contacts = static_cast<std::uint32_t>(contactPool.size()) - me.contactAt;
+            }
+
+            Verdict Judge(std::uint32_t f)
+            {
+                Vec const origin = soup.Corner(f, 0);
+                Tri const face = soup.At(f, origin);
+                Vec n = cross(face.v[1] - face.v[0], face.v[2] - face.v[0]);
+                n = n * (1.0 / std::sqrt(dot(n, n)));
+                // the way the face looks in plan view (a face judged here is never level)
+                double const level = std::sqrt(n.x * n.x + n.y * n.y);
+                double const ux = n.x / level;
+                double const uy = n.y / level;
+                double const step = double(params.step);
+                double const reach = double(params.reach);
+                double const touch = double(params.touch);
+                double box[2][3];
+                soup.Box(f, box[0], box[1]);
+                double const top = box[1][2];
+                // the face in plan view along the way it looks: from its rear to its front
+                double frontMost = -1e30;
+                double rearMost = 1e30;
+                for (Vec const& p : face.v)
+                {
+                    frontMost = std::max(frontMost, p.x * ux + p.y * uy);
+                    rearMost = std::min(rearMost, p.x * ux + p.y * uy);
+                }
+                double lowest = box[0][2];
+                double highest = top;
+                lower.clear();
+                upper.clear();
+                queue.clear();
+                queue.push_back(f);
+                visited[f] = ++visit;
+                for (std::size_t head = 0; head < queue.size(); ++head)
+                {
+                    std::uint32_t const m = queue[head];
+                    Touches(m);
+                    Memo const me = memo[m];
+                    double mLo[3], mHi[3];
+                    soup.Box(m, mLo, mHi);
+                    lowest = std::min(lowest, mLo[2]);
+                    highest = std::max(highest, mHi[2]);
+                    for (std::uint32_t k = 0; k < me.contacts; ++k)
+                    {
+                        Contact const c = contactPool[me.contactAt + k];
+                        Vec const at { double(c.x) - origin.x, double(c.y) - origin.y, double(c.z) - origin.z };
+                        if (m != f && planToTriangle(at, face) > reach)
+                            continue;
+                        double const z = double(c.z);
+                        lowest = std::min(lowest, z);
+                        highest = std::max(highest, z);
+                        bool front = false;
+                        bool behind = false;
+                        for (int v = 0; v < 3; ++v)
+                        {
+                            Vec const p = soup.Corner(c.floor, v) - origin;
+                            double const s = p.x * ux + p.y * uy;
+                            front = front || s > frontMost + SIDE;
+                            behind = behind || s < rearMost - SIDE;
+                        }
+                        if (front && z <= top + touch)
+                        {
+                            for (End const& b : upper)
+                                if (b.floor != c.floor && b.z - z <= step && b.z - z >= RISE)
+                                    return PAIR;
+                            lower.push_back({ z, c.floor });
+                        }
+                        if (behind && z >= top - touch)
+                        {
+                            for (End const& a : lower)
+                                if (a.floor != c.floor && z - a.z <= step && z - a.z >= RISE)
+                                    return PAIR;
+                            upper.push_back({ z, c.floor });
+                        }
+                    }
+                    for (std::uint32_t k = 0; k < me.links; ++k)
+                    {
+                        std::uint32_t const l = linkPool[me.linkAt + k];
+                        if (visited[l] == visit)
+                            continue;
+                        visited[l] = visit;
+                        if (planOfTriangles(face, soup.At(l, origin)) <= reach)
+                            queue.push_back(l);
+                    }
+                }
+                // today's second clause, for steep faces: a floor on one side alone, or none
+                if (!soup.steep[f] || (!lower.empty() && !upper.empty()))
+                    return NOT;
+                double from = lowest;
+                double to = highest;
+                if (!lower.empty())
+                {
+                    from = lower[0].z;
+                    for (End const& a : lower)
+                        from = std::max(from, a.z);
+                }
+                if (!upper.empty())
+                {
+                    to = upper[0].z;
+                    for (End const& b : upper)
+                        to = std::min(to, b.z);
+                }
+                return to - from <= step ? BUMP : NOT;
+            }
+        };
+
+        std::uint32_t findRoot(std::vector<std::uint32_t>& parent, std::uint32_t i)
+        {
+            while (parent[i] != i)
+            {
+                parent[i] = parent[parent[i]];
+                i = parent[i];
+            }
+            return i;
+        }
+
+        void unite(std::vector<std::uint32_t>& parent, std::uint32_t a, std::uint32_t b)
+        {
+            a = findRoot(parent, a);
+            b = findRoot(parent, b);
+            if (a != b)
+                parent[std::max(a, b)] = std::min(a, b);
+        }
+
+        // a terrain corner's place on the lattice; off: it does not lie on it
+        std::uint32_t latticeKey(float const* p, bool& off)
+        {
+            double const qx = std::round(double(p[0]) / LATTICE);
+            double const qy = std::round(double(p[1]) / LATTICE);
+            if (std::fabs(double(p[0]) - qx * LATTICE) > LATTICE_OFF ||
+                std::fabs(double(p[1]) - qy * LATTICE) > LATTICE_OFF || std::fabs(qx) > 32000.0 ||
+                std::fabs(qy) > 32000.0)
+            {
+                off = true;
+                return 0;
+            }
+            return (static_cast<std::uint32_t>(int(qx) + 32768) << 16) | static_cast<std::uint32_t>(int(qy) + 32768);
+        }
+
+        bool solid(FaceFile const& f, std::size_t i) { return f.surface[i] == 0 && f.flags[i] == 0; }
+
+        double planArea(FaceFile const& f, std::size_t i)
+        {
+            float const* a = &f.points[std::size_t(f.tris[i * 3]) * 3];
+            float const* b = &f.points[std::size_t(f.tris[i * 3 + 1]) * 3];
+            float const* c = &f.points[std::size_t(f.tris[i * 3 + 2]) * 3];
+            return 0.5 * std::fabs((double(b[0]) - a[0]) * (double(c[1]) - a[1]) -
+                                   (double(b[1]) - a[1]) * (double(c[0]) - a[0]));
+        }
+
+        std::string number(double v, char const* format = "%.1f")
+        {
+            char text[48];
+            std::snprintf(text, sizeof(text), format, v);
+            return text;
+        }
+
+        std::string prefix(int map, int tileX, int tileY)
+        {
+            return "{\"format\":\"mesh-classes\",\"version\":" + std::to_string(VERSION) + ",\"map\":" +
+                   std::to_string(map) + ",\"tile\":[" + std::to_string(tileX) + "," + std::to_string(tileY) + "]";
+        }
+
+        std::size_t align4(std::size_t n) { return (n + 3) & ~std::size_t(3); }
+
+        void put32(std::vector<std::uint8_t>& bytes, std::uint32_t v)
+        {
+            for (int k = 0; k < 4; ++k)
+                bytes.push_back(static_cast<std::uint8_t>(v >> (8 * k)));
+        }
+
+        void pad4(std::vector<std::uint8_t>& bytes)
+        {
+            while (bytes.size() % 4)
+                bytes.push_back(0);
+        }
+
+        bool fail(std::string& error, char const* code, std::string const& what)
+        {
+            error = std::string(code) + ": " + what;
+            return false;
+        }
+
+        // what the reader refuses in the tables
+        bool validate(Classes const& f, std::string& error)
+        {
+            std::size_t const n = f.cls.size();
+            if (f.rcls.size() != n || f.rule.size() != n || f.mark.size() != n || f.patch.size() != n ||
+                n > 0xfffffff0u)
+                return fail(error, "bad-class", "the tables do not hold one row per face");
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                std::uint8_t const c = f.cls[i];
+                std::uint8_t const r = f.rcls[i];
+                std::uint8_t const rule = f.rule[i];
+                std::string const at = "face " + std::to_string(i);
+                if (c > MeshFaces::CLASS_LIQUID || r > MeshFaces::CLASS_LIQUID ||
+                    (rule != RULE_UNCHANGED && rule != RULE_STEP && rule != RULE_OBSTACLE_TOP &&
+                     rule != RULE_HILLSIDE))
+                    return fail(error, "bad-class", at + ": a class or a rule out of range");
+                if (((rule == RULE_STEP || rule == RULE_HILLSIDE) && r != MeshFaces::CLASS_FLOOR) ||
+                    (rule == RULE_OBSTACLE_TOP && r != MeshFaces::CLASS_NONE))
+                    return fail(error, "bad-class", at + ": its rule does not give its class");
+                if (f.mark[i] == NO_MARK ? c != r : (c != MeshFaces::CLASS_FLOOR && c != MeshFaces::CLASS_NONE))
+                    return fail(error, "bad-class", at + ": its final class is neither the rules' nor a mark's");
+            }
+            return true;
+        }
+    }
+
+    std::uint32_t faceHash(FaceFile const& file)
+    {
+        std::uint32_t h = 0x811c9dc5u;
+        for (std::uint8_t b : file.cls)
+            h = (h ^ b) * 0x01000193u;
+        for (std::uint8_t b : file.rule)
+            h = (h ^ b) * 0x01000193u;
+        for (std::uint32_t t : file.tris)
+            for (int k = 0; k < 4; ++k)
+                h = (h ^ ((t >> (8 * k)) & 0xffu)) * 0x01000193u;
+        return h;
+    }
+
+    void classify(Input const& in, Classes& out, Stats& stats)
+    {
+        out = Classes();
+        stats = Stats();
+        FaceFile const& own = *in.own;
+        std::size_t const n = own.Faces();
+        out.map = own.map;
+        out.tileX = own.tileX;
+        out.tileY = own.tileY;
+        out.faceHash = faceHash(own);
+        out.rcls = own.cls;
+        out.rule.assign(n, RULE_UNCHANGED);
+        out.mark.assign(n, NO_MARK);
+        out.patch.assign(n, NO_PATCH);
+        stats.unjudged.assign(n, 0);
+
+        // what is loaded: the tile first, then one file a tile round it
+        Region region;
+        region.whole = in.whole;
+        region.tileX = own.tileX;
+        region.tileY = own.tileY;
+        region.loaded[1][1] = true;
+        std::vector<FaceFile const*> files { &own };
+        std::vector<std::string> loaded;
+        for (FaceFile const* f : in.around)
+        {
+            if (!f || f == &own)
+                continue;
+            if (!in.whole)
+            {
+                int const dx = f->tileX - own.tileX;
+                int const dy = f->tileY - own.tileY;
+                if (dx < -1 || dx > 1 || dy < -1 || dy > 1 || region.loaded[dx + 1][dy + 1])
+                    continue;
+                region.loaded[dx + 1][dy + 1] = true;
+            }
+            files.push_back(f);
+            loaded.push_back(MeshFaces::fileName(f->map, f->tileX, f->tileY).substr(0, 7));
+        }
+        std::sort(loaded.begin(), loaded.end());
+
+        // the faces the rules look at
+        Steps steps;
+        steps.params = in.params;
+        Soup& soup = steps.soup;
+        std::vector<std::uint32_t> soupOf(n, NONE);
+        double bounds[2][2] = { { 1e30, 1e30 }, { -1e30, -1e30 } };
+        for (std::size_t k = 0; k < files.size(); ++k)
+        {
+            FaceFile const& f = *files[k];
+            for (std::size_t i = 0; i < f.Faces(); ++i)
+            {
+                if (!solid(f, i))
+                    continue;
+                std::uint8_t const c = f.cls[i];
+                bool const judged = (c == MeshFaces::CLASS_NONE || c == MeshFaces::CLASS_STEEP) &&
+                                    f.rule[i] == MeshFaces::RULE_SLOPE;
+                if (c != MeshFaces::CLASS_FLOOR && !judged)
+                    continue;
+                float corners[9];
+                for (int v = 0; v < 3; ++v)
+                    std::memcpy(&corners[v * 3], &f.points[std::size_t(f.tris[i * 3 + std::size_t(v)]) * 3],
+                                3 * sizeof(float));
+                Vec const a { double(corners[0]), double(corners[1]), double(corners[2]) };
+                Tri const t { { Vec(), Vec { double(corners[3]), double(corners[4]), double(corners[5]) } - a,
+                                Vec { double(corners[6]), double(corners[7]), double(corners[8]) } - a } };
+                Vec const normal = cross(t.v[1], t.v[2]);
+                double const length = std::sqrt(dot(normal, normal));
+                if (length < 1e-7)
+                {
+                    stats.degenerate += k == 0 ? 1 : 0;
+                    continue;
+                }
+                if (judged && fallRise(t, normal * (1.0 / length)) > double(in.params.step))
+                    continue;
+                if (k == 0)
+                    soupOf[i] = static_cast<std::uint32_t>(soup.Count());
+                soup.xyz.insert(soup.xyz.end(), corners, corners + 9);
+                soup.kind.push_back(judged ? KIND_STEP : KIND_FLOOR);
+                soup.steep.push_back(c == MeshFaces::CLASS_STEEP ? 1 : 0);
+                soup.down.push_back(judged && normal.z / length < DOWN ? 1 : 0);
+                soup.ownAt.push_back(k == 0 ? static_cast<std::uint32_t>(i) : NONE);
+                for (int v = 0; v < 3; ++v)
+                    for (int axis = 0; axis < 2; ++axis)
+                    {
+                        bounds[0][axis] = std::min(bounds[0][axis], double(corners[v * 3 + axis]));
+                        bounds[1][axis] = std::max(bounds[1][axis], double(corners[v * 3 + axis]));
+                    }
+            }
+        }
+        if (!in.whole)
+        {
+            // the loaded tiles' squares: what reaches beyond them lies in the cells at the rim
+            bounds[0][0] = (31.0 - double(own.tileX) - 1.0) * GRID;
+            bounds[1][0] = (31.0 - double(own.tileX) + 2.0) * GRID;
+            bounds[0][1] = (31.0 - double(own.tileY) - 1.0) * GRID;
+            bounds[1][1] = (31.0 - double(own.tileY) + 2.0) * GRID;
+        }
+        if (soup.Count())
+            steps.lookup.Build(soup, bounds[0][0], bounds[1][0], bounds[0][1], bounds[1][1]);
+        steps.Prepare();
+
+        // Step: collected first, written after, so that no face is judged by another's result
+        std::vector<std::uint8_t> verdict(n, Steps::NOT);
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            std::uint32_t const f = soupOf[i];
+            if (f == NONE || soup.kind[f] != KIND_STEP)
+                continue;
+            if (soup.down[f])
+            {
+                ++stats.stepCarriers;
+                continue;
+            }
+            ++stats.candidates;
+            Steps::Verdict v = steps.Judge(f);
+            if (v != Steps::PAIR)
+            {
+                // more faces can change all but a step between two floors
+                double lo[3], hi[3];
+                soup.Box(f, lo, hi);
+                if (region.Unloaded(lo[0], hi[0], lo[1], hi[1], double(in.params.guard)))
+                {
+                    v = Steps::NOT;
+                    stats.unjudged[i] = 1;
+                    ++stats.stepUnjudged;
+                }
+            }
+            verdict[i] = static_cast<std::uint8_t>(v);
+        }
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            if (verdict[i] == Steps::NOT)
+                continue;
+            out.rcls[i] = MeshFaces::CLASS_FLOOR;
+            out.rule[i] = RULE_STEP;
+            stats.stepPair += verdict[i] == Steps::PAIR ? 1 : 0;
+            stats.stepBump += verdict[i] == Steps::BUMP ? 1 : 0;
+            stats.stepNone += own.cls[i] == MeshFaces::CLASS_NONE ? 1 : 0;
+            stats.stepSteep += own.cls[i] == MeshFaces::CLASS_STEEP ? 1 : 0;
+        }
+
+        // Hillside: the steep terrain of everything loaded by its edges on the lattice
+        struct SteepFace
+        {
+            std::uint32_t ownFace = NONE;
+            std::uint64_t edge[3] = {};
+            float edgeLow[3] = {};
+            float edgeHigh[3] = {};
+            bool rim = false;
+        };
+        struct EdgeSlot
+        {
+            std::uint32_t first = NONE;
+            bool floor = false;
+        };
+        struct Slope
+        {
+            float low = 1e30f;
+            float high = -1e30f;
+            bool cut = false;
+        };
+        std::vector<SteepFace> steepFaces;
+        std::vector<std::uint32_t> parent;
+        std::unordered_map<std::uint64_t, EdgeSlot> edges;
+        auto edgesOf = [&](FaceFile const& f, std::size_t i, std::uint64_t edge[3], float const* corner[3])
+        {
+            std::uint32_t key[3];
+            bool off = false;
+            for (int v = 0; v < 3; ++v)
+            {
+                corner[v] = &f.points[std::size_t(f.tris[i * 3 + std::size_t(v)]) * 3];
+                key[v] = latticeKey(corner[v], off);
+            }
+            for (int e = 0; e < 3; ++e)
+            {
+                std::uint32_t const a = key[e];
+                std::uint32_t const b = key[(e + 1) % 3];
+                edge[e] = (std::uint64_t(std::min(a, b)) << 32) | std::max(a, b);
+            }
+            return !off;
+        };
+        for (std::size_t k = 0; k < files.size(); ++k)
+        {
+            FaceFile const& f = *files[k];
+            for (std::size_t i = 0; i < f.Faces(); ++i)
+            {
+                if (f.origin[i] != MeshFaces::ORIGIN_TERRAIN || !solid(f, i) || f.cls[i] != MeshFaces::CLASS_STEEP)
+                    continue;
+                SteepFace s;
+                float const* corner[3];
+                if (!edgesOf(f, i, s.edge, corner))
+                {
+                    stats.offLattice += k == 0 ? 1 : 0;
+                    continue;
+                }
+                double lo[2] = { 1e30, 1e30 };
+                double hi[2] = { -1e30, -1e30 };
+                for (int v = 0; v < 3; ++v)
+                {
+                    float const za = corner[v][2];
+                    float const zb = corner[(v + 1) % 3][2];
+                    s.edgeLow[v] = std::min(za, zb);
+                    s.edgeHigh[v] = std::max(za, zb);
+                    for (int axis = 0; axis < 2; ++axis)
+                    {
+                        lo[axis] = std::min(lo[axis], double(corner[v][axis]));
+                        hi[axis] = std::max(hi[axis], double(corner[v][axis]));
+                    }
+                }
+                s.rim = region.Unloaded(lo[0], hi[0], lo[1], hi[1], RIM);
+                s.ownFace = k == 0 ? static_cast<std::uint32_t>(i) : NONE;
+                std::uint32_t const at = static_cast<std::uint32_t>(steepFaces.size());
+                steepFaces.push_back(s);
+                parent.push_back(at);
+                for (std::uint64_t e : s.edge)
+                {
+                    EdgeSlot& slot = edges[e];
+                    if (slot.first == NONE)
+                        slot.first = at;
+                    else
+                        unite(parent, slot.first, at);
+                }
+            }
+        }
+        for (FaceFile const* file : files)
+            for (std::size_t i = 0; i < file->Faces(); ++i)
+            {
+                if (file->origin[i] != MeshFaces::ORIGIN_TERRAIN || !solid(*file, i) ||
+                    file->cls[i] != MeshFaces::CLASS_FLOOR)
+                    continue;
+                std::uint64_t edge[3];
+                float const* corner[3];
+                if (!edgesOf(*file, i, edge, corner))
+                    continue;
+                for (std::uint64_t e : edge)
+                {
+                    auto const it = edges.find(e);
+                    if (it != edges.end())
+                        it->second.floor = true;
+                }
+            }
+        // each connected steep slope: from the lowest to the highest floor along its edges
+        std::vector<Slope> slopes(steepFaces.size());
+        std::vector<std::uint8_t> floorEdges(steepFaces.size(), 0);
+        for (std::uint32_t at = 0; at < steepFaces.size(); ++at)
+        {
+            SteepFace const& s = steepFaces[at];
+            Slope& slope = slopes[findRoot(parent, at)];
+            slope.cut = slope.cut || s.rim;
+            for (int e = 0; e < 3; ++e)
+                if (edges[s.edge[e]].floor)
+                {
+                    ++floorEdges[at];
+                    slope.low = std::min(slope.low, s.edgeLow[e]);
+                    slope.high = std::max(slope.high, s.edgeHigh[e]);
+                }
+        }
+        std::vector<std::uint32_t> slopeOf(n, NONE);
+        for (std::uint32_t at = 0; at < steepFaces.size(); ++at)
+        {
+            SteepFace const& s = steepFaces[at];
+            if (s.ownFace == NONE)
+                continue;
+            std::size_t const i = s.ownFace;
+            double const area = planArea(own, i);
+            stats.steepTerrain[floorEdges[at]] += 1;
+            stats.steepTerrainArea[floorEdges[at]] += area;
+            if (out.rule[i] != RULE_UNCHANGED)
+                continue;
+            if (floorEdges[at] < 2)
+            {
+                // a neighbour in a tile that is not loaded may be the second floor
+                if (s.rim)
+                {
+                    stats.unjudged[i] = 1;
+                    ++stats.hillsideUnjudged;
+                }
+                continue;
+            }
+            out.rcls[i] = MeshFaces::CLASS_FLOOR;
+            out.rule[i] = RULE_HILLSIDE;
+            ++stats.hillside;
+            std::uint32_t const root = findRoot(parent, at);
+            slopeOf[i] = root;
+            Slope const& slope = slopes[root];
+            bool const within = double(slope.high) - double(slope.low) <= double(in.params.step);
+            int const reading = slope.cut ? 2 : within ? 0 : 1;
+            stats.slopeFaces[reading] += 1;
+            stats.slopeArea[reading] += area;
+        }
+
+        // patches: the steps that touch one another within the tile; the hillside faces of one steep slope
+        {
+            std::vector<std::uint32_t> group(n);
+            for (std::size_t i = 0; i < n; ++i)
+                group[i] = static_cast<std::uint32_t>(i);
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                if (out.rule[i] != RULE_STEP)
+                    continue;
+                Steps::Memo const& me = steps.memo[soupOf[i]];
+                for (std::uint32_t k = 0; k < me.links; ++k)
+                {
+                    std::uint32_t const j = soup.ownAt[steps.linkPool[me.linkAt + k]];
+                    if (j != NONE && out.rule[j] == RULE_STEP)
+                        unite(group, static_cast<std::uint32_t>(i), j);
+                }
+            }
+            std::unordered_map<std::uint64_t, std::uint32_t> ids;
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                std::uint64_t key;
+                if (out.rule[i] == RULE_STEP)
+                    key = findRoot(group, static_cast<std::uint32_t>(i));
+                else if (out.rule[i] == RULE_HILLSIDE)
+                    key = (std::uint64_t(1) << 32) | slopeOf[i];
+                else
+                    continue;
+                auto const [it, made] = ids.emplace(key, static_cast<std::uint32_t>(ids.size()));
+                out.patch[i] = it->second;
+                if (made)
+                    ++(out.rule[i] == RULE_STEP ? stats.stepPatches : stats.hillsidePatches);
+            }
+        }
+
+        out.cls = out.rcls;
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            int const o = std::min<int>(own.origin[i], MeshFaces::ORIGIN_M2);
+            double const area = planArea(own, i);
+            stats.faces[o][own.cls[i]][out.rcls[i]] += 1;
+            stats.area[o][own.cls[i]][out.rcls[i]] += area;
+            stats.ruleFaces[out.rule[i]] += 1;
+            stats.ruleArea[out.rule[i]] += area;
+        }
+
+        // the header
+        auto count = [](std::uint64_t v) { return std::to_string(v); };
+        char hash[16];
+        std::snprintf(hash, sizeof(hash), "%08x", out.faceHash);
+        std::string h = ",\"faces\":" + count(n) + ",\"faceHash\":\"" + hash +
+                        "\",\"classes\":[\"none\",\"steep\",\"floor\",\"liquid\"],\"rules\":{\"0\":\"unchanged\","
+                        "\"5\":\"step\",\"6\":\"obstacle top\",\"7\":\"hillside\"},\"params\":{\"step\":" +
+                        number(double(in.params.step), "%g") + ",\"reach\":" + number(double(in.params.reach), "%g") +
+                        ",\"touch\":" + number(double(in.params.touch), "%g") + ",\"guard\":" +
+                        number(double(in.params.guard), "%g") + "},\"loaded\":";
+        if (in.whole)
+            h += "\"all\"";
+        else
+        {
+            h += "[";
+            for (std::size_t k = 0; k < loaded.size(); ++k)
+                h += std::string(k ? "," : "") + "\"" + loaded[k] + "\"";
+            h += "]";
+        }
+        h += ",\"marks\":{\"table\":false,\"faces\":0},\"run\":{";
+        for (int part = 0; part < 2; ++part)
+        {
+            h += part ? ",\"area\":{" : "\"faces\":{";
+            for (int o = 0; o < 3; ++o)
+            {
+                h += std::string(o ? "," : "") + "\"" + ORIGINS[o] + "\":[";
+                for (int a = 0; a < 4; ++a)
+                {
+                    h += a ? ",[" : "[";
+                    for (int b = 0; b < 4; ++b)
+                        h += std::string(b ? "," : "") +
+                             (part ? number(stats.area[o][a][b]) : count(stats.faces[o][a][b]));
+                    h += "]";
+                }
+                h += "]";
+            }
+            h += "}";
+        }
+        auto pair = [&](std::uint64_t faces, double area)
+        {
+            return "{\"faces\":" + count(faces) + ",\"area\":" + number(area) + "}";
+        };
+        h += ",\"rule\":{\"unchanged\":" + pair(stats.ruleFaces[RULE_UNCHANGED], stats.ruleArea[RULE_UNCHANGED]) +
+             ",\"step\":" + pair(stats.ruleFaces[RULE_STEP], stats.ruleArea[RULE_STEP]) + ",\"hillside\":" +
+             pair(stats.ruleFaces[RULE_HILLSIDE], stats.ruleArea[RULE_HILLSIDE]) + "}";
+        h += ",\"step\":{\"judged\":" + count(stats.candidates) + ",\"betweenFloors\":" + count(stats.stepPair) +
+             ",\"secondClause\":" + count(stats.stepBump) + ",\"wasNone\":" + count(stats.stepNone) +
+             ",\"wasSteep\":" + count(stats.stepSteep) + ",\"unjudged\":" + count(stats.stepUnjudged) +
+             ",\"patches\":" + count(stats.stepPatches) + ",\"lookingDown\":" +
+             count(stats.stepCarriers) + "}";
+        h += ",\"hillside\":{\"steepTerrainByFloorEdges\":{\"faces\":[";
+        for (int e = 0; e < 4; ++e)
+            h += std::string(e ? "," : "") + count(stats.steepTerrain[e]);
+        h += "],\"area\":[";
+        for (int e = 0; e < 4; ++e)
+            h += std::string(e ? "," : "") + number(stats.steepTerrainArea[e]);
+        h += "]},\"freed\":" + count(stats.hillside) + ",\"unjudged\":" + count(stats.hillsideUnjudged) +
+             ",\"offLattice\":" + count(stats.offLattice) + ",\"patches\":" + count(stats.hillsidePatches) +
+             ",\"wholeSlope\":{\"within\":" + pair(stats.slopeFaces[0], stats.slopeArea[0]) + ",\"over\":" +
+             pair(stats.slopeFaces[1], stats.slopeArea[1]) + ",\"cut\":" +
+             pair(stats.slopeFaces[2], stats.slopeArea[2]) + "}}";
+        h += ",\"degenerate\":" + count(stats.degenerate) + "}";
+        out.fields = h;
+    }
+
+    std::string fileName(int map, int tileX, int tileY)
+    {
+        char name[32];
+        std::snprintf(name, sizeof(name), "%03d%02d%02d.mclass", map, tileX, tileY);
+        return name;
+    }
+
+    bool serialize(Classes const& f, std::vector<std::uint8_t>& bytes, std::string& error)
+    {
+        bytes.clear();
+        if (!validate(f, error))
+            return false;
+        std::string const header = prefix(f.map, f.tileX, f.tileY) + f.fields + "}";
+        if (header.size() > 0xfffffff0u)
+            return fail(error, "header", "the header is too long for the file");
+        std::size_t const n = f.Faces();
+        bytes.reserve(32 + header.size() + n * 10);
+        put32(bytes, MAGIC);
+        put32(bytes, VERSION);
+        put32(bytes, static_cast<std::uint32_t>(header.size()));
+        bytes.insert(bytes.end(), header.begin(), header.end());
+        pad4(bytes);
+        put32(bytes, static_cast<std::uint32_t>(n));
+        put32(bytes, f.faceHash);
+        for (std::vector<std::uint8_t> const* table : { &f.cls, &f.rcls, &f.rule })
+        {
+            bytes.insert(bytes.end(), table->begin(), table->end());
+            pad4(bytes);
+        }
+        for (std::uint16_t m : f.mark)
+        {
+            bytes.push_back(static_cast<std::uint8_t>(m));
+            bytes.push_back(static_cast<std::uint8_t>(m >> 8));
+        }
+        pad4(bytes);
+        for (std::uint32_t p : f.patch)
+            put32(bytes, p);
+        put32(bytes, END);
+        return true;
+    }
+
+    bool parse(std::uint8_t const* data, std::size_t size, Classes& f, std::string& error)
+    {
+        f = Classes();
+        auto u32 = [&](std::size_t at)
+        {
+            return std::uint32_t(data[at]) | std::uint32_t(data[at + 1]) << 8 | std::uint32_t(data[at + 2]) << 16 |
+                   std::uint32_t(data[at + 3]) << 24;
+        };
+        if (size < 12)
+            return fail(error, "truncated", std::to_string(size) + " bytes, the fixed start alone is 12");
+        if (u32(0) != MAGIC)
+            return fail(error, "bad-magic", "the file does not start with MCLS");
+        if (u32(4) != VERSION)
+            return fail(error, "bad-version", "version " + std::to_string(u32(4)) + ", this reader knows 1");
+        std::size_t const H = u32(8);
+        std::size_t const hEnd = align4(12 + H);
+        if (hEnd + 8 > size)
+            return fail(error, "truncated", "the bytes end inside the header or the counts");
+        std::string const header(reinterpret_cast<char const*>(data + 12), H);
+        int map = 0, tileX = 0, tileY = 0;
+        std::size_t const mapAt = header.find(",\"map\":");
+        bool named = !header.empty() && header.back() == '}' && mapAt != std::string::npos;
+        char const* p = header.data() + (named ? mapAt : 0);
+        char const* const last = header.data() + header.size();
+        for (auto [text, to] : { std::pair<char const*, int*> { ",\"map\":", &map }, { ",\"tile\":[", &tileX },
+                                 { ",", &tileY } })
+        {
+            std::size_t const len = std::strlen(text);
+            named = named && std::size_t(last - p) > len && std::memcmp(p, text, len) == 0;
+            if (!named)
+                break;
+            auto const [end, ec] = std::from_chars(p + len, last, *to);
+            named = ec == std::errc();
+            p = end;
+        }
+        std::string const head = prefix(map, tileX, tileY);
+        if (!named || header.compare(0, head.size(), head) != 0)
+            return fail(error, "header", "the header does not name format mesh-classes, version 1, a map and a tile");
+        f.map = map;
+        f.tileX = tileX;
+        f.tileY = tileY;
+        f.fields = header.substr(head.size(), header.size() - head.size() - 1);
+
+        std::uint64_t const n = u32(hEnd);
+        std::uint64_t const need = hEnd + 8 + 3 * align4(n) + align4(2 * n) + 4 * n + 4;
+        if (need > size)
+            return fail(error, "truncated", std::to_string(size) + " bytes, the counts need " + std::to_string(need));
+        if (need < size)
+            return fail(error, "trailing", std::to_string(size - need) + " bytes after the end mark");
+        if (u32(std::size_t(need) - 4) != END)
+            return fail(error, "bad-end", "the end mark MEND is missing");
+        f.faceHash = u32(hEnd + 4);
+        std::size_t at = hEnd + 8;
+        std::size_t const faces = std::size_t(n);
+        for (std::vector<std::uint8_t>* table : { &f.cls, &f.rcls, &f.rule })
+        {
+            table->assign(data + at, data + at + faces);
+            at += align4(faces);
+        }
+        f.mark.resize(faces);
+        for (std::size_t i = 0; i < faces; ++i)
+            f.mark[i] = static_cast<std::uint16_t>(data[at + 2 * i] | (data[at + 2 * i + 1] << 8));
+        at += align4(2 * faces);
+        f.patch.resize(faces);
+        for (std::size_t i = 0; i < faces; ++i)
+            f.patch[i] = u32(at + 4 * i);
+        return validate(f, error);
+    }
+
+    bool matches(Classes const& file, FaceFile const& faces, std::string& error)
+    {
+        if (file.map != faces.map || file.tileX != faces.tileX || file.tileY != faces.tileY)
+            return fail(error, "stale", "the classes are another tile's");
+        if (file.Faces() != faces.Faces())
+            return fail(error, "stale", "the classes hold " + std::to_string(file.Faces()) + " faces, the face file " +
+                                            std::to_string(faces.Faces()));
+        if (file.faceHash != faceHash(faces))
+            return fail(error, "stale", "the face file's classes, rules or corners are not those the classes were "
+                                        "made from");
+        for (std::size_t i = 0; i < file.Faces(); ++i)
+            if (file.rule[i] == RULE_UNCHANGED && file.rcls[i] != faces.cls[i])
+                return fail(error, "stale", "face " + std::to_string(i) + " is unchanged with another class");
+        return true;
+    }
+
+    bool runStage(std::string const& set, int map, std::vector<std::pair<int, int>> const& tiles, Params const& params,
+                  double (*peakMegabytes)())
+    {
+        using Clock = std::chrono::steady_clock;
+        auto since = [](Clock::time_point from) { return std::chrono::duration<double>(Clock::now() - from).count(); };
+        // the face files read so far: a tile is read once for itself and its neighbours
+        std::map<std::pair<int, int>, std::shared_ptr<FaceFile>> cache;
+        auto load = [&](int xx, int yy, std::string& error) -> std::shared_ptr<FaceFile>
+        {
+            auto const it = cache.find({ xx, yy });
+            if (it != cache.end())
+                return it->second;
+            std::string const path = set + "/faces/" + MeshFaces::fileName(map, xx, yy);
+            std::ifstream in(path, std::ios::binary);
+            if (!in)
+            {
+                cache[{ xx, yy }] = nullptr;
+                return nullptr;
+            }
+            std::vector<char> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            auto file = std::make_shared<FaceFile>();
+            if (!MeshFaces::parse(reinterpret_cast<std::uint8_t const*>(bytes.data()), bytes.size(), *file, error))
+            {
+                error = path + ": " + error;
+                return nullptr;
+            }
+            if (file->map != map || file->tileX != xx || file->tileY != yy)
+            {
+                error = path + ": the file names another tile";
+                return nullptr;
+            }
+            cache[{ xx, yy }] = file;
+            return file;
+        };
+        bool ok = true;
+        for (auto const& [xx, yy] : tiles)
+        {
+            Clock::time_point const start = Clock::now();
+            std::string const name = fileName(map, xx, yy).substr(0, 7);
+            if (cache.size() > 18)
+                for (auto it = cache.begin(); it != cache.end();)
+                {
+                    bool const kept = std::abs(it->first.first - xx) <= 1 && std::abs(it->first.second - yy) <= 1;
+                    it = kept ? std::next(it) : cache.erase(it);
+                }
+            std::string error;
+            std::shared_ptr<FaceFile> const own = load(xx, yy, error);
+            if (!own)
+            {
+                printf("classes %s: REFUSED %s\n", name.c_str(), error.empty() ? "no face file" : error.c_str());
+                ok = false;
+                continue;
+            }
+            Input in;
+            in.own = own.get();
+            in.params = params;
+            std::vector<std::shared_ptr<FaceFile>> around;
+            for (int dx = -1; dx <= 1 && error.empty(); ++dx)
+                for (int dy = -1; dy <= 1 && error.empty(); ++dy)
+                {
+                    if (!dx && !dy)
+                        continue;
+                    std::shared_ptr<FaceFile> const f = load(xx + dx, yy + dy, error);
+                    if (f)
+                    {
+                        around.push_back(f);
+                        in.around.push_back(f.get());
+                    }
+                }
+            if (!error.empty())
+            {
+                printf("classes %s: REFUSED %s\n", name.c_str(), error.c_str());
+                ok = false;
+                continue;
+            }
+            double const loadSeconds = since(start);
+
+            Clock::time_point mark = Clock::now();
+            Classes classes;
+            Stats stats;
+            classify(in, classes, stats);
+            double const ruleSeconds = since(mark);
+
+            mark = Clock::now();
+            std::vector<std::uint8_t> bytes;
+            std::error_code made;
+            std::filesystem::create_directories(set + "/classes", made);
+            if (!serialize(classes, bytes, error))
+            {
+                printf("classes %s: REFUSED %s\n", name.c_str(), error.c_str());
+                ok = false;
+                continue;
+            }
+            std::string const path = set + "/classes/" + fileName(map, xx, yy);
+            std::ofstream out(path, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<char const*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+            out.close();
+            if (!out)
+            {
+                printf("classes %s: FAILED writing %s\n", name.c_str(), path.c_str());
+                ok = false;
+                continue;
+            }
+            double const writeSeconds = since(mark);
+            auto count = [](std::uint64_t v) { return static_cast<unsigned long long>(v); };
+            printf("classes %s: %zu faces, %zu files round it; step: %llu judged, %llu between floors, %llu by the "
+                   "second clause (%llu were none, %llu steep; %.1f sq yd), %llu unjudged, %llu patches; hillside: "
+                   "steep terrain by floor edges %llu/%llu/%llu/%llu, %llu freed (%.1f sq yd; whole slope: %llu within "
+                   "the step, %llu over, %llu cut), %llu unjudged, %llu off the lattice; %llu without area; %zu bytes; "
+                   "%.2f s (read %.2f, rules %.2f, write %.2f), peak %.0f MB\n",
+                   name.c_str(), classes.Faces(), in.around.size(), count(stats.candidates), count(stats.stepPair),
+                   count(stats.stepBump), count(stats.stepNone), count(stats.stepSteep), stats.ruleArea[RULE_STEP],
+                   count(stats.stepUnjudged), count(stats.stepPatches), count(stats.steepTerrain[0]),
+                   count(stats.steepTerrain[1]), count(stats.steepTerrain[2]), count(stats.steepTerrain[3]),
+                   count(stats.hillside), stats.ruleArea[RULE_HILLSIDE], count(stats.slopeFaces[0]),
+                   count(stats.slopeFaces[1]), count(stats.slopeFaces[2]), count(stats.hillsideUnjudged),
+                   count(stats.offLattice), count(stats.degenerate), bytes.size(), since(start), loadSeconds,
+                   ruleSeconds, writeSeconds, peakMegabytes ? peakMegabytes() : 0.0);
+        }
+        return ok;
+    }
+}
