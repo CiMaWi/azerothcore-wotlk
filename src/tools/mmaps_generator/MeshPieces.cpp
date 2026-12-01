@@ -55,12 +55,26 @@ namespace MMAP::MeshPieces
             K_STEEP,
             K_HIDDEN,
             K_CONNECTOR,
-            K_LIQUID,
-            K_OBSTACLE
+            K_LIQUID, // water
+            K_OBSTACLE,
+            K_MAGMA,
+            K_SLIME
         };
 
-        // neighbours join within a family: ground and hidden, or steep
-        int Family(std::uint8_t kind) { return kind == K_GROUND || kind == K_HIDDEN ? 0 : kind == K_STEEP ? 1 : -1; }
+        // a liquid's surface: water, magma or slime, each its own kind of piece (PA144 part c)
+        bool Liquid(std::uint8_t kind) { return kind == K_LIQUID || kind == K_MAGMA || kind == K_SLIME; }
+
+        // neighbours join within a family: ground and hidden, steep, or a liquid's surface
+        int Family(std::uint8_t kind)
+        {
+            return kind == K_GROUND || kind == K_HIDDEN ? 0 : kind == K_STEEP ? 1 : Liquid(kind) ? 2 : -1;
+        }
+
+        // Detour's area id of a piece of the kind: ground 1, magma 2, slime 4, water 8, steep 16
+        std::uint8_t AreaOf(std::uint8_t kind)
+        {
+            return kind == K_STEEP ? 16 : kind == K_LIQUID ? 8 : kind == K_MAGMA ? 2 : kind == K_SLIME ? 4 : 1;
+        }
 
         struct UnionFind
         {
@@ -444,6 +458,7 @@ namespace MMAP::MeshPieces
         u("pieces", pieces);
         u("piecesGround", piecesGround);
         u("piecesSteep", piecesSteep);
+        u("piecesWater", piecesWater);
         u("loops", loops);
         u("slits", slits);
         d("slitArea", slitArea);
@@ -479,6 +494,7 @@ namespace MMAP::MeshPieces
         u("points", points);
         d("areaGround", areaGround);
         d("areaSteep", areaSteep);
+        d("areaWater", areaWater);
         d("areaRule6", areaRule6);
         d("areaSteepLeft", areaSteepLeft);
         u("piecesBefore", piecesBefore);
@@ -521,6 +537,11 @@ namespace MMAP::MeshPieces
         d("headArea", headArea);
         d("headTerrainArea", headTerrainArea);
         u("ceilingEdges", ceilingEdges);
+        u("waterFloorFaces", waterFloorFaces);
+        u("waterCutFaces", waterCutFaces);
+        u("waterGone", waterGone);
+        d("waterFloorArea", waterFloorArea);
+        d("waterTerrainArea", waterTerrainArea);
         u("steepPoints", steepPoints);
         u("steepPlainEdges", steepPlainEdges);
         d("steepPlainLength", steepPlainLength);
@@ -647,7 +668,7 @@ namespace MMAP::MeshPieces
                 std::uint8_t const slope = ff.cls[k];
                 bool const marked = cc.mark[k] != MeshClasses::NO_MARK;
                 if (cls == MeshFaces::CLASS_LIQUID)
-                    f.kind = K_LIQUID;
+                    f.kind = ff.surface[k] == 2 ? K_MAGMA : ff.surface[k] == 4 ? K_SLIME : K_LIQUID;
                 else if (cls == MeshFaces::CLASS_FLOOR)
                 {
                     if (marked && cc.rcls[k] != MeshFaces::CLASS_FLOOR && slope == MeshFaces::CLASS_NONE)
@@ -894,7 +915,7 @@ namespace MMAP::MeshPieces
                 ++stats.facesHidden;
                 stats.areaHidden += f.area;
             }
-            if (f.kind == K_LIQUID)
+            if (Liquid(f.kind))
             {
                 ++stats.facesLiquid;
                 stats.areaLiquid += f.area;
@@ -989,13 +1010,14 @@ namespace MMAP::MeshPieces
             std::size_t e = s;
             while (e < segs.size() && segs[e].lo == segs[s].lo && segs[e].hi == segs[s].hi)
                 ++e;
-            for (int fam = 0; fam < 2; ++fam)
+            // a liquid's open edges face nothing: no gap or passage is made at them (4, 5)
+            for (int fam = 0; fam < 3; ++fam)
             {
                 std::vector<std::uint32_t> of;
                 for (std::size_t k = s; k < e; ++k)
                     if (Family(faces[segs[k].face].kind) == fam && (of.empty() || of.back() != segs[k].face))
                         of.push_back(segs[k].face);
-                if (of.size() == 1)
+                if (of.size() == 1 && fam < 2)
                 {
                     for (std::size_t k = s; k < e; ++k)
                         if (segs[k].face == of[0])
@@ -1302,7 +1324,7 @@ namespace MMAP::MeshPieces
                         for (std::uint32_t g : hits)
                         {
                             Face const& o = faces[g];
-                            if (g == lo.face || g == up.face || o.kind == K_LIQUID || o.kind == K_HIDDEN)
+                            if (g == lo.face || g == up.face || Liquid(o.kind) || o.kind == K_HIDDEN)
                                 continue;
                             if (o.zmax <= zLow + 2.0 * snap || o.zmin >= zHigh + params.height)
                                 continue;
@@ -1482,7 +1504,7 @@ namespace MMAP::MeshPieces
             auto candidate = [&](std::uint32_t i)
             {
                 Face const& f = faces[i];
-                return !f.dropped && f.inBox && (f.kind == K_GROUND || f.kind == K_STEEP);
+                return !f.dropped && f.inBox && (f.kind == K_GROUND || f.kind == K_STEEP || Liquid(f.kind));
             };
             std::vector<std::pair<std::uint32_t, std::uint32_t>> adj;
             for (auto const& [a, b] : links)
@@ -1593,6 +1615,10 @@ namespace MMAP::MeshPieces
         Grid ceilingGrid;
         ceilingGrid.Init(boxY[0] - params.guard, boxY[1] - params.guard, boxY[2] + params.guard, boxY[3] + params.guard,
                          4.0);
+        // and the obstacles that cut one (8): along them the margin stays, under a ceiling too (10)
+        Grid obstacleCutGrid;
+        obstacleCutGrid.Init(boxY[0] - params.guard, boxY[1] - params.guard, boxY[2] + params.guard,
+                             boxY[3] + params.guard, 4.0);
         // 8. loops per region
         std::vector<Loop> loops;
         std::int64_t const ox = boxL[0];
@@ -2266,7 +2292,10 @@ namespace MMAP::MeshPieces
                     std::uint32_t face = 0;
                     bool ceiling = false; // a floor or steep face over the floor (head room), else an obstacle
                     bool cross = false;   // a ceiling that crosses the floor: cut from the line where they cross
+                    int water = 0;        // 1 a liquid's surface over a floor, 2 terrain over a liquid's surface
+                    double reach = 0.0;   // how far over the face it cuts
                 };
+                std::vector<std::uint32_t> terrainOver;
                 std::vector<Cutter> cutters;
                 std::vector<std::uint32_t> over;
                 for (std::uint32_t g = 0; g < faces.size(); ++g)
@@ -2374,20 +2403,38 @@ namespace MMAP::MeshPieces
                     // cut at the same line, where the heights are equal, and the weld joins them there: they are one
                     // surface. Two faces within the snap of each other wherever they overlap are one surface too, and
                     // cut nothing
+                    // Water (PA144 part c): a liquid's surface is a ceiling of any height over the floor under it
+                    // (a floor under the surface makes no piece), and terrain of any class over a liquid's surface
+                    // is one of any height over the liquid (what lies under terrain is in the ground); from the line
+                    // where they cross, so a shore is one line both pieces share. A floor over the surface is ground
+                    // (PA118) and cuts the liquid within a bot's height like any ceiling; so do obstacles
                     std::array<Place, 3> fKey = { pt[f.p[0]], pt[f.p[1]], pt[f.p[2]] };
                     std::sort(fKey.begin(), fKey.end());
+                    bool const wet = Liquid(f.kind);
+                    auto terrain = [&](Face const& x)
+                    { return files[x.file].faces->origin[x.at] == MeshFaces::ORIGIN_TERRAIN; };
                     overGrid.Query(f.box, 0.0, over);
+                    if (wet)
+                    {
+                        grid.Query(f.box, 0.0, terrainOver);
+                        for (std::uint32_t o : terrainOver)
+                            if (faces[o].kind == K_OBSTACLE && !faces[o].dropped && terrain(faces[o]))
+                                over.push_back(o);
+                    }
                     for (std::uint32_t o : over)
                     {
                         Face const& of = faces[o];
-                        if (o == g || levelOf[o] == levelOf[g] || of.zmax <= f.zmin ||
-                            of.zmin > f.zmax + params.height || of.box[0] >= f.box[2] || of.box[2] <= f.box[0] ||
-                            of.box[1] >= f.box[3] || of.box[3] <= f.box[1])
+                        bool const ofWet = Liquid(of.kind);
+                        int const water = ofWet && !wet ? 1 : wet && !ofWet && terrain(of) ? 2 : 0;
+                        double const reach = water ? 1e9 : params.height;
+                        if (o == g || levelOf[o] == levelOf[g] || of.zmax <= f.zmin || of.zmin > f.zmax + reach ||
+                            of.box[0] >= f.box[2] || of.box[2] <= f.box[0] || of.box[1] >= f.box[3] ||
+                            of.box[3] <= f.box[1])
                             continue;
                         bool touch = false;
                         for (std::uint32_t corner : of.p)
                             touch = touch || corner == f.p[0] || corner == f.p[1] || corner == f.p[2];
-                        if (touch)
+                        if (touch && !wet && !ofWet)
                             continue;
                         Cutter cutter;
                         cutter.key = { pt[of.p[0]], pt[of.p[1]], pt[of.p[2]] };
@@ -2409,11 +2456,19 @@ namespace MMAP::MeshPieces
                         cutter.face = o;
                         cutter.ceiling = true;
                         cutter.cross = lo < 0.0;
+                        cutter.water = water;
+                        cutter.reach = reach;
                         cutters.push_back(cutter);
                     }
-                    std::sort(cutters.begin(), cutters.end(), [](Cutter const& x, Cutter const& y)
-                              { return x.key != y.key ? x.key < y.key : x.face < y.face; });
+                    std::sort(cutters.begin(), cutters.end(),
+                              [](Cutter const& x, Cutter const& y)
+                              {
+                                  return x.key != y.key     ? x.key < y.key
+                                         : x.face != y.face ? x.face < y.face
+                                                            : x.ceiling < y.ceiling;
+                              });
                     double head = 0.0;
+                    double wetCut = 0.0;
                     for (Cutter const& cutter : cutters)
                     {
                         if (pieces.empty())
@@ -2440,11 +2495,17 @@ namespace MMAP::MeshPieces
                                                           double const x = double(v.x) * h;
                                                           double const y = double(v.y) * h;
                                                           double const d = heightAt(of, x, y) - heightAt(f, x, y);
-                                                          return side == 3 ? d : params.height - d;
+                                                          return side == 3 ? d : cutter.reach - d;
                                                       });
                             if (took <= 0.0)
                                 continue;
                             ceilingUsed[cutter.face] = 1;
+                            if (cutter.water)
+                            {
+                                wetCut += took;
+                                (cutter.water == 1 ? stats.waterFloorArea : stats.waterTerrainArea) += took;
+                                continue;
+                            }
                             head += took;
                             stats.headCrossCuts += cutter.cross ? 1 : 0;
                             if (files[f.file].faces->origin[f.at] != MeshFaces::ORIGIN_TERRAIN &&
@@ -2561,13 +2622,22 @@ namespace MMAP::MeshPieces
                         stats.headGone += pieces.empty() ? 1 : 0;
                         stats.headArea += head;
                     }
+                    if (wetCut > 0.0)
+                    {
+                        ++(wet ? stats.waterCutFaces : stats.waterFloorFaces);
+                        stats.waterGone += pieces.empty() ? 1 : 0;
+                    }
                     stats.coverCuts += cut ? 1 : 0;
-                    partCut[g] = std::uint8_t((cut ? 1 : 0) | (gone > 0.0 || head > 0.0 ? 2 : 0));
+                    partCut[g] = std::uint8_t((cut ? 1 : 0) | (gone > 0.0 || head > 0.0 || wetCut > 0.0 ? 2 : 0));
                     partPolys[g] = std::move(pieces);
                 }
             }
-            for (std::uint8_t used : obstacleUsed)
-                stats.obstacleFaces += used;
+            for (std::uint32_t g = 0; g < faces.size(); ++g)
+                if (obstacleUsed[g])
+                {
+                    ++stats.obstacleFaces;
+                    obstacleCutGrid.Add(faces[g].box, g);
+                }
             for (std::uint32_t g = 0; g < faces.size(); ++g)
                 if (ceilingUsed[g])
                 {
@@ -3015,7 +3085,8 @@ namespace MMAP::MeshPieces
                                 }
                     }
                     // a cluster's place: on the box first, then the smallest; its height the
-                    // lowest
+                    // lowest, but a place on the box keeps its own (the weld above gave it, alike
+                    // in both tiles and in every region that has the place)
                     std::vector<std::uint32_t> rep(np);
                     std::vector<Place> wp;
                     {
@@ -3033,7 +3104,7 @@ namespace MMAP::MeshPieces
                                     best = k;
                             }
                             Place w = places[best];
-                            w.z = zlow;
+                            w.z = onBox(w) ? w.z : zlow;
                             for (std::uint32_t k : list)
                                 rep[k] = std::uint32_t(wp.size());
                             wp.push_back(w);
@@ -3792,7 +3863,8 @@ namespace MMAP::MeshPieces
                 int floorSide = 0;
                 if (params.finish && !plainChains.count(key))
                 {
-                    bool const steepBorder = side[a] == SIDE_PIECE && regionKind[other[a]] != loop.kind;
+                    bool const steepBorder = side[a] == SIDE_PIECE && regionKind[other[a]] != loop.kind &&
+                                             (loop.kind == K_STEEP || regionKind[other[a]] == K_STEEP);
                     tol = std::max(snap, steepBorder ? params.straightenSteep : params.straighten);
                     floorSide = side[a] == SIDE_OPEN ? (flip ? -1 : 1) : 0;
                 }
@@ -3933,7 +4005,7 @@ namespace MMAP::MeshPieces
             if (finalPts[li].empty())
                 continue;
             MeshStage::Piece piece;
-            piece.area = loop.kind == K_STEEP ? 16 : 1;
+            piece.area = AreaOf(loop.kind);
             std::vector<std::vector<std::uint8_t>> sides;
             auto put = [&](std::size_t k)
             {
@@ -3979,8 +4051,12 @@ namespace MMAP::MeshPieces
             for (std::size_t k = 0; k < loops.size(); ++k)
                 if (loops[k].area2 < 0 && loops[k].outer == int(li))
                     holes += double(-loops[k].area2) * 0.5 * h * h;
-            (loop.kind == K_STEEP ? stats.areaSteep : stats.areaGround) += area - holes;
-            (loop.kind == K_STEEP ? stats.piecesSteep : stats.piecesGround) += 1;
+            (Liquid(loop.kind)      ? stats.areaWater
+             : loop.kind == K_STEEP ? stats.areaSteep
+                                    : stats.areaGround) += area - holes;
+            (Liquid(loop.kind)      ? stats.piecesWater
+             : loop.kind == K_STEEP ? stats.piecesSteep
+                                    : stats.piecesGround) += 1;
             st.pieces.push_back(piece);
             out.sides.push_back(sides);
         }
@@ -4114,7 +4190,7 @@ namespace MMAP::MeshPieces
                     int k = 0;
                     if (f.small)
                         k = 1;
-                    else if (f.kind == K_HIDDEN || f.kind == K_LIQUID)
+                    else if (f.kind == K_HIDDEN || Liquid(f.kind))
                         k = 2;
                     else if (f.dropped || (f.kind != K_GROUND && f.kind != K_STEEP))
                         k = 3;
@@ -4497,30 +4573,35 @@ namespace MMAP::MeshPieces
                 }
                 return false;
             };
-            // an open edge along a ceiling's cut (8, head room): a ceiling that cut a floor lies within the
-            // straightening and the snap of its middle seen from above, over it by at most a bot's height and a
-            // line's height (the cut's line where the ceiling reaches that height)
-            double const ceilingReach = params.straighten + snap;
-            std::vector<std::uint32_t> ceilingCand;
-            auto atCeiling = [&](Place const& u, Place const& v)
+            // a place on a cut (8) of a face that cut a floor: seen from above within the snap of an edge of the
+            // face's triangle, the face over the place by at most a bot's height, or inside the triangle, the face a
+            // bot's height over it (the cut's line there); a ceiling lies above the place (not on its own surface),
+            // an obstacle from the snap over it (and inside its triangle there too: where it rises out of the
+            // floor); heights within two cells and what the snap makes of the floor's and the face's slopes
+            std::vector<std::uint32_t> cutCand;
+            auto onCut = [&](Grid& grid, Place const& p, bool obstacle)
             {
-                double const mx = double(u.x + v.x) * 0.5 * h;
-                double const my = double(u.y + v.y) * 0.5 * h;
-                double const mz = double(u.z + v.z) * 0.5 * ch;
-                double const q[4] = { mx, my, mx, my };
-                ceilingGrid.Query(q, ceilingReach, ceilingCand);
-                for (std::uint32_t o : ceilingCand)
+                double const x = double(p.x) * h;
+                double const y = double(p.y) * h;
+                double const z = double(p.z) * ch;
+                double const q[4] = { x, y, x, y };
+                grid.Query(q, snap, cutCand);
+                for (std::uint32_t o : cutCand)
                 {
                     Face const& of = faces[o];
-                    double const dz = heightAt(of, mx, my) - mz;
-                    if (dz <= 0.0 || dz > params.height + params.lineHeight)
-                        continue;
                     double t[3][2];
                     planTri(of, t);
-                    double const turn =
-                        (t[1][0] - t[0][0]) * (t[2][1] - t[0][1]) - (t[1][1] - t[0][1]) * (t[2][0] - t[0][0]) > 0.0
-                            ? 1.0
-                            : -1.0;
+                    double const area2 =
+                        (t[1][0] - t[0][0]) * (t[2][1] - t[0][1]) - (t[1][1] - t[0][1]) * (t[2][0] - t[0][0]);
+                    if (area2 == 0.0)
+                        continue;
+                    double const at = heightAt(of, x, y);
+                    double const slope = std::hypot(heightAt(of, x + 1.0, y) - at, heightAt(of, x, y + 1.0) - at);
+                    double const tol = 2.0 * ch + snap * (1.0 + slope);
+                    double const dz = at - z;
+                    if (dz < (obstacle ? snap - tol : tol) || dz > params.height + tol)
+                        continue;
+                    double const turn = area2 > 0.0 ? 1.0 : -1.0;
                     bool inside = true;
                     double nearest = 1e300;
                     for (int e = 0; e < 3; ++e)
@@ -4530,15 +4611,23 @@ namespace MMAP::MeshPieces
                         double const ex = b[0] - a[0];
                         double const ey = b[1] - a[1];
                         double const len2 = ex * ex + ey * ey;
-                        inside = inside && turn * (ex * (my - a[1]) - ey * (mx - a[0])) >= 0.0;
+                        inside = inside && turn * (ex * (y - a[1]) - ey * (x - a[0])) >= 0.0;
                         double const k =
-                            len2 > 0.0 ? std::clamp(((mx - a[0]) * ex + (my - a[1]) * ey) / len2, 0.0, 1.0) : 0.0;
-                        nearest = std::min(nearest, std::hypot(mx - a[0] - k * ex, my - a[1] - k * ey));
+                            len2 > 0.0 ? std::clamp(((x - a[0]) * ex + (y - a[1]) * ey) / len2, 0.0, 1.0) : 0.0;
+                        nearest = std::min(nearest, std::hypot(x - a[0] - k * ex, y - a[1] - k * ey));
                     }
-                    if (inside || nearest <= ceilingReach)
+                    if (nearest <= snap ||
+                        (inside && (std::abs(dz - params.height) <= tol || (obstacle && dz <= snap + tol))))
                         return true;
                 }
                 return false;
+            };
+            // an open edge along a ceiling's cut (8, head room): both its ends on the cut of a ceiling that cut a
+            // floor, and not both on an obstacle's (an object under a ceiling keeps its margin)
+            auto atCeiling = [&](Place const& u, Place const& v)
+            {
+                return onCut(ceilingGrid, u, false) && onCut(ceilingGrid, v, false) &&
+                       !(onCut(obstacleCutGrid, u, true) && onCut(obstacleCutGrid, v, true));
             };
             int tracedRefused = 0;
             // the piece p cut by a margin d into partsBy[p], but not inside spare; false if the cut failed the
@@ -4746,7 +4835,7 @@ namespace MMAP::MeshPieces
                         {
                             std::size_t const lo =
                                 std::size_t(std::min_element(nl.pts.begin(), nl.pts.end()) - nl.pts.begin());
-                            std::size_t far = lo;
+                            std::size_t distant = lo;
                             double farthest = -1.0;
                             for (std::size_t k = 0; k < n; ++k)
                             {
@@ -4755,11 +4844,11 @@ namespace MMAP::MeshPieces
                                 if (dx * dx + dy * dy > farthest)
                                 {
                                     farthest = dx * dx + dy * dy;
-                                    far = k;
+                                    distant = k;
                                 }
                             }
                             anchor[lo] = 1;
-                            anchor[far] = 1;
+                            anchor[distant] = 1;
                         }
                         std::vector<std::uint8_t> keepPt(anchor);
                         std::vector<LoopPoint> chain;
@@ -5108,9 +5197,11 @@ namespace MMAP::MeshPieces
             std::vector<std::uint32_t> use;
             stats.piecesGround = 0;
             stats.piecesSteep = 0;
+            stats.piecesWater = 0;
             stats.loops = 0;
             stats.areaGround = 0.0;
             stats.areaSteep = 0.0;
+            stats.areaWater = 0.0;
             for (NewPiece const& np : made)
             {
                 MeshStage::Piece piece;
@@ -5148,8 +5239,9 @@ namespace MMAP::MeshPieces
                 for (std::uint32_t q : all)
                     ++use[q];
                 bool const steep = np.area == 16;
-                (steep ? stats.areaSteep : stats.areaGround) += double(a2) * 0.5 * h * h;
-                ++(steep ? stats.piecesSteep : stats.piecesGround);
+                bool const wet = np.area == 2 || np.area == 4 || np.area == 8;
+                (wet ? stats.areaWater : steep ? stats.areaSteep : stats.areaGround) += double(a2) * 0.5 * h * h;
+                ++(wet ? stats.piecesWater : steep ? stats.piecesSteep : stats.piecesGround);
                 st.pieces.push_back(piece);
                 out.sides.push_back(sides);
             }
@@ -5519,19 +5611,19 @@ namespace MMAP::MeshPieces
             Stats const& s = result.stats;
             double const total = since(start);
             seconds += total;
-            std::printf("pieces %s: %llu pieces (%llu ground, %llu steep), %llu points, %llu "
-                        "faces read; rows %llu: %llu "
-                        "one piece, %llu cut, %llu two pieces; moves %llu (%llu refused), gaps "
-                        "%llu, small %llu; "
-                        "check %s; %.1f s (load %.1f, build %.1f), peak %.0f MB%s%s\n",
-                        name.c_str(), (unsigned long long)s.pieces, (unsigned long long)s.piecesGround,
-                        (unsigned long long)s.piecesSteep, (unsigned long long)s.points, (unsigned long long)s.faces,
-                        (unsigned long long)s.rows, (unsigned long long)s.rowsOnePiece, (unsigned long long)s.rowsCut,
-                        (unsigned long long)s.rowsTwoPieces, (unsigned long long)s.moves,
-                        (unsigned long long)s.movesRefused, (unsigned long long)s.gapPairs,
-                        (unsigned long long)s.smallGroups, check.Ok() ? "ok" : ("FAILED: " + check.first).c_str(),
-                        total, loadSeconds, buildSeconds, peakMegabytes ? peakMegabytes() : 0.0,
-                        written ? "" : "; NOT WRITTEN: ", written ? "" : error.c_str());
+            std::printf(
+                "pieces %s: %llu pieces (%llu ground, %llu steep, %llu liquid), %llu points, %llu "
+                "faces read; rows %llu: %llu "
+                "one piece, %llu cut, %llu two pieces; moves %llu (%llu refused), gaps "
+                "%llu, small %llu; "
+                "check %s; %.1f s (load %.1f, build %.1f), peak %.0f MB%s%s\n",
+                name.c_str(), (unsigned long long)s.pieces, (unsigned long long)s.piecesGround,
+                (unsigned long long)s.piecesSteep, (unsigned long long)s.piecesWater, (unsigned long long)s.points,
+                (unsigned long long)s.faces, (unsigned long long)s.rows, (unsigned long long)s.rowsOnePiece,
+                (unsigned long long)s.rowsCut, (unsigned long long)s.rowsTwoPieces, (unsigned long long)s.moves,
+                (unsigned long long)s.movesRefused, (unsigned long long)s.gapPairs, (unsigned long long)s.smallGroups,
+                check.Ok() ? "ok" : ("FAILED: " + check.first).c_str(), total, loadSeconds, buildSeconds,
+                peakMegabytes ? peakMegabytes() : 0.0, written ? "" : "; NOT WRITTEN: ", written ? "" : error.c_str());
             std::printf("pieces %s: joined floors: %llu share a border at the row, %llu elsewhere; apart %llu touch, "
                         "%llu overlap, %llu gap; no piece %llu; other tile %llu; floor small %llu, liquid %llu, "
                         "other %llu; check: crossings %llu, on segment %llu, shared points %llu, double places %llu; "
@@ -5668,6 +5760,13 @@ namespace MMAP::MeshPieces
             sum.piecesSteep += s.piecesSteep;
             sum.areaGround += s.areaGround;
             sum.areaSteep += s.areaSteep;
+            sum.piecesWater += s.piecesWater;
+            sum.areaWater += s.areaWater;
+            sum.waterFloorFaces += s.waterFloorFaces;
+            sum.waterCutFaces += s.waterCutFaces;
+            sum.waterGone += s.waterGone;
+            sum.waterFloorArea += s.waterFloorArea;
+            sum.waterTerrainArea += s.waterTerrainArea;
             sum.smallArea += s.smallArea;
             sum.areaDropped += s.areaDropped;
             sum.coverArea += s.coverArea + s.coverDroppedArea + s.coverSliverArea + s.pinchCutArea;
@@ -5735,7 +5834,7 @@ namespace MMAP::MeshPieces
             "segment %llu, nested hole %llu); joins before %llu, after %llu, a floor gone %llu, parted "
             "%llu; steep %llu pieces, "
             "%llu points, %.1f sq yd, steep/plain edges %llu, %.1f yd; ground %.1f sq yd; lost: small groups %.1f, "
-            "dropped faces %.1f, cover cut %.1f, folded %.1f; not yet: under liquid %.1f, liquid %.1f; steep left "
+            "dropped faces %.1f, cover cut %.1f, folded %.1f; faces: under liquid %.1f, liquid %.1f; steep left "
             "%.1f; rule 6 %.1f",
             (unsigned long long)sum.piecesBefore, (unsigned long long)sum.pieces, (unsigned long long)sum.pointsBefore,
             (unsigned long long)sum.points, (unsigned long long)sum.straightChains,
@@ -5754,17 +5853,22 @@ namespace MMAP::MeshPieces
             sum.areaDropped, sum.coverArea, sum.areaFolded, sum.areaHidden, sum.areaLiquid, sum.areaSteepLeft,
             sum.areaRule6);
         std::printf("pieces %s\n", lineB);
-        char lineC[600];
+        char lineC[900];
         std::snprintf(lineC, sizeof(lineC),
                       "sum obstacles: %llu faces of class none cut %llu floor faces (%llu whole), %.1f sq yd; "
                       "%llu faces a connection passes; head room: %llu ceilings cut %llu floor faces (%llu whole), "
                       "%.1f sq yd (%.1f of a model's floor under terrain), %llu cuts where two cross, %llu open edges "
-                      "along a ceiling",
+                      "along a ceiling; liquid: %llu pieces, %.1f sq yd; a liquid's surface cut %llu floor faces "
+                      "under it, %.1f sq yd; %llu liquid faces cut (%llu faces whole, both), %.1f sq yd under "
+                      "terrain",
                       (unsigned long long)sum.obstacleFaces, (unsigned long long)sum.obstacleFloors,
                       (unsigned long long)sum.obstacleGone, sum.obstacleArea, (unsigned long long)sum.passedFaces,
                       (unsigned long long)sum.headFaces, (unsigned long long)sum.headFloors,
                       (unsigned long long)sum.headGone, sum.headArea, sum.headTerrainArea,
-                      (unsigned long long)sum.headCrossCuts, (unsigned long long)sum.ceilingEdges);
+                      (unsigned long long)sum.headCrossCuts, (unsigned long long)sum.ceilingEdges,
+                      (unsigned long long)sum.piecesWater, sum.areaWater, (unsigned long long)sum.waterFloorFaces,
+                      sum.waterFloorArea, (unsigned long long)sum.waterCutFaces, (unsigned long long)sum.waterGone,
+                      sum.waterTerrainArea);
         std::printf("pieces %s\n", lineC);
         std::ofstream file(set + "/pieces-report.txt", std::ios::binary);
         file << report << line << "\n" << lineB << "\n" << lineC << "\n";

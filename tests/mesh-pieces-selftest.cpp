@@ -179,6 +179,36 @@ namespace
             return r;
         }
 
+        // a level liquid's surface x0..x1, y0..y1 at z of Detour's id (water 8, magma 2, slime 4): two faces
+        void Pool(double x0, double y0, double x1, double y1, double z, std::uint8_t surface = 8)
+        {
+            for (Ref const r :
+                 { Add({ x0, y0, z }, { x1, y0, z }, { x1, y1, z }, MeshFaces::CLASS_LIQUID, MeshFaces::CLASS_LIQUID),
+                   Add({ x0, y0, z }, { x1, y1, z }, { x0, y1, z }, MeshFaces::CLASS_LIQUID, MeshFaces::CLASS_LIQUID) })
+            {
+                FaceFile& file = TileAt(r.tx, r.ty).first;
+                file.surface[r.at] = surface;
+                file.origin[r.at] = MeshFaces::ORIGIN_TERRAIN;
+            }
+        }
+
+        // terrain sloping along y from z0 at y0 to z1 at y1, in squares of 2 yd
+        void Slope(double x0, double x1, double y0, double y1, double z0, double z1)
+        {
+            auto z = [&](double y) { return z0 + (z1 - z0) * (y - y0) / (y1 - y0); };
+            for (double x = x0; x < x1 - 1e-9; x += 2.0)
+                for (double y = y0; y < y1 - 1e-9; y += 2.0)
+                {
+                    W const a = { x, y, z(y) };
+                    W const b = { x + 2.0, y, z(y) };
+                    W const c = { x + 2.0, y + 2.0, z(y + 2.0) };
+                    W const d = { x, y + 2.0, z(y + 2.0) };
+                    for (Ref const r : { Add(a, b, c, MeshFaces::CLASS_FLOOR, MeshFaces::CLASS_FLOOR),
+                                         Add(a, c, d, MeshFaces::CLASS_FLOOR, MeshFaces::CLASS_FLOOR) })
+                        TileAt(r.tx, r.ty).first.origin[r.at] = MeshFaces::ORIGIN_TERRAIN;
+                }
+        }
+
         // a quad from the edge a-b at height z0 up to the edge c-d (above a and b at
         // z1)
         Ref Upright(W a, W b, W c, W d, std::uint8_t final = NONE, std::uint16_t mark = MeshClasses::NO_MARK)
@@ -895,6 +925,23 @@ namespace
             check(PiecesAt(r, MX + 4.5, MY + 2) == 1 && PiecesAt(r, MX + 5.0, MY + 2) == 1 &&
                       PiecesAt(r, MX + 5.5, MY + 2) == 2 && PiecesAt(r, MX + 1, MY + 2) == 1,
                   "ramp over a floor: the floor under it goes where it is under 1.6, without a margin");
+        }
+        {
+            Scene s;
+            s.Quad(MX, MY, MX + 12, MY + 4, 0.0);
+            // a crate 0.6 yd high under a ceiling that slopes from 1.0 at MX + 2 to 2.0 at MX + 10 (1.6 over the
+            // floor at MX + 6.8, 1.7 to 1.9 over it round the crate): the floor goes under the ceiling to its cut,
+            // without a margin there, and keeps its margin round the crate (its ceiling's margin ends at MX + 9.47)
+            s.Quad(MX + 8, MY + 1.5, MX + 9, MY + 2.5, 0.6, NONE);
+            s.Add({ MX + 2, MY, 1.0 }, { MX + 10, MY, 2.0 }, { MX + 10, MY + 4, 2.0 }, FLOOR, FLOOR);
+            s.Add({ MX + 2, MY, 1.0 }, { MX + 10, MY + 4, 2.0 }, { MX + 2, MY + 4, 1.0 }, FLOOR, FLOOR);
+            auto const r = s.Build(32, 32, full);
+            Valid(r, "crate under a ceiling");
+            check(PiecesAt(r, MX + 6.6, MY + 2) == 1 && PiecesAt(r, MX + 6.95, MY + 2) == 2,
+                  "crate under a ceiling: no margin along the ceiling's cut");
+            check(PiecesAt(r, MX + 9.2, MY + 2) == 1 && PiecesAt(r, MX + 9.4, MY + 2) == 1 &&
+                      PiecesAt(r, MX + 7.7, MY + 2) == 1 && PiecesAt(r, MX + 9.7, MY + 2) == 1,
+                  "crate under a ceiling: the floor keeps its margin round the crate");
         }
         {
             Scene s;
@@ -1756,6 +1803,23 @@ namespace
             W const p1 = { x + l * std::cos(a), y + l * std::sin(a), -1.0 };
             s.Upright(p0, p1, { p1.x, p1.y, 3.5 }, { p0.x, p0.y, 3.5 });
         }
+        // a liquid's surface over part of the terrain, across tile edges
+        double const wx = rng.Range(-11.0, 3.0);
+        double const wy = rng.Range(-11.0, 3.0);
+        double const ww = rng.Range(4.0, 8.0);
+        double const wd = rng.Range(4.0, 8.0);
+        double const wz = rng.Range(0.3, 1.2);
+        s.Pool(wx, wy, wx + ww, wy + wd, wz);
+        auto terrainAt = [&](double x, double y)
+        {
+            int const i = int(std::floor(x + 12.0));
+            int const j = int(std::floor(y + 12.0));
+            double const u = x + 12.0 - i;
+            double const v = y + 12.0 - j;
+            auto hz = [&](int di, int dj) { return hgt[std::size_t(j + dj) * (n + 1) + std::size_t(i + di)]; };
+            return u >= v ? hz(0, 0) + u * (hz(1, 0) - hz(0, 0)) + v * (hz(1, 1) - hz(1, 0))
+                          : hz(0, 0) + v * (hz(0, 1) - hz(0, 0)) + u * (hz(1, 1) - hz(0, 1));
+        };
         std::vector<std::pair<int, int>> const tiles = { { 32, 32 }, { 31, 32 }, { 32, 31 }, { 31, 31 } };
         for (auto const& [tx, ty] : tiles)
             s.TileAt(tx, ty);
@@ -1792,22 +1856,145 @@ namespace
                         int others = 0;
                         for (auto const& o : quads)
                             others += x > o[0] - 0.6 && x < o[2] + 0.6 && y > o[1] - 0.6 && y < o[3] + 0.6 ? 1 : 0;
-                        int const i = int(std::floor(x + 12.0));
-                        int const j = int(std::floor(y + 12.0));
-                        double const u = x + 12.0 - i;
-                        double const v = y + 12.0 - j;
-                        auto hz = [&](int di, int dj)
-                        { return hgt[std::size_t(j + dj) * (n + 1) + std::size_t(i + di)]; };
-                        double const t = u >= v ? hz(0, 0) + u * (hz(1, 0) - hz(0, 0)) + v * (hz(1, 1) - hz(1, 0))
-                                                : hz(0, 0) + v * (hz(0, 1) - hz(0, 0)) + u * (hz(1, 1) - hz(0, 1));
+                        double const t = terrainAt(x, y);
                         if (others != 1 || q[4] - t < 0.15 || q[4] - t > 1.45 || PiecesAt(a, x, y) <= 1)
                             continue;
                         if (under.empty())
                             under = std::to_string(x) + " " + std::to_string(y);
                     }
             check(under.empty(), what + ": no floor under another within a bot's height (" + under + ")");
+            // water: where the surface lies over the terrain and no quad is near, no ground or steep piece
+            std::string wet;
+            for (double x = wx + 0.6; x <= wx + ww - 0.6; x += 0.5)
+                for (double y = wy + 0.6; y <= wy + wd - 0.6; y += 0.5)
+                {
+                    if (x < bx0 || x > bx1 || y < by0 || y > by1 || terrainAt(x, y) > wz - 0.15)
+                        continue;
+                    bool nearQuad = false;
+                    for (auto const& o : quads)
+                        nearQuad = nearQuad || (x > o[0] - 0.6 && x < o[2] + 0.6 && y > o[1] - 0.6 && y < o[3] + 0.6);
+                    if (nearQuad)
+                        continue;
+                    for (std::size_t p : PiecesHolding(a, x, y))
+                        if (wet.empty() && (a.stage.pieces[p].area == 1 || a.stage.pieces[p].area == 16))
+                            wet = std::to_string(x) + " " + std::to_string(y);
+                }
+            check(wet.empty(), what + ": no ground or steep piece under a liquid's surface (" + wet + ")");
         }
     }
+    // the area of the one piece that holds x, y: 0 none, 255 more than one
+    std::uint32_t AreaAt(MeshPieces::Result const& r, double x, double y)
+    {
+        std::vector<std::size_t> const at = PiecesHolding(r, x, y);
+        return at.empty() ? 0 : at.size() > 1 ? 255 : r.stage.pieces[at[0]].area;
+    }
+
+    // a piece of area a and one of area b share an edge (it and its reverse); piece: only that piece of area a
+    bool Shares(MeshPieces::Result const& r, std::uint32_t a, std::uint32_t b, std::size_t piece = SIZE_MAX)
+    {
+        std::set<std::pair<std::uint32_t, std::uint32_t>> ofB;
+        for (auto const& p : r.stage.pieces)
+            if (p.area == b)
+                for (auto const& loop : p.loops)
+                    for (std::size_t k = 0; k < loop.size(); ++k)
+                        ofB.insert({ loop[k], loop[(k + 1) % loop.size()] });
+        for (std::size_t q = 0; q < r.stage.pieces.size(); ++q)
+            if (r.stage.pieces[q].area == a && (piece == SIZE_MAX || piece == q))
+                for (auto const& loop : r.stage.pieces[q].loops)
+                    for (std::size_t k = 0; k < loop.size(); ++k)
+                        if (ofB.count({ loop[(k + 1) % loop.size()], loop[k] }))
+                            return true;
+        return false;
+    }
+
+    // the loop points of a stage on the line x = 0 (a tile's edge), on the stage's lattice
+    std::set<std::tuple<long, long, long>> OnEdge(MeshPieces::Result const& r)
+    {
+        std::set<std::tuple<long, long, long>> on;
+        for (auto const& p : r.stage.pieces)
+            for (auto const& loop : p.loops)
+                for (std::uint32_t id : loop)
+                {
+                    float const* q = &r.stage.points[std::size_t(id) * 3];
+                    if (std::abs(q[0]) < 1e-3)
+                        on.insert({ std::lround(q[0] * 60.0), std::lround(q[1] * 60.0), std::lround(q[2] * 60.0) });
+                }
+        return on;
+    }
+
+    // part c of PA144: water
+    void CasesWater()
+    {
+        MeshPieces::Params const full;
+        {
+            Scene s;
+            s.Slope(MX, MX + 10, MY, MY + 20, -2.0, 2.0);
+            s.Pool(MX, MY, MX + 10, MY + 12, 0.0);
+            auto const r = s.Build(32, 32, full);
+            Valid(r, "shore on a slope");
+            check(AreaAt(r, MX + 5, MY + 5) == 8 && AreaAt(r, MX + 5, MY + 9.5) == 8,
+                  "shore on a slope: the water is a piece, the floor under it none");
+            check(AreaAt(r, MX + 5, MY + 10.5) == 1 && AreaAt(r, MX + 5, MY + 15) == 1,
+                  "shore on a slope: the bank is ground, the water under it gone");
+            check(Shares(r, 8, 1) && Reciprocal(r), "shore on a slope: one line the water and the bank share");
+            check(r.stats.waterFloorArea > 50.0 && r.stats.waterTerrainArea > 5.0,
+                  "shore on a slope: counted (" + std::to_string(r.stats.waterFloorArea) + " floor, " +
+                      std::to_string(r.stats.waterTerrainArea) + " water sq yd)");
+        }
+        {
+            Scene s;
+            s.Slope(-6.0, 6.0, MY, MY + 20, -2.0, 2.0);
+            s.Pool(-6.0, MY, 6.0, MY + 12, 0.0);
+            auto const a = s.Build(32, 32, full);
+            auto const b = s.Build(31, 32, full);
+            Valid(a, "shore across a tile edge (west)");
+            Valid(b, "shore across a tile edge (east)");
+            auto const ea = OnEdge(a);
+            auto const eb = OnEdge(b);
+            bool shore = false;
+            for (auto const& [x, y, z] : ea)
+                shore = shore || (std::abs(double(y) / 60.0 - (MY + 10)) < 0.1 && std::abs(double(z) / 60.0) < 0.1);
+            check(!ea.empty() && ea == eb && shore,
+                  "shore across a tile edge: the same points on both sides, the shore's among them (" +
+                      std::to_string(ea.size()) + " / " + std::to_string(eb.size()) + ")");
+            check(Shares(a, 8, 1) && Shares(b, 8, 1), "shore across a tile edge: water and bank share a line");
+        }
+        {
+            Scene s;
+            // treads at 0, 0.5, ... 2.5, the surface at 1.2: three under it, the first dry one 0.3 over it
+            Stair(s, MX, MX + 4, MY, 6, 1.0, 0.5, 0.0, true);
+            s.Pool(MX - 6, MY - 6, MX + 4, MY + 6, 1.2);
+            auto const r = s.Build(32, 32, full);
+            Valid(r, "stair into water");
+            check(AreaAt(r, MX + 2, MY + 0.5) == 8 && AreaAt(r, MX + 2, MY + 1.5) == 8 &&
+                      AreaAt(r, MX + 2, MY + 2.5) == 8,
+                  "stair into water: the treads under the surface make no piece (a step under water joins nothing)");
+            std::vector<std::size_t> const dry = PiecesHolding(r, MX + 2, MY + 3.5);
+            check(dry.size() == 1 && r.stage.pieces[dry[0]].area == 1 && Shares(r, 1, 8, dry[0]),
+                  "stair into water: the water joins the first dry tread");
+        }
+        {
+            Scene s;
+            s.Pool(MX, MY, MX + 20, MY + 10, 0.0);
+            s.Quad(MX + 3, MY + 3, MX + 6, MY + 6, 1.3);
+            s.Quad(MX + 12, MY + 3, MX + 15, MY + 6, 2.5);
+            auto const r = s.Build(32, 32, full);
+            Valid(r, "piers over water");
+            check(AreaAt(r, MX + 4.5, MY + 4.5) == 1 && PiecesAt(r, MX + 13.5, MY + 4.5) == 2 &&
+                      AreaAt(r, MX + 9, MY + 4.5) == 8,
+                  "piers over water: a low pier takes the water under it, a high one leaves it; both are ground");
+            check(!Shares(r, 8, 1), "piers over water: no pier joins the water");
+        }
+        {
+            Scene s;
+            s.Pool(MX, MY, MX + 8, MY + 8, 0.0, 2);
+            s.Pool(MX + 8, MY, MX + 16, MY + 8, 0.0, 8);
+            auto const r = s.Build(32, 32, full);
+            Valid(r, "magma beside water");
+            check(AreaAt(r, MX + 4, MY + 4) == 2 && AreaAt(r, MX + 12, MY + 4) == 8, "magma beside water: two kinds");
+        }
+    }
+
     // stage 3 takes a hole inside another hole, or outside its outer loop, for floor: the check refuses both, so a
     // straightening that carries a border chain across a small hole beside it is undone (0004830, PA144a)
     void CasesNested()
@@ -1859,6 +2046,7 @@ int main(int argc, char** argv)
     CasesHeadRoom();
     CasesCrossing();
     CasesNested();
+    CasesWater();
     for (std::uint64_t k = 0; k < 20; ++k)
         Seeded(seed + k);
     std::cout << "mesh-pieces: " << passed << " passed, " << failed << " failed\n";

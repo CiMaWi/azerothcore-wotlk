@@ -34,17 +34,18 @@
 // final class) merged into few large pieces that need not be convex, written as
 // a stage file (stage "pieces": points, flags, pieces with an outer loop and
 // holes) that stage 3 triangulates. Obstacles and what lies within a bot's height
-// over a floor are cut out (8); liquids and the floor under them make no piece
-// yet (PA144 part c). No game types: the selftest is
+// over a floor are cut out (8); a liquid's surface is a piece of its kind and
+// the floor under it makes none (PA144 part c). No game types: the selftest is
 // tests/mesh-pieces-selftest.cpp.
 //
 // What is read: the tile's face and classes files and those of the tiles round
 // it; of them the faces whose box seen from above comes within params.guard of
 // the tile's box. A mark is already in the final class.
 // 1. Kinds. Final class floor is ground, steep is steep (params.steep: keep,
-// floor or none). Floor with the face
+// floor or none), liquid is water, magma or slime by the face's surface. Floor with the face
 //    file's flag "under a liquid" is hidden: no piece, but it joins and counts
-//    in a group's area. A face a floor mark makes floor whose slope is none (a
+//    in a group's area. A liquid's faces are neighbours of one another only; its open edges face nothing (no
+//    gap or passage, 4 and 5). A face a floor mark makes floor whose slope is none (a
 //    marked riser or threshold) is a connector only (4); a marked face whose
 //    slope is steep is ground and a connector too.
 // 2. Points. Every corner goes onto the lattice of half params.cell across and
@@ -102,7 +103,8 @@
 //    region within the snap
 //    seen from above are one, at the lowest height (a stair's side is a line),
 //    and so are corners of two regions within the step in height (a place on
-//    the box keeps its own): stage 5 joins polygons by shared points only;
+//    the box keeps its own, in both welds): stage 5 joins polygons by shared
+//    points only;
 //    edges are cut at corners within the snap, a region's also at other
 //    regions' corners (on the pieces its own corners leave, so both faces
 //    of an inner edge cut it alike); edges two faces have in opposite
@@ -132,7 +134,16 @@
 //    wins, counted), at joins too. Heights are compared on the two planes, so two faces that cross (a ramp rising
 //    out of terrain) are both cut at the line where their heights are equal, and the weld joins them there: one
 //    surface. Two faces within the snap of each other wherever they overlap cut nothing. A ceiling is not grown:
-//    an open edge along its cut gets no margin (9).
+//    an open edge along its cut (both ends on it) gets no margin (9), unless it runs along an obstacle's cut too.
+//    Water (PA144 part c) is cut the same way: a liquid's surface is a ceiling of any height over the floor faces
+//    under it (a floor under the surface makes no piece; a step under water joins nothing, PA.17), and a terrain
+//    face of any class over a liquid's surface is one of any height over the liquid (what lies under terrain is
+//    in the ground). Both are cut from the line where their heights are equal, so a shore is one line the water
+//    piece and the floor piece share (a border with another piece, no margin). A floor over the surface is ground
+//    (PA118) and takes the liquid under it within params.height like any ceiling (a low pier; a higher one leaves
+//    the water passing under, unjoined); obstacles cut the liquid as they cut a floor. The liquid joins a floor
+//    where the floor passes through its surface, and a floor within the step over it at a shared edge (the first
+//    dry tread of a stair into water) as two treads join.
 // 9. Part b (params.finish). A chain of a loop between fixed points (a change of
 //    what lies across, a tile corner, a place of three regions) is straightened
 //    within params.straighten seen from above, or params.straightenSteep where
@@ -226,8 +237,8 @@ namespace MMAP::MeshPieces
         std::uint64_t faces = 0; // read within the guard
         std::uint64_t facesGround = 0;
         std::uint64_t facesSteep = 0;
-        std::uint64_t facesHidden = 0;    // floor under a liquid: no piece yet (PA144)
-        std::uint64_t facesLiquid = 0;    // a liquid's surface: no piece yet (PA144)
+        std::uint64_t facesHidden = 0;    // floor under a liquid: no piece (PA144 part c)
+        std::uint64_t facesLiquid = 0;    // a liquid's surface: pieces of its kind (PA144 part c)
         std::uint64_t facesConnector = 0; // marked risers
         std::uint64_t facesSteepLeft = 0; // steep left out (--steep none)
         double areaHidden = 0.0;          // sq yd seen from above, inside the box
@@ -274,6 +285,7 @@ namespace MMAP::MeshPieces
         std::uint64_t pieces = 0;
         std::uint64_t piecesGround = 0;
         std::uint64_t piecesSteep = 0;
+        std::uint64_t piecesWater = 0; // a liquid's surface: water, magma or slime
         std::uint64_t loops = 0;
         std::uint64_t slits = 0;            // loops without area, or borders the walk cannot close, dropped
         double slitArea = 0.0;              // sq yd within the unclosed ones
@@ -297,6 +309,7 @@ namespace MMAP::MeshPieces
         std::uint64_t points = 0;
         double areaGround = 0.0; // sq yd inside the box, of the pieces
         double areaSteep = 0.0;
+        double areaWater = 0.0; // of the liquids' pieces
         std::vector<Cluster> clusterList;
         std::vector<std::string> traceList; // first places: unbalanced borders, pinches, refused cuts, parted joins
         std::uint64_t coverCuts = 0;        // faces cut where a floor they are joined to lies over them within the step
@@ -362,6 +375,11 @@ namespace MMAP::MeshPieces
         double headArea = 0.0;                // sq yd of floor under them, gone
         double headTerrainArea = 0.0;         // of it, a model's floor under terrain (the upper wins)
         std::uint64_t ceilingEdges = 0;       // open edges along a ceiling's cut: no margin (10)
+        std::uint64_t waterFloorFaces = 0;    // floor faces a liquid's surface lies over (8, PA144 part c)
+        std::uint64_t waterCutFaces = 0;      // liquid faces terrain lies over
+        std::uint64_t waterGone = 0;          // of the two, nothing is left
+        double waterFloorArea = 0.0;          // sq yd of floor under a liquid's surface, gone
+        double waterTerrainArea = 0.0;        // sq yd of a liquid's surface under terrain, gone
         std::uint64_t steepPoints = 0;        // loop points of steep pieces
         std::uint64_t steepPlainEdges = 0;    // loop edges of steep pieces with a ground piece across
         double steepPlainLength = 0.0;        // yd seen from above
