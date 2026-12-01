@@ -806,7 +806,8 @@ namespace MMAP
                 if (meshData.trackSources)
                 {
                     MeshFaces::Model model;
-                    model.name = instance.name;
+                    // a vmap's M2 name may end in NUL bytes; the name ends there, so every copy has one name
+                    model.name = instance.name.substr(0, instance.name.find('\0'));
                     model.id = instance.ID;
                     model.adtId = instance.adtId;
                     model.m2 = isM2;
