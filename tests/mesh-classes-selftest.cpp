@@ -18,6 +18,14 @@
 //      nosing's underside carries the step and stays none), a spiral whose risers meet at the axis;
 //   2. what must not join: a wall of three rows of 1 yd with ground on both sides; a crate of 1.5 yd; and the kerb
 //      case, a crate of 1 yd, whose sides are steps;
+//   3. what the review of the first rule showed: a wall on a floor sheet that slopes along it, and a wall between
+//      the ground and an inner floor 0.5 yd higher whose foot row ends at that floor's height (walls' feet: none);
+//      the same wall with a door open above the foot row (the foot row is a step); a barrel whose side is two rows
+//      of faces (both rows steps); a stair whose bottom riser reaches 3 yd under the ground (a step); a wall of
+//      low rows with a walk behind its top row (that row a step, the rows under the walk none);
+//   4. what the stage keeps for the rule that follows: every pair of floors a step joins with the two heights, the
+//      floor patches across shared edges and across the tiles' rims; a tile judged alone sets no step within the
+//      guard of a tile that is not loaded and counts it unjudged;
 //   5. hillsides: a band of 55 degrees rising under a step between two floor strips (steps), one rising 3 yd (stays
 //      steep), terrain on its lattice whose triangles alternate between floor and steep (hillside), a slope of 55
 //      degrees throughout (stays steep) and a square of 65 degrees (stays none); the whole-slope reading;
@@ -210,14 +218,16 @@ void Floor(Scene& s, double x0, double y0, double x1, double y1, double z)
 }
 
 // a stair rising along x from (x0, y0, 0), 2 yd wide. gap > 0: the risers stand on the treads and end under them
-// without a shared corner, the treads reach 0.1 yd under the next riser
-void Stair(Scene& s, double x0, double y0, int steps, double tread, double riser, double gap, int riserTag)
+// without a shared corner, the treads reach 0.1 yd under the next riser. sunk: the first riser starts this far under
+// the ground
+void Stair(Scene& s, double x0, double y0, int steps, double tread, double riser, double gap, int riserTag,
+           double sunk = 0.0)
 {
     s.NewModel();
     for (int k = 1; k <= steps; ++k)
     {
         double const xr = x0 + tread * (k - 1);
-        double const zl = riser * (k - 1);
+        double const zl = k == 1 ? -sunk : riser * (k - 1);
         double const zh = riser * k;
         s.tag = riserTag;
         double const inset = gap > 0.0 ? 0.05 : 0.0;
@@ -305,6 +315,152 @@ void WallOfRows(Scene& s, double x0, double y0)
     }
     s.tag = T_FLOOR;
     s.Quad({ x0, y0, 3.0 }, { x1, y0, 3.0 }, { x1, y1, 3.0 }, { x0, y1, 3.0 }, UP);
+}
+
+// a wall 0.2 yd thick along y that stands on a floor sheet rising 0.6 yd along it: its sides in six rows of 0.6 yd,
+// the lowest starting 0.2 yd under the sheet's low end, a flat top
+void WallOnSlope(Scene& s, double x0, double y0)
+{
+    s.NewModel();
+    double const y1 = y0 + 4.0;
+    s.tag = T_FLOOR;
+    s.Quad({ x0, y0, 1.0 }, { x0 + 4.0, y0, 1.0 }, { x0 + 4.0, y1, 1.6 }, { x0, y1, 1.6 }, UP);
+    s.NewModel();
+    double const xa = x0 + 2.0;
+    double const xb = xa + 0.2;
+    s.tag = T_NONE;
+    for (int row = 0; row < 6; ++row)
+    {
+        double const zl = 0.8 + 0.6 * row;
+        double const zh = zl + 0.6;
+        s.Quad({ xa, y0, zl }, { xa, y1, zl }, { xa, y1, zh }, { xa, y0, zh }, { -1.0, 0.0, 0.0 });
+        s.Quad({ xb, y0, zl }, { xb, y1, zl }, { xb, y1, zh }, { xb, y0, zh }, { 1.0, 0.0, 0.0 });
+        s.Quad({ xa, y0, zl }, { xb, y0, zl }, { xb, y0, zh }, { xa, y0, zh }, { 0.0, -1.0, 0.0 });
+        s.Quad({ xa, y1, zl }, { xb, y1, zl }, { xb, y1, zh }, { xa, y1, zh }, { 0.0, 1.0, 0.0 });
+    }
+    s.tag = T_FLOOR;
+    s.Quad({ xa, y0, 4.4 }, { xb, y0, 4.4 }, { xb, y1, 4.4 }, { xa, y1, 4.4 }, UP);
+}
+
+// a wall sheet along y between the ground and an inner floor 0.5 yd higher: a foot row that ends at the inner
+// floor's height and three rows of 1 yd above it; the inner floor reaches 1 yd past the wall's ends. door: the rows
+// leave 1.6 yd open above the middle of the foot row
+void WallAtInnerFloor(Scene& s, double x0, double y0, bool door)
+{
+    s.NewModel();
+    double const y1 = y0 + 4.0;
+    s.tag = T_FLOOR;
+    s.Quad({ x0, y0 - 1.0, 0.5 }, { x0 + 4.0, y0 - 1.0, 0.5 }, { x0 + 4.0, y1 + 1.0, 0.5 },
+           { x0, y1 + 1.0, 0.5 }, UP);
+    s.tag = door ? T_STEP : T_NONE;
+    s.Quad({ x0, y0, 0.0 }, { x0, y1, 0.0 }, { x0, y1, 0.5 }, { x0, y0, 0.5 }, BACK);
+    s.tag = T_NONE;
+    for (int row = 0; row < 3; ++row)
+    {
+        double const zl = 0.5 + row;
+        double const zh = zl + 1.0;
+        if (!door)
+        {
+            s.Quad({ x0, y0, zl }, { x0, y1, zl }, { x0, y1, zh }, { x0, y0, zh }, BACK);
+            continue;
+        }
+        s.Quad({ x0, y0, zl }, { x0, y0 + 1.2, zl }, { x0, y0 + 1.2, zh }, { x0, y0, zh }, BACK);
+        s.Quad({ x0, y1 - 1.2, zl }, { x0, y1, zl }, { x0, y1, zh }, { x0, y1 - 1.2, zh }, BACK);
+    }
+}
+
+// a wall sheet along y, 6 yd high in eight rows of 0.75 yd, with a walk behind it 0.75 yd under its top and a
+// strip of floor on its top: the top row is a step between the walk and the strip (a parapet), the rows under the
+// walk are a wall
+void WallWithWalk(Scene& s, double x0, double y0)
+{
+    s.NewModel();
+    double const y1 = y0 + 4.0;
+    s.tag = T_FLOOR;
+    s.Quad({ x0, y0 - 1.0, 5.25 }, { x0 + 3.0, y0 - 1.0, 5.25 }, { x0 + 3.0, y1 + 1.0, 5.25 },
+           { x0, y1 + 1.0, 5.25 }, UP);
+    s.Quad({ x0, y0, 6.0 }, { x0 + 0.3, y0, 6.0 }, { x0 + 0.3, y1, 6.0 }, { x0, y1, 6.0 }, UP);
+    for (int row = 0; row < 8; ++row)
+    {
+        double const zl = 0.75 * row;
+        double const zh = zl + 0.75;
+        s.tag = row == 7 ? T_STEP : T_NONE;
+        s.Quad({ x0, y0, zl }, { x0, y1, zl }, { x0, y1, zh }, { x0, y0, zh }, BACK);
+    }
+}
+
+// A wall beside a stair's first step, on a terrace 1 yd over the ground, its faces a fan round the corner where
+// the kerb's top meets it (the corners are a real one's: the kerb leans 0.016 yd, so the wall's face at the kerb
+// has a side edge that is not upright, and the floor in front of the kerb touches that face at one corner).
+// p(along the wall, out of it, up)
+void WallBesideKerb(Scene& s, double x0, double y0)
+{
+    s.NewModel();
+    auto p = [&](double along, double out, double up) { return World { x0 - out, y0 + along, 1.0 + up }; };
+    World const foot = p(0.0, 0.0, 0.0);
+    World const top = p(-0.016, 0.0, 0.458);
+    World const left = p(-0.591, 0.0, 0.033);
+    World const far = p(-3.223, 0.0, 0.002);
+    World const ramp = p(0.561, 0.0, 0.881);
+    World const ramp2 = p(1.15, 0.0, 1.318);
+    World const high = p(-3.36, 0.0, 2.15);
+    World const kerbEnd = p(-0.018, 4.068, 0.426);
+    World const fan = p(-0.594, 4.035, 0.0);
+    World const corner = p(-3.284, 0.856, 0.002);
+    s.tag = T_FLOOR;
+    s.Facing(foot, fan, p(-0.018, 4.068, 0.0), UP);
+    s.Facing(left, fan, foot, UP);
+    s.Facing(corner, fan, left, UP);
+    s.Facing(far, corner, left, UP);
+    s.Facing(ramp, top, kerbEnd, UP);
+    s.Facing(ramp2, ramp, kerbEnd, UP);
+    s.tag = T_STEP;
+    s.Facing(foot, p(-0.018, 4.068, 0.0), kerbEnd, { 0.0, -1.0, 0.0 });
+    s.Facing(kerbEnd, top, foot, { 0.0, -1.0, 0.0 });
+    s.tag = T_NONE;
+    s.Facing(foot, top, left, BACK);
+    s.Facing(left, top, far, BACK);
+    s.Facing(far, top, ramp, BACK);
+    s.Facing(top, p(0.559, 0.0, 0.461), ramp, BACK);
+    s.Facing(far, ramp, high, BACK);
+    s.Facing(ramp2, high, ramp, BACK);
+    s.Facing(high, ramp2, p(-3.36, 0.0, 5.0), BACK);
+    s.Facing(ramp2, p(1.15, 0.0, 5.0), p(-3.36, 0.0, 5.0), BACK);
+}
+
+// a kerb of 0.3 yd along y between the ground and a floor, and over it, in its plane, a rail on two posts, from
+// 0.6 to 1.4 yd over the ground: the opening under the rail is lower than a step, so the kerb is no step
+void KerbUnderRail(Scene& s, double x0, double y0)
+{
+    s.NewModel();
+    double const y1 = y0 + 4.0;
+    s.tag = T_FLOOR;
+    s.Quad({ x0, y0, 0.3 }, { x0 + 4.0, y0, 0.3 }, { x0 + 4.0, y1, 0.3 }, { x0, y1, 0.3 }, UP);
+    s.tag = T_NONE;
+    s.Quad({ x0, y0, 0.0 }, { x0, y1, 0.0 }, { x0, y1, 0.3 }, { x0, y0, 0.3 }, BACK);
+    s.Quad({ x0, y0, 0.3 }, { x0, y0 + 0.2, 0.3 }, { x0, y0 + 0.2, 1.4 }, { x0, y0, 1.4 }, BACK);
+    s.Quad({ x0, y1 - 0.2, 0.3 }, { x0, y1, 0.3 }, { x0, y1, 1.4 }, { x0, y1 - 0.2, 1.4 }, BACK);
+    s.Quad({ x0, y0 + 0.2, 0.6 }, { x0, y1 - 0.2, 0.6 }, { x0, y1 - 0.2, 1.4 }, { x0, y0 + 0.2, 1.4 }, BACK);
+}
+
+// a box of 1 yd on the ground, 1 yd high, each side in two rows of 0.5 yd (a barrel's side in two rows of faces)
+void Barrel(Scene& s, double x0, double y0)
+{
+    s.NewModel(true);
+    double const x1 = x0 + 1.0;
+    double const y1 = y0 + 1.0;
+    s.tag = T_STEP;
+    for (int row = 0; row < 2; ++row)
+    {
+        double const zl = 0.5 * row;
+        double const zh = zl + 0.5;
+        s.Quad({ x0, y0, zl }, { x0, y1, zl }, { x0, y1, zh }, { x0, y0, zh }, { -1.0, 0.0, 0.0 });
+        s.Quad({ x1, y0, zl }, { x1, y1, zl }, { x1, y1, zh }, { x1, y0, zh }, { 1.0, 0.0, 0.0 });
+        s.Quad({ x0, y0, zl }, { x1, y0, zl }, { x1, y0, zh }, { x0, y0, zh }, { 0.0, -1.0, 0.0 });
+        s.Quad({ x0, y1, zl }, { x1, y1, zl }, { x1, y1, zh }, { x0, y1, zh }, { 0.0, 1.0, 0.0 });
+    }
+    s.tag = T_FLOOR;
+    s.Quad({ x0, y0, 1.0 }, { x1, y0, 1.0 }, { x1, y1, 1.0 }, { x0, y1, 1.0 }, UP);
 }
 
 // a ramp of 55 degrees along x between two floor strips 8 yd long, as terrain off the lattice: `rise` high, the
@@ -457,6 +613,22 @@ Scene Build(double cutX, double cutY)
     s.Case("terrain on the lattice: alternating quarters are hillside, 55 degrees throughout stays steep, 65 none");
     LatticeTerrain(s, static_cast<long long>(std::ceil((s.base.x + 60.0) / SQUARE)),
                    static_cast<long long>(std::ceil((s.base.y + 2.0) / SQUARE)));
+    s.Case("wall on a floor sheet that slopes along it: none");
+    WallOnSlope(s, 18.0, 30.0);
+    s.Case("wall between the ground and an inner floor 0.5 yd higher, the foot row ending at its height: none");
+    WallAtInnerFloor(s, 26.0, 30.0, false);
+    s.Case("the same wall with a door open above the foot row: the foot row is a step");
+    WallAtInnerFloor(s, 26.0, 38.0, true);
+    s.Case("wall sheet of low rows with a walk behind its top row: that row is a step, the rows under it none");
+    WallWithWalk(s, 38.0, 44.0);
+    s.Case("barrel whose side is two rows of faces: both rows are steps");
+    Barrel(s, 34.0, 30.0);
+    s.Case("stair whose bottom riser reaches 3 yd under the ground: every riser a step");
+    Stair(s, 34.0, 36.0, 5, 0.5, 0.4, 0.0, T_STEP, 3.0);
+    s.Case("wall beside a stair's first step, its faces a fan round the kerb's top corner: none, the kerb a step");
+    WallBesideKerb(s, 50.0, 52.0);
+    s.Case("kerb under a rail on two posts that leaves an opening of 0.3 yd over it: none");
+    KerbUnderRail(s, 18.0, 44.0);
     return s;
 }
 
@@ -579,6 +751,120 @@ Verdicts VerdictsOf(FaceFile const& f, Classes const& c)
     return v;
 }
 
+struct Kept
+{
+    int risers = 0;      // faces of the first stair's risers
+    int wrongRisers = 0; // of them without the joins meant
+    int joins = 0;
+    int wrongJoins = 0;
+    int ground = 0;      // faces of the ground
+    int wrongGround = 0; // of them not in the one patch of the whole ground
+    int rimSteps = 0;    // steps (all faces judged at once) within the guard of the four tiles' rims
+    int wrongRim = 0;    // what a tile judged alone gets wrong there
+};
+
+// What the stage keeps of one tile judged with the others round it: the joins of the first stair's risers (the
+// tread below and the tread above, with their heights and their patches of two faces), the ground as one patch
+void CheckKept(Scene const& scene, FaceFile const& file, Judged const& j, Kept& kept)
+{
+    MeshClasses::Stats const& st = j.stats;
+    std::map<Key, std::size_t> at;
+    for (std::size_t i = 0; i < file.Faces(); ++i)
+        at[KeyOf(file, i)] = i;
+    std::multimap<std::uint32_t, MeshClasses::Join const*> of;
+    std::size_t steps = 0;
+    for (std::size_t k = 0; k < st.joins.size(); ++k)
+    {
+        MeshClasses::Join const& join = st.joins[k];
+        ++kept.joins;
+        bool const ok = join.step < file.Faces() && j.classes.rule[join.step] == MeshClasses::RULE_STEP &&
+                        join.upperZ - join.lowerZ >= 0.0199f && join.upperZ - join.lowerZ <= 1.0701f &&
+                        join.lowerPatch < st.floorPatches.size() && join.upperPatch < st.floorPatches.size() &&
+                        (k == 0 || st.joins[k - 1].step <= join.step);
+        kept.wrongJoins += ok ? 0 : 1;
+        steps += k == 0 || st.joins[k - 1].step != join.step ? 1 : 0;
+        if (ok)
+            of.emplace(join.step, &join);
+    }
+    // every step between two floors has a join
+    kept.wrongJoins += steps == st.stepPair ? 0 : 1;
+    if (st.floorPatch.size() != file.Faces())
+    {
+        ++kept.wrongJoins;
+        return;
+    }
+    for (Tri const& t : scene.tris)
+    {
+        auto const it = at.find(KeyOf(scene, t));
+        if (it == at.end())
+            continue;
+        std::size_t const i = it->second;
+        std::uint32_t const patch = st.floorPatch[i];
+        if (t.group == 0)
+        {
+            ++kept.ground;
+            bool const ok = patch < st.floorPatches.size() &&
+                            std::fabs(st.floorPatches[patch].area - 3360.0) < 0.5 && !st.floorPatches[patch].cut;
+            kept.wrongGround += ok ? 0 : 1;
+            continue;
+        }
+        if (t.group != 1 || t.tag != T_STEP)
+            continue;
+        ++kept.risers;
+        int const step = int(std::lround((t.p[0].x - scene.base.x - 4.0) / 0.5)) + 1;
+        auto const range = of.equal_range(static_cast<std::uint32_t>(i));
+        bool ok = range.first != range.second && patch == MeshClasses::NO_PATCH;
+        for (auto r = range.first; r != range.second && ok; ++r)
+        {
+            MeshClasses::Join const& join = *r->second;
+            MeshClasses::FloorPatch const& lower = st.floorPatches[join.lowerPatch];
+            MeshClasses::FloorPatch const& upper = st.floorPatches[join.upperPatch];
+            ok = std::fabs(join.lowerZ - 0.4 * (step - 1)) < 1e-3 && std::fabs(join.upperZ - 0.4 * step) < 1e-3 &&
+                 join.lowerPatch != join.upperPatch && std::fabs(upper.area - 1.0) < 1e-3 && upper.faces == 2 &&
+                 !upper.cut &&
+                 (step == 1 ? std::fabs(lower.area - 3360.0) < 0.5
+                            : std::fabs(lower.area - 1.0) < 1e-3 && lower.faces == 2);
+        }
+        kept.wrongRisers += ok ? 0 : 1;
+    }
+}
+
+// A tile judged alone: no face within the guard of a tile that is not loaded is a step, those that are steps when
+// all is loaded are counted unjudged, and the ground's patch is cut
+void CheckRim(Scene const& scene, FaceFile const& file, std::map<Key, std::pair<int, int>> const& verdicts,
+              Judged const& alone, Kept& kept)
+{
+    std::map<Key, int> group;
+    for (Tri const& t : scene.tris)
+        group[KeyOf(scene, t)] = t.group;
+    MeshClasses::Stats const& st = alone.stats;
+    for (std::size_t i = 0; i < file.Faces(); ++i)
+    {
+        Key const key = KeyOf(file, i);
+        if (group[key] == 0)
+        {
+            std::uint32_t const patch = i < st.floorPatch.size() ? st.floorPatch[i] : MeshClasses::NO_PATCH;
+            kept.wrongRim += patch < st.floorPatches.size() && st.floorPatches[patch].cut ? 0 : 1;
+        }
+        double lo[2] = { 1e30, 1e30 };
+        double hi[2] = { -1e30, -1e30 };
+        for (int v = 0; v < 3; ++v)
+            for (int axis = 0; axis < 2; ++axis)
+            {
+                double const c = file.points[std::size_t(file.tris[i * 3 + std::size_t(v)]) * 3 + std::size_t(axis)];
+                lo[axis] = std::min(lo[axis], c);
+                hi[axis] = std::max(hi[axis], c);
+            }
+        // the four tiles meet at (GRID, GRID); the guard is 12 yd
+        if (!((lo[0] - 11.5 < GRID && hi[0] + 11.5 > GRID) || (lo[1] - 11.5 < GRID && hi[1] + 11.5 > GRID)))
+            continue;
+        bool const step = verdicts.at(key).second == MeshClasses::RULE_STEP;
+        kept.rimSteps += step ? 1 : 0;
+        if (alone.classes.rule[i] == MeshClasses::RULE_STEP || (step && !st.unjudged[i]))
+            ++kept.wrongRim;
+    }
+}
+
 // The built cases: what each face becomes when all faces are judged at once
 void TestCases(std::string const& writeDir)
 {
@@ -677,6 +963,7 @@ void TestCases(std::string const& writeDir)
     }
 
     // the same faces cut into the four tiles, each judged with the others round it
+    Kept kept;
     std::size_t differing = 0;
     std::size_t compared = 0;
     for (std::size_t k = 0; k < files.size(); ++k)
@@ -692,6 +979,11 @@ void TestCases(std::string const& writeDir)
             differing += verdicts.at(key) == got ? 0 : 1;
         }
         differing += j.stats.stepUnjudged + j.stats.hillsideUnjudged;
+        if (files[k].Faces())
+        {
+            CheckKept(scene, files[k], j, kept);
+            CheckRim(scene, files[k], verdicts, Classify(files[k], {}, false), kept);
+        }
         if (!writeDir.empty() && files[k].Faces())
         {
             std::string error;
@@ -709,6 +1001,20 @@ void TestCases(std::string const& writeDir)
     check(compared == all.Faces() && differing == 0,
           "cases: cut into four tiles every face has the same class and rule (" + std::to_string(differing) +
               " of " + std::to_string(compared) + " differ)");
+    check(kept.risers == 200 && kept.wrongRisers == 0,
+          "kept: each riser of the first stair joins the tread below it and the tread above it, with their heights "
+          "and their patches (" + std::to_string(kept.wrongRisers) + " of " + std::to_string(kept.risers) +
+              " faces wrong)");
+    check(kept.joins > 0 && kept.wrongJoins == 0,
+          "kept: every join names a step, two floor patches and a rise within the step, and every step between two "
+          "floors has one (" + std::to_string(kept.wrongJoins) + " of " + std::to_string(kept.joins) + " wrong)");
+    check(kept.ground > 0 && kept.wrongGround == 0,
+          "kept: the ground is one floor patch of 3,360 sq yd across the four tiles' rims (" +
+              std::to_string(kept.wrongGround) + " of " + std::to_string(kept.ground) + " faces wrong)");
+    check(kept.rimSteps >= 10 && kept.wrongRim == 0,
+          "rim: a tile judged alone sets no step within the guard of the tiles that are not loaded, counts the "
+          "steps there unjudged and cuts the ground's patch (" + std::to_string(kept.wrongRim) + " wrong, " +
+              std::to_string(kept.rimSteps) + " steps there)");
 }
 
 // Seeded: the cases and random boxes, cut and shuffled
