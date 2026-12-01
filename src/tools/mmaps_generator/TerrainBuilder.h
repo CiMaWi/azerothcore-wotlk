@@ -18,6 +18,7 @@
 #ifndef _MMAP_TERRAIN_BUILDER_H
 #define _MMAP_TERRAIN_BUILDER_H
 
+#include "MeshFaces.h"
 #include "WorldModel.h"
 
 #include "G3D/Array.h"
@@ -76,6 +77,19 @@ namespace MMAP
         G3D::Array<unsigned char> offMeshConnectionDirs;
         G3D::Array<unsigned char> offMeshConnectionsAreas;
         G3D::Array<unsigned short> offMeshConnectionsFlags;
+
+        // The face stage (pathing PA140): where each triangle comes from, filled by the loaders only when
+        // trackSources is set (one Source per triangle of solidTris, liquidTris and hiddenTris; the placed models
+        // in `models`, a model Source's owner its place there). hiddenTris: the terrain loadMap drops because a
+        // liquid's surface lies above it, its vertices in solidVerts (no other caller reads it). drops: what loadMap
+        // drops of the tile itself (portion ENTIRE).
+        bool trackSources = false;
+        std::vector<MeshFaces::Source> solidSource;
+        std::vector<MeshFaces::Source> liquidSource;
+        G3D::Array<int> hiddenTris;
+        std::vector<MeshFaces::Source> hiddenSource;
+        std::vector<MeshFaces::Model> models;
+        MeshFaces::Drops drops;
     };
 
     class TerrainBuilder

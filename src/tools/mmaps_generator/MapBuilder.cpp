@@ -25,6 +25,7 @@
 #include "MapDefines.h"
 #include "MapTree.h"
 #include "MeshBorders.h"
+#include "MeshFaces.h"
 #include "MeshRules.h"
 #include "MeshTiles.h"
 #include "MMapMgr.h"
@@ -293,6 +294,56 @@ namespace MMAP
         return ok;
     }
 
+    namespace
+    {
+        // stage 1's floor parameters of a map tile (the generator's tile x, y): the table one cell beyond the tile on
+        // every side, cell k of the map's grid beginning at k * GRID_SIZE / cells
+        MeshBorders::FloorParams stageFloorParams(ResolvedMeshConfig const& cfg, uint32 tileX, uint32 tileY)
+        {
+            int const cells = cfg.vertexPerMapEdge;
+            MeshBorders::FloorParams fp;
+            fp.cells = cells + 2;
+            fp.cellSize = double(GRID_SIZE) / double(cells);
+            fp.cellHeight = double(cfg.cellSizeVertical);
+            fp.cellX0 = std::int64_t(31 - int(tileX)) * cells - 1;
+            fp.cellZ0 = std::int64_t(31 - int(tileY)) * cells - 1;
+            fp.walkableHeight = cfg.walkableHeight;
+            fp.walkableClimb = cfg.walkableClimb;
+            fp.walkableRadius = cfg.walkableRadius;
+            fp.ledgeReach = cfg.ledgeReach;
+            fp.walkableSlopeAngle = cfg.walkableSlopeAngle;
+            return fp;
+        }
+
+        // The triangles that reach [lowX, highX] x [lowZ, highZ] (Recast's x and z), their vertices renumbered; kept:
+        // their places in the list
+        void keepWindow(G3D::Array<float> const& verts, G3D::Array<int> const& tris, double lowX, double highX,
+                        double lowZ, double highZ, std::vector<float>& outVerts, std::vector<int>& outTris,
+                        std::vector<int>& kept)
+        {
+            std::vector<int> renumber(std::size_t(verts.size() / 3), -1);
+            for (int t = 0; t < tris.size() / 3; ++t)
+            {
+                float const* v[3] = { &verts[tris[t * 3] * 3], &verts[tris[t * 3 + 1] * 3],
+                                      &verts[tris[t * 3 + 2] * 3] };
+                if (std::max({ v[0][0], v[1][0], v[2][0] }) < lowX || std::min({ v[0][0], v[1][0], v[2][0] }) > highX ||
+                    std::max({ v[0][2], v[1][2], v[2][2] }) < lowZ || std::min({ v[0][2], v[1][2], v[2][2] }) > highZ)
+                    continue;
+                kept.push_back(t);
+                for (int k = 0; k < 3; ++k)
+                {
+                    int& to = renumber[std::size_t(tris[t * 3 + k])];
+                    if (to < 0)
+                    {
+                        to = int(outVerts.size() / 3);
+                        outVerts.insert(outVerts.end(), v[k], v[k] + 3);
+                    }
+                    outTris.push_back(to);
+                }
+            }
+        }
+    }
+
     // Stage 1 of the staged build (pathing PA121): a map tile's borders at fine cells by MeshBorders.h's rules. The
     // table holds one cell more than the tile on every side (the apron), so a point on the tile's edge is made from
     // the floors on both sides; cell k of the map's grid begins at k * GRID_SIZE / cells, so two neighbouring tiles
@@ -311,17 +362,7 @@ namespace MMAP
         ResolvedMeshConfig const cfg = config.GetConfigForTile(mapID, tileX, tileY);
 
         int const cells = cfg.vertexPerMapEdge;
-        MeshBorders::FloorParams fp;
-        fp.cells = cells + 2;
-        fp.cellSize = double(GRID_SIZE) / double(cells);
-        fp.cellHeight = double(cfg.cellSizeVertical);
-        fp.cellX0 = std::int64_t(31 - int(tileX)) * cells - 1;
-        fp.cellZ0 = std::int64_t(31 - int(tileY)) * cells - 1;
-        fp.walkableHeight = cfg.walkableHeight;
-        fp.walkableClimb = cfg.walkableClimb;
-        fp.walkableRadius = cfg.walkableRadius;
-        fp.ledgeReach = cfg.ledgeReach;
-        fp.walkableSlopeAngle = cfg.walkableSlopeAngle;
+        MeshBorders::FloorParams fp = stageFloorParams(cfg, tileX, tileY);
         if (std::fabs(double(cfg.cellSizeHorizontal) - fp.cellSize) > 1e-4)
         {
             printf("borders %s: REFUSED the map sets its cell in yards (%.4f), the stage takes the map's grid\n",
@@ -347,26 +388,7 @@ namespace MMAP
         auto keep = [&](G3D::Array<float> const& verts, G3D::Array<int> const& tris, std::vector<float>& outVerts,
                         std::vector<int>& outTris, std::vector<int>& kept)
         {
-            std::vector<int> renumber(std::size_t(verts.size() / 3), -1);
-            for (int t = 0; t < tris.size() / 3; ++t)
-            {
-                float const* v[3] = { &verts[tris[t * 3] * 3], &verts[tris[t * 3 + 1] * 3],
-                                      &verts[tris[t * 3 + 2] * 3] };
-                if (std::max({ v[0][0], v[1][0], v[2][0] }) < lowX || std::min({ v[0][0], v[1][0], v[2][0] }) > highX ||
-                    std::max({ v[0][2], v[1][2], v[2][2] }) < lowZ || std::min({ v[0][2], v[1][2], v[2][2] }) > highZ)
-                    continue;
-                kept.push_back(t);
-                for (int k = 0; k < 3; ++k)
-                {
-                    int& to = renumber[std::size_t(tris[t * 3 + k])];
-                    if (to < 0)
-                    {
-                        to = int(outVerts.size() / 3);
-                        outVerts.insert(outVerts.end(), v[k], v[k] + 3);
-                    }
-                    outTris.push_back(to);
-                }
-            }
+            keepWindow(verts, tris, lowX, highX, lowZ, highZ, outVerts, outTris, kept);
         };
 
         std::vector<float> solidVerts;
@@ -549,6 +571,183 @@ namespace MMAP
                static_cast<unsigned long long>(s.smallIslandCells), static_cast<unsigned long long>(s.oneWayLinks),
                s.stackedCorners, s.linkEnds, edges.c_str(), check.Ok() ? "ok" : "FAULT ", check.first.c_str());
         return check.Ok();
+    }
+
+    bool MapBuilder::buildFaces(uint32 mapID, std::vector<std::pair<uint32, uint32>> const& tiles,
+                                std::string const& outRoot, double (*peakMegabytes)())
+    {
+        bool ok = true;
+        TileBuilder tileBuilder(this, m_skipLiquid);
+        for (auto const& [tileX, tileY] : tiles)
+            ok = tileBuilder.buildFacesTile(mapID, tileX, tileY, outRoot + "/faces", peakMegabytes) && ok;
+        return ok;
+    }
+
+    // The face stage (pathing PA140, PA.29): every source triangle of the map tile with its origin, identity,
+    // neighbours and class by slope (MeshFaces.h). Stage 1's load and window, so the window's solid and liquid counts
+    // are stage 1's run.triangles; the faces whose centroid lies in the tile are written.
+    bool TileBuilder::buildFacesTile(uint32 mapID, uint32 tileX, uint32 tileY, std::string const& outDir,
+                                     double (*peakMegabytes)())
+    {
+        using Clock = std::chrono::steady_clock;
+        auto since = [](Clock::time_point from) { return std::chrono::duration<double>(Clock::now() - from).count(); };
+        Clock::time_point const start = Clock::now();
+        int const xx = int(tileY);
+        int const yy = int(tileX);
+        std::string const name = MeshFaces::fileName(int(mapID), xx, yy);
+        Config const& config = m_mapBuilder->getConfig();
+        ResolvedMeshConfig const cfg = config.GetConfigForTile(mapID, tileX, tileY);
+        MeshBorders::FloorParams const fp = stageFloorParams(cfg, tileX, tileY);
+        int const margin = MeshBorders::floorMargin(fp);
+        if (MeshBorders::inputSquares(fp) > 1)
+        {
+            printf("faces %s: REFUSED the margin (%d cells) reaches beyond the one terrain square of each "
+                   "neighbouring tile that is loaded\n",
+                   name.c_str(), margin);
+            return false;
+        }
+        double const lowX = double(fp.cellX0 - margin) * fp.cellSize;
+        double const highX = double(fp.cellX0 + fp.cells + margin) * fp.cellSize;
+        double const lowZ = double(fp.cellZ0 - margin) * fp.cellSize;
+        double const highZ = double(fp.cellZ0 + fp.cells + margin) * fp.cellSize;
+
+        std::vector<float> solidVerts, hiddenVerts, liquidVerts;
+        std::vector<int> solidTris, hiddenTris, liquidTris;
+        std::vector<unsigned char> liquidAreas;
+        std::vector<MeshFaces::Source> solidSource, hiddenSource, liquidSource;
+        std::vector<MeshFaces::Model> models;
+        MeshFaces::Drops drops;
+        int loadedSolid = 0;
+        int loadedLiquid = 0;
+        {
+            MeshData meshData;
+            meshData.trackSources = true;
+            m_terrainBuilder->loadMapAround(mapID, tileX, tileY, meshData);
+            m_terrainBuilder->loadVMap(mapID, tileY, tileX, meshData, 1);
+            // no cleanVertices: it renumbers the vertices only, as keepWindow does, and hiddenTris index solidVerts
+            loadedSolid = meshData.solidTris.size() / 3;
+            loadedLiquid = meshData.liquidTris.size() / 3;
+            if (meshData.solidSource.size() != std::size_t(loadedSolid) ||
+                meshData.liquidSource.size() != std::size_t(loadedLiquid) ||
+                meshData.hiddenSource.size() != std::size_t(meshData.hiddenTris.size() / 3))
+            {
+                printf("faces %s: REFUSED a loader appended triangles without their sources (solid %d of %zu, "
+                       "liquid %d of %zu)\n",
+                       name.c_str(), loadedSolid, meshData.solidSource.size(), loadedLiquid,
+                       meshData.liquidSource.size());
+                return false;
+            }
+            std::vector<int> solidKept, hiddenKept, liquidKept;
+            keepWindow(meshData.solidVerts, meshData.solidTris, lowX, highX, lowZ, highZ, solidVerts, solidTris,
+                       solidKept);
+            keepWindow(meshData.solidVerts, meshData.hiddenTris, lowX, highX, lowZ, highZ, hiddenVerts, hiddenTris,
+                       hiddenKept);
+            keepWindow(meshData.liquidVerts, meshData.liquidTris, lowX, highX, lowZ, highZ, liquidVerts, liquidTris,
+                       liquidKept);
+            for (int t : solidKept)
+                solidSource.push_back(meshData.solidSource[std::size_t(t)]);
+            for (int t : hiddenKept)
+                hiddenSource.push_back(meshData.hiddenSource[std::size_t(t)]);
+            for (int t : liquidKept)
+            {
+                liquidSource.push_back(meshData.liquidSource[std::size_t(t)]);
+                liquidAreas.push_back(meshData.liquidType[t]);
+            }
+            models = std::move(meshData.models);
+            drops = meshData.drops;
+        }
+        MeshFaces::TileInput in;
+        for (Config::MarkedArea const& area : config.MarkedAreas())
+            if (area.mapId == mapID && area.maxX >= lowZ && area.minX <= highZ && area.maxY >= lowX &&
+                area.minY <= highX)
+            {
+                in.marked.push_back(&area);
+                in.markedPlace.push_back(area.place);
+            }
+        double const loadSeconds = since(start);
+        if (solidTris.empty() && liquidTris.empty() && hiddenTris.empty())
+        {
+            printf("faces %s: no triangles\n", name.c_str());
+            return true;
+        }
+
+        in.map = int(mapID);
+        in.tileX = xx;
+        in.tileY = yy;
+        in.solidVerts = solidVerts.data();
+        in.solidVertCount = int(solidVerts.size() / 3);
+        in.solidTris = solidTris.data();
+        in.solidTriCount = int(solidTris.size() / 3);
+        in.solidSource = solidSource.data();
+        in.hiddenVerts = hiddenVerts.data();
+        in.hiddenVertCount = int(hiddenVerts.size() / 3);
+        in.hiddenTris = hiddenTris.data();
+        in.hiddenTriCount = int(hiddenTris.size() / 3);
+        in.hiddenSource = hiddenSource.data();
+        in.liquidVerts = liquidVerts.data();
+        in.liquidTris = liquidTris.data();
+        in.liquidAreas = liquidAreas.data();
+        in.liquidTriCount = int(liquidTris.size() / 3);
+        in.liquidSource = liquidSource.data();
+        in.models = &models;
+        in.params.steepAngle = fp.steepSlopeAngle;
+        in.params.noneAngle = fp.walkableSlopeAngle;
+        auto count = [](std::uint64_t v) { return static_cast<unsigned long long>(v); };
+        char run[384];
+        std::snprintf(run, sizeof(run),
+                      ",\"loaded\":{\"solid\":%d,\"liquid\":%d},\"cellsPerTile\":%d,\"margin\":%d,"
+                      "\"dropped\":{\"holes\":%llu,\"darkWater\":%llu,\"underLiquid\":%llu,"
+                      "\"liquidNoHeight\":%llu,\"liquidUnderTerrain\":%llu}",
+                      loadedSolid, loadedLiquid, cfg.vertexPerMapEdge, margin, count(drops.holes),
+                      count(drops.darkWater), count(drops.underLiquid), count(drops.liquidNoHeight),
+                      count(drops.liquidUnderTerrain));
+        in.runExtra = run;
+
+        Clock::time_point mark = Clock::now();
+        MeshFaces::FaceFile file;
+        MeshFaces::TileStats stats;
+        MeshFaces::buildTile(in, file, stats);
+        double const facesSeconds = since(mark);
+
+        mark = Clock::now();
+        std::vector<std::uint8_t> bytes;
+        std::string error;
+        std::error_code made;
+        std::filesystem::create_directories(outDir, made);
+        if (!MeshFaces::serialize(file, bytes, error))
+        {
+            printf("faces %s: REFUSED %s\n", name.c_str(), error.c_str());
+            return false;
+        }
+        std::ofstream out(outDir + "/" + name, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<char const*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        out.close();
+        if (!out)
+        {
+            printf("faces %s: FAILED writing %s/%s\n", name.c_str(), outDir.c_str(), name.c_str());
+            return false;
+        }
+        double const writeSeconds = since(mark);
+        double const peak = peakMegabytes ? peakMegabytes() : 0.0;
+        auto row = [&](int origin)
+        {
+            return std::to_string(stats.faces[origin][0]) + "/" + std::to_string(stats.faces[origin][1]) + "/" +
+                   std::to_string(stats.faces[origin][2]) + "/" + std::to_string(stats.faces[origin][3]);
+        };
+        std::size_t const faces = file.Faces();
+        printf("faces %s: window solid %d liquid %d hidden %d (loaded solid %d liquid %d; %d cells, margin %d); "
+               "faces %zu by none/steep/floor/liquid: terrain %s, wmo %s, m2 %s; hidden %llu; dropped holes %llu, "
+               "dark water %llu, under liquid %llu, liquid without height %llu, liquid under terrain %llu; points "
+               "%llu, shared edges %llu, %zu models; check %llu differences from today's classes; %.2f s (load %.2f, "
+               "faces %.2f, write %.2f), %zu bytes (%.1f a face), peak %.0f MB\n",
+               name.c_str(), in.solidTriCount, in.liquidTriCount, in.hiddenTriCount, loadedSolid, loadedLiquid,
+               cfg.vertexPerMapEdge, margin, faces, row(MeshFaces::ORIGIN_TERRAIN).c_str(),
+               row(MeshFaces::ORIGIN_WMO).c_str(), row(MeshFaces::ORIGIN_M2).c_str(), count(stats.hidden),
+               count(drops.holes), count(drops.darkWater), count(drops.underLiquid), count(drops.liquidNoHeight),
+               count(drops.liquidUnderTerrain), count(stats.points), count(stats.sharedEdges), file.models.size(),
+               count(stats.differences), since(start), loadSeconds, facesSeconds, writeSeconds, bytes.size(),
+               faces ? double(bytes.size()) / double(faces) : 0.0, peak);
+        return stats.differences == 0;
     }
 
     // Stage 5 of the staged build (pathing PA124b): each listed tile's polygons stage written as the dataset's Detour

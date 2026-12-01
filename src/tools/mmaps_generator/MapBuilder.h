@@ -64,6 +64,10 @@ namespace MMAP
         // and .mcut; `trace` "x,y" (world yd) prints the front half's spans of that column when it is the tile's
         bool buildBordersTile(uint32 mapID, uint32 tileX, uint32 tileY, std::string const& outDir,
                               double (*peakMegabytes)(), std::string const& trace);
+        // the face stage (pathing PA140): the tile's faces into <outDir>/<MMMXXYY>.mface; false when a face's class
+        // differs from today's calls or the file is not written
+        bool buildFacesTile(uint32 mapID, uint32 tileX, uint32 tileY, std::string const& outDir,
+                            double (*peakMegabytes)());
         // a vessel's tile by Recast, in its model's coordinates (until PA126 builds vessels by stages)
         void buildVesselTile(uint32 displayId, MeshData& meshData, float bmin[3], float bmax[3], dtNavMesh* navMesh);
 
@@ -91,6 +95,10 @@ namespace MMAP
         // into <outRoot>/borders, one line per tile; false when a tile fails
         bool buildBorders(uint32 mapID, std::vector<std::pair<uint32, uint32>> const& tiles,
                           std::string const& outRoot, double (*peakMegabytes)(), std::string const& trace);
+
+        // the face stage (pathing PA140): the listed tiles' faces into <outRoot>/faces, one line per tile
+        bool buildFaces(uint32 mapID, std::vector<std::pair<uint32, uint32>> const& tiles, std::string const& outRoot,
+                        double (*peakMegabytes)());
 
         // stage 5 of the staged build (pathing PA124b): the listed tiles' polygons in <setRoot>/polygons written as
         // <dataset>/mmaps/<MMMXXYY>.mmtile at the origin of <dataset>/mmaps/<MMM>.mmap, then all read back

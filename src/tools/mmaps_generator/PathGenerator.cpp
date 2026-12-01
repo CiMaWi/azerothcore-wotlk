@@ -156,7 +156,9 @@ bool handleArgs(int argc, char** argv,
     // <out>/borders, --stage points stage 2 from <out>/borders into <out>/points, --stage triangles stage 3 from
     // <out>/points and the heights in <out>/borders into <out>/triangles, --stage polygons stage 4 from
     // <out>/triangles and the heights into <out>/polygons, --stage tiles the Detour tiles from <out>/polygons into
-    // <dataset>/mmaps at the origin of the dataset's <map>.mmap: no other mode beside them.
+    // <dataset>/mmaps at the origin of the dataset's <map>.mmap: no other mode beside them. --stage faces writes
+    // each listed tile's face file (pathing PA140: every source triangle with its origin and class by slope) into
+    // <out>/faces from the map data, as stage 1 loads it.
     // --trace x,y prints the front half's spans of that world column (borders); --border-distance and
     // --height-tolerance are stage 2's tolerances in yards, --height-tolerance also stage 3's and 4's (default: the
     // stage before's); --corner-cap is stage 4's most corners of a polygon (0: none; default: the cap PA124a chose).
@@ -165,15 +167,17 @@ bool handleArgs(int argc, char** argv,
     bool const triangles = stage && strcmp(stage, "triangles") == 0;
     bool const polygons = stage && strcmp(stage, "polygons") == 0;
     bool const tileStage = stage && strcmp(stage, "tiles") == 0;
-    if ((stage && ((!borders && !points && !triangles && !polygons && !tileStage) || !out || !tiles || vessels)) ||
+    bool const faces = stage && strcmp(stage, "faces") == 0;
+    if ((stage && ((!borders && !points && !triangles && !polygons && !tileStage && !faces) || !out || !tiles ||
+                   vessels)) ||
         (trace && !borders) || (!dataset != !tileStage) || (borderDistance > 0.0 && !points) ||
         (heightTolerance > 0.0 && !points && !triangles && !polygons) || (cornerCap >= 0 && !polygons))
     {
         printf("--stage borders takes --out <folder>, --tiles <MMMXXYY,...> and --trace <x,y>, --stage points "
                "--out, --tiles, --border-distance <yd> and --height-tolerance <yd>, --stage triangles --out, --tiles "
                "and --height-tolerance <yd>, --stage polygons --out, --tiles, --height-tolerance <yd> and "
-               "--corner-cap <corners>, --stage tiles --out, --tiles and --dataset <data folder>; no "
-               "--vessels.\n");
+               "--corner-cap <corners>, --stage tiles --out, --tiles and --dataset <data folder>, --stage faces --out "
+               "and --tiles; no --vessels.\n");
         return false;
     }
 
@@ -313,6 +317,15 @@ int main(int argc, char** argv)
         return silent ? -3 : finish("Press ENTER to close...", -3);
 
     uint32 start = getMSTime();
+    if (stage && strcmp(stage, "faces") == 0)
+    {
+        bool const built = builder.buildFaces(uint32(mapnum), stageTileList, out, peakMegabytes);
+        if (!silent)
+            printf("Finished. The faces were built in %s\n",
+                   secsToTimeString(GetMSTimeDiffToNow(start) / 1000).c_str());
+        return built ? 0 : 1;
+    }
+
     if (stage)
     {
         bool const built = builder.buildBorders(uint32(mapnum), stageTileList, out, peakMegabytes, trace ? trace : "");
