@@ -19,6 +19,7 @@
 #ifndef _MESH_PIECES_H
 #define _MESH_PIECES_H
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -89,7 +90,9 @@
 //    only: the covering face within params.reach of a site of the two levels
 //    (the neighbourhood a passage is made of, 5); a polygon the cut leaves
 //    thinner than the snap at a place of its region (within the snap of two
-//    of its edges, under params.realArea) goes with the cover, and so does the smallest cut part at a
+//    of its edges, one of them a border of the cut: inside the face, no
+//    polygon of the face across; under params.realArea) goes with the cover (of two that would go for each
+//    other's corners, only the smaller: their holes would meet at a point), and so does the smallest cut part at a
 //    place a hole of the region passes twice with no two wedges round it (a
 //    round at a time); a part the cut leaves that
 //    touches the rest of its region at points only (a part per polygon)
@@ -110,6 +113,18 @@
 //    height, along each stretch with one thing across (open, the tile's box,
 //    another piece), the same way from either side so that neighbours keep the
 //    same points.
+//    Obstacles (PA144 part a) are cut from the faces' polygons before the merge, with the cover's cut: a face
+//    of class none that is no connector and that no connection passes takes the floor under it where it lies over
+//    the floor by more than the snap and at most params.height, however low it is (PA.31: a top that leads to no
+//    floor is no floor). A connection passes the face a hillside pair touches (4), the riser of a join row and the
+//    faces of class none joined to it by edges, between the row's floors in height, that reach the row's stretch.
+//    Seen from above the cut is the face's triangle or, of a face that is upright or runs less than twice the
+//    snap within that height, a strip of twice the snap either side of its longest edge and past its ends (the
+//    weld would close a narrower cut). A crossing is computed from an edge's two corners alone, so the faces
+//    either side of an edge and the tiles either side of the box get the same point: pieces, shared borders, tile
+//    edges and holes come out of the merge as without obstacles, and the floor ends at an obstacle as at any
+//    open border; along a strip the margin (9) counts from the obstacle's line, so a wall gets the margin and no
+//    more (two walls 1.2 yd apart keep a passage).
 // 9. Part b (params.finish). A chain of a loop between fixed points (a change of
 //    what lies across, a tile corner, a place of three regions) is straightened
 //    within params.straighten seen from above, or params.straightenSteep where
@@ -121,8 +136,11 @@
 //    the tile's box, where both sides keep their points (so neighbours and
 //    tiles keep sharing them); a part narrower than twice the margin goes
 //    whole. The cut is Clipper2's (deps/clipper2), on the lattice; a new corner
-//    takes its height from the faces of its region. A piece whose cut fails
-//    the check stays as it was.
+//    takes its height from the faces of its region; the margin's corners are
+//    mitred up to twice the margin (a square pillar's hole has 4 points). A cut
+//    that fails the check is tried a lattice step wider, then with the floor
+//    within the margin of each fault left as it was (four rounds); a piece whose
+//    cut still fails stays as it was. All counted.
 // The header's field report counts what was dropped, joined, moved and cut, by
 // cause (PA.13).
 namespace MMAP::MeshPieces
@@ -245,8 +263,10 @@ namespace MMAP::MeshPieces
         std::uint64_t piecesGround = 0;
         std::uint64_t piecesSteep = 0;
         std::uint64_t loops = 0;
-        std::uint64_t slits = 0;            // loops without area, dropped
+        std::uint64_t slits = 0;            // loops without area, or borders the walk cannot close, dropped
+        double slitArea = 0.0;              // sq yd within the unclosed ones
         std::uint64_t orphanHoles = 0;      // holes inside no outer loop of their region, dropped
+        double orphanHoleArea = 0.0;        // their sq yd
         std::uint64_t pinchSplits = 0;      // fans of faces parted into a region of their own at a pinch
         std::uint64_t pinches = 0;          // two loops of a piece through one point, left
         std::uint64_t pinchesOneWedge = 0;  // pinch places whose faces are one edge-joined fan (not parted)
@@ -277,6 +297,7 @@ namespace MMAP::MeshPieces
         std::uint64_t coverSlivers = 0;     // polygons the cut left thinner than the snap at a place: gone
         double coverSliverArea = 0.0;       // sq yd of them
         double coverSliverMax = 0.0;        // sq yd, the largest of them
+        std::uint64_t coverSliverPairs = 0; // two that went for each other's corners: the larger stayed
         std::uint64_t pinchCutParts = 0;    // cut parts at a one-fan pinch: gone with the cover
         double pinchCutArea = 0.0;          // sq yd of them
         // per riser face of the tile's join rows whose floors end in pieces, and per pair of such pieces: a way
@@ -304,19 +325,27 @@ namespace MMAP::MeshPieces
         double marginKeptArea = 0.0;      // within it, but also within the margin of another piece or the box: kept
         std::uint64_t marginRefused = 0;  // pieces left uncut: the cut failed the check
         // of them by the first fault: a loop of no area, a shared point, a double place, a crossing, a point
-        // on a segment
-        std::uint64_t marginRefusedBy[5] = { 0, 0, 0, 0, 0 };
-        double marginRefusedArea = 0.0;    // what their cut would have taken
-        std::uint64_t narrowPieces = 0;    // pieces gone whole under the margin
-        double narrowArea = 0.0;           // sq yd of parts narrower than twice the margin, gone
-        std::uint64_t joinsBefore = 0;     // join rows whose floors were one piece or shared a border before it
-        std::uint64_t joinsAfter = 0;      // of them, floors still joined after it
-        std::uint64_t joinsGone = 0;       // of them, a floor's face holds nothing that stays
-        std::uint64_t joinsSplit = 0;      // of them, both floors stay but apart
-        std::uint64_t marginWider = 0;     // pieces cut a lattice step wider after a cut that failed the check
-        std::uint64_t steepPoints = 0;     // loop points of steep pieces
-        std::uint64_t steepPlainEdges = 0; // loop edges of steep pieces with a ground piece across
-        double steepPlainLength = 0.0;     // yd seen from above
+        // on a segment, a hole outside its outer loop or inside another
+        std::uint64_t marginRefusedBy[6] = { 0, 0, 0, 0, 0, 0 };
+        double marginRefusedArea = 0.0;       // what their cut would have taken
+        std::uint64_t narrowPieces = 0;       // pieces gone whole under the margin
+        double narrowArea = 0.0;              // sq yd of parts narrower than twice the margin, gone
+        std::uint64_t joinsBefore = 0;        // join rows whose floors were one piece or shared a border before it
+        std::uint64_t joinsAfter = 0;         // of them, floors still joined after it
+        std::uint64_t joinsGone = 0;          // of them, a floor's face holds nothing that stays
+        std::uint64_t joinsSplit = 0;         // of them, both floors stay but apart
+        std::uint64_t marginWider = 0;        // pieces cut a lattice step wider after a cut that failed the check
+        std::uint64_t marginSpared = 0;       // pieces cut with the floor round a fault of the cut left as it was
+        std::uint64_t marginSparedPlaces = 0; // the faults
+        double marginSparedArea = 0.0;        // sq yd within the margin left there
+        std::uint64_t obstacleFaces = 0;      // faces of class none that cut a floor face (8, PA144 part a)
+        std::uint64_t obstacleFloors = 0;     // floor faces they cut
+        std::uint64_t obstacleGone = 0;       // of them, nothing is left
+        double obstacleArea = 0.0;            // sq yd of floor under them, gone
+        std::uint64_t passedFaces = 0;        // faces of class none a connection passes: no obstacle
+        std::uint64_t steepPoints = 0;        // loop points of steep pieces
+        std::uint64_t steepPlainEdges = 0;    // loop edges of steep pieces with a ground piece across
+        double steepPlainLength = 0.0;        // yd seen from above
 
         std::string Json() const;
     };
@@ -338,13 +367,15 @@ namespace MMAP::MeshPieces
     // it or across it once rounded
     struct Check
     {
-        std::uint64_t crossings = 0;    // two segments of a piece cross
-        std::uint64_t onSegment = 0;    // a point of a piece strictly inside another of its segments
-        std::uint64_t sharedPoints = 0; // two loops of a piece share a point, or a loop has one twice
-        std::uint64_t doublePlaces = 0; // a place seen from above holds two points of a piece
-        std::string first;              // the first fault in words
+        std::uint64_t crossings = 0;               // two segments of a piece cross
+        std::uint64_t onSegment = 0;               // a point of a piece strictly inside another of its segments
+        std::uint64_t sharedPoints = 0;            // two loops of a piece share a point, or a loop has one twice
+        std::uint64_t doublePlaces = 0;            // a place seen from above holds two points of a piece
+        std::uint64_t nested = 0;                  // a hole lies outside its outer loop or inside another hole
+        std::string first;                         // the first fault in words
+        std::vector<std::array<double, 2>> places; // where the faults lie, seen from above
 
-        bool Ok() const { return !crossings && !onSegment && !sharedPoints && !doublePlaces; }
+        bool Ok() const { return !crossings && !onSegment && !sharedPoints && !doublePlaces && !nested; }
     };
 
     Check checkLoops(MeshStage::Stage const& stage, double half);

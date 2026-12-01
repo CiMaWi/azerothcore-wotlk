@@ -431,6 +431,7 @@ namespace MMAP::MeshPieces
         u("coverSlivers", coverSlivers);
         d("coverSliverArea", coverSliverArea);
         d("coverSliverMax", coverSliverMax);
+        u("coverSliverPairs", coverSliverPairs);
         u("pinchCutParts", pinchCutParts);
         d("pinchCutArea", pinchCutArea);
         u("movesRefused", movesRefused);
@@ -445,7 +446,9 @@ namespace MMAP::MeshPieces
         u("piecesSteep", piecesSteep);
         u("loops", loops);
         u("slits", slits);
+        d("slitArea", slitArea);
         u("orphanHoles", orphanHoles);
+        d("orphanHoleArea", orphanHoleArea);
         u("pinchSplits", pinchSplits);
         u("pinches", pinches);
         u("pinchesOneWedge", pinchesOneWedge);
@@ -494,6 +497,7 @@ namespace MMAP::MeshPieces
         u("marginRefusedDouble", marginRefusedBy[2]);
         u("marginRefusedCrossing", marginRefusedBy[3]);
         u("marginRefusedOnSegment", marginRefusedBy[4]);
+        u("marginRefusedNested", marginRefusedBy[5]);
         d("marginRefusedArea", marginRefusedArea);
         u("narrowPieces", narrowPieces);
         d("narrowArea", narrowArea);
@@ -502,6 +506,14 @@ namespace MMAP::MeshPieces
         u("joinsGone", joinsGone);
         u("joinsSplit", joinsSplit);
         u("marginWider", marginWider);
+        u("marginSpared", marginSpared);
+        u("marginSparedPlaces", marginSparedPlaces);
+        d("marginSparedArea", marginSparedArea);
+        u("obstacleFaces", obstacleFaces);
+        u("obstacleFloors", obstacleFloors);
+        u("obstacleGone", obstacleGone);
+        d("obstacleArea", obstacleArea);
+        u("passedFaces", passedFaces);
         u("steepPoints", steepPoints);
         u("steepPlainEdges", steepPlainEdges);
         d("steepPlainLength", steepPlainLength);
@@ -1155,6 +1167,8 @@ namespace MMAP::MeshPieces
                 }
             }
         }
+        // a face of class none a connection passes: no obstacle (8)
+        std::vector<std::uint8_t> passed(faces.size(), 0);
         // a hillside face and a plain floor that touch one face that is no floor, a
         // step apart at most
         for (std::uint32_t r = 0; r < faces.size(); ++r)
@@ -1174,11 +1188,14 @@ namespace MMAP::MeshPieces
                     if (slot == NONE)
                         slot = g;
                 }
-            if (hill == NONE || plain == NONE || joined.Find(hill) == joined.Find(plain))
+            if (hill == NONE || plain == NONE)
                 continue;
             double const dz =
                 std::abs((faces[hill].zmin + faces[hill].zmax) - (faces[plain].zmin + faces[plain].zmax)) * 0.5;
             if (dz > params.step)
+                continue;
+            passed[r] = rf.zmax - rf.zmin <= params.step + snap ? 1 : 0;
+            if (joined.Find(hill) == joined.Find(plain))
                 continue;
             connect(hill, plain);
             ++stats.hillsidePairs;
@@ -1552,12 +1569,26 @@ namespace MMAP::MeshPieces
             }
         }
 
+        // the lines of the obstacle faces cut as strips (8): along them the margin (10) counts from the line
+        struct StripLine
+        {
+            Place a;
+            Place b;
+            std::int64_t zlo = 0;
+            std::int64_t zhi = 0;
+        };
+        std::vector<StripLine> stripLines;
+        std::vector<std::uint8_t> stripSeen(faces.size(), 0);
+        Grid stripGrid;
+        stripGrid.Init(boxY[0] - params.guard, boxY[1] - params.guard, boxY[2] + params.guard, boxY[3] + params.guard,
+                       4.0);
         // 8. loops per region
         std::vector<Loop> loops;
         std::int64_t const ox = boxL[0];
         std::int64_t const oy = boxL[1];
-        // a cut face's place for the counts at the end: the centre of its largest kept part (twice, as pieceOfFace
-        // takes it) and that part's region; a cut face with no part kept was covered whole
+        // a face's place for the counts at the end: the centre of its largest kept part (twice, as pieceOfFace
+        // takes it; an uncut face's part is the face clipped at the box) and that part's region; a cut face with no
+        // part kept was covered whole
         std::vector<std::uint8_t> faceCut(faces.size(), 0);
         std::vector<std::uint32_t> probeRegion(faces.size(), NONE);
         std::vector<std::pair<std::int64_t, std::int64_t>> probeAt(faces.size());
@@ -2044,12 +2075,127 @@ namespace MMAP::MeshPieces
                     }
                 return false;
             };
+            // the obstacles (PA144 part a): the faces of class none (a wall, an object, its top; rule 6 and a mark
+            // none too) but a connector and what a connection passes (PA.31): the face a hillside pair touches (4),
+            // the riser of a join row of any file read and the faces of class none joined to it by edges between
+            // the row's floors that reach within the gap of the riser's line seen from above (the middle treads
+            // and nosings of a step of several faces, and the riser's other triangle where it is longer than the
+            // row's stretch)
+            Grid obstacleGrid;
+            obstacleGrid.Init(boxY[0] - guard, boxY[1] - guard, boxY[2] + guard, boxY[3] + guard, 4.0);
+            {
+                Grid noneGrid;
+                noneGrid.Init(boxY[0] - guard, boxY[1] - guard, boxY[2] + guard, boxY[3] + guard, 4.0);
+                for (std::uint32_t g = 0; g < faces.size(); ++g)
+                    if (faces[g].kind == K_OBSTACLE)
+                        noneGrid.Add(faces[g].box, g);
+                std::vector<std::uint32_t> around;
+                for (std::uint32_t fi = 0; fi < files.size(); ++fi)
+                    for (MeshClasses::Join const& j : files[fi].classes->joins)
+                    {
+                        if (j.riser >= faceAt[fi].size() || faceAt[fi][j.riser] == NONE)
+                            continue;
+                        std::uint32_t const first = faceAt[fi][j.riser];
+                        if (faces[first].kind != K_OBSTACLE)
+                            continue;
+                        passed[first] = 1;
+                        double const pad = params.gap + snap;
+                        double const zone[4] = { std::min(j.x0, j.x1) - pad, std::min(j.y0, j.y1) - pad,
+                                                 std::max(j.x0, j.x1) + pad, std::max(j.y0, j.y1) + pad };
+                        double const zlo = std::min({ j.lowerZ0, j.lowerZ1, float(faces[first].zmin) }) - snap;
+                        double const zhi = std::max({ j.upperZ0, j.upperZ1, float(faces[first].zmax) }) + snap;
+                        std::vector<std::uint32_t> todo = { first };
+                        while (!todo.empty())
+                        {
+                            Face const& f = faces[todo.back()];
+                            todo.pop_back();
+                            noneGrid.Query(f.box, snap, around);
+                            for (std::uint32_t k : around)
+                            {
+                                Face const& o = faces[k];
+                                if (passed[k] || o.zmin < zlo || o.zmax > zhi || o.box[2] < zone[0] ||
+                                    o.box[3] < zone[1] || o.box[0] > zone[2] || o.box[1] > zone[3])
+                                    continue;
+                                int shared = 0;
+                                for (std::uint32_t corner : o.p)
+                                    shared += (corner == f.p[0] || corner == f.p[1] || corner == f.p[2]) ? 1 : 0;
+                                if (shared < 2)
+                                    continue;
+                                passed[k] = 1;
+                                todo.push_back(k);
+                            }
+                        }
+                    }
+                for (std::uint32_t g = 0; g < faces.size(); ++g)
+                {
+                    Face const& f = faces[g];
+                    if (f.kind != K_OBSTACLE || f.steepLeft || f.connector)
+                        continue;
+                    if (passed[g])
+                        ++stats.passedFaces;
+                    else
+                        obstacleGrid.Add(f.box, g);
+                }
+            }
+            std::vector<std::uint8_t> obstacleUsed(faces.size(), 0);
+            // an upright face has no area seen from above: it is cut as a strip this wide either side of its line
+            // (twice the snap, so that the weld joins neither the strip's two sides nor a side and the line)
+            double const stripL = 2.0 * snapL;
             std::int64_t const stepL = std::llround(params.step / ch);
             {
                 std::vector<double> fv;
                 std::vector<Place> in;
                 std::vector<Place> out;
                 std::vector<std::uint32_t> near;
+                // what of the polygons lies inside every side (fn(side, place) >= 0) goes; each convex polygon is
+                // split side by side as at the cover, so a crossing is computed from the edge's ends in their order
+                // and the faces either side of an edge, and the tiles either side of the box, get the same point
+                auto carve = [&](std::vector<std::vector<Place>>& list, int sides, auto const& fn)
+                {
+                    double gone = 0.0;
+                    std::vector<std::vector<Place>> next;
+                    for (std::vector<Place> const& piece : list)
+                    {
+                        std::vector<std::vector<Place>> kept;
+                        std::vector<Place> cur = piece;
+                        bool some = true;
+                        for (int side = 0; side < sides && some; ++side)
+                        {
+                            fv.resize(cur.size());
+                            for (std::size_t k = 0; k < cur.size(); ++k)
+                                fv[k] = fn(side, cur[k]);
+                            splitBy(cur, fv, in, out);
+                            if (tidy(out))
+                                kept.push_back(out);
+                            cur.swap(in);
+                            some = tidy(cur);
+                        }
+                        if (!some)
+                        {
+                            next.push_back(piece);
+                            continue;
+                        }
+                        double area2 = 0.0;
+                        for (std::size_t k = 0; k < cur.size(); ++k)
+                        {
+                            Place const& a = cur[k];
+                            Place const& b = cur[(k + 1) % cur.size()];
+                            area2 += double(a.x) * double(b.y) - double(b.x) * double(a.y);
+                        }
+                        gone += area2 * 0.5 * h * h;
+                        next.insert(next.end(), kept.begin(), kept.end());
+                    }
+                    list.swap(next);
+                    return gone;
+                };
+                // the obstacle faces over a face, in an order both tiles of a face on the box take
+                struct Cutter
+                {
+                    std::array<Place, 3> key;
+                    std::uint32_t face = 0;
+                };
+                std::vector<Cutter> cutters;
+                std::vector<std::uint32_t> over;
                 for (std::uint32_t g = 0; g < faces.size(); ++g)
                 {
                     if (regionOf[g] == NONE)
@@ -2124,11 +2270,150 @@ namespace MMAP::MeshPieces
                         }
                         pieces.swap(next);
                     }
+                    // 10. obstacles (PA144 part a): where an obstacle face lies over the face by more than the snap
+                    // and at most a bot's height, the face's polygons end, however low the obstacle is (PA.31: a top
+                    // that leads to no floor is no floor). Seen from above that is the obstacle face's triangle,
+                    // or, of a face that is upright or runs less than the strip within that height, the strip
+                    // round its longest edge and past its ends (so the strips of two walls at a corner make one
+                    // outline), in two halves at the third corner so that the face's lowest and highest points along
+                    // the edge are straight lines. The floor then ends there as at any open border, and the margin (9)
+                    // takes its width from it
+                    double gone = 0.0;
+                    obstacleGrid.Query(f.box, snap, over);
+                    cutters.clear();
+                    for (std::uint32_t o : over)
+                    {
+                        Face const& of = faces[o];
+                        if (of.zmax <= f.zmin + snap || of.zmin > f.zmax + params.height ||
+                            of.box[0] > f.box[2] + 2.0 * snap || of.box[2] < f.box[0] - 2.0 * snap ||
+                            of.box[1] > f.box[3] + 2.0 * snap || of.box[3] < f.box[1] - 2.0 * snap)
+                            continue;
+                        Cutter cutter;
+                        cutter.key = { pt[of.p[0]], pt[of.p[1]], pt[of.p[2]] };
+                        std::sort(cutter.key.begin(), cutter.key.end());
+                        cutter.face = o;
+                        cutters.push_back(cutter);
+                    }
+                    std::sort(cutters.begin(), cutters.end(), [](Cutter const& x, Cutter const& y)
+                              { return x.key != y.key ? x.key < y.key : x.face < y.face; });
+                    for (Cutter const& cutter : cutters)
+                    {
+                        if (pieces.empty())
+                            break;
+                        Face const& of = faces[cutter.face];
+                        Place const q[3] = { pt[of.p[0]], pt[of.p[1]], pt[of.p[2]] };
+                        std::int64_t const area2 =
+                            (q[1].x - q[0].x) * (q[2].y - q[0].y) - (q[1].y - q[0].y) * (q[2].x - q[0].x);
+                        int e = 0;
+                        std::int64_t len2 = 0;
+                        for (int k = 0; k < 3; ++k)
+                        {
+                            std::int64_t const ex = q[(k + 1) % 3].x - q[k].x;
+                            std::int64_t const ey = q[(k + 1) % 3].y - q[k].y;
+                            if (ex * ex + ey * ey > len2)
+                            {
+                                len2 = ex * ex + ey * ey;
+                                e = k;
+                            }
+                        }
+                        double w0[3];
+                        double w1[3];
+                        double w2[3];
+                        P3(of.p[0], w0);
+                        P3(of.p[1], w1);
+                        P3(of.p[2], w2);
+                        double const nx = (w1[1] - w0[1]) * (w2[2] - w0[2]) - (w1[2] - w0[2]) * (w2[1] - w0[1]);
+                        double const ny = (w1[2] - w0[2]) * (w2[0] - w0[0]) - (w1[0] - w0[0]) * (w2[2] - w0[2]);
+                        double const nz = (w1[0] - w0[0]) * (w2[1] - w0[1]) - (w1[1] - w0[1]) * (w2[0] - w0[0]);
+                        double const flat = std::hypot(nx, ny);
+                        if (len2 == 0 || (flat == 0.0 && nz == 0.0))
+                            continue;
+                        double const len = std::sqrt(double(len2));
+                        double const across = std::abs(double(area2)) / len;
+                        double const run = flat > 0.0 ? (params.height - snap) * std::abs(nz) / flat / h : 1e300;
+                        double took = 0.0;
+                        if (std::min(across, run) >= stripL)
+                        {
+                            double const turn = area2 > 0 ? 1.0 : -1.0;
+                            took = carve(
+                                pieces, 5,
+                                [&](int side, Place const& v)
+                                {
+                                    if (side < 3)
+                                    {
+                                        Place const& a = q[side];
+                                        Place const& b = q[(side + 1) % 3];
+                                        return turn * double((b.x - a.x) * (v.y - a.y) - (b.y - a.y) * (v.x - a.x));
+                                    }
+                                    double const d = heightAt(of, double(v.x) * h, double(v.y) * h) - double(v.z) * ch;
+                                    return side == 3 ? d - snap : params.height - d;
+                                });
+                        }
+                        else
+                        {
+                            Place const& a = q[e];
+                            Place const& b = q[(e + 1) % 3];
+                            Place const& c = q[(e + 2) % 3];
+                            std::int64_t const dx = b.x - a.x;
+                            std::int64_t const dy = b.y - a.y;
+                            std::int64_t const dotC =
+                                std::clamp<std::int64_t>(dx * (c.x - a.x) + dy * (c.y - a.y), 0, len2);
+                            double const wide = stripL * len;
+                            if (!stripSeen[cutter.face])
+                            {
+                                stripSeen[cutter.face] = 1;
+                                stripGrid.Add(of.box, std::uint32_t(stripLines.size()));
+                                stripLines.push_back(
+                                    { a, b, std::min({ a.z, b.z, c.z }), std::max({ a.z, b.z, c.z }) });
+                            }
+                            for (int half = 0; half < 2; ++half)
+                            {
+                                // the half along the edge; past the edge's end the heights are the end's
+                                double const lo = half ? double(dotC) : 0.0;
+                                double const hi = half ? double(len2) : double(dotC);
+                                took += carve(pieces, 6,
+                                              [&](int side, Place const& v)
+                                              {
+                                                  double const cr = double(dx * (v.y - a.y) - dy * (v.x - a.x));
+                                                  double const dt = double(dx * (v.x - a.x) + dy * (v.y - a.y));
+                                                  if (side == 0)
+                                                      return wide - cr;
+                                                  if (side == 1)
+                                                      return wide + cr;
+                                                  if (side == 2)
+                                                      return dt - (half ? lo : lo - wide);
+                                                  if (side == 3)
+                                                      return (half ? hi + wide : hi) - dt;
+                                                  double const t = std::clamp(dt, lo, hi);
+                                                  double const zab = double(a.z) + double(b.z - a.z) * t / double(len2);
+                                                  double const zc =
+                                                      lo == hi ? double(c.z)
+                                                      : half   ? double(c.z) + double(b.z - c.z) * (t - double(dotC)) /
+                                                                                 double(len2 - dotC)
+                                                             : double(a.z) + double(c.z - a.z) * t / double(dotC);
+                                                  if (side == 4)
+                                                      return (std::max(zab, zc) - double(v.z)) * ch - snap;
+                                                  return params.height - (std::min(zab, zc) - double(v.z)) * ch;
+                                              });
+                            }
+                        }
+                        if (took > 0.0)
+                            obstacleUsed[cutter.face] = 1;
+                        gone += took;
+                    }
+                    if (gone > 0.0)
+                    {
+                        ++stats.obstacleFloors;
+                        stats.obstacleGone += pieces.empty() ? 1 : 0;
+                        stats.obstacleArea += gone;
+                    }
                     stats.coverCuts += cut ? 1 : 0;
-                    partCut[g] = cut ? 1 : 0;
+                    partCut[g] = std::uint8_t((cut ? 1 : 0) | (gone > 0.0 ? 2 : 0));
                     partPolys[g] = std::move(pieces);
                 }
             }
+            for (std::uint8_t used : obstacleUsed)
+                stats.obstacleFaces += used;
             // what the cut leaves of a face: a part per convex polygon, the first keeping the face's id (a pinch is
             // then parted between polygons, and a polygon left alone is judged on its own)
             for (std::uint32_t g = 0; g < faces.size(); ++g)
@@ -2145,7 +2430,7 @@ namespace MMAP::MeshPieces
                     partPolys.emplace_back(1, list[i]);
                     partFace.push_back(g);
                     partRegion.push_back(reg);
-                    partCut.push_back(1);
+                    partCut.push_back(partCut[g]);
                     moreParts[g].push_back(id);
                     members[reg].push_back(id);
                 }
@@ -2157,12 +2442,74 @@ namespace MMAP::MeshPieces
             // narrower than the snap (the weld below folds it), or one with a place of its region within the snap of
             // two of its edges away from its corners (the region's own cut at that place would cut both edges there:
             // a bowtie) and smaller than params.realArea (a larger one is a floor: up to 123 sq yd went by the place
-            // test alone on Stormwind and Elwynn)
+            // test alone on Stormwind and Elwynn). The cut is judged by what it took: one of the two edges borders
+            // the cut, an edge inside the face with no polygon of the face across it at the place. A corner the face
+            // had and a line the cut split the face along are no such border (an uncut face with the same tip was
+            // never judged; an obstacle's side lines run across the whole face: thin wedges of up to 3 sq yd went
+            // where nothing stood, PA144a). Of two parts that go for each other's corners (cut points of two lines a
+            // few cells apart) only the smaller goes: the holes of both would meet at a corner of a part kept
+            // between them, a pinch (PA144a, -9898.02 809.12)
             {
                 std::vector<std::uint32_t> touched;
-                auto thinAt = [&](std::vector<Place> const& poly, Place const& v)
+                std::vector<Place> own;
+                // the edge a-b of part k borders the cut within the snap of the foot t (0..1) of a place: a stretch
+                // of it there has neither its face's edge (`own`: the face's polygon) nor another polygon of the face
+                // along it
+                std::vector<std::pair<double, double>> spans;
+                auto cutBorder = [&](std::uint32_t k, Place const& a, Place const& b, double t)
                 {
+                    double const dx = double(b.x - a.x);
+                    double const dy = double(b.y - a.y);
+                    double const len = std::sqrt(dx * dx + dy * dy);
+                    double const px = double(a.x) + t * dx;
+                    double const py = double(a.y) + t * dy;
+                    spans.clear();
+                    // an edge c-d along it (within about a degree; the other way round when `turn`) that passes the
+                    // foot within two cells covers its stretch of the edge
+                    auto along = [&](Place const& c, Place const& d, bool turn)
+                    {
+                        double const lx = double(d.x - c.x);
+                        double const ly = double(d.y - c.y);
+                        double const l = std::sqrt(lx * lx + ly * ly);
+                        double const dot = dx * lx + dy * ly;
+                        if (l <= 0.0 || (turn ? -dot : dot) <= 0.0 || std::abs(dx * ly - dy * lx) > 0.02 * len * l ||
+                            std::abs((px - double(c.x)) * ly - (py - double(c.y)) * lx) > 2.0 * l)
+                            return;
+                        double const sc = (double(c.x - a.x) * dx + double(c.y - a.y) * dy) / len;
+                        double const sd = (double(d.x - a.x) * dx + double(d.y - a.y) * dy) / len;
+                        spans.push_back({ std::min(sc, sd), std::max(sc, sd) });
+                    };
+                    for (std::size_t c = 0; c < own.size(); ++c)
+                    {
+                        along(own[c], own[(c + 1) % own.size()], false);
+                        along(own[c], own[(c + 1) % own.size()], true);
+                    }
+                    std::uint32_t const g = partFace[k];
+                    auto across = [&](std::uint32_t q)
+                    {
+                        if (q != k)
+                            for (auto const& poly : partPolys[q])
+                                for (std::size_t c = 0; c < poly.size(); ++c)
+                                    along(poly[c], poly[(c + 1) % poly.size()], true);
+                    };
+                    across(g);
+                    auto const more = moreParts.find(g);
+                    if (more != moreParts.end())
+                        for (std::uint32_t q : more->second)
+                            across(q);
+                    std::sort(spans.begin(), spans.end());
+                    double reach = std::max(0.0, t * len - snapL);
+                    double const end = std::min(len, t * len + snapL);
+                    for (auto const& [s0, s1] : spans)
+                        if (s0 <= reach + 1.0)
+                            reach = std::max(reach, s1);
+                    return reach < end - 1.0;
+                };
+                auto thinAt = [&](std::uint32_t k, Place const& v)
+                {
+                    std::vector<Place> const& poly = partPolys[k][0];
                     int edges = 0;
+                    bool cut = false;
                     for (std::size_t c = 0; c < poly.size(); ++c)
                     {
                         Place const& a = poly[c];
@@ -2175,9 +2522,27 @@ namespace MMAP::MeshPieces
                             return false;
                         double const len2 = dx * dx + dy * dy;
                         double const t = len2 > 0.0 ? (qx * dx + qy * dy) / len2 : 0.0;
-                        edges += t > 0.0 && t < 1.0 && std::abs(qx * dy - qy * dx) <= snapL * std::sqrt(len2) ? 1 : 0;
+                        if (t <= 0.0 || t >= 1.0 || std::abs(qx * dy - qy * dx) > snapL * std::sqrt(len2))
+                            continue;
+                        ++edges;
+                        cut = cut || cutBorder(k, a, b, t);
                     }
-                    return edges >= 2;
+                    return edges >= 2 && cut;
+                };
+                // the parts gone by the place test: the place, the polygon, the area
+                struct Gone
+                {
+                    std::uint32_t part;
+                    std::uint32_t region;
+                    Place at;
+                    std::vector<Place> poly;
+                    double area;
+                };
+                std::vector<Gone> gonePlaces;
+                auto corner = [](std::vector<Place> const& poly, Place const& v)
+                {
+                    return std::any_of(poly.begin(), poly.end(),
+                                       [&](Place const& p) { return p.x == v.x && p.y == v.y; });
                 };
                 for (std::uint32_t k = 0; k < partPolys.size(); ++k)
                 {
@@ -2203,6 +2568,9 @@ namespace MMAP::MeshPieces
                     grid.Query(faces[partFace[k]].box, snap, hits);
                     if (thin || polysArea(partPolys[k]) >= params.realArea)
                         hits.clear();
+                    own = hits.empty() ? std::vector<Place>() : clipAtBox(partFace[k]);
+                    bool byPlace = false;
+                    Place at{};
                     for (std::uint32_t o : hits)
                     {
                         std::vector<std::uint32_t> other(1, o);
@@ -2213,14 +2581,38 @@ namespace MMAP::MeshPieces
                             if (q != k && partRegion[q] == partRegion[k])
                                 for (auto const& poly : partPolys[q])
                                     for (Place const& v : poly)
-                                        thin = thin || thinAt(partPolys[k][0], v);
+                                        if (!thin && thinAt(k, v))
+                                        {
+                                            thin = byPlace = true;
+                                            at = v;
+                                        }
                     }
                     if (!thin)
                         continue;
+                    double const area = std::max(0.0, polysArea(partPolys[k]));
+                    if (byPlace)
+                    {
+                        std::vector<Place> const& poly = partPolys[k][0];
+                        auto const pair = std::find_if(
+                            gonePlaces.begin(), gonePlaces.end(), [&](Gone const& d)
+                            { return d.region == partRegion[k] && corner(poly, d.at) && corner(d.poly, at); });
+                        if (pair != gonePlaces.end())
+                        {
+                            ++stats.coverSliverPairs;
+                            if (area > pair->area)
+                                continue;
+                            --stats.coverSlivers;
+                            stats.coverSliverArea -= pair->area;
+                            partPolys[pair->part].assign(1, pair->poly);
+                            partRegion[pair->part] = pair->region;
+                            gonePlaces.erase(pair);
+                        }
+                        gonePlaces.push_back({ k, partRegion[k], at, poly, area });
+                    }
                     touched.push_back(partRegion[k]);
                     ++stats.coverSlivers;
-                    stats.coverSliverArea += std::max(0.0, polysArea(partPolys[k]));
-                    stats.coverSliverMax = std::max(stats.coverSliverMax, polysArea(partPolys[k]));
+                    stats.coverSliverArea += area;
+                    stats.coverSliverMax = std::max(stats.coverSliverMax, area);
                     partPolys[k].clear();
                     partRegion[k] = NONE;
                 }
@@ -2399,6 +2791,7 @@ namespace MMAP::MeshPieces
                 {
                     std::size_t const firstLoop = loops.size();
                     std::uint64_t const slitsBefore = stats.slits;
+                    double const slitAreaBefore = stats.slitArea;
                     std::uint64_t const tracedBefore = stats.pointsTraced;
                     std::uint64_t const unionBefore[4] = { stats.unionSplits, stats.unionInside, stats.unionLeft,
                                                            stats.borderUnbalanced };
@@ -2636,8 +3029,8 @@ namespace MMAP::MeshPieces
                     }
                     // faces of a region may lie over each other a little seen from above (an overlap under
                     // `overlap`, faces touching within the step, corners moved at a passage): the edges left are
-                    // cut where two cross, and a piece of edge is a border only where the region's faces leave
-                    // its right side empty
+                    // cut where two cross or a place of one lies on the other, and a piece of edge is a border only
+                    // where the region's faces leave its right side empty
                     std::vector<std::pair<std::uint32_t, std::uint32_t>> border;
                     {
                         auto orient = [&](std::uint32_t a, std::uint32_t b, std::uint32_t c)
@@ -2645,6 +3038,16 @@ namespace MMAP::MeshPieces
                             std::int64_t const v =
                                 (wp[b].x - wp[a].x) * (wp[c].y - wp[a].y) - (wp[b].y - wp[a].y) * (wp[c].x - wp[a].x);
                             return v > 0 ? 1 : v < 0 ? -1 : 0;
+                        };
+                        // the place c lies on the edge a-b between its ends
+                        auto inside = [&](std::uint32_t c, std::uint32_t a, std::uint32_t b)
+                        {
+                            if (c == a || c == b || orient(a, b, c) != 0)
+                                return false;
+                            std::int64_t const dx = wp[b].x - wp[a].x;
+                            std::int64_t const dy = wp[b].y - wp[a].y;
+                            std::int64_t const dot = (wp[c].x - wp[a].x) * dx + (wp[c].y - wp[a].y) * dy;
+                            return dot > 0 && dot < dx * dx + dy * dy;
                         };
                         std::unordered_map<std::uint64_t, std::uint32_t> placeAt;
                         for (std::uint32_t k = 0; k < wp.size(); ++k)
@@ -2674,6 +3077,16 @@ namespace MMAP::MeshPieces
                                         std::uint32_t const b = cand[s].second;
                                         std::uint32_t const c = cand[t].first;
                                         std::uint32_t const d = cand[t].second;
+                                        // a place of one edge on the other (a touch, or two edges along each
+                                        // other): the other is cut there. A crossing rounded to the lattice can
+                                        // land on a third edge; left whole, the edge's two stretches beside the
+                                        // place were judged as one, and the border had more edges into a place
+                                        // than out of it: the walk could not close the region's loop (PA144a,
+                                        // 0004831 at -8662.22 393.87: a street region lost)
+                                        for (std::uint32_t const p : { a, b, c, d })
+                                            if (inside(p, a, b) || inside(p, c, d))
+                                                found.push_back(
+                                                    { wp[p].x, wp[p].y, wp[p].z, std::int64_t(s), std::int64_t(t) });
                                         if (a == c || a == d || b == c || b == d)
                                             continue;
                                         if (orient(a, b, c) * orient(a, b, d) >= 0 ||
@@ -2886,7 +3299,16 @@ namespace MMAP::MeshPieces
                         }
                         if (!closed)
                         {
+                            // a border the walk cannot close: counted with the area it would hold
+                            std::int64_t open2 = 0;
+                            for (std::size_t k = 0; k < loop.pts.size(); ++k)
+                            {
+                                Place const& a = loop.pts[k].at;
+                                Place const& b = loop.pts[(k + 1) % loop.pts.size()].at;
+                                open2 += (a.x - ox) * (b.y - oy) - (b.x - ox) * (a.y - oy);
+                            }
                             ++stats.slits;
+                            stats.slitArea += double(std::abs(open2)) * 0.5 * h * h;
                             continue;
                         }
                         std::int64_t a2 = 0;
@@ -2924,6 +3346,7 @@ namespace MMAP::MeshPieces
                     }
                     loops.resize(firstLoop);
                     stats.slits = slitsBefore;
+                    stats.slitArea = slitAreaBefore;
                     stats.pointsTraced = tracedBefore;
                     stats.unionSplits = unionBefore[0];
                     stats.unionInside = unionBefore[1];
@@ -2936,16 +3359,20 @@ namespace MMAP::MeshPieces
             for (std::uint32_t k = 0; k < partPolys.size(); ++k)
             {
                 std::uint32_t const g = partFace[k];
+                faceCut[g] = partCut[g] ? 1 : 0;
+                if (partRegion[k] == NONE)
+                    continue;
+                std::vector<std::vector<Place>> whole;
                 if (!partCut[g])
+                    whole.push_back(clipAtBox(g));
+                std::vector<std::vector<Place>> const& polys = partCut[g] ? partPolys[k] : whole;
+                if (polys.empty() || polys[0].empty())
                     continue;
-                faceCut[g] = 1;
-                if (partRegion[k] == NONE || partPolys[k].empty() || partPolys[k][0].empty())
-                    continue;
-                double const area = polysArea(partPolys[k]);
+                double const area = std::abs(polysArea(polys));
                 if (area <= probeArea[g])
                     continue;
                 probeArea[g] = area;
-                std::vector<Place> const& poly = partPolys[k][0];
+                std::vector<Place> const& poly = polys[0];
                 double sx = 0.0;
                 double sy = 0.0;
                 for (Place const& v : poly)
@@ -2959,7 +3386,11 @@ namespace MMAP::MeshPieces
             }
         }
         for (Loop const& l : loops)
-            stats.orphanHoles += l.area2 < 0 && l.outer < 0 ? 1 : 0;
+            if (l.area2 < 0 && l.outer < 0)
+            {
+                ++stats.orphanHoles;
+                stats.orphanHoleArea += double(-l.area2) * 0.5 * h * h;
+            }
         // the traced loops checked as stage 3 would, before straight lines go
         {
             Stage raw;
@@ -3102,9 +3533,9 @@ namespace MMAP::MeshPieces
             }
         };
         // a chain is straightened within params.straighten, or params.straightenSteep where it parts steep from
-        // plain terrain (part b; part a: within the snap); a piece whose straightened loops fail the check, or one
-        // of whose loops folds, keeps its chains within the snap, a round at a time (a chain is shared, so its
-        // neighbour changes alike)
+        // plain terrain (part b; part a: within the snap); a piece whose straightened loops fail the check (a hole
+        // carried into another hole or out of its outer loop included), or one of whose loops folds, keeps its
+        // chains within the snap, a round at a time (a chain is shared, so its neighbour changes alike)
         using ChainKey = std::array<Place, 3>; // first, second and last point, from the smaller end
         std::set<ChainKey> plainChains;
         std::vector<std::vector<LoopPoint>> finalPts(loops.size());
@@ -3371,16 +3802,6 @@ namespace MMAP::MeshPieces
         stats.pieces = st.pieces.size();
         stats.points = st.flags.size();
 
-        // twice the centre of a face of the box, rounded; a cut face's from its largest kept part
-        auto probeOf = [&](std::uint32_t g)
-        {
-            Face const& f = faces[g];
-            std::int64_t const sx = pt[f.p[0]].x + pt[f.p[1]].x + pt[f.p[2]].x;
-            std::int64_t const sy = pt[f.p[0]].y + pt[f.p[1]].y + pt[f.p[2]].y;
-            return faceCut[g] ? probeAt[g]
-                              : std::pair<std::int64_t, std::int64_t>{ std::llround(double(sx) * 2.0 / 3.0),
-                                                                       std::llround(double(sy) * 2.0 / 3.0) };
-        };
         // the join rows whose floors were one piece or shared a border before the margin: the pieces and the
         // floors' probes
         struct JoinRow
@@ -3398,22 +3819,15 @@ namespace MMAP::MeshPieces
             double y1;
         };
         std::vector<JoinRow> joinRows;
-        // the piece a face of the box ends in: the outer loop of its region round its
-        // centre
+        // the piece a face of the box ends in: the outer loop of its part's region round the centre of its
+        // largest kept part
         auto pieceOfFace = [&](std::uint32_t g) -> int
         {
-            if (g == NONE || regionOf[g] == NONE || (faceCut[g] && probeRegion[g] == NONE))
+            if (g == NONE || probeRegion[g] == NONE)
                 return -1;
-            Face const& f = faces[g];
-            std::int64_t const sx = pt[f.p[0]].x + pt[f.p[1]].x + pt[f.p[2]].x;
-            std::int64_t const sy = pt[f.p[0]].y + pt[f.p[1]].y + pt[f.p[2]].y;
-            // twice the centre, rounded; a cut face's from its largest kept part
-            std::int64_t const mx = faceCut[g] ? probeAt[g].first : std::llround(double(sx) * 2.0 / 3.0);
-            std::int64_t const my = faceCut[g] ? probeAt[g].second : std::llround(double(sy) * 2.0 / 3.0);
-            std::uint32_t const region = faceCut[g] ? probeRegion[g] : regionOf[g];
             for (std::size_t li = 0; li < loops.size(); ++li)
-                if (loops[li].area2 > 0 && loops[li].region == region && pieceOfLoop[li] >= 0 &&
-                    InLoop(loops[li].pts, mx, my))
+                if (loops[li].area2 > 0 && loops[li].region == probeRegion[g] && pieceOfLoop[li] >= 0 &&
+                    InLoop(loops[li].pts, probeAt[g].first, probeAt[g].second))
                     return pieceOfLoop[li];
             return -1;
         };
@@ -3545,8 +3959,8 @@ namespace MMAP::MeshPieces
                 }
                 RowSeen row = { j.riser, std::min(a, b), std::max(a, b), 0,
                                 0.0,     double(j.x0),   double(j.y0),   double(j.lowerZ0) };
-                row.pa = probeOf(a <= b ? lo : up);
-                row.pb = probeOf(a <= b ? up : lo);
+                row.pa = probeAt[a <= b ? lo : up];
+                row.pb = probeAt[a <= b ? up : lo];
                 row.fa = a <= b ? lo : up;
                 row.fb = a <= b ? up : lo;
                 row.x1 = double(j.x1);
@@ -3820,8 +4234,8 @@ namespace MMAP::MeshPieces
             auto offset = [&](C2::Paths64 const& runs, C2::Paths64 const& rings, C2::Paths64 const& risers, double d)
             {
                 C2::ClipperOffset co(2.0, arc);
-                co.AddPaths(runs, C2::JoinType::Square, C2::EndType::Butt);
-                co.AddPaths(rings, C2::JoinType::Square, C2::EndType::Joined);
+                co.AddPaths(runs, C2::JoinType::Miter, C2::EndType::Butt);
+                co.AddPaths(rings, C2::JoinType::Miter, C2::EndType::Joined);
                 co.AddPaths(risers, C2::JoinType::Square, C2::EndType::Square);
                 C2::Paths64 res;
                 co.Execute(d, res);
@@ -3843,8 +4257,10 @@ namespace MMAP::MeshPieces
                 std::uint64_t cut = 0;
                 std::uint64_t narrow = 0;
                 std::uint64_t wider = 0;
-                std::uint64_t refusedBy[5] = { 0, 0, 0, 0, 0 };
+                std::uint64_t spared = 0;
+                std::uint64_t refusedBy[6] = { 0, 0, 0, 0, 0, 0 };
                 double kept = 0.0;
+                double sparedArea = 0.0;
                 double refusedArea = 0.0;
                 double narrowArea = 0.0;
                 double marginArea = 0.0;
@@ -3863,10 +4279,42 @@ namespace MMAP::MeshPieces
                 if (jr.b != jr.a)
                     risersOf[std::size_t(jr.b)].push_back(riser);
             }
-            int tracedRefused = 0;
-            // the piece p cut by a margin d into partsBy[p]; false if the cut failed the check
-            auto tryCut = [&](std::size_t p, double const d)
+            // an open edge along an obstacle's strip (8): within the strip's width of the obstacle's line, and as
+            // far again as a chain is straightened and welded (9)
+            double const stripW = 2.0 * snap / h;
+            double const stripReach = stripW + (params.straighten + snap) / h;
+            std::vector<std::uint32_t> stripCand;
+            auto atStrip = [&](Place const& u, Place const& v)
             {
+                double const mx = double(u.x + v.x) * 0.5;
+                double const my = double(u.y + v.y) * 0.5;
+                double const mz = double(u.z + v.z) * 0.5 * ch;
+                double const q[4] = { mx * h, my * h, mx * h, my * h };
+                stripGrid.Query(q, stripReach * h, stripCand);
+                for (std::uint32_t i : stripCand)
+                {
+                    StripLine const& sl = stripLines[i];
+                    if (double(sl.zhi) * ch < mz || double(sl.zlo) * ch > mz + params.height)
+                        continue;
+                    double const dx = double(sl.b.x - sl.a.x);
+                    double const dy = double(sl.b.y - sl.a.y);
+                    double const len = std::hypot(dx, dy);
+                    if (len == 0.0)
+                        continue;
+                    double const off = (dx * (my - double(sl.a.y)) - dy * (mx - double(sl.a.x))) / len;
+                    double const along = (dx * (mx - double(sl.a.x)) + dy * (my - double(sl.a.y))) / len;
+                    if (std::abs(off) <= stripReach && along >= -stripReach && along <= len + stripReach)
+                        return true;
+                }
+                return false;
+            };
+            int tracedRefused = 0;
+            // the piece p cut by a margin d into partsBy[p], but not inside spare; false if the cut failed the
+            // check: faults then holds the places, and the piece stays as it was, counted, if this try was the last
+            auto tryCut = [&](std::size_t p, double const d, C2::Paths64 const& spare, bool last,
+                              std::vector<C2::Point64>& faults)
+            {
+                faults.clear();
                 CutCount& cc = cutCount[p];
                 cc = CutCount();
                 std::vector<NewPiece>& res = partsBy[p];
@@ -3880,6 +4328,11 @@ namespace MMAP::MeshPieces
                 C2::Paths64 openRings;
                 C2::Paths64 fixedRuns;
                 C2::Paths64 fixedRings;
+                C2::Paths64 plainRuns;
+                C2::Paths64 plainRings;
+                C2::Paths64 restRuns;
+                C2::Paths64 restRings;
+                bool strips = false;
                 std::map<std::pair<Place, Place>, std::uint8_t> sideOf;
                 std::map<std::pair<std::int64_t, std::int64_t>, std::int64_t> zOf;
                 for (std::size_t l = 0; l < piece.loops.size(); ++l)
@@ -3900,50 +4353,72 @@ namespace MMAP::MeshPieces
                     }
                     before.loops.push_back(nl);
                     subject.push_back(path);
-                    // the runs of open edges and of the others, as open paths
-                    auto isOpen = [&](std::size_t k) { return sd[k % n] == SIDE_OPEN; };
-                    std::size_t start = n;
-                    for (std::size_t k = 0; k < n && start == n; ++k)
-                        if (isOpen(k) != isOpen(k + n - 1))
-                            start = k;
-                    if (start == n)
+                    // the runs of the edges of a class and of the others, as open paths
+                    auto split = [&](auto const& is, C2::Paths64& runs, C2::Paths64& rings, C2::Paths64& otherRuns,
+                                     C2::Paths64& otherRings)
                     {
-                        (isOpen(0) ? openRings : fixedRings).push_back(path);
-                        continue;
-                    }
-                    C2::Path64 run;
-                    for (std::size_t s = 0; s <= n; ++s)
-                    {
-                        std::size_t const k = (start + s) % n;
-                        if (!run.empty() && (s == n || isOpen(k) != isOpen(k + n - 1)))
+                        std::size_t start = n;
+                        for (std::size_t k = 0; k < n && start == n; ++k)
+                            if (is(k) != is(k + n - 1))
+                                start = k;
+                        if (start == n)
                         {
-                            (isOpen(k + n - 1) ? openRuns : fixedRuns).push_back(run);
-                            run.clear();
+                            (is(0) ? rings : otherRings).push_back(path);
+                            return;
                         }
-                        if (s == n)
-                            break;
-                        if (run.empty())
-                            run.push_back(path[k]);
-                        run.push_back(path[(k + 1) % n]);
-                    }
+                        C2::Path64 run;
+                        for (std::size_t s = 0; s <= n; ++s)
+                        {
+                            std::size_t const k = (start + s) % n;
+                            if (!run.empty() && (s == n || is(k) != is(k + n - 1)))
+                            {
+                                (is(k + n - 1) ? runs : otherRuns).push_back(run);
+                                run.clear();
+                            }
+                            if (s == n)
+                                break;
+                            if (run.empty())
+                                run.push_back(path[k]);
+                            run.push_back(path[(k + 1) % n]);
+                        }
+                    };
+                    // the open edges, and of them those along no obstacle's strip
+                    std::vector<std::uint8_t> plain(n, 0);
+                    for (std::size_t k = 0; k < n; ++k)
+                        if (sd[k] == SIDE_OPEN)
+                        {
+                            plain[k] = atStrip(nl.pts[k], nl.pts[(k + 1) % n]) ? 0 : 1;
+                            strips = strips || !plain[k];
+                        }
+                    split([&](std::size_t k) { return sd[k % n] == SIDE_OPEN; }, openRuns, openRings, fixedRuns,
+                          fixedRings);
+                    split([&](std::size_t k) { return plain[k % n] != 0; }, plainRuns, plainRings, restRuns, restRings);
                 }
                 if (openRuns.empty() && openRings.empty())
                 {
                     res.push_back(before);
                     return true;
                 }
-                C2::Paths64 const zone = offset(openRuns, openRings, {}, d);
+                // along a strip the margin counts from the obstacle's line: the strip's width less
+                C2::Paths64 zone = offset(openRuns, openRings, {}, strips ? d - stripW : d);
+                if (strips && (!plainRuns.empty() || !plainRings.empty()))
+                    zone = C2::Union(zone, offset(plainRuns, plainRings, {}, d), C2::FillRule::NonZero);
                 // the runs kept from the margin end square: their ends lie well inside, so no cut comes near
                 // a point of a shared border
                 C2::Paths64 keepRuns = fixedRuns;
                 keepRuns.insert(keepRuns.end(), risersOf[p].begin(), risersOf[p].end());
                 C2::Paths64 const keepZone = offset({}, fixedRings, keepRuns, d);
-                C2::Paths64 const cutZone =
+                C2::Paths64 const allZone =
                     keepZone.empty() ? zone : C2::Difference(zone, keepZone, C2::FillRule::NonZero);
+                C2::Paths64 const cutZone =
+                    spare.empty() ? allZone : C2::Difference(allZone, spare, C2::FillRule::NonZero);
                 double const area0 = areaOf(subject);
                 double const zoneArea = areaOf(C2::Intersect(subject, zone, C2::FillRule::NonZero));
                 double const cutArea = areaOf(C2::Intersect(subject, cutZone, C2::FillRule::NonZero));
-                cc.kept = std::max(0.0, zoneArea - cutArea);
+                double const allArea =
+                    spare.empty() ? cutArea : areaOf(C2::Intersect(subject, allZone, C2::FillRule::NonZero));
+                cc.kept = std::max(0.0, zoneArea - allArea);
+                cc.sparedArea = std::max(0.0, allArea - cutArea);
                 if (cutArea <= 0.0)
                 {
                     res.push_back(before);
@@ -3970,7 +4445,11 @@ namespace MMAP::MeshPieces
                         a2 += (a.x - ox) * (b.y - oy) - (b.x - ox) * (a.y - oy);
                     }
                     if (a2 == 0 || path.size() < 3)
+                    {
                         fault = true;
+                        if (!path.empty())
+                            faults.push_back(path[0]);
+                    }
                     for (C2::Point64 const& v : path)
                     {
                         Place q = { v.x, v.y, 0 };
@@ -4078,14 +4557,20 @@ namespace MMAP::MeshPieces
                     if (!check.Ok())
                     {
                         fault = true;
-                        kind = check.sharedPoints ? 1 : check.doublePlaces ? 2 : check.crossings ? 3 : 4;
+                        kind = check.sharedPoints   ? 1
+                               : check.doublePlaces ? 2
+                               : check.crossings    ? 3
+                               : check.onSegment    ? 4
+                                                    : 5;
                         first = check.first;
+                        for (std::array<double, 2> const& at : check.places)
+                            faults.push_back(C2::Point64(std::llround(at[0] / h), std::llround(at[1] / h)));
                     }
                     area1 = areaOf(keptPaths);
                 }
                 if (fault)
                 {
-                    if (d == delta)
+                    if (!last)
                         return false;
                     ++cc.refusedBy[kind];
                     cc.refusedArea = cutArea;
@@ -4093,8 +4578,8 @@ namespace MMAP::MeshPieces
                     {
                         ++tracedRefused;
                         Place const& at = before.loops[0].pts[0];
-                        char const* kinds[5] = { "a loop of no area", "shared point", "double place", "crossing",
-                                                 "on segment" };
+                        char const* kinds[6] = { "a loop of no area", "shared point", "double place",
+                                                 "crossing",          "on segment",   "nested hole" };
                         char text[300];
                         std::snprintf(text, sizeof(text), "margin refused (%s: %s) at %.2f %.2f %.2f, %.1f sq yd",
                                       kinds[kind], first.c_str(), double(at.x) * h, double(at.y) * h, double(at.z) * ch,
@@ -4120,12 +4605,52 @@ namespace MMAP::MeshPieces
                 return true;
             };
             // a cut whose loops fail the check (Clipper's output touches itself, or a new point falls on a
-            // segment) is tried once more with the margin a lattice step wider; if that fails too, the piece
-            // keeps its floor, counted
+            // segment) is tried once more with the margin a lattice step wider. If that fails too, the floor
+            // within the margin of each fault of the first cut is left as it was and the rest is cut (one bad place
+            // must not cost a piece its whole margin), a round at a time for the faults a round leaves; a piece that
+            // still fails keeps its floor. All counted
+            int tracedSpared = 0;
             auto cutPiece = [&](std::size_t p)
             {
-                if (!tryCut(p, delta) && tryCut(p, delta + 1.0))
+                std::vector<C2::Point64> faults;
+                std::vector<C2::Point64> other;
+                if (tryCut(p, delta, {}, false, faults))
+                    return;
+                if (tryCut(p, delta + 1.0, {}, false, other))
+                {
                     cutCount[p].wider = 1;
+                    return;
+                }
+                std::int64_t const s = std::llround(delta);
+                auto byPlace = [](C2::Point64 const& a, C2::Point64 const& b)
+                { return a.x != b.x ? a.x < b.x : a.y < b.y; };
+                C2::Paths64 spare;
+                C2::Point64 firstFault(0, 0);
+                for (int round = 0; round < 4 && !faults.empty(); ++round)
+                {
+                    std::sort(faults.begin(), faults.end(), byPlace);
+                    faults.erase(std::unique(faults.begin(), faults.end()), faults.end());
+                    if (spare.empty())
+                        firstFault = faults[0];
+                    for (C2::Point64 const& f : faults)
+                        spare.push_back({ C2::Point64(f.x - s, f.y - s), C2::Point64(f.x + s, f.y - s),
+                                          C2::Point64(f.x + s, f.y + s), C2::Point64(f.x - s, f.y + s) });
+                    if (!tryCut(p, delta, spare, round == 3, faults))
+                        continue;
+                    cutCount[p].spared = spare.size();
+                    if (tracedSpared < 3)
+                    {
+                        ++tracedSpared;
+                        char text[200];
+                        std::snprintf(text, sizeof(text),
+                                      "margin left round %zu faults of a piece, the first at %.2f %.2f", spare.size(),
+                                      double(firstFault.x) * h, double(firstFault.y) * h);
+                        stats.traceList.push_back(text);
+                    }
+                    return;
+                }
+                if (partsBy[p].empty())
+                    tryCut(p, delta, spare, true, faults);
             };
             for (std::size_t p = 0; p < piecesBefore; ++p)
                 cutPiece(p);
@@ -4245,13 +4770,16 @@ namespace MMAP::MeshPieces
             {
                 CutCount const& cc = cutCount[p];
                 stats.marginKeptArea += cc.kept;
-                for (int k = 0; k < 5; ++k)
+                for (int k = 0; k < 6; ++k)
                 {
                     stats.marginRefusedBy[k] += cc.refusedBy[k];
                     stats.marginRefused += cc.refusedBy[k];
                 }
                 stats.marginRefusedArea += cc.refusedArea;
                 stats.marginWider += cc.wider;
+                stats.marginSpared += cc.spared ? 1 : 0;
+                stats.marginSparedPlaces += cc.spared;
+                stats.marginSparedArea += cc.spared ? cc.sparedArea : 0.0;
                 stats.narrowPieces += cc.narrow;
                 stats.narrowArea += cc.narrowArea;
                 stats.marginArea += cc.marginArea;
@@ -4378,6 +4906,11 @@ namespace MMAP::MeshPieces
             if (check.first.empty())
                 check.first = what;
         };
+        auto place = [&](std::uint32_t p)
+        {
+            check.places.push_back(
+                { double(stage.points[std::size_t(p) * 3]), double(stage.points[std::size_t(p) * 3 + 1]) });
+        };
         for (std::size_t pi = 0; pi < stage.pieces.size(); ++pi)
         {
             MeshStage::Piece const& piece = stage.pieces[pi];
@@ -4397,6 +4930,7 @@ namespace MMAP::MeshPieces
                     {
                         ++check.sharedPoints;
                         note("piece " + std::to_string(pi) + " passes point " + std::to_string(loop[k]) + " twice");
+                        place(loop[k]);
                     }
                     auto const [it, made] = places.try_emplace({ K(loop[k], 0), K(loop[k], 1) }, loop[k]);
                     if (!made && it->second != loop[k])
@@ -4404,6 +4938,7 @@ namespace MMAP::MeshPieces
                         ++check.doublePlaces;
                         note("piece " + std::to_string(pi) + " holds points " + std::to_string(it->second) + " and " +
                              std::to_string(loop[k]) + " at one place");
+                        place(loop[k]);
                     }
                 }
             }
@@ -4463,6 +4998,21 @@ namespace MMAP::MeshPieces
                             note("piece " + std::to_string(pi) + ": segments " + std::to_string(s.a) + "-" +
                                  std::to_string(s.b) + " and " + std::to_string(t.a) + "-" + std::to_string(t.b) +
                                  " cross");
+                            // where the two lines meet
+                            float const* a = F(s.a);
+                            float const* b = F(s.b);
+                            float const* e = F(t.a);
+                            float const* g = F(t.b);
+                            double const rx = double(b[0]) - double(a[0]);
+                            double const ry = double(b[1]) - double(a[1]);
+                            double const qx = double(g[0]) - double(e[0]);
+                            double const qy = double(g[1]) - double(e[1]);
+                            double const den = rx * qy - ry * qx;
+                            double const along =
+                                den != 0.0
+                                    ? ((double(e[0]) - double(a[0])) * qy - (double(e[1]) - double(a[1])) * qx) / den
+                                    : 0.0;
+                            check.places.push_back({ double(a[0]) + along * rx, double(a[1]) + along * ry });
                         }
                         for (int w = 0; w < 2; ++w)
                         {
@@ -4483,10 +5033,60 @@ namespace MMAP::MeshPieces
                                     ++check.onSegment;
                                     note("piece " + std::to_string(pi) + ": point " + std::to_string(p) +
                                          " lies on segment " + std::to_string(seg.a) + "-" + std::to_string(seg.b));
+                                    place(p);
                                 }
                             }
                         }
                     }
+            // a hole lies inside the outer loop and outside every other hole: where no two loops cross or touch
+            // (the tests above), one point of the hole tells, by its winding number with the exact orient2d
+            auto winding = [&](std::vector<std::uint32_t> const& loop, std::uint32_t p)
+            {
+                float const py = F(p)[1];
+                int w = 0;
+                for (std::size_t k = 0; k < loop.size(); ++k)
+                {
+                    std::uint32_t const a = loop[k];
+                    std::uint32_t const b = loop[(k + 1) % loop.size()];
+                    if (F(a)[1] <= py && F(b)[1] > py && orientF(a, b, p) > 0)
+                        ++w;
+                    else if (F(b)[1] <= py && F(a)[1] > py && orientF(a, b, p) < 0)
+                        --w;
+                }
+                return w;
+            };
+            std::vector<std::array<float, 4>> box(piece.loops.size());
+            for (std::size_t l = 0; l < piece.loops.size(); ++l)
+            {
+                float const* first = F(piece.loops[l][0]);
+                box[l] = { first[0], first[1], first[0], first[1] };
+                for (std::uint32_t q : piece.loops[l])
+                {
+                    box[l][0] = std::min(box[l][0], F(q)[0]);
+                    box[l][1] = std::min(box[l][1], F(q)[1]);
+                    box[l][2] = std::max(box[l][2], F(q)[0]);
+                    box[l][3] = std::max(box[l][3], F(q)[1]);
+                }
+            }
+            for (std::size_t l = 1; l < piece.loops.size(); ++l)
+            {
+                std::uint32_t const p = piece.loops[l][0];
+                float const px = F(p)[0];
+                float const py = F(p)[1];
+                for (std::size_t o = 0; o < piece.loops.size(); ++o)
+                {
+                    if (o == l)
+                        continue;
+                    bool const in = px >= box[o][0] && px <= box[o][2] && py >= box[o][1] && py <= box[o][3] &&
+                                    winding(piece.loops[o], p) != 0;
+                    if (in == (o == 0))
+                        continue;
+                    ++check.nested;
+                    note("piece " + std::to_string(pi) + ": hole " + std::to_string(l) +
+                         (o ? " lies inside hole " + std::to_string(o) : std::string(" lies outside the outer loop")));
+                    place(p);
+                }
+            }
         }
         return check;
     }
@@ -4628,7 +5228,8 @@ namespace MMAP::MeshPieces
                         "%llu overlap, %llu gap; no piece %llu; other tile %llu; floor small %llu, liquid %llu, "
                         "other %llu; check: crossings %llu, on segment %llu, shared points %llu, double places %llu; "
                         "traced: %llu, %llu, %llu, %llu; union: %llu splits, %llu inside, %llu left, %llu unbalanced; "
-                        "pinches %llu (one fan %llu, rounds out %llu); folded loops %llu (%.1f sq yd)\n",
+                        "pinches %llu (one fan %llu, rounds out %llu); folded loops %llu (%.1f sq yd); slits %llu "
+                        "(%.1f sq yd), orphan holes %llu (%.1f sq yd)\n",
                         name.c_str(), (unsigned long long)s.rowsSharedNear, (unsigned long long)s.rowsSharedFar,
                         (unsigned long long)s.rowsApartTouch, (unsigned long long)s.rowsApartOverlap,
                         (unsigned long long)s.rowsApartGap, (unsigned long long)s.rowsNoPiece,
@@ -4641,7 +5242,8 @@ namespace MMAP::MeshPieces
                         (unsigned long long)s.unionSplits, (unsigned long long)s.unionInside,
                         (unsigned long long)s.unionLeft, (unsigned long long)s.borderUnbalanced,
                         (unsigned long long)s.pinches, (unsigned long long)s.pinchesOneWedge,
-                        (unsigned long long)s.pinchRoundsOut, (unsigned long long)s.loopsFolded, s.areaFolded);
+                        (unsigned long long)s.pinchRoundsOut, (unsigned long long)s.loopsFolded, s.areaFolded,
+                        (unsigned long long)s.slits, s.slitArea, (unsigned long long)s.orphanHoles, s.orphanHoleArea);
             std::printf(
                 "pieces %s: risers %llu here, %llu elsewhere, cut %llu touch, %llu overlap, %llu gap (0.5 yd and "
                 "wider: %llu, %llu, cut %llu, %llu, %llu); floor pairs %llu here, %llu elsewhere, cut %llu "
@@ -4682,6 +5284,7 @@ namespace MMAP::MeshPieces
             sum.rowsNoPiece += s.rowsNoPiece;
             sum.rowsCovered += s.rowsCovered;
             sum.coverSliverMax = std::max(sum.coverSliverMax, s.coverSliverMax);
+            sum.coverSliverPairs += s.coverSliverPairs;
             sum.rowsOtherTile += s.rowsOtherTile;
             sum.rowsFloorSmall += s.rowsFloorSmall;
             sum.rowsFloorLiquid += s.rowsFloorLiquid;
@@ -4693,6 +5296,10 @@ namespace MMAP::MeshPieces
             sum.tracedCrossings += s.tracedCrossings + s.tracedOnSegment + s.tracedShared + s.tracedDouble;
             sum.pinches += s.pinches;
             sum.loopsFolded += s.loopsFolded;
+            sum.slits += s.slits;
+            sum.slitArea += s.slitArea;
+            sum.orphanHoles += s.orphanHoles;
+            sum.orphanHoleArea += s.orphanHoleArea;
             sum.areaFolded += s.areaFolded;
             if (!check.Ok() || !written)
             {
@@ -4722,9 +5329,17 @@ namespace MMAP::MeshPieces
             sum.marginArea += s.marginArea;
             sum.marginKeptArea += s.marginKeptArea;
             sum.marginRefused += s.marginRefused;
-            for (int k = 0; k < 5; ++k)
+            for (int k = 0; k < 6; ++k)
                 sum.marginRefusedBy[k] += s.marginRefusedBy[k];
             sum.marginWider += s.marginWider;
+            sum.marginSpared += s.marginSpared;
+            sum.marginSparedPlaces += s.marginSparedPlaces;
+            sum.marginSparedArea += s.marginSparedArea;
+            sum.obstacleFaces += s.obstacleFaces;
+            sum.obstacleFloors += s.obstacleFloors;
+            sum.obstacleGone += s.obstacleGone;
+            sum.obstacleArea += s.obstacleArea;
+            sum.passedFaces += s.passedFaces;
             sum.marginRefusedArea += s.marginRefusedArea;
             sum.narrowPieces += s.narrowPieces;
             sum.narrowArea += s.narrowArea;
@@ -4754,10 +5369,12 @@ namespace MMAP::MeshPieces
             "moves %llu (%llu refused); small groups %llu; step edges without a join "
             "%llu; lone clusters "
             "%llu; joined floors: %llu share a border at the row, %llu elsewhere; apart %llu touch, %llu "
-            "overlap, %llu gap; no piece %llu, covered %llu; largest sliver %.2f sq yd; other tile %llu; floor small "
+            "overlap, %llu gap; no piece %llu, covered %llu; largest sliver %.2f sq yd, sliver pairs %llu; other tile "
+            "%llu; floor small "
             "%llu, liquid %llu, other %llu; "
             "union %llu splits, %llu inside, %llu left, %llu unbalanced; traced faults %llu; pinches %llu; "
-            "folded loops %llu (%.1f sq yd); checks failed %llu; risers %llu here, %llu elsewhere, cut "
+            "folded loops %llu (%.1f sq yd); slits %llu (%.1f sq yd), orphan holes %llu (%.1f sq yd); checks "
+            "failed %llu; risers %llu here, %llu elsewhere, cut "
             "%llu touch, %llu overlap, %llu gap (0.5 yd and wider: %llu, %llu, cut %llu, %llu, %llu); "
             "floor pairs %llu here, %llu elsewhere, cut %llu touch, %llu overlap, %llu gap (1.06 yd and "
             "wider: %llu, %llu, cut %llu, %llu, %llu; overlap to the margin %llu, deeper %llu; gap to the "
@@ -4770,11 +5387,13 @@ namespace MMAP::MeshPieces
             (unsigned long long)sum.rowsSharedFar, (unsigned long long)sum.rowsApartTouch,
             (unsigned long long)sum.rowsApartOverlap, (unsigned long long)sum.rowsApartGap,
             (unsigned long long)sum.rowsNoPiece, (unsigned long long)sum.rowsCovered, sum.coverSliverMax,
-            (unsigned long long)sum.rowsOtherTile, (unsigned long long)sum.rowsFloorSmall,
-            (unsigned long long)sum.rowsFloorLiquid, (unsigned long long)sum.rowsFloorOther,
-            (unsigned long long)sum.unionSplits, (unsigned long long)sum.unionInside, (unsigned long long)sum.unionLeft,
+            (unsigned long long)sum.coverSliverPairs, (unsigned long long)sum.rowsOtherTile,
+            (unsigned long long)sum.rowsFloorSmall, (unsigned long long)sum.rowsFloorLiquid,
+            (unsigned long long)sum.rowsFloorOther, (unsigned long long)sum.unionSplits,
+            (unsigned long long)sum.unionInside, (unsigned long long)sum.unionLeft,
             (unsigned long long)sum.borderUnbalanced, (unsigned long long)sum.tracedCrossings,
             (unsigned long long)sum.pinches, (unsigned long long)sum.loopsFolded, sum.areaFolded,
+            (unsigned long long)sum.slits, sum.slitArea, (unsigned long long)sum.orphanHoles, sum.orphanHoleArea,
             (unsigned long long)failedChecks, (unsigned long long)sum.risersBy[0], (unsigned long long)sum.risersBy[1],
             (unsigned long long)sum.risersBy[2], (unsigned long long)sum.risersBy[3],
             (unsigned long long)sum.risersBy[4], (unsigned long long)sum.risersWideBy[0],
@@ -4795,9 +5414,10 @@ namespace MMAP::MeshPieces
             "sum b: pieces %llu before the margin, %llu after; points %llu, %llu; chains straightened %llu, kept "
             "within the snap %llu; straightening took %.1f sq yd, gave %.1f; margin: %llu pieces cut into %llu, "
             "%.1f sq yd gone, %.1f kept beside a piece or the box; narrow: %llu pieces gone, %.1f sq yd; cut a "
-            "lattice step wider %llu; refused %llu (%.1f sq yd; a loop of no area %llu, shared point %llu, double "
+            "lattice step wider %llu; left round a fault %llu pieces (%llu places, %.1f sq yd); "
+            "refused %llu (%.1f sq yd; a loop of no area %llu, shared point %llu, double "
             "place %llu, crossing %llu, on "
-            "segment %llu); joins before %llu, after %llu, a floor gone %llu, parted "
+            "segment %llu, nested hole %llu); joins before %llu, after %llu, a floor gone %llu, parted "
             "%llu; steep %llu pieces, "
             "%llu points, %.1f sq yd, steep/plain edges %llu, %.1f yd; ground %.1f sq yd; lost: small groups %.1f, "
             "dropped faces %.1f, cover cut %.1f, folded %.1f; not yet: under liquid %.1f, liquid %.1f; steep left "
@@ -4807,18 +5427,27 @@ namespace MMAP::MeshPieces
             (unsigned long long)sum.straightKept, sum.straightLost, sum.straightGained,
             (unsigned long long)sum.marginPieces, (unsigned long long)sum.marginParts, sum.marginArea,
             sum.marginKeptArea, (unsigned long long)sum.narrowPieces, sum.narrowArea,
-            (unsigned long long)sum.marginWider, (unsigned long long)sum.marginRefused, sum.marginRefusedArea,
-            (unsigned long long)sum.marginRefusedBy[0], (unsigned long long)sum.marginRefusedBy[1],
-            (unsigned long long)sum.marginRefusedBy[2], (unsigned long long)sum.marginRefusedBy[3],
-            (unsigned long long)sum.marginRefusedBy[4], (unsigned long long)sum.joinsBefore,
+            (unsigned long long)sum.marginWider, (unsigned long long)sum.marginSpared,
+            (unsigned long long)sum.marginSparedPlaces, sum.marginSparedArea, (unsigned long long)sum.marginRefused,
+            sum.marginRefusedArea, (unsigned long long)sum.marginRefusedBy[0],
+            (unsigned long long)sum.marginRefusedBy[1], (unsigned long long)sum.marginRefusedBy[2],
+            (unsigned long long)sum.marginRefusedBy[3], (unsigned long long)sum.marginRefusedBy[4],
+            (unsigned long long)sum.marginRefusedBy[5], (unsigned long long)sum.joinsBefore,
             (unsigned long long)sum.joinsAfter, (unsigned long long)sum.joinsGone, (unsigned long long)sum.joinsSplit,
             (unsigned long long)sum.piecesSteep, (unsigned long long)sum.steepPoints, sum.areaSteep,
             (unsigned long long)sum.steepPlainEdges, sum.steepPlainLength, sum.areaGround, sum.smallArea,
             sum.areaDropped, sum.coverArea, sum.areaFolded, sum.areaHidden, sum.areaLiquid, sum.areaSteepLeft,
             sum.areaRule6);
         std::printf("pieces %s\n", lineB);
+        char lineC[400];
+        std::snprintf(lineC, sizeof(lineC),
+                      "sum obstacles: %llu faces of class none cut %llu floor faces (%llu whole), %.1f sq yd; "
+                      "%llu faces a connection passes",
+                      (unsigned long long)sum.obstacleFaces, (unsigned long long)sum.obstacleFloors,
+                      (unsigned long long)sum.obstacleGone, sum.obstacleArea, (unsigned long long)sum.passedFaces);
+        std::printf("pieces %s\n", lineC);
         std::ofstream file(set + "/pieces-report.txt", std::ios::binary);
-        file << report << line << "\n" << lineB << "\n";
+        file << report << line << "\n" << lineB << "\n" << lineC << "\n";
         return ok;
     }
 } // namespace MMAP::MeshPieces

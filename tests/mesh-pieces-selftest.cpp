@@ -252,7 +252,7 @@ namespace
     }
 
     // every edge with a piece across has its reverse in another piece
-    bool Reciprocal(MeshPieces::Result const& r)
+    bool Reciprocal(MeshPieces::Result const& r, std::string* where = nullptr)
     {
         std::set<std::tuple<std::uint32_t, std::uint32_t, std::size_t>> edges;
         for (std::size_t p = 0; p < r.stage.pieces.size(); ++p)
@@ -271,10 +271,276 @@ namespace
                     for (std::size_t q = 0; q < r.stage.pieces.size() && !found; ++q)
                         found = q != p && edges.count({ loop[(k + 1) % loop.size()], loop[k], q });
                     if (!found)
+                    {
+                        if (where)
+                        {
+                            auto const& pts = r.stage.points;
+                            std::size_t const u = loop[k] * std::size_t(3);
+                            std::size_t const v = loop[(k + 1) % loop.size()] * std::size_t(3);
+                            char text[200];
+                            std::snprintf(text, sizeof(text), "piece %zu: %.3f %.3f to %.3f %.3f", p, pts[u],
+                                          pts[u + 1], pts[v], pts[v + 1]);
+                            *where = text;
+                        }
                         return false;
+                    }
                 }
             }
         return true;
+    }
+
+    // walls round x0..x1, y0..y1 from zlo to zhi, and a top of class none
+    void Box(Scene& s, double x0, double y0, double x1, double y1, double zlo, double zhi)
+    {
+        s.Upright({ x1, y0, zlo }, { x0, y0, zlo }, { x0, y0, zhi }, { x1, y0, zhi });
+        s.Upright({ x1, y1, zlo }, { x1, y0, zlo }, { x1, y0, zhi }, { x1, y1, zhi });
+        s.Upright({ x0, y1, zlo }, { x1, y1, zlo }, { x1, y1, zhi }, { x0, y1, zhi });
+        s.Upright({ x0, y0, zlo }, { x0, y1, zlo }, { x0, y1, zhi }, { x0, y0, zhi });
+        s.Quad(x0, y0, x1, y1, zhi, NONE);
+    }
+
+    std::size_t Holes(MeshPieces::Result const& r)
+    {
+        std::size_t n = 0;
+        for (auto const& p : r.stage.pieces)
+            n += p.loops.size() - 1;
+        return n;
+    }
+
+    // part a of PA144: obstacles, with the margin (a stair with its risers under a
+    // bot's height stays joined: "stair 100 with the margin")
+    void CasesObstacles()
+    {
+        MeshPieces::Params const full;
+        {
+            Scene s;
+            s.Quad(MX, MY, MX + 10, MY + 10, 0.0);
+            Box(s, MX + 4.5, MY + 4.5, MX + 5.5, MY + 5.5, 0.0, 3.0);
+            auto const r = s.Build(32, 32, full);
+            Valid(r, "pillar in a room");
+            check(r.stage.pieces.size() == 1 && Holes(r) == 1 && r.stage.pieces[0].loops[1].size() == 4,
+                  "pillar in a room: one hole of 4 points (" + std::to_string(Holes(r)) + " holes, " +
+                      std::to_string(Holes(r) ? r.stage.pieces[0].loops[1].size() : 0) + " points)");
+        }
+        {
+            Scene s;
+            s.Quad(MX, MY, MX + 15, MY + 10, 0.0);
+            for (int i = 0; i < 10; ++i)
+                Box(s, MX + 2 + i, MY + 5, MX + 2.2 + i, MY + 5.2, 0.0, 1.2);
+            auto const r = s.Build(32, 32, full);
+            Valid(r, "fence");
+            std::size_t const pts = Holes(r) ? r.stage.pieces[0].loops[1].size() : 0;
+            // one rectangle of 4 points is part b's (straightening); here: cut as one hole
+            check(r.stage.pieces.size() == 1 && Holes(r) == 1 && r.stats.obstacleArea > 0.0,
+                  "fence of 10 poles: cut, one hole (" + std::to_string(Holes(r)) + " holes, " + std::to_string(pts) +
+                      " points)");
+        }
+        {
+            Scene s;
+            auto z = [](double x) { return 0.2 * (x - MX); };
+            s.Add({ MX, MY, z(MX) }, { MX + 12, MY, z(MX + 12) }, { MX + 12, MY + 12, z(MX + 12) }, FLOOR, FLOOR);
+            s.Add({ MX, MY, z(MX) }, { MX + 12, MY + 12, z(MX + 12) }, { MX, MY + 12, z(MX) }, FLOOR, FLOOR);
+            double const cx = MX + 6;
+            double const cy = MY + 6;
+            double const zb = z(cx) - 2.0;
+            double const zt = z(cx) + 2.0;
+            W const b0 = { cx - 2, cy - 2, zb };
+            W const b1 = { cx + 2, cy - 2, zb };
+            W const b2 = { cx + 2, cy + 2, zb };
+            W const b3 = { cx - 2, cy + 2, zb };
+            W const t0 = { cx - 1, cy - 1, zt };
+            W const t1 = { cx + 1, cy - 1, zt };
+            W const t2 = { cx + 1, cy + 1, zt };
+            W const t3 = { cx - 1, cy + 1, zt };
+            s.Upright(b1, b0, t0, t1);
+            s.Upright(b2, b1, t1, t2);
+            s.Upright(b3, b2, t2, t3);
+            s.Upright(b0, b3, t3, t0);
+            auto const r = s.Build(32, 32, full);
+            Valid(r, "rock in a slope");
+            double x0 = 1e9;
+            double x1 = -1e9;
+            if (Holes(r) == 1)
+                for (std::uint32_t id : r.stage.pieces[0].loops[1])
+                {
+                    x0 = std::min(x0, double(r.stage.points[id * std::size_t(3)]));
+                    x1 = std::max(x1, double(r.stage.points[id * std::size_t(3)]));
+                }
+            // the cut line is about 3 yd wide, the buried foot 4: the hole is the cut line and the margin
+            check(Holes(r) == 1 && x1 - x0 > 3.5 && x1 - x0 < 4.6,
+                  "rock sunk in a slope: cut from the cut line (" + std::to_string(x1 - x0) + " yd wide)");
+        }
+        {
+            Scene s;
+            s.Quad(MX, MY, MX + 10, MY + 10, 0.0);
+            Box(s, MX + 3, MY + 4, MX + 4, MY + 5, 0.0, 3.0);
+            Box(s, MX + 5.2, MY + 4, MX + 6.2, MY + 5, 0.0, 3.0);
+            auto const r = s.Build(32, 32, full);
+            Valid(r, "two obstacles");
+            check(r.stage.pieces.size() == 1 && Holes(r) == 2,
+                  "two obstacles 1.2 yd apart: the passage stays (" + std::to_string(Holes(r)) + " holes)");
+        }
+        {
+            Scene s;
+            s.Quad(MX, MY, MX + 10, MY + 10, 0.0);
+            Box(s, MX + 4.5, MY + 4.5, MX + 5.5, MY + 5.5, 0.0, 0.5);
+            auto const r = s.Build(32, 32, full);
+            Valid(r, "crate");
+            check(Holes(r) == 1 && r.stats.obstacleArea > 0.0, "a crate under the step: cut (PA.31)");
+        }
+        {
+            Scene s;
+            s.Quad(MX, MY, MX + 6, MY + 10, 0.0);
+            s.Quad(MX + 6, MY, MX + 12, MY + 10, 0.0, STEEP);
+            Box(s, MX + 5.5, MY + 4, MX + 6.5, MY + 5, 0.0, 3.0);
+            auto const r = s.Build(32, 32, full);
+            Valid(r, "obstacle across ground and steep");
+            std::string where;
+            bool const reciprocal = Reciprocal(r, &where);
+            check(r.stage.pieces.size() == 2 && reciprocal && r.stats.obstacleArea > 0.0,
+                  "an obstacle across a ground/steep border: cut, the border point for point (" + where + ")");
+        }
+        {
+            Scene s;
+            s.Quad(-6.0, MY, 0.0, MY + 10, 0.0);
+            s.Quad(0.0, MY, 6.0, MY + 10, 0.0);
+            Box(s, -0.5, MY + 4, 0.5, MY + 5, 0.0, 3.0);
+            auto edge = [](MeshPieces::Result const& r)
+            {
+                std::set<long long> ys;
+                for (std::size_t i = 0; i + 2 < r.stage.points.size(); i += 3)
+                    if (std::abs(r.stage.points[i]) < 1e-3)
+                        ys.insert(std::llround(double(r.stage.points[i + 1]) * 60.0));
+                return ys;
+            };
+            auto const a = s.Build(32, 32, full);
+            auto const b = s.Build(31, 32, full);
+            Valid(a, "obstacle across a tile edge, west");
+            Valid(b, "obstacle across a tile edge, east");
+            check(edge(a) == edge(b) && edge(a).size() >= 4 && a.stats.obstacleArea > 0.0,
+                  "an obstacle across a tile edge: the same points on it (" + std::to_string(edge(a).size()) + ", " +
+                      std::to_string(edge(b).size()) + ")");
+        }
+        {
+            // a wall ending on a long floor face, 1.5 degrees off its long edge: the strip's side line splits the
+            // face into thin wedges, and a neighbour's corner lies 0.06 yd past the upper wedge's tip on the face's
+            // edge. The tip is no border of the cut (the face's edge, the split line): the wedge stays (PA144a: the
+            // kerb at -8720.59 735.39, where 3 sq yd went though nothing stood)
+            Scene s;
+            double const slant = std::tan(1.5 * 3.14159265358979 / 180.0);
+            W const c = { MX, MY, 0.0 };
+            W const q = { MX + 8, MY + 2, 0.0 };
+            W const r0 = { MX, MY + 4, 0.0 };
+            W const v = { MX + 3.941, MY + 3.941 / 4.0, 0.0 };
+            s.Add(c, { MX + 8, MY, 0.0 }, q, FLOOR, FLOOR);
+            s.Add(c, v, r0, FLOOR, FLOOR);
+            s.Add(v, q, r0, FLOOR, FLOOR);
+            W const w0 = { MX + 5, MY + 0.9, 0.0 };
+            W const w1 = { MX + 11, MY + 0.9 + 6 * slant, 0.0 };
+            s.Upright(w1, w0, { w0.x, w0.y, 3.0 }, { w1.x, w1.y, 3.0 });
+            auto const r = s.Build(32, 32);
+            Valid(r, "a wall ending on a face");
+            check(r.stats.obstacleArea > 0.0 && r.stats.coverSlivers == 0 && r.stats.coverDropped == 0,
+                  "a wall nearly parallel to a face's edge: the wedges stay (" + std::to_string(r.stats.coverSlivers) +
+                      " slivers, " + std::to_string(r.stats.coverSliverArea) + " sq yd, " +
+                      std::to_string(r.stats.coverDropped) + " dropped)");
+        }
+        {
+            // a stone on terrain, its faces as built (0005030 at -9898.0 809.1, reduced from 378 faces to 14): two
+            // obstacle lines cross a terrain face with their cut points 0.07 yd apart, and the thin part on either
+            // side would go for the other's corner; both gone, their holes meet at a point (a pinch, the check
+            // fails). Of the two only the smaller goes (PA144a)
+            // the stone's sides (class none), its top (a floor slope that is not held: class none) and the terrain
+            double const pts[14][9] = {
+                { -9898.50195, 808.691345, 22.7857533, -9899.13184, 808.110535, 22.7857533, -9899.4668, 808.474304,
+                  22.7857533 },
+                { -9898.63672, 808.661133, 23.7703762, -9898.50195, 808.691345, 23.4422874, -9898.87793, 808.923523,
+                  23.7703762 },
+                { -9898.64941, 808.219055, 23.4422874, -9898.64941, 808.219055, 22.7857533, -9898.50195, 808.691345,
+                  23.4422874 },
+                { -9898.83691, 809.055115, 22.7857533, -9898.83691, 809.055115, 23.4422874, -9898.50195, 808.691345,
+                  22.7857533 },
+                { -9898.83691, 809.055115, 23.4422874, -9898.83691, 809.055115, 22.7857533, -9899.31934, 808.946594,
+                  23.4422874 },
+                { -9898.87793, 808.923523, 23.7703762, -9898.83691, 809.055115, 23.4422874, -9899.22656, 808.845276,
+                  23.7703762 },
+                { -9899.4668, 808.474304, 22.7857533, -9898.83691, 809.055115, 22.7857533, -9898.50195, 808.691345,
+                  22.7857533 },
+                { -9899.4668, 808.474304, 22.7857533, -9899.31934, 808.946594, 22.7857533, -9898.83691, 809.055115,
+                  22.7857533 },
+                { -9899.4668, 808.474304, 22.7857533, -9899.4668, 808.474304, 23.4422874, -9899.31934, 808.946594,
+                  22.7857533 },
+                { -9898.87793, 808.923523, 23.7703762, -9899.22656, 808.845276, 23.7703762, -9898.74219, 808.320435,
+                  23.7703762 },
+                { -9899.33301, 808.504517, 23.7703762, -9899.09082, 808.242126, 23.7703762, -9898.74219, 808.320435,
+                  23.7703762 },
+                { -9895.19336, 812.88678, 22.5503654, -9902.38965, 810.46875, 22.6183949, -9894.4834, 805.711914,
+                  22.6205711 },
+                { -9897.91602, 810.416687, 22.4120216, -9895.83301, 808.333313, 21.6532707, -9895.83301, 812.5,
+                  22.4652672 },
+                { -9897.91602, 810.416687, 22.4120216, -9900.0, 808.333313, 22.3623257, -9895.83301, 808.333313,
+                  21.6532707 },
+            };
+            int const kind[14] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 2 };
+            Scene s;
+            for (int i = 0; i < 14; ++i)
+            {
+                W const a = { pts[i][0], pts[i][1], pts[i][2] };
+                W const b = { pts[i][3], pts[i][4], pts[i][5] };
+                W const c = { pts[i][6], pts[i][7], pts[i][8] };
+                std::uint16_t const stone = 20; // a mark of the class file
+                Ref const at = kind[i] == 2 ? s.Add(a, b, c, FLOOR, FLOOR)
+                                            : s.Add(a, b, c, kind[i] ? FLOOR : NONE, NONE,
+                                                    std::uint8_t(kind[i] ? MeshClasses::RULE_NO_WAY_UP : 0), stone);
+                s.TileAt(at.tx, at.ty).second.rcls[at.at] = kind[i] == 2 ? FLOOR : NONE;
+            }
+            auto const r = s.Build(50, 30, full);
+            Valid(r, "a stone on terrain");
+            check(r.stats.pinchesOneWedge == 0 && r.stats.coverSliverPairs >= 1,
+                  "two obstacle lines crossing a face, cut points 0.07 yd apart: the larger part stays (" +
+                      std::to_string(r.stats.coverSliverPairs) + " pairs, " + std::to_string(r.stats.pinchesOneWedge) +
+                      " one-fan pinches)");
+        }
+        {
+            // the tip of a fan of floor faces up a ramp where a rail's face (class none) ends, as built (0004831 at
+            // -8662.2 393.9, reduced from 737 faces to 9): two crossings of the cut lines, rounded to the lattice,
+            // land on one row, so a stretch of edge runs through a place of another. Left whole, the border had more
+            // edges into a place than out of it and the walk dropped the region's outer loop (a street region,
+            // 11,200 sq yd, PA144a)
+            double const pts[9][9] = {
+                { -8662.21289, 393.859985, 110.647049, -8657.85352, 393.584595, 108.519844, -8658.0293, 393.78894,
+                  108.73629 },
+                { -8658.0293, 393.78894, 108.73629, -8657.58398, 394.148956, 108.736412, -8662.21289, 393.859985,
+                  110.647049 },
+                { -8657.58398, 394.148956, 108.736412, -8657.77637, 394.382721, 108.954147, -8662.21289, 393.859985,
+                  110.647049 },
+                { -8662.21289, 393.859985, 110.647049, -8657.18359, 387.733337, 104.691483, -8657.85352, 393.584595,
+                  108.519844 },
+                { -8662.4541, 394.122253, 112.019218, -8657.03125, 387.641449, 105.830849, -8662.21289, 393.859985,
+                  110.647049 },
+                { -8662.5918, 394.281677, 110.647049, -8659.625, 396.642212, 110.647049, -8663.06641, 394.92215,
+                  110.647049 },
+                { -8663.06641, 394.92215, 110.647049, -8659.625, 396.642212, 110.647049, -8661.75977, 399.327148,
+                  110.647049 },
+                { -8659.25781, 396.181519, 110.647049, -8659.625, 396.642212, 110.647049, -8662.21289, 393.859985,
+                  110.647049 },
+                { -8662.5918, 394.281677, 110.647049, -8662.21289, 393.859985, 110.647049, -8659.625, 396.642212,
+                  110.647049 },
+            };
+            Scene s;
+            for (int i = 0; i < 9; ++i)
+            {
+                std::uint8_t const cls = i == 4 ? NONE : FLOOR;
+                s.Add({ pts[i][0], pts[i][1], pts[i][2] }, { pts[i][3], pts[i][4], pts[i][5] },
+                      { pts[i][6], pts[i][7], pts[i][8] }, cls, cls);
+            }
+            auto const r = s.Build(48, 31, full);
+            Valid(r, "a rail ending at a ramp's fan");
+            check(r.stats.borderUnbalanced == 0 && r.stats.slits == 0 && r.stats.orphanHoles == 0,
+                  "a crossing rounded onto another edge: the border stays balanced, no loop dropped (" +
+                      std::to_string(r.stats.borderUnbalanced) + " unbalanced, " + std::to_string(r.stats.slits) +
+                      " slits, " + std::to_string(r.stats.slitArea) + " sq yd)");
+        }
     }
 
     // a stair along y: n treads `depth` deep from y0, `rise` apart; the upper tread
@@ -672,7 +938,8 @@ namespace
             }
             auto const r = s.Build(32, 32);
             Valid(r, "plinth round a pillar");
-            check(r.stats.coverDropped >= 1 && r.stats.coverDroppedArea > 0.9 && r.stats.coverDroppedArea < 1.1,
+            // (the pillar's walls take a strip of the ground under the foot first: 0.8 yd square is left to go)
+            check(r.stats.coverDropped >= 1 && r.stats.coverDroppedArea > 0.6 && r.stats.coverDroppedArea < 1.1,
                   "plinth round a pillar: the ground under the foot goes (" + std::to_string(r.stats.coverDropped) +
                       " parts, " + std::to_string(r.stats.coverDroppedArea) + " sq yd)");
         }
@@ -848,6 +1115,17 @@ namespace
             if (rng.Next() < 0.5)
                 s.Upright({ x, y, z - 2 }, { x + w, y, z - 2 }, { x + w, y, z }, { x, y, z });
         }
+        // walls standing in the terrain (class none), some across a tile's edge
+        for (int k = 0; k < 3; ++k)
+        {
+            double const x = rng.Range(-11.0, 9.0);
+            double const y = rng.Range(-11.0, 9.0);
+            double const a = rng.Range(0.0, 3.14159265358979);
+            double const l = rng.Range(0.5, 5.0);
+            W const p0 = { x, y, -1.0 };
+            W const p1 = { x + l * std::cos(a), y + l * std::sin(a), -1.0 };
+            s.Upright(p0, p1, { p1.x, p1.y, 3.5 }, { p0.x, p0.y, 3.5 });
+        }
         std::vector<std::pair<int, int>> const tiles = { { 32, 32 }, { 31, 32 }, { 32, 31 }, { 31, 31 } };
         for (auto const& [tx, ty] : tiles)
             s.TileAt(tx, ty);
@@ -857,7 +1135,12 @@ namespace
             auto const a = s.Build(tx, ty, MeshPieces::Params());
             auto const b = s.Build(tx, ty, MeshPieces::Params(), true);
             Valid(a, what);
-            check(Reciprocal(a), what + ": neighbours share their border point for point");
+            check(a.stats.borderUnbalanced == 0 && a.stats.slits == 0 && a.stats.orphanHoles == 0,
+                  what + ": the border balanced, no loop dropped (" + std::to_string(a.stats.borderUnbalanced) +
+                      " unbalanced, " + std::to_string(a.stats.slits) + " slits)");
+            std::string where;
+            bool const reciprocal = Reciprocal(a, &where);
+            check(reciprocal, what + ": neighbours share their border point for point (" + where + ")");
             std::vector<std::uint8_t> ba;
             std::vector<std::uint8_t> bb;
             std::string error;
@@ -865,6 +1148,42 @@ namespace
             MeshStage::serialize(b.stage, bb, error);
             check(ba == bb, what + ": the same bytes from either order of the tiles round");
         }
+    }
+    // stage 3 takes a hole inside another hole, or outside its outer loop, for floor: the check refuses both, so a
+    // straightening that carries a border chain across a small hole beside it is undone (0004830, PA144a)
+    void CasesNested()
+    {
+        auto stage = [](double hx0, double hx1)
+        {
+            MeshStage::Stage s;
+            auto loop = [&](double x0, double y0, double x1, double y1)
+            {
+                std::vector<std::uint32_t> ids;
+                for (W const& w : { W{ x0, y0, 0.0 }, W{ x1, y0, 0.0 }, W{ x1, y1, 0.0 }, W{ x0, y1, 0.0 } })
+                {
+                    ids.push_back(std::uint32_t(s.points.size() / 3));
+                    s.points.push_back(float(MX + w.x));
+                    s.points.push_back(float(MY + w.y));
+                    s.points.push_back(0.0f);
+                }
+                return ids;
+            };
+            MeshStage::Piece p;
+            p.area = 1;
+            p.loops.push_back(loop(0.0, 0.0, 10.0, 10.0));
+            p.loops.push_back(loop(2.0, 2.0, 8.0, 8.0));
+            p.loops.push_back(loop(hx0, 4.0, hx1, 5.0));
+            s.pieces.push_back(p);
+            return s;
+        };
+        MeshPieces::Check const beside = MeshPieces::checkLoops(stage(8.1, 8.4), 1.0 / 60.0);
+        check(beside.Ok(), "a hole 0.1 yd beside another: ok (" + beside.first + ")");
+        MeshPieces::Check const inside = MeshPieces::checkLoops(stage(7.5, 7.8), 1.0 / 60.0);
+        check(inside.nested == 1 && !inside.Ok() && inside.places.size() == 1,
+              "a hole inside another: nested (" + std::to_string(inside.nested) + ", " + inside.first + ")");
+        MeshPieces::Check const outside = MeshPieces::checkLoops(stage(10.5, 11.0), 1.0 / 60.0);
+        check(outside.nested == 1 && !outside.Ok(),
+              "a hole outside the outer loop: nested (" + std::to_string(outside.nested) + ", " + outside.first + ")");
     }
 } // namespace
 
@@ -877,6 +1196,8 @@ int main(int argc, char** argv)
     std::cout << "seeds from " << seed << "\n";
     Cases();
     CasesB();
+    CasesObstacles();
+    CasesNested();
     for (std::uint64_t k = 0; k < 20; ++k)
         Seeded(seed + k);
     std::cout << "mesh-pieces: " << passed << " passed, " << failed << " failed\n";
