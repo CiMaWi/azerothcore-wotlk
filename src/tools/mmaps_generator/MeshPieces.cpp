@@ -77,6 +77,12 @@ namespace MMAP::MeshPieces
             return kind == K_STEEP ? 16 : kind == K_LIQUID ? 8 : kind == K_MAGMA ? 2 : kind == K_SLIME ? 4 : 1;
         }
 
+        // the kinds of the water cuts' places (Stats::WaterPlace)
+        char const* WaterKind(int kind)
+        {
+            return kind == 0 ? "floor under a surface" : kind == 1 ? "liquid under terrain" : "kept, a layer between";
+        }
+
         struct UnionFind
         {
             std::vector<std::uint32_t> up;
@@ -543,6 +549,7 @@ namespace MMAP::MeshPieces
         u("waterGone", waterGone);
         d("waterFloorArea", waterFloorArea);
         d("waterTerrainArea", waterTerrainArea);
+        d("waterKeptArea", waterKeptArea);
         u("steepPoints", steepPoints);
         u("steepPlainEdges", steepPlainEdges);
         d("steepPlainLength", steepPlainLength);
@@ -2263,10 +2270,12 @@ namespace MMAP::MeshPieces
                 std::vector<Place> in;
                 std::vector<Place> out;
                 std::vector<std::uint32_t> near;
-                // what of the polygons lies inside every side (fn(side, place) >= 0) goes; each convex polygon is
-                // split side by side as at the cover, so a crossing is computed from the edge's ends in their order
-                // and the faces either side of an edge, and the tiles either side of the box, get the same point
-                auto carve = [&](std::vector<std::vector<Place>>& list, int sides, auto const& fn)
+                // what of the polygons lies inside every side (fn(side, place) >= 0) goes (into `taken` where
+                // given); each convex polygon is split side by side as at the cover, so a crossing is computed from
+                // the edge's ends in their order and the faces either side of an edge, and the tiles either side of
+                // the box, get the same point
+                auto carve = [&](std::vector<std::vector<Place>>& list, int sides, auto const& fn,
+                                 std::vector<std::vector<Place>>* taken = nullptr)
                 {
                     double gone = 0.0;
                     std::vector<std::vector<Place>> next;
@@ -2299,10 +2308,115 @@ namespace MMAP::MeshPieces
                             area2 += double(a.x) * double(b.y) - double(b.x) * double(a.y);
                         }
                         gone += area2 * 0.5 * h * h;
+                        if (taken)
+                            taken->push_back(cur);
                         next.insert(next.end(), kept.begin(), kept.end());
                     }
                     list.swap(next);
                     return gone;
+                };
+                // the faces of other levels that lie between face a and face b over it, by more than the snap from
+                // each, somewhere seen from above where the two overlap (a cave's ceiling, a lake's bed over the
+                // cave); in the order of their places, so that both tiles of a face on the box take them alike
+                std::vector<std::uint32_t> layers;
+                auto layersBetween = [&](std::uint32_t ga, std::uint32_t gb, std::vector<std::uint32_t>& out)
+                {
+                    out.clear();
+                    Face const& a = faces[ga];
+                    Face const& b = faces[gb];
+                    double const box[4] = { std::max(a.box[0], b.box[0]), std::max(a.box[1], b.box[1]),
+                                            std::min(a.box[2], b.box[2]), std::min(a.box[3], b.box[3]) };
+                    double ta[3][2];
+                    double tb[3][2];
+                    planTri(a, ta);
+                    planTri(b, tb);
+                    std::vector<std::pair<std::array<Place, 3>, std::uint32_t>> found;
+                    grid.Query(box, 0.0, layers);
+                    for (std::uint32_t o : layers)
+                    {
+                        Face const& c = faces[o];
+                        if (o == ga || o == gb || c.dropped || levelOf[o] == levelOf[ga] || levelOf[o] == levelOf[gb] ||
+                            c.zmax <= a.zmin + snap || c.zmin >= b.zmax - snap || c.box[0] >= box[2] ||
+                            c.box[2] <= box[0] || c.box[1] >= box[3] || c.box[3] <= box[1])
+                            continue;
+                        // c's triangle within both, where c lies over a and under b
+                        std::array<std::array<double, 2>, 16> poly;
+                        std::array<std::array<double, 2>, 16> next;
+                        double tc[3][2];
+                        planTri(c, tc);
+                        std::size_t n = 3;
+                        for (int k = 0; k < 3; ++k)
+                            poly[k] = { tc[k][0], tc[k][1] };
+                        auto clip = [&](auto const& side)
+                        {
+                            std::size_t m = 0;
+                            for (std::size_t k = 0; k < n; ++k)
+                            {
+                                std::array<double, 2> const& q = poly[k];
+                                std::array<double, 2> const& r = poly[(k + 1) % n];
+                                double const sq = side(q);
+                                double const sr = side(r);
+                                if (sq >= 0.0 && m < next.size())
+                                    next[m++] = q;
+                                if ((sq >= 0.0) != (sr >= 0.0) && m < next.size())
+                                {
+                                    double const t = sq / (sq - sr);
+                                    next[m++] = { q[0] + t * (r[0] - q[0]), q[1] + t * (r[1] - q[1]) };
+                                }
+                            }
+                            poly = next;
+                            n = m;
+                        };
+                        auto clipTri = [&](double const(*t)[2])
+                        {
+                            double const turn =
+                                (t[1][0] - t[0][0]) * (t[2][1] - t[0][1]) - (t[1][1] - t[0][1]) * (t[2][0] - t[0][0]) >
+                                        0.0
+                                    ? 1.0
+                                    : -1.0;
+                            for (int e = 0; e < 3 && n >= 3; ++e)
+                            {
+                                double const* u = t[e];
+                                double const* v = t[(e + 1) % 3];
+                                clip(
+                                    [&](std::array<double, 2> const& q)
+                                    { return turn * ((v[0] - u[0]) * (q[1] - u[1]) - (v[1] - u[1]) * (q[0] - u[0])); });
+                            }
+                        };
+                        clipTri(ta);
+                        clipTri(tb);
+                        if (n >= 3)
+                            clip([&](std::array<double, 2> const& q)
+                                 { return heightAt(c, q[0], q[1]) - heightAt(a, q[0], q[1]) - snap; });
+                        if (n >= 3)
+                            clip([&](std::array<double, 2> const& q)
+                                 { return heightAt(b, q[0], q[1]) - heightAt(c, q[0], q[1]) - snap; });
+                        double area2 = 0.0;
+                        for (std::size_t k = 0; n >= 3 && k < n; ++k)
+                            area2 += poly[k][0] * poly[(k + 1) % n][1] - poly[(k + 1) % n][0] * poly[k][1];
+                        if (std::abs(area2) * 0.5 <= snap * snap)
+                            continue;
+                        std::array<Place, 3> key = { pt[c.p[0]], pt[c.p[1]], pt[c.p[2]] };
+                        std::sort(key.begin(), key.end());
+                        found.push_back({ key, o });
+                    }
+                    std::sort(found.begin(), found.end());
+                    for (auto const& [key, o] : found)
+                        out.push_back(o);
+                };
+                // the water cuts' places for the report, by kind and square of 32 yd
+                std::map<std::tuple<int, int, int>, Stats::WaterPlace> waterCells;
+                auto notePlace = [&](int kind, Face const& at, double area, double rise)
+                {
+                    double const x = double(pt[at.p[0]].x + pt[at.p[1]].x + pt[at.p[2]].x) * h / 3.0;
+                    double const y = double(pt[at.p[0]].y + pt[at.p[1]].y + pt[at.p[2]].y) * h / 3.0;
+                    Stats::WaterPlace& w = waterCells[{ kind, int(std::floor(x / 32.0)), int(std::floor(y / 32.0)) }];
+                    w.kind = kind;
+                    w.area += area;
+                    w.x += x * area;
+                    w.y += y * area;
+                    w.z += heightAt(at, x, y) * area;
+                    w.rise = std::max(w.rise, rise);
                 };
                 // the obstacle faces over a face, in an order both tiles of a face on the box take
                 struct Cutter
@@ -2313,6 +2427,8 @@ namespace MMAP::MeshPieces
                     bool cross = false;   // a ceiling that crosses the floor: cut from the line where they cross
                     int water = 0;        // 1 a liquid's surface over a floor, 2 terrain over a liquid's surface
                     double reach = 0.0;   // how far over the face it cuts
+                    double rise = 0.0;    // the most it lies over the face
+                    std::vector<std::uint32_t> between; // a water cut's layers between (it reaches none's place)
                 };
                 std::vector<std::uint32_t> terrainOver;
                 std::vector<Cutter> cutters;
@@ -2424,9 +2540,11 @@ namespace MMAP::MeshPieces
                     // cut nothing
                     // Water (PA144 part c): a liquid's surface is a ceiling of any height over the floor under it
                     // (a floor under the surface makes no piece), and terrain of any class over a liquid's surface
-                    // is one of any height over the liquid (what lies under terrain is in the ground); from the line
-                    // where they cross, so a shore is one line both pieces share. A floor over the surface is ground
-                    // (PA118) and cuts the liquid within a bot's height like any ceiling; so do obstacles
+                    // is one of any height over the liquid; from the line where they cross, so a shore is one line
+                    // both pieces share. Both reach only where no face of another level lies between the two (a
+                    // cave under a lake, a cave's pool under terrain: the layer between is their ceiling), except
+                    // terrain over terrain's liquid (in the ground wherever it is). A floor over the surface is
+                    // ground (PA118) and cuts the liquid within a bot's height like any ceiling; so do obstacles
                     std::array<Place, 3> fKey = { pt[f.p[0]], pt[f.p[1]], pt[f.p[2]] };
                     std::sort(fKey.begin(), fKey.end());
                     bool const wet = Liquid(f.kind);
@@ -2477,6 +2595,9 @@ namespace MMAP::MeshPieces
                         cutter.cross = lo < 0.0;
                         cutter.water = water;
                         cutter.reach = reach;
+                        cutter.rise = hi;
+                        if (water && !(water == 2 && terrain(f)))
+                            layersBetween(g, o, cutter.between);
                         cutters.push_back(cutter);
                     }
                     std::sort(cutters.begin(), cutters.end(),
@@ -2501,21 +2622,68 @@ namespace MMAP::MeshPieces
                             if (area2 == 0)
                                 continue;
                             double const turn = area2 > 0 ? 1.0 : -1.0;
-                            double const took = carve(pieces, 5,
-                                                      [&](int side, Place const& v)
-                                                      {
-                                                          if (side < 3)
-                                                          {
-                                                              Place const& a = q[side];
-                                                              Place const& b = q[(side + 1) % 3];
-                                                              return turn * double((b.x - a.x) * (v.y - a.y) -
-                                                                                   (b.y - a.y) * (v.x - a.x));
-                                                          }
-                                                          double const x = double(v.x) * h;
-                                                          double const y = double(v.y) * h;
-                                                          double const d = heightAt(of, x, y) - heightAt(f, x, y);
-                                                          return side == 3 ? d : cutter.reach - d;
-                                                      });
+                            auto under = [&](int side, Place const& v)
+                            {
+                                if (side < 3)
+                                {
+                                    Place const& a = q[side];
+                                    Place const& b = q[(side + 1) % 3];
+                                    return turn * double((b.x - a.x) * (v.y - a.y) - (b.y - a.y) * (v.x - a.x));
+                                }
+                                double const x = double(v.x) * h;
+                                double const y = double(v.y) * h;
+                                double const d = heightAt(of, x, y) - heightAt(f, x, y);
+                                return side == 3 ? d : cutter.reach - d;
+                            };
+                            // what lies under a layer between is set aside and back after the cut; where the cut
+                            // takes nothing, the face stays as it was
+                            std::vector<std::vector<Place>> whole;
+                            std::vector<std::vector<Place>> spared;
+                            if (!cutter.between.empty())
+                                whole = pieces;
+                            for (std::uint32_t o : cutter.between)
+                            {
+                                Face const& c = faces[o];
+                                Place const r[3] = { pt[c.p[0]], pt[c.p[1]], pt[c.p[2]] };
+                                std::int64_t const rArea2 =
+                                    (r[1].x - r[0].x) * (r[2].y - r[0].y) - (r[1].y - r[0].y) * (r[2].x - r[0].x);
+                                if (rArea2 == 0)
+                                    continue;
+                                double const rTurn = rArea2 > 0 ? 1.0 : -1.0;
+                                carve(
+                                    pieces, 5,
+                                    [&](int side, Place const& v)
+                                    {
+                                        if (side < 3)
+                                        {
+                                            Place const& a = r[side];
+                                            Place const& b = r[(side + 1) % 3];
+                                            return rTurn *
+                                                   double((b.x - a.x) * (v.y - a.y) - (b.y - a.y) * (v.x - a.x));
+                                        }
+                                        double const x = double(v.x) * h;
+                                        double const y = double(v.y) * h;
+                                        double const zc = heightAt(c, x, y);
+                                        return side == 3 ? zc - heightAt(f, x, y) - snap
+                                                         : heightAt(of, x, y) - zc - snap;
+                                    },
+                                    &spared);
+                            }
+                            double const took = carve(pieces, 5, under);
+                            if (!whole.empty())
+                            {
+                                std::vector<std::vector<Place>> kept = spared;
+                                double const keptArea = carve(kept, 5, under);
+                                if (keptArea > 0.0)
+                                {
+                                    stats.waterKeptArea += keptArea;
+                                    notePlace(2, f, keptArea, cutter.rise);
+                                }
+                                if (took <= 0.0)
+                                    pieces.swap(whole);
+                                else
+                                    pieces.insert(pieces.end(), spared.begin(), spared.end());
+                            }
                             if (took <= 0.0)
                                 continue;
                             ceilingUsed[cutter.face] = 1;
@@ -2523,6 +2691,7 @@ namespace MMAP::MeshPieces
                             {
                                 wetCut += took;
                                 (cutter.water == 1 ? stats.waterFloorArea : stats.waterTerrainArea) += took;
+                                notePlace(cutter.water - 1, f, took, cutter.rise);
                                 continue;
                             }
                             head += took;
@@ -2649,6 +2818,24 @@ namespace MMAP::MeshPieces
                     stats.coverCuts += cut ? 1 : 0;
                     partCut[g] = std::uint8_t((cut ? 1 : 0) | (gone > 0.0 || head > 0.0 || wetCut > 0.0 ? 2 : 0));
                     partPolys[g] = std::move(pieces);
+                }
+                for (int kind = 0; kind < 3; ++kind)
+                {
+                    std::vector<Stats::WaterPlace> list;
+                    for (auto const& [key, w] : waterCells)
+                        if (std::get<0>(key) == kind)
+                            list.push_back(w);
+                    std::stable_sort(list.begin(), list.end(),
+                                     [](Stats::WaterPlace const& x, Stats::WaterPlace const& y)
+                                     { return x.area > y.area; });
+                    for (std::size_t k = 0; k < list.size() && k < 3; ++k)
+                    {
+                        Stats::WaterPlace w = list[k];
+                        w.x /= w.area;
+                        w.y /= w.area;
+                        w.z /= w.area;
+                        stats.waterPlaces.push_back(w);
+                    }
                 }
             }
             for (std::uint32_t g = 0; g < faces.size(); ++g)
@@ -5705,6 +5892,7 @@ namespace MMAP::MeshPieces
         bool ok = true;
         std::string report;
         Stats sum;
+        std::vector<Stats::WaterPlace> waterPlaces;
         double seconds = 0.0;
         std::uint64_t failedChecks = 0;
         std::string const outDir = set + "/pieces";
@@ -5819,6 +6007,12 @@ namespace MMAP::MeshPieces
                 std::printf("pieces %s: trace: %s\n", name.c_str(), text.c_str());
             for (std::string const& text : s.cutList)
                 std::printf("pieces %s: %s\n", name.c_str(), text.c_str());
+            for (Stats::WaterPlace const& w : s.waterPlaces)
+            {
+                std::printf("pieces %s: water %s %.1f sq yd at %.1f %.1f %.1f, rising to %.1f yd\n", name.c_str(),
+                            WaterKind(w.kind), w.area, w.x, w.y, w.z, w.rise);
+                waterPlaces.push_back(w);
+            }
             for (int k = 0; k < 6; ++k)
             {
                 if (k < 5)
@@ -5923,6 +6117,7 @@ namespace MMAP::MeshPieces
             sum.waterFloorFaces += s.waterFloorFaces;
             sum.waterCutFaces += s.waterCutFaces;
             sum.waterGone += s.waterGone;
+            sum.waterKeptArea += s.waterKeptArea;
             sum.waterFloorArea += s.waterFloorArea;
             sum.waterTerrainArea += s.waterTerrainArea;
             sum.smallArea += s.smallArea;
@@ -6018,7 +6213,7 @@ namespace MMAP::MeshPieces
                       "%.1f sq yd (%.1f of a model's floor under terrain), %llu cuts where two cross, %llu open edges "
                       "along a ceiling; liquid: %llu pieces, %.1f sq yd; a liquid's surface cut %llu floor faces "
                       "under it, %.1f sq yd; %llu liquid faces cut (%llu faces whole, both), %.1f sq yd under "
-                      "terrain",
+                      "terrain; %.1f sq yd kept where a layer lies between",
                       (unsigned long long)sum.obstacleFaces, (unsigned long long)sum.obstacleFloors,
                       (unsigned long long)sum.obstacleGone, sum.obstacleArea, (unsigned long long)sum.passedFaces,
                       (unsigned long long)sum.headFaces, (unsigned long long)sum.headFloors,
@@ -6026,7 +6221,7 @@ namespace MMAP::MeshPieces
                       (unsigned long long)sum.headCrossCuts, (unsigned long long)sum.ceilingEdges,
                       (unsigned long long)sum.piecesWater, sum.areaWater, (unsigned long long)sum.waterFloorFaces,
                       sum.waterFloorArea, (unsigned long long)sum.waterCutFaces, (unsigned long long)sum.waterGone,
-                      sum.waterTerrainArea);
+                      sum.waterTerrainArea, sum.waterKeptArea);
         std::printf("pieces %s\n", lineC);
         char lineD[400];
         std::snprintf(lineD, sizeof(lineD),
@@ -6035,8 +6230,27 @@ namespace MMAP::MeshPieces
                       (unsigned long long)sum.edgePoints, (unsigned long long)sum.edgeAcross,
                       (unsigned long long)sum.gapPairs, sum.gapArea, sum.joinArea);
         std::printf("pieces %s\n", lineD);
+        // the run's largest places of the water cuts, five of each kind
+        std::string lineE;
+        std::stable_sort(waterPlaces.begin(), waterPlaces.end(),
+                         [](Stats::WaterPlace const& x, Stats::WaterPlace const& y) { return x.area > y.area; });
+        for (int kind = 0; kind < 3; ++kind)
+        {
+            int listed = 0;
+            for (Stats::WaterPlace const& w : waterPlaces)
+            {
+                if (w.kind != kind || listed == 5)
+                    continue;
+                ++listed;
+                char text[200];
+                std::snprintf(text, sizeof(text), "sum water: %s %.1f sq yd at %.1f %.1f %.1f, rising to %.1f yd",
+                              WaterKind(kind), w.area, w.x, w.y, w.z, w.rise);
+                std::printf("pieces %s\n", text);
+                lineE += std::string(text) + "\n";
+            }
+        }
         std::ofstream file(set + "/pieces-report.txt", std::ios::binary);
-        file << report << line << "\n" << lineB << "\n" << lineC << "\n" << lineD << "\n";
+        file << report << line << "\n" << lineB << "\n" << lineC << "\n" << lineD << "\n" << lineE;
         return ok;
     }
 } // namespace MMAP::MeshPieces

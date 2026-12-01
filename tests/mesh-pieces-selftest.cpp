@@ -180,7 +180,8 @@ namespace
         }
 
         // a level liquid's surface x0..x1, y0..y1 at z of Detour's id (water 8, magma 2, slime 4): two faces
-        void Pool(double x0, double y0, double x1, double y1, double z, std::uint8_t surface = 8)
+        void Pool(double x0, double y0, double x1, double y1, double z, std::uint8_t surface = 8,
+                  std::uint8_t origin = MeshFaces::ORIGIN_TERRAIN)
         {
             for (Ref const r :
                  { Add({ x0, y0, z }, { x1, y0, z }, { x1, y1, z }, MeshFaces::CLASS_LIQUID, MeshFaces::CLASS_LIQUID),
@@ -188,7 +189,7 @@ namespace
             {
                 FaceFile& file = TileAt(r.tx, r.ty).first;
                 file.surface[r.at] = surface;
-                file.origin[r.at] = MeshFaces::ORIGIN_TERRAIN;
+                file.origin[r.at] = origin;
             }
         }
 
@@ -2020,6 +2021,44 @@ namespace
             auto const r = s.Build(32, 32, full);
             Valid(r, "magma beside water");
             check(AreaAt(r, MX + 4, MY + 4) == 2 && AreaAt(r, MX + 12, MY + 4) == 8, "magma beside water: two kinds");
+        }
+        {
+            // a dry cave under a lake: its ceiling and the lake's bed lie between its floor and the surface
+            Scene s;
+            s.Quad(MX, MY, MX + 12, MY + 12, -10.0);
+            s.Quad(MX, MY, MX + 12, MY + 12, -6.0, NONE);
+            s.Slope(MX - 4, MX + 16, MY - 4, MY + 16, 0.0, 0.0);
+            s.Pool(MX - 4, MY - 4, MX + 16, MY + 16, 5.0);
+            auto const r = s.Build(32, 32, full);
+            Valid(r, "a cave under a lake");
+            std::vector<std::uint32_t> areas;
+            for (std::size_t p : PiecesHolding(r, MX + 6, MY + 6))
+                areas.push_back(r.stage.pieces[p].area);
+            std::sort(areas.begin(), areas.end());
+            check(areas == std::vector<std::uint32_t>{ 1, 8 },
+                  "a cave under a lake: the cave's floor and the water both stay (" + std::to_string(areas.size()) +
+                      " pieces)");
+            check(AreaAt(r, MX + 14, MY + 6) == 8, "a cave under a lake: the lake's bed beside the cave is cut");
+            check(r.stats.waterKeptArea > 100.0,
+                  "a cave under a lake: counted (" + std::to_string(r.stats.waterKeptArea) + " sq yd)");
+        }
+        {
+            // a cave's pool (a model's liquid) under the cave's ceiling, terrain far over both; where the ceiling
+            // ends the terrain lies over the pool with nothing between and cuts it
+            Scene s;
+            s.Pool(MX, MY, MX + 12, MY + 12, 0.0, 8, MeshFaces::ORIGIN_WMO);
+            s.Quad(MX, MY, MX + 8, MY + 12, 4.0, NONE);
+            s.Slope(MX - 4, MX + 16, MY - 4, MY + 16, 20.0, 20.0);
+            auto const r = s.Build(32, 32, full);
+            Valid(r, "a cave's pool under terrain");
+            std::vector<std::uint32_t> areas;
+            for (std::size_t p : PiecesHolding(r, MX + 4, MY + 6))
+                areas.push_back(r.stage.pieces[p].area);
+            std::sort(areas.begin(), areas.end());
+            check(areas == std::vector<std::uint32_t>{ 1, 8 },
+                  "a cave's pool under terrain: the pool under the ceiling stays, the terrain over it (" +
+                      std::to_string(areas.size()) + " pieces)");
+            check(AreaAt(r, MX + 10, MY + 6) == 1, "a cave's pool under terrain: nothing between, the terrain cuts it");
         }
     }
 

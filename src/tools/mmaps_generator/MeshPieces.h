@@ -380,10 +380,23 @@ namespace MMAP::MeshPieces
         std::uint64_t waterGone = 0;          // of the two, nothing is left
         double waterFloorArea = 0.0;          // sq yd of floor under a liquid's surface, gone
         double waterTerrainArea = 0.0;        // sq yd of a liquid's surface under terrain, gone
-        std::uint64_t steepPoints = 0;        // loop points of steep pieces
-        std::uint64_t steepPlainEdges = 0;    // loop edges of steep pieces with a ground piece across
-        double steepPlainLength = 0.0;        // yd seen from above
-        double gapArea = 0.0;                 // sq yd seen from above between the open edges of bridged gaps (4)
+        double waterKeptArea = 0.0;           // sq yd the two would take where a face of another level lies between
+        // a place of the water cuts: sq yd of a kind (0 floor under a surface, 1 a liquid under terrain, 2 kept
+        // under a layer between) in a square of 32 yd, its middle by area and the highest rise of the upper face
+        struct WaterPlace
+        {
+            int kind = 0;
+            double area = 0.0;
+            double x = 0.0;
+            double y = 0.0;
+            double z = 0.0;
+            double rise = 0.0;
+        };
+        std::vector<WaterPlace> waterPlaces; // the tile's largest three of each kind
+        std::uint64_t steepPoints = 0;       // loop points of steep pieces
+        std::uint64_t steepPlainEdges = 0;   // loop edges of steep pieces with a ground piece across
+        double steepPlainLength = 0.0;       // yd seen from above
+        double gapArea = 0.0;                // sq yd seen from above between the open edges of bridged gaps (4)
         double joinArea = 0.0;        // sq yd of the riser stretches of the tile's join rows, both floors in pieces
         std::uint64_t edgePoints = 0; // points of the stage on the tile's edge
         std::uint64_t edgeAcross = 0; // of them, per side, those a neighbour holds floor across (the digest)
