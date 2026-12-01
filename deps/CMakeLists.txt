@@ -46,6 +46,7 @@ if (BUILD_TOOLS_MAPS)
   add_subdirectory(bzip2)
   add_subdirectory(libmpq)
   add_subdirectory(fkYAML)
+  add_subdirectory(clipper2)
 endif()
 
 add_subdirectory(libsidecar)

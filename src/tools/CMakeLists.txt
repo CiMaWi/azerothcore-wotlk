@@ -173,6 +173,10 @@ foreach(TOOL_NAME ${TOOLS_BUILD_LIST})
   endif()
 
   if (${TOOL_PROJECT_NAME} STREQUAL "mmaps_generator")
+    target_link_libraries(${TOOL_PROJECT_NAME}
+      PRIVATE
+        clipper2)
+
     if(WIN32)
       if("${CMAKE_MAKE_PROGRAM}" MATCHES "MSBuild")
         add_custom_command(TARGET ${TOOL_PROJECT_NAME}

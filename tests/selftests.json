@@ -97,10 +97,13 @@
       "file": "mesh-pieces-selftest.cpp",
       "includes": [
         "src/tools/mmaps_generator",
-        "deps/recastnavigation/Recast/Include"
+        "deps/recastnavigation/Recast/Include",
+        "deps/clipper2/include"
       ],
       "sources": [
         "src/tools/mmaps_generator/MeshPieces.cpp",
+        "deps/clipper2/src/clipper.engine.cpp",
+        "deps/clipper2/src/clipper.offset.cpp",
         "src/tools/mmaps_generator/MeshClasses.cpp",
         "src/tools/mmaps_generator/MeshFaces.cpp",
         "src/tools/mmaps_generator/MeshRules.cpp",

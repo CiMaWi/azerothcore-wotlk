@@ -202,8 +202,15 @@ namespace
             TileAt(riser.tx, riser.ty).second.joins.push_back(j);
         }
 
-        MeshPieces::Result Build(int tx, int ty, MeshPieces::Params const& params = MeshPieces::Params(),
-                                 bool reverse = false)
+        // part a's cases build without part b (straightening within the snap, no margin)
+        static MeshPieces::Params PartA()
+        {
+            MeshPieces::Params params;
+            params.finish = false;
+            return params;
+        }
+
+        MeshPieces::Result Build(int tx, int ty, MeshPieces::Params const& params = PartA(), bool reverse = false)
         {
             MeshPieces::Input in;
             auto& own = TileAt(tx, ty);
@@ -289,6 +296,89 @@ namespace
                                         { x1, y, (i + 1) * rise });
             if (rows)
                 s.Row(riser, treads[i], treads[i + 1], x0, y, zeroRows ? x0 : x1, y);
+        }
+    }
+
+    // part b: the margin, narrow parts, straightening
+    void CasesB()
+    {
+        MeshPieces::Params const finish;
+        {
+            Scene s;
+            s.Quad(MX, MY, MX + 10, MY + 10, 0.0);
+            auto const r = s.Build(32, 32, finish);
+            Valid(r, "ledge");
+            double const area = r.stats.areaGround;
+            check(r.stage.pieces.size() == 1 && OuterPoints(r) == 4 && std::abs(area - 8.94 * 8.94) < 0.6,
+                  "ledge: the room 0.53 in on every side, 4 points (" + std::to_string(OuterPoints(r)) + ", " +
+                      std::to_string(area) + " sq yd)");
+        }
+        {
+            Scene s;
+            s.Quad(MX, MY, MX + 5, MY + 5, 0.0);
+            s.Quad(MX + 5, MY, MX + 10, MY + 5, 0.0, STEEP);
+            auto const r = s.Build(32, 32, finish);
+            Valid(r, "ledge beside steep");
+            check(r.stage.pieces.size() == 2 && Reciprocal(r) && r.stats.marginKeptArea > 0.0,
+                  "ledge beside steep: two pieces, the border between them point for point");
+        }
+        auto corridor = [&](double width, std::size_t expect, std::string const& what)
+        {
+            Scene s;
+            s.Quad(MX, MY, MX + width, MY + 10, 0.0);
+            auto const r = s.Build(32, 32, finish);
+            Valid(r, what);
+            check(r.stage.pieces.size() == expect && r.stats.narrowPieces == (expect ? 0u : 1u),
+                  what + ": " + std::to_string(expect) + " piece(s), " + std::to_string(r.stage.pieces.size()));
+        };
+        corridor(1.0, 0, "corridor 1.0 wide");
+        corridor(1.2, 1, "corridor 1.2 wide");
+        {
+            Scene s;
+            Stair(s, MX, MX + 3, MY, 100, 0.4, 0.3, 0.0, true);
+            auto const r = s.Build(32, 32, finish);
+            Valid(r, "stair 100 with the margin");
+            check(r.stage.pieces.size() == 1 && OuterPoints(r) == 4,
+                  "stair 100 with the margin: one piece, 2 points a side (" + std::to_string(OuterPoints(r)) + ")");
+            // a join is no place where the floor ends: no margin round a riser, so every row stays joined
+            check(r.stats.joinsBefore == 99 && r.stats.joinsAfter == 99 && r.stats.joinsGone == 0,
+                  "stair 100 with the margin: every row joined");
+        }
+        MeshPieces::Params straight;
+        straight.margin = 0.0;
+        MeshPieces::Params snapOnly = straight;
+        snapOnly.finish = false;
+        {
+            Scene s;
+            s.Quad(MX, MY, MX + 10, MY + 4, 0.0);
+            for (int i = 0; i < 10; ++i)
+                s.Add({ MX + i, MY + 4, 0 }, { MX + i + 1, MY + 4, 0 }, { MX + i + 0.5, MY + 4.15, 0 }, FLOOR, FLOOR);
+            auto const r = s.Build(32, 32, straight);
+            auto const r0 = s.Build(32, 32, snapOnly);
+            Valid(r, "teeth 0.15 on an open border");
+            check(r.stage.pieces.size() == 1 && OuterPoints(r) == 4 && OuterPoints(r0) >= 14,
+                  "teeth 0.15 on an open border: 4 points straightened (" + std::to_string(OuterPoints(r)) + "), " +
+                      std::to_string(OuterPoints(r0)) + " within the snap");
+        }
+        {
+            Scene s;
+            auto edgeY = [](int i) { return MY + 4 + (i % 2 ? 0.6 : 0.0); };
+            for (int i = 0; i < 20; ++i)
+            {
+                double const xa = MX + i;
+                double const xb = MX + i + 1;
+                double const ya = edgeY(i);
+                double const yb = edgeY(i + 1);
+                s.Add({ xa, MY, 0 }, { xb, MY, 0 }, { xb, yb, 0 }, FLOOR, FLOOR);
+                s.Add({ xa, MY, 0 }, { xb, yb, 0 }, { xa, ya, 0 }, FLOOR, FLOOR);
+                s.Add({ xa, ya, 0 }, { xb, yb, 0 }, { xb, MY + 8, 0 }, STEEP, STEEP);
+                s.Add({ xa, ya, 0 }, { xb, MY + 8, 0 }, { xa, MY + 8, 0 }, STEEP, STEEP);
+            }
+            auto const r = s.Build(32, 32, straight);
+            Valid(r, "teeth 0.6 between steep and plain");
+            check(r.stage.pieces.size() == 2 && OuterPoints(r) == 8 && Reciprocal(r),
+                  "teeth 0.6 between steep and plain: straightened within 1 yd, 4 points a piece (" +
+                      std::to_string(OuterPoints(r)) + "), point for point");
         }
     }
 
@@ -764,7 +854,7 @@ namespace
         for (auto const& [tx, ty] : tiles)
         {
             std::string const what = tag + " tile " + std::to_string(tx) + "," + std::to_string(ty);
-            auto const a = s.Build(tx, ty);
+            auto const a = s.Build(tx, ty, MeshPieces::Params());
             auto const b = s.Build(tx, ty, MeshPieces::Params(), true);
             Valid(a, what);
             check(Reciprocal(a), what + ": neighbours share their border point for point");
@@ -786,6 +876,7 @@ int main(int argc, char** argv)
             seed = std::strtoull(argv[i + 1], nullptr, 10);
     std::cout << "seeds from " << seed << "\n";
     Cases();
+    CasesB();
     for (std::uint64_t k = 0; k < 20; ++k)
         Seeded(seed + k);
     std::cout << "mesh-pieces: " << passed << " passed, " << failed << " failed\n";

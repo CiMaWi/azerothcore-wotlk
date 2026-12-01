@@ -17,6 +17,7 @@
  */
 
 #include "MeshPieces.h"
+#include "clipper2/clipper.h"
 
 #include <algorithm>
 #include <array>
@@ -42,6 +43,7 @@ namespace MMAP::MeshPieces
         using MeshClasses::Classes;
         using MeshFaces::FaceFile;
         using MeshStage::Stage;
+        namespace C2 = Clipper2Lib;
 
         constexpr double GRID = 1600.0 / 3.0;
         constexpr double PI = 3.14159265358979323846;
@@ -154,6 +156,8 @@ namespace MMAP::MeshPieces
             std::uint32_t at = 0;
             std::uint8_t kind = K_OBSTACLE;
             bool hill = false;
+            bool noWayUp = false;   // class none by rule 6
+            bool steepLeft = false; // steep left out (--steep none)
             bool connector = false; // a connector (a marked riser, or a marked steep face
                                     // that is ground too)
             bool dropped = false;
@@ -472,6 +476,35 @@ namespace MMAP::MeshPieces
         u("points", points);
         d("areaGround", areaGround);
         d("areaSteep", areaSteep);
+        d("areaRule6", areaRule6);
+        d("areaSteepLeft", areaSteepLeft);
+        u("piecesBefore", piecesBefore);
+        u("pointsBefore", pointsBefore);
+        u("straightChains", straightChains);
+        u("straightKept", straightKept);
+        d("straightLost", straightLost);
+        d("straightGained", straightGained);
+        u("marginPieces", marginPieces);
+        u("marginParts", marginParts);
+        d("marginArea", marginArea);
+        d("marginKeptArea", marginKeptArea);
+        u("marginRefused", marginRefused);
+        u("marginRefusedEmpty", marginRefusedBy[0]);
+        u("marginRefusedShared", marginRefusedBy[1]);
+        u("marginRefusedDouble", marginRefusedBy[2]);
+        u("marginRefusedCrossing", marginRefusedBy[3]);
+        u("marginRefusedOnSegment", marginRefusedBy[4]);
+        d("marginRefusedArea", marginRefusedArea);
+        u("narrowPieces", narrowPieces);
+        d("narrowArea", narrowArea);
+        u("joinsBefore", joinsBefore);
+        u("joinsAfter", joinsAfter);
+        u("joinsGone", joinsGone);
+        u("joinsSplit", joinsSplit);
+        u("marginWider", marginWider);
+        u("steepPoints", steepPoints);
+        u("steepPlainEdges", steepPlainEdges);
+        d("steepPlainLength", steepPlainLength);
         s += ",\"clusterList\":[";
         for (std::size_t i = 0; i < clusterList.size(); ++i)
         {
@@ -611,6 +644,8 @@ namespace MMAP::MeshPieces
                     f.kind = params.steep == STEEP_KEEP ? K_STEEP : params.steep == STEEP_FLOOR ? K_GROUND : K_OBSTACLE;
                 else
                     f.kind = K_OBSTACLE;
+                f.noWayUp = cls == MeshFaces::CLASS_NONE && cc.rule[k] == MeshClasses::RULE_NO_WAY_UP;
+                f.steepLeft = cls == MeshFaces::CLASS_STEEP && params.steep == STEEP_NONE;
                 if (f.kind == K_CONNECTOR)
                     f.connector = true;
                 for (int c = 0; c < 3; ++c)
@@ -845,6 +880,8 @@ namespace MMAP::MeshPieces
                 ++stats.facesLiquid;
                 stats.areaLiquid += f.area;
             }
+            stats.areaRule6 += f.noWayUp ? f.area : 0.0;
+            stats.areaSteepLeft += f.steepLeft ? f.area : 0.0;
         }
         auto kept = [&](std::uint32_t i) { return faces[i].dropped && faces[i].keeper != NONE ? faces[i].keeper : i; };
 
@@ -3018,7 +3055,7 @@ namespace MMAP::MeshPieces
 
         // a point on a straight line goes, the same way from either side
         double const lineHeight = params.lineHeight;
-        auto simplify = [&](std::vector<LoopPoint> const& chain, std::vector<std::uint8_t>& keep)
+        auto simplify = [&](std::vector<LoopPoint> const& chain, std::vector<std::uint8_t>& keep, double tol)
         {
             std::size_t const n = chain.size();
             keep.assign(n, 0);
@@ -3049,7 +3086,7 @@ namespace MMAP::MeshPieces
                     double const ey = py - t * dy;
                     double const plan = std::sqrt(ex * ex + ey * ey);
                     double const zline = double(a.z) * ch + t * double(b.z - a.z) * ch;
-                    double const score = std::max(plan / snap, std::abs(double(p.z) * ch - zline) / lineHeight);
+                    double const score = std::max(plan / tol, std::abs(double(p.z) * ch - zline) / lineHeight);
                     if (score > worst)
                     {
                         worst = score;
@@ -3064,9 +3101,17 @@ namespace MMAP::MeshPieces
                 }
             }
         };
+        // a chain is straightened within params.straighten, or params.straightenSteep where it parts steep from
+        // plain terrain (part b; part a: within the snap); a piece whose straightened loops fail the check, or one
+        // of whose loops folds, keeps its chains within the snap, a round at a time (a chain is shared, so its
+        // neighbour changes alike)
+        using ChainKey = std::array<Place, 3>; // first, second and last point, from the smaller end
+        std::set<ChainKey> plainChains;
         std::vector<std::vector<LoopPoint>> finalPts(loops.size());
         std::vector<std::vector<std::uint8_t>> finalSides(loops.size());
-        for (std::size_t li = 0; li < loops.size(); ++li)
+        std::vector<std::vector<ChainKey>> loopChains(loops.size());
+        std::vector<std::int64_t> finalArea2(loops.size(), 0);
+        auto straightenLoop = [&](std::size_t li)
         {
             Loop const& loop = loops[li];
             std::size_t const n = loop.pts.size();
@@ -3111,6 +3156,7 @@ namespace MMAP::MeshPieces
                 ++first;
             std::vector<LoopPoint> chain;
             std::vector<std::uint8_t> ck;
+            loopChains[li].clear();
             for (std::size_t s = 0; s < n;)
             {
                 std::size_t const a = (first + s) % n;
@@ -3123,13 +3169,23 @@ namespace MMAP::MeshPieces
                 bool const flip = chain.back().at < chain.front().at;
                 if (flip)
                     std::reverse(chain.begin(), chain.end());
-                simplify(chain, ck);
+                ChainKey const key = { chain.front().at, chain[1].at, chain.back().at };
+                loopChains[li].push_back(key);
+                double tol = snap;
+                if (params.finish && !plainChains.count(key))
+                {
+                    bool const steepBorder = side[a] == SIDE_PIECE && regionKind[other[a]] != loop.kind;
+                    tol = std::max(snap, steepBorder ? params.straightenSteep : params.straighten);
+                }
+                simplify(chain, ck, tol);
                 if (flip)
                     std::reverse(ck.begin(), ck.end());
                 for (std::size_t k = 0; k <= len; ++k)
                     keep[(a + k) % n] = keep[(a + k) % n] || ck[k];
                 s += len;
             }
+            finalPts[li].clear();
+            finalSides[li].clear();
             for (std::size_t k = 0; k < n; ++k)
                 if (keep[k])
                 {
@@ -3148,16 +3204,89 @@ namespace MMAP::MeshPieces
                     Place const& b = fp[(k + 1) % fp.size()].at;
                     a2 += (a.x - ox) * (b.y - oy) - (b.x - ox) * (a.y - oy);
                 }
+                finalArea2[li] = a2;
                 if ((a2 > 0) != (loop.area2 > 0) || a2 == 0)
                     finalPts[li].clear();
             }
             else
                 finalPts[li].clear();
+        };
+        for (std::size_t li = 0; li < loops.size(); ++li)
+            straightenLoop(li);
+        if (params.finish)
+        {
+            std::vector<std::vector<std::size_t>> ownLoops(loops.size());
+            for (std::size_t k = 0; k < loops.size(); ++k)
+            {
+                if (loops[k].area2 > 0)
+                    ownLoops[k].insert(ownLoops[k].begin(), k);
+                else if (loops[k].outer >= 0)
+                    ownLoops[std::size_t(loops[k].outer)].push_back(k);
+            }
+            for (int round = 0; round < 32; ++round)
+            {
+                bool changed = false;
+                for (std::size_t li = 0; li < loops.size(); ++li)
+                {
+                    if (loops[li].area2 <= 0)
+                        continue;
+                    bool fault = false;
+                    Stage one;
+                    MeshStage::Piece piece;
+                    std::map<Place, std::uint32_t> ids;
+                    for (std::size_t k : ownLoops[li])
+                    {
+                        if (finalPts[k].empty())
+                        {
+                            fault = true;
+                            break;
+                        }
+                        std::vector<std::uint32_t> loopIds;
+                        for (LoopPoint const& p : finalPts[k])
+                        {
+                            auto const [it, made] = ids.try_emplace(p.at, std::uint32_t(one.points.size() / 3));
+                            if (made)
+                            {
+                                one.points.push_back(float(double(p.at.x) * h));
+                                one.points.push_back(float(double(p.at.y) * h));
+                                one.points.push_back(float(double(p.at.z) * ch));
+                            }
+                            loopIds.push_back(it->second);
+                        }
+                        piece.loops.push_back(loopIds);
+                    }
+                    if (!fault)
+                    {
+                        one.pieces.push_back(piece);
+                        fault = !checkLoops(one, h).Ok();
+                    }
+                    if (!fault)
+                        continue;
+                    for (std::size_t k : ownLoops[li])
+                        for (ChainKey const& key : loopChains[k])
+                            changed = plainChains.insert(key).second || changed;
+                }
+                if (!changed)
+                    break;
+                for (std::size_t li = 0; li < loops.size(); ++li)
+                    straightenLoop(li);
+            }
+            std::set<ChainKey> allChains;
+            for (auto const& v : loopChains)
+                allChains.insert(v.begin(), v.end());
+            for (ChainKey const& key : allChains)
+                ++(plainChains.count(key) ? stats.straightKept : stats.straightChains);
+        }
+        for (std::size_t li = 0; li < loops.size(); ++li)
+        {
             if (finalPts[li].empty())
             {
                 ++stats.loopsFolded;
-                stats.areaFolded += double(std::abs(loop.area2)) * 0.5 * h * h;
+                stats.areaFolded += double(std::abs(loops[li].area2)) * 0.5 * h * h;
+                continue;
             }
+            double const d = double(loops[li].area2 - finalArea2[li]) * 0.5 * h * h;
+            (d > 0.0 ? stats.straightLost : stats.straightGained) += std::abs(d);
         }
 
         // 9. the stage: pieces of an outer loop and its holes; points shared by place
@@ -3242,6 +3371,33 @@ namespace MMAP::MeshPieces
         stats.pieces = st.pieces.size();
         stats.points = st.flags.size();
 
+        // twice the centre of a face of the box, rounded; a cut face's from its largest kept part
+        auto probeOf = [&](std::uint32_t g)
+        {
+            Face const& f = faces[g];
+            std::int64_t const sx = pt[f.p[0]].x + pt[f.p[1]].x + pt[f.p[2]].x;
+            std::int64_t const sy = pt[f.p[0]].y + pt[f.p[1]].y + pt[f.p[2]].y;
+            return faceCut[g] ? probeAt[g]
+                              : std::pair<std::int64_t, std::int64_t>{ std::llround(double(sx) * 2.0 / 3.0),
+                                                                       std::llround(double(sy) * 2.0 / 3.0) };
+        };
+        // the join rows whose floors were one piece or shared a border before the margin: the pieces and the
+        // floors' probes
+        struct JoinRow
+        {
+            int a;
+            int b;
+            std::pair<std::int64_t, std::int64_t> pa;
+            std::pair<std::int64_t, std::int64_t> pb;
+            std::uint32_t fa; // the floors
+            std::uint32_t fb;
+            double x0; // the riser
+            double y0;
+            double z0;
+            double x1;
+            double y1;
+        };
+        std::vector<JoinRow> joinRows;
         // the piece a face of the box ends in: the outer loop of its region round its
         // centre
         auto pieceOfFace = [&](std::uint32_t g) -> int
@@ -3331,6 +3487,12 @@ namespace MMAP::MeshPieces
                 double x;
                 double y;
                 double z;
+                std::pair<std::int64_t, std::int64_t> pa = { 0, 0 }; // the probes of the floors in a and b
+                std::pair<std::int64_t, std::int64_t> pb = { 0, 0 };
+                std::uint32_t fa = 0; // the floors in a and b
+                std::uint32_t fb = 0;
+                double x1 = 0.0; // the riser's other end
+                double y1 = 0.0;
             };
             std::vector<RowSeen> seen;
             for (MeshClasses::Join const& j : files[ownFile].classes->joins)
@@ -3383,6 +3545,12 @@ namespace MMAP::MeshPieces
                 }
                 RowSeen row = { j.riser, std::min(a, b), std::max(a, b), 0,
                                 0.0,     double(j.x0),   double(j.y0),   double(j.lowerZ0) };
+                row.pa = probeOf(a <= b ? lo : up);
+                row.pb = probeOf(a <= b ? up : lo);
+                row.fa = a <= b ? lo : up;
+                row.fb = a <= b ? up : lo;
+                row.x1 = double(j.x1);
+                row.y1 = double(j.y1);
                 if (a == b)
                 {
                     seen.push_back(row);
@@ -3501,6 +3669,9 @@ namespace MMAP::MeshPieces
                     double depth = -1e300;            // overlap: the deepest; gap: the nearest
                     double at[3] = { 0.0, 0.0, 0.0 }; // the row that set them
                 };
+                for (RowSeen const& r : seen)
+                    if (r.verdict <= 2)
+                        joinRows.push_back({ r.a, r.b, r.pa, r.pb, r.fa, r.fb, r.x, r.y, r.z, r.x1, r.y1 });
                 std::map<std::uint32_t, Seen> risers;
                 std::map<std::pair<int, int>, Seen> pairs;
                 for (RowSeen const& r : seen)
@@ -3585,6 +3756,598 @@ namespace MMAP::MeshPieces
             }
         }
 
+        // 10. the margin (part b): what lies within params.margin of an open border seen from above goes, but not
+        // within params.margin of a border with another piece or the tile's box, where both sides keep their
+        // points; a part narrower than twice the margin goes whole. New corners lie on the lattice, their height
+        // from the faces of the piece's region. A piece whose cut fails the check stays as it was (counted).
+        stats.piecesBefore = stats.pieces;
+        stats.pointsBefore = stats.points;
+        if (params.finish && params.margin > 0.0)
+        {
+            std::vector<Place> placeOf(st.flags.size());
+            for (auto const& [place, id] : pointId)
+                placeOf[id] = place;
+            std::vector<std::uint32_t> regionOfPiece(st.pieces.size(), NONE);
+            for (std::size_t li = 0; li < loops.size(); ++li)
+                if (pieceOfLoop[li] >= 0)
+                    regionOfPiece[std::size_t(pieceOfLoop[li])] = loops[li].region;
+            Grid faceGrid;
+            faceGrid.Init(boxY[0] - params.guard, boxY[1] - params.guard, boxY[2] + params.guard,
+                          boxY[3] + params.guard, 4.0);
+            for (std::uint32_t g = 0; g < faces.size(); ++g)
+                if (regionOf[g] != NONE)
+                    faceGrid.Add(faces[g].box, g);
+            std::vector<std::uint32_t> cand;
+            // the height at a place from the faces of a region: the face it lies in, else the one it lies
+            // least outside of
+            auto zAt = [&](std::uint32_t region, std::int64_t x, std::int64_t y, std::int64_t& z)
+            {
+                double const q[4] = { double(x) * h, double(y) * h, double(x) * h, double(y) * h };
+                faceGrid.Query(q, snap, cand);
+                double best = -1e300;
+                double found = 0.0;
+                for (std::uint32_t g : cand)
+                {
+                    if (regionOf[g] != region)
+                        continue;
+                    Place const& a = pt[faces[g].p[0]];
+                    Place const& b = pt[faces[g].p[1]];
+                    Place const& c = pt[faces[g].p[2]];
+                    double const d = double(b.x - a.x) * double(c.y - a.y) - double(c.x - a.x) * double(b.y - a.y);
+                    if (d == 0.0)
+                        continue;
+                    double const l1 = (double(x - a.x) * double(c.y - a.y) - double(c.x - a.x) * double(y - a.y)) / d;
+                    double const l2 = (double(b.x - a.x) * double(y - a.y) - double(x - a.x) * double(b.y - a.y)) / d;
+                    double const l0 = 1.0 - l1 - l2;
+                    double const in = std::min({ l0, l1, l2 });
+                    if (in > best)
+                    {
+                        best = in;
+                        found = l0 * double(a.z) + l1 * double(b.z) + l2 * double(c.z);
+                    }
+                }
+                if (best <= -1e300)
+                    return false;
+                z = std::llround(found);
+                return true;
+            };
+            double const delta = params.margin / h;
+            double const arc = snap / h;
+            auto areaOf = [&](C2::Paths64 const& paths) { return C2::Area(paths) * h * h; };
+            // square corners: everything within the margin of the runs, one or two points where a run turns;
+            // butt ends for the open runs (they end where a kept run begins), square ends for the kept runs and
+            // the risers of joins
+            auto offset = [&](C2::Paths64 const& runs, C2::Paths64 const& rings, C2::Paths64 const& risers, double d)
+            {
+                C2::ClipperOffset co(2.0, arc);
+                co.AddPaths(runs, C2::JoinType::Square, C2::EndType::Butt);
+                co.AddPaths(rings, C2::JoinType::Square, C2::EndType::Joined);
+                co.AddPaths(risers, C2::JoinType::Square, C2::EndType::Square);
+                C2::Paths64 res;
+                co.Execute(d, res);
+                return res;
+            };
+            struct NewLoop
+            {
+                std::vector<Place> pts;
+                std::vector<std::uint8_t> sides;
+            };
+            struct NewPiece
+            {
+                std::uint32_t area = 1;
+                std::size_t from = 0; // the piece before the margin
+                std::vector<NewLoop> loops;
+            };
+            struct CutCount
+            {
+                std::uint64_t cut = 0;
+                std::uint64_t narrow = 0;
+                std::uint64_t wider = 0;
+                std::uint64_t refusedBy[5] = { 0, 0, 0, 0, 0 };
+                double kept = 0.0;
+                double refusedArea = 0.0;
+                double narrowArea = 0.0;
+                double marginArea = 0.0;
+            };
+            std::size_t const piecesBefore = st.pieces.size();
+            std::vector<CutCount> cutCount(piecesBefore);
+            std::vector<std::vector<NewPiece>> partsBy(piecesBefore);
+            // the risers of the join rows: a join is no place where the floor ends, so no margin round them, as
+            // round a shared border
+            std::vector<C2::Paths64> risersOf(piecesBefore);
+            for (JoinRow const& jr : joinRows)
+            {
+                C2::Path64 const riser = { C2::Point64(std::llround(jr.x0 / h), std::llround(jr.y0 / h)),
+                                           C2::Point64(std::llround(jr.x1 / h), std::llround(jr.y1 / h)) };
+                risersOf[std::size_t(jr.a)].push_back(riser);
+                if (jr.b != jr.a)
+                    risersOf[std::size_t(jr.b)].push_back(riser);
+            }
+            int tracedRefused = 0;
+            // the piece p cut by a margin d into partsBy[p]; false if the cut failed the check
+            auto tryCut = [&](std::size_t p, double const d)
+            {
+                CutCount& cc = cutCount[p];
+                cc = CutCount();
+                std::vector<NewPiece>& res = partsBy[p];
+                res.clear();
+                MeshStage::Piece const& piece = st.pieces[p];
+                NewPiece before;
+                before.area = piece.area;
+                before.from = p;
+                C2::Paths64 subject;
+                C2::Paths64 openRuns;
+                C2::Paths64 openRings;
+                C2::Paths64 fixedRuns;
+                C2::Paths64 fixedRings;
+                std::map<std::pair<Place, Place>, std::uint8_t> sideOf;
+                std::map<std::pair<std::int64_t, std::int64_t>, std::int64_t> zOf;
+                for (std::size_t l = 0; l < piece.loops.size(); ++l)
+                {
+                    auto const& ids = piece.loops[l];
+                    auto const& sd = out.sides[p][l];
+                    std::size_t const n = ids.size();
+                    NewLoop nl;
+                    C2::Path64 path;
+                    for (std::size_t k = 0; k < n; ++k)
+                    {
+                        Place const& a = placeOf[ids[k]];
+                        nl.pts.push_back(a);
+                        nl.sides.push_back(sd[k]);
+                        path.push_back(C2::Point64(a.x, a.y));
+                        sideOf[{ a, placeOf[ids[(k + 1) % n]] }] = sd[k];
+                        zOf[{ a.x, a.y }] = a.z;
+                    }
+                    before.loops.push_back(nl);
+                    subject.push_back(path);
+                    // the runs of open edges and of the others, as open paths
+                    auto isOpen = [&](std::size_t k) { return sd[k % n] == SIDE_OPEN; };
+                    std::size_t start = n;
+                    for (std::size_t k = 0; k < n && start == n; ++k)
+                        if (isOpen(k) != isOpen(k + n - 1))
+                            start = k;
+                    if (start == n)
+                    {
+                        (isOpen(0) ? openRings : fixedRings).push_back(path);
+                        continue;
+                    }
+                    C2::Path64 run;
+                    for (std::size_t s = 0; s <= n; ++s)
+                    {
+                        std::size_t const k = (start + s) % n;
+                        if (!run.empty() && (s == n || isOpen(k) != isOpen(k + n - 1)))
+                        {
+                            (isOpen(k + n - 1) ? openRuns : fixedRuns).push_back(run);
+                            run.clear();
+                        }
+                        if (s == n)
+                            break;
+                        if (run.empty())
+                            run.push_back(path[k]);
+                        run.push_back(path[(k + 1) % n]);
+                    }
+                }
+                if (openRuns.empty() && openRings.empty())
+                {
+                    res.push_back(before);
+                    return true;
+                }
+                C2::Paths64 const zone = offset(openRuns, openRings, {}, d);
+                // the runs kept from the margin end square: their ends lie well inside, so no cut comes near
+                // a point of a shared border
+                C2::Paths64 keepRuns = fixedRuns;
+                keepRuns.insert(keepRuns.end(), risersOf[p].begin(), risersOf[p].end());
+                C2::Paths64 const keepZone = offset({}, fixedRings, keepRuns, d);
+                C2::Paths64 const cutZone =
+                    keepZone.empty() ? zone : C2::Difference(zone, keepZone, C2::FillRule::NonZero);
+                double const area0 = areaOf(subject);
+                double const zoneArea = areaOf(C2::Intersect(subject, zone, C2::FillRule::NonZero));
+                double const cutArea = areaOf(C2::Intersect(subject, cutZone, C2::FillRule::NonZero));
+                cc.kept = std::max(0.0, zoneArea - cutArea);
+                if (cutArea <= 0.0)
+                {
+                    res.push_back(before);
+                    return true;
+                }
+                C2::Clipper64 clip;
+                clip.PreserveCollinear(true);
+                clip.AddSubject(subject);
+                clip.AddClip(cutZone);
+                C2::PolyTree64 tree;
+                clip.Execute(C2::ClipType::Difference, C2::FillRule::NonZero, tree);
+                std::uint32_t const region = regionOfPiece[p];
+                bool fault = false;
+                int kind = 0;
+                std::string first;
+                auto makeLoop = [&](C2::Path64 const& path, bool outer)
+                {
+                    NewLoop nl;
+                    std::int64_t a2 = 0;
+                    for (std::size_t k = 0; k < path.size(); ++k)
+                    {
+                        C2::Point64 const& a = path[k];
+                        C2::Point64 const& b = path[(k + 1) % path.size()];
+                        a2 += (a.x - ox) * (b.y - oy) - (b.x - ox) * (a.y - oy);
+                    }
+                    if (a2 == 0 || path.size() < 3)
+                        fault = true;
+                    for (C2::Point64 const& v : path)
+                    {
+                        Place q = { v.x, v.y, 0 };
+                        auto const it = zOf.find({ v.x, v.y });
+                        if (it != zOf.end())
+                            q.z = it->second;
+                        else if (!zAt(region, v.x, v.y, q.z))
+                        {
+                            // no face of the region near: the nearest point of the piece
+                            double bestD = 1e300;
+                            for (NewLoop const& ol : before.loops)
+                                for (Place const& o : ol.pts)
+                                {
+                                    double const dx = double(o.x - v.x);
+                                    double const dy = double(o.y - v.y);
+                                    if (dx * dx + dy * dy < bestD)
+                                    {
+                                        bestD = dx * dx + dy * dy;
+                                        q.z = o.z;
+                                    }
+                                }
+                        }
+                        nl.pts.push_back(q);
+                    }
+                    // a new point on a straight line goes
+                    for (bool again = true; again && nl.pts.size() > 3;)
+                    {
+                        again = false;
+                        for (std::size_t k = 0; k < nl.pts.size() && nl.pts.size() > 3; ++k)
+                        {
+                            Place const& a = nl.pts[(k + nl.pts.size() - 1) % nl.pts.size()];
+                            Place const& q = nl.pts[k];
+                            Place const& b = nl.pts[(k + 1) % nl.pts.size()];
+                            if (!zOf.count({ q.x, q.y }) && (q.x - a.x) * (b.y - a.y) == (q.y - a.y) * (b.x - a.x))
+                            {
+                                nl.pts.erase(nl.pts.begin() + std::ptrdiff_t(k));
+                                again = true;
+                            }
+                        }
+                    }
+                    if ((a2 > 0) != outer)
+                        std::reverse(nl.pts.begin(), nl.pts.end());
+                    // start at the smallest place, so that the order does not hang on the clip
+                    if (!nl.pts.empty())
+                        std::rotate(nl.pts.begin(), std::min_element(nl.pts.begin(), nl.pts.end()), nl.pts.end());
+                    for (std::size_t k = 0; k < nl.pts.size(); ++k)
+                    {
+                        auto const s = sideOf.find({ nl.pts[k], nl.pts[(k + 1) % nl.pts.size()] });
+                        nl.sides.push_back(s != sideOf.end() ? s->second : SIDE_OPEN);
+                    }
+                    return nl;
+                };
+                std::vector<NewPiece> parts;
+                std::vector<C2::PolyPath64 const*> stack = { &tree };
+                while (!stack.empty())
+                {
+                    C2::PolyPath64 const* node = stack.back();
+                    stack.pop_back();
+                    for (std::size_t i = 0; i < node->Count(); ++i)
+                    {
+                        C2::PolyPath64 const* outer = node->Child(i);
+                        NewPiece part;
+                        part.area = piece.area;
+                        part.from = p;
+                        part.loops.push_back(makeLoop(outer->Polygon(), true));
+                        for (std::size_t j = 0; j < outer->Count(); ++j)
+                        {
+                            part.loops.push_back(makeLoop(outer->Child(j)->Polygon(), false));
+                            stack.push_back(outer->Child(j));
+                        }
+                        parts.push_back(part);
+                    }
+                }
+                double area1 = 0.0;
+                C2::Paths64 keptPaths;
+                if (!fault)
+                {
+                    Stage one;
+                    std::map<Place, std::uint32_t> ids;
+                    for (NewPiece const& part : parts)
+                    {
+                        MeshStage::Piece mp;
+                        for (NewLoop const& nl : part.loops)
+                        {
+                            std::vector<std::uint32_t> loopIds;
+                            C2::Path64 path;
+                            for (Place const& q : nl.pts)
+                            {
+                                auto const [it, fresh] = ids.try_emplace(q, std::uint32_t(one.points.size() / 3));
+                                if (fresh)
+                                {
+                                    one.points.push_back(float(double(q.x) * h));
+                                    one.points.push_back(float(double(q.y) * h));
+                                    one.points.push_back(float(double(q.z) * ch));
+                                }
+                                loopIds.push_back(it->second);
+                                path.push_back(C2::Point64(q.x, q.y));
+                            }
+                            mp.loops.push_back(loopIds);
+                            keptPaths.push_back(path);
+                        }
+                        one.pieces.push_back(mp);
+                    }
+                    Check const check = checkLoops(one, h);
+                    if (!check.Ok())
+                    {
+                        fault = true;
+                        kind = check.sharedPoints ? 1 : check.doublePlaces ? 2 : check.crossings ? 3 : 4;
+                        first = check.first;
+                    }
+                    area1 = areaOf(keptPaths);
+                }
+                if (fault)
+                {
+                    if (d == delta)
+                        return false;
+                    ++cc.refusedBy[kind];
+                    cc.refusedArea = cutArea;
+                    if (tracedRefused < 2)
+                    {
+                        ++tracedRefused;
+                        Place const& at = before.loops[0].pts[0];
+                        char const* kinds[5] = { "a loop of no area", "shared point", "double place", "crossing",
+                                                 "on segment" };
+                        char text[300];
+                        std::snprintf(text, sizeof(text), "margin refused (%s: %s) at %.2f %.2f %.2f, %.1f sq yd",
+                                      kinds[kind], first.c_str(), double(at.x) * h, double(at.y) * h, double(at.z) * ch,
+                                      cutArea);
+                        stats.traceList.push_back(text);
+                    }
+                    res.push_back(before);
+                    return false;
+                }
+                // narrow: what lies farther than the margin from every part that stays
+                double narrow = area0;
+                if (!parts.empty())
+                {
+                    C2::Paths64 const grown =
+                        C2::InflatePaths(keptPaths, d + 1.0, C2::JoinType::Round, C2::EndType::Polygon, 2.0, arc);
+                    narrow = std::max(0.0, areaOf(C2::Difference(subject, grown, C2::FillRule::NonZero)));
+                }
+                cc.narrow = parts.empty() ? 1 : 0;
+                cc.narrowArea = narrow;
+                cc.marginArea = std::max(0.0, area0 - area1 - narrow);
+                cc.cut = 1;
+                res = parts;
+                return true;
+            };
+            // a cut whose loops fail the check (Clipper's output touches itself, or a new point falls on a
+            // segment) is tried once more with the margin a lattice step wider; if that fails too, the piece
+            // keeps its floor, counted
+            auto cutPiece = [&](std::size_t p)
+            {
+                if (!tryCut(p, delta) && tryCut(p, delta + 1.0))
+                    cutCount[p].wider = 1;
+            };
+            for (std::size_t p = 0; p < piecesBefore; ++p)
+                cutPiece(p);
+
+            // per join row: 0 joined, 1 a floor gone (its face holds nothing that stays), 2 parted (no part that
+            // holds one floor is joined by shared borders to a part that holds the other)
+            auto inLoop = [](std::vector<Place> const& pts, std::int64_t px2, std::int64_t py2)
+            {
+                bool in = false;
+                for (std::size_t i = 0, j = pts.size() - 1; i < pts.size(); j = i++)
+                {
+                    double const xi = double(pts[i].x * 2);
+                    double const yi = double(pts[i].y * 2);
+                    double const xj = double(pts[j].x * 2);
+                    double const yj = double(pts[j].y * 2);
+                    if ((yi > double(py2)) != (yj > double(py2)) &&
+                        double(px2) < (xj - xi) * (double(py2) - yi) / (yj - yi) + xi)
+                        in = !in;
+                }
+                return in;
+            };
+            auto judge = [&]()
+            {
+                std::vector<NewPiece const*> flat;
+                std::vector<std::vector<std::uint32_t>> partsOf(piecesBefore);
+                for (std::size_t p = 0; p < piecesBefore; ++p)
+                    for (NewPiece const& np : partsBy[p])
+                    {
+                        partsOf[p].push_back(std::uint32_t(flat.size()));
+                        flat.push_back(&np);
+                    }
+                UnionFind joined(flat.size());
+                std::map<std::pair<Place, Place>, std::uint32_t> owner;
+                for (std::uint32_t q = 0; q < flat.size(); ++q)
+                    for (NewLoop const& nl : flat[q]->loops)
+                        for (std::size_t k = 0; k < nl.pts.size(); ++k)
+                            owner[{ nl.pts[k], nl.pts[(k + 1) % nl.pts.size()] }] = q;
+                for (auto const& [edge, q] : owner)
+                {
+                    auto const it = owner.find({ edge.second, edge.first });
+                    if (it != owner.end() && it->second != q)
+                        joined.Unite(q, it->second);
+                }
+                // the part holding a floor's probe, else -1
+                auto inside = [&](int before, std::pair<std::int64_t, std::int64_t> const& probe) -> int
+                {
+                    for (std::uint32_t q : partsOf[std::size_t(before)])
+                    {
+                        auto const& ls = flat[q]->loops;
+                        bool in = inLoop(ls[0].pts, probe.first, probe.second);
+                        for (std::size_t l = 1; l < ls.size() && in; ++l)
+                            in = !inLoop(ls[l].pts, probe.first, probe.second);
+                        if (in)
+                            return int(q);
+                    }
+                    return -1;
+                };
+                // the parts that hold some of a floor's face
+                auto holding = [&](int before, std::uint32_t g)
+                {
+                    std::vector<std::uint32_t> hold;
+                    Face const& f = faces[g];
+                    C2::Paths64 const tri = { { C2::Point64(pt[f.p[0]].x, pt[f.p[0]].y),
+                                                C2::Point64(pt[f.p[1]].x, pt[f.p[1]].y),
+                                                C2::Point64(pt[f.p[2]].x, pt[f.p[2]].y) } };
+                    for (std::uint32_t q : partsOf[std::size_t(before)])
+                    {
+                        C2::Paths64 paths;
+                        for (NewLoop const& nl : flat[q]->loops)
+                        {
+                            C2::Path64 path;
+                            for (Place const& o : nl.pts)
+                                path.push_back(C2::Point64(o.x, o.y));
+                            paths.push_back(path);
+                        }
+                        if (C2::Area(C2::Intersect(tri, paths, C2::FillRule::NonZero)) != 0.0)
+                            hold.push_back(q);
+                    }
+                    return hold;
+                };
+                std::vector<std::uint8_t> verdict(joinRows.size(), 0);
+                for (std::size_t r = 0; r < joinRows.size(); ++r)
+                {
+                    JoinRow const& jr = joinRows[r];
+                    int const ia = inside(jr.a, jr.pa);
+                    int const ib = inside(jr.b, jr.pb);
+                    if (ia >= 0 && ib >= 0 && joined.Find(std::uint32_t(ia)) == joined.Find(std::uint32_t(ib)))
+                        continue;
+                    std::vector<std::uint32_t> const ha = holding(jr.a, jr.fa);
+                    std::vector<std::uint32_t> const hb = holding(jr.b, jr.fb);
+                    verdict[r] = (ha.empty() || hb.empty()) ? 1 : 2;
+                    for (std::uint32_t x : ha)
+                        for (std::uint32_t y : hb)
+                            if (joined.Find(x) == joined.Find(y))
+                                verdict[r] = 0;
+                }
+                return verdict;
+            };
+            std::vector<std::uint8_t> const verdict = judge();
+            int tracedParted = 0;
+            for (std::size_t r = 0; r < joinRows.size(); ++r)
+            {
+                ++stats.joinsBefore;
+                ++(verdict[r] == 0 ? stats.joinsAfter : verdict[r] == 1 ? stats.joinsGone : stats.joinsSplit);
+                if (verdict[r] == 2 && tracedParted < 3)
+                {
+                    ++tracedParted;
+                    JoinRow const& jr = joinRows[r];
+                    char text[200];
+                    std::snprintf(text, sizeof(text), "join parted by the margin at %.2f %.2f %.2f (pieces %d %d)",
+                                  jr.x0, jr.y0, jr.z0, jr.a, jr.b);
+                    stats.traceList.push_back(text);
+                }
+            }
+            std::vector<NewPiece> made;
+            for (std::size_t p = 0; p < piecesBefore; ++p)
+            {
+                CutCount const& cc = cutCount[p];
+                stats.marginKeptArea += cc.kept;
+                for (int k = 0; k < 5; ++k)
+                {
+                    stats.marginRefusedBy[k] += cc.refusedBy[k];
+                    stats.marginRefused += cc.refusedBy[k];
+                }
+                stats.marginRefusedArea += cc.refusedArea;
+                stats.marginWider += cc.wider;
+                stats.narrowPieces += cc.narrow;
+                stats.narrowArea += cc.narrowArea;
+                stats.marginArea += cc.marginArea;
+                stats.marginPieces += cc.cut;
+                stats.marginParts += cc.cut ? partsBy[p].size() : 0;
+                made.insert(made.end(), partsBy[p].begin(), partsBy[p].end());
+            }
+
+            // the stage again from what was made; flags of the tile's edge kept, junctions counted again
+            std::map<Place, std::uint8_t> edgeFlag;
+            for (std::size_t id = 0; id < placeOf.size(); ++id)
+                edgeFlag[placeOf[id]] = std::uint8_t(st.flags[id] & MeshStage::POINT_TILE_EDGE);
+            st.points.clear();
+            st.flags.clear();
+            st.pieces.clear();
+            out.sides.clear();
+            pointId.clear();
+            std::vector<std::uint32_t> use;
+            stats.piecesGround = 0;
+            stats.piecesSteep = 0;
+            stats.loops = 0;
+            stats.areaGround = 0.0;
+            stats.areaSteep = 0.0;
+            for (NewPiece const& np : made)
+            {
+                MeshStage::Piece piece;
+                piece.area = np.area;
+                std::vector<std::vector<std::uint8_t>> sides;
+                std::int64_t a2 = 0;
+                std::vector<std::uint32_t> all;
+                for (NewLoop const& nl : np.loops)
+                {
+                    std::vector<std::uint32_t> ids;
+                    for (std::size_t k = 0; k < nl.pts.size(); ++k)
+                    {
+                        Place const& q = nl.pts[k];
+                        Place const& r = nl.pts[(k + 1) % nl.pts.size()];
+                        a2 += (q.x - ox) * (r.y - oy) - (r.x - ox) * (q.y - oy);
+                        auto const [it, fresh] = pointId.try_emplace(q, std::uint32_t(st.flags.size()));
+                        if (fresh)
+                        {
+                            st.points.push_back(float(double(q.x) * h));
+                            st.points.push_back(float(double(q.y) * h));
+                            st.points.push_back(float(double(q.z) * ch));
+                            auto const f = edgeFlag.find(q);
+                            st.flags.push_back(f != edgeFlag.end() ? f->second : 0);
+                            use.push_back(0);
+                        }
+                        ids.push_back(it->second);
+                    }
+                    all.insert(all.end(), ids.begin(), ids.end());
+                    piece.loops.push_back(ids);
+                    sides.push_back(nl.sides);
+                    ++stats.loops;
+                }
+                std::sort(all.begin(), all.end());
+                all.erase(std::unique(all.begin(), all.end()), all.end());
+                for (std::uint32_t q : all)
+                    ++use[q];
+                bool const steep = np.area == 16;
+                (steep ? stats.areaSteep : stats.areaGround) += double(a2) * 0.5 * h * h;
+                ++(steep ? stats.piecesSteep : stats.piecesGround);
+                st.pieces.push_back(piece);
+                out.sides.push_back(sides);
+            }
+            for (std::size_t q = 0; q < use.size(); ++q)
+                if (use[q] >= 3)
+                    st.flags[q] |= MeshStage::POINT_JUNCTION;
+            stats.pieces = st.pieces.size();
+            stats.points = st.flags.size();
+
+            // steep pieces' points and their borders with ground
+            std::map<std::pair<std::uint32_t, std::uint32_t>, std::uint32_t> edgeOwner;
+            for (std::uint32_t q = 0; q < st.pieces.size(); ++q)
+                for (auto const& ids : st.pieces[q].loops)
+                    for (std::size_t k = 0; k < ids.size(); ++k)
+                        edgeOwner[{ ids[k], ids[(k + 1) % ids.size()] }] = q;
+            for (auto const& [edge, q] : edgeOwner)
+            {
+                auto const it = edgeOwner.find({ edge.second, edge.first });
+                if (it == edgeOwner.end() || it->second == q)
+                    continue;
+                if (st.pieces[q].area == 16 && st.pieces[it->second].area != 16)
+                {
+                    ++stats.steepPlainEdges;
+                    double const dx = double(st.points[edge.first * 3] - st.points[edge.second * 3]);
+                    double const dy = double(st.points[edge.first * 3 + 1] - st.points[edge.second * 3 + 1]);
+                    stats.steepPlainLength += std::sqrt(dx * dx + dy * dy);
+                }
+            }
+            for (auto const& piece : st.pieces)
+                if (piece.area == 16)
+                    for (auto const& ids : piece.loops)
+                        stats.steepPoints += ids.size();
+        }
+
         // the header
         st.params = { { "cell", params.cell },
                       { "cellHeight", params.cellHeight },
@@ -3665,6 +4428,25 @@ namespace MMAP::MeshPieces
                     (K(b, 0) - K(a, 0)) * (K(c, 1) - K(a, 1)) - (K(b, 1) - K(a, 1)) * (K(c, 0) - K(a, 0));
                 return v > 0 ? 1 : v < 0 ? -1 : 0;
             };
+            auto F = [&](std::uint32_t p) { return &stage.points[std::size_t(p) * 3]; };
+            auto orientF = [&](std::uint32_t a, std::uint32_t b, std::uint32_t c)
+            { return MeshStage::orient2d(F(a), F(b), F(c)); };
+            auto cross = [](auto const& turn, S const& s, S const& t)
+            { return turn(s.a, s.b, t.a) * turn(s.a, s.b, t.b) < 0 && turn(t.a, t.b, s.a) * turn(t.a, t.b, s.b) < 0; };
+            // p on one line with seg's float32 ends and strictly between them (differences of floats are exact in
+            // doubles)
+            auto insideF = [&](S const& seg, std::uint32_t p)
+            {
+                if (orientF(seg.a, seg.b, p) != 0)
+                    return false;
+                float const* a = F(seg.a);
+                float const* b = F(seg.b);
+                float const* c = F(p);
+                double const bx = double(b[0]) - double(a[0]);
+                double const by = double(b[1]) - double(a[1]);
+                double const along = (double(c[0]) - double(a[0])) * bx + (double(c[1]) - double(a[1])) * by;
+                return along > 0.0 && along < bx * bx + by * by;
+            };
             std::set<std::pair<std::uint32_t, std::uint32_t>> tested;
             for (auto const& [cell, list] : cells)
                 for (std::size_t i = 0; i < list.size(); ++i)
@@ -3675,8 +4457,7 @@ namespace MMAP::MeshPieces
                         if (!tested.insert({ std::min(list[i], list[j]), std::max(list[i], list[j]) }).second)
                             continue;
                         bool const share = s.a == t.a || s.a == t.b || s.b == t.a || s.b == t.b;
-                        if (!share && orient(s.a, s.b, t.a) * orient(s.a, s.b, t.b) < 0 &&
-                            orient(t.a, t.b, s.a) * orient(t.a, t.b, s.b) < 0)
+                        if (!share && (cross(orient, s, t) || cross(orientF, s, t)))
                         {
                             ++check.crossings;
                             note("piece " + std::to_string(pi) + ": segments " + std::to_string(s.a) + "-" +
@@ -3697,7 +4478,7 @@ namespace MMAP::MeshPieces
                                                       stage.points[seg.b * std::size_t(3) + 1] };
                                 double const Pp[2] = { stage.points[p * std::size_t(3)],
                                                        stage.points[p * std::size_t(3) + 1] };
-                                if (MeshStage::latticeInside(A, B, Pp, half))
+                                if (MeshStage::latticeInside(A, B, Pp, half) || insideF(seg, p))
                                 {
                                     ++check.onSegment;
                                     note("piece " + std::to_string(pi) + ": point " + std::to_string(p) +
@@ -3930,6 +4711,40 @@ namespace MMAP::MeshPieces
             sum.smallGroups += s.smallGroups;
             sum.stepNoJoin += s.stepNoJoin;
             sum.clustersAlone += s.clustersAlone;
+            sum.piecesBefore += s.piecesBefore;
+            sum.pointsBefore += s.pointsBefore;
+            sum.straightChains += s.straightChains;
+            sum.straightKept += s.straightKept;
+            sum.straightLost += s.straightLost;
+            sum.straightGained += s.straightGained;
+            sum.marginPieces += s.marginPieces;
+            sum.marginParts += s.marginParts;
+            sum.marginArea += s.marginArea;
+            sum.marginKeptArea += s.marginKeptArea;
+            sum.marginRefused += s.marginRefused;
+            for (int k = 0; k < 5; ++k)
+                sum.marginRefusedBy[k] += s.marginRefusedBy[k];
+            sum.marginWider += s.marginWider;
+            sum.marginRefusedArea += s.marginRefusedArea;
+            sum.narrowPieces += s.narrowPieces;
+            sum.narrowArea += s.narrowArea;
+            sum.joinsBefore += s.joinsBefore;
+            sum.joinsAfter += s.joinsAfter;
+            sum.joinsGone += s.joinsGone;
+            sum.joinsSplit += s.joinsSplit;
+            sum.steepPoints += s.steepPoints;
+            sum.steepPlainEdges += s.steepPlainEdges;
+            sum.steepPlainLength += s.steepPlainLength;
+            sum.piecesSteep += s.piecesSteep;
+            sum.areaGround += s.areaGround;
+            sum.areaSteep += s.areaSteep;
+            sum.smallArea += s.smallArea;
+            sum.areaDropped += s.areaDropped;
+            sum.coverArea += s.coverArea + s.coverDroppedArea + s.coverSliverArea + s.pinchCutArea;
+            sum.areaHidden += s.areaHidden;
+            sum.areaLiquid += s.areaLiquid;
+            sum.areaSteepLeft += s.areaSteepLeft;
+            sum.areaRule6 += s.areaRule6;
         }
         char line[2048];
         std::snprintf(
@@ -3974,8 +4789,36 @@ namespace MMAP::MeshPieces
             (unsigned long long)sum.pairsWideCutBins[3], (unsigned long long)sum.pairsWideCutBins[4]);
         // the seconds only in the printed line: two runs write the same report
         std::printf("pieces %s; %.1f s\n", line, seconds);
+        char lineB[2048];
+        std::snprintf(
+            lineB, sizeof(lineB),
+            "sum b: pieces %llu before the margin, %llu after; points %llu, %llu; chains straightened %llu, kept "
+            "within the snap %llu; straightening took %.1f sq yd, gave %.1f; margin: %llu pieces cut into %llu, "
+            "%.1f sq yd gone, %.1f kept beside a piece or the box; narrow: %llu pieces gone, %.1f sq yd; cut a "
+            "lattice step wider %llu; refused %llu (%.1f sq yd; a loop of no area %llu, shared point %llu, double "
+            "place %llu, crossing %llu, on "
+            "segment %llu); joins before %llu, after %llu, a floor gone %llu, parted "
+            "%llu; steep %llu pieces, "
+            "%llu points, %.1f sq yd, steep/plain edges %llu, %.1f yd; ground %.1f sq yd; lost: small groups %.1f, "
+            "dropped faces %.1f, cover cut %.1f, folded %.1f; not yet: under liquid %.1f, liquid %.1f; steep left "
+            "%.1f; rule 6 %.1f",
+            (unsigned long long)sum.piecesBefore, (unsigned long long)sum.pieces, (unsigned long long)sum.pointsBefore,
+            (unsigned long long)sum.points, (unsigned long long)sum.straightChains,
+            (unsigned long long)sum.straightKept, sum.straightLost, sum.straightGained,
+            (unsigned long long)sum.marginPieces, (unsigned long long)sum.marginParts, sum.marginArea,
+            sum.marginKeptArea, (unsigned long long)sum.narrowPieces, sum.narrowArea,
+            (unsigned long long)sum.marginWider, (unsigned long long)sum.marginRefused, sum.marginRefusedArea,
+            (unsigned long long)sum.marginRefusedBy[0], (unsigned long long)sum.marginRefusedBy[1],
+            (unsigned long long)sum.marginRefusedBy[2], (unsigned long long)sum.marginRefusedBy[3],
+            (unsigned long long)sum.marginRefusedBy[4], (unsigned long long)sum.joinsBefore,
+            (unsigned long long)sum.joinsAfter, (unsigned long long)sum.joinsGone, (unsigned long long)sum.joinsSplit,
+            (unsigned long long)sum.piecesSteep, (unsigned long long)sum.steepPoints, sum.areaSteep,
+            (unsigned long long)sum.steepPlainEdges, sum.steepPlainLength, sum.areaGround, sum.smallArea,
+            sum.areaDropped, sum.coverArea, sum.areaFolded, sum.areaHidden, sum.areaLiquid, sum.areaSteepLeft,
+            sum.areaRule6);
+        std::printf("pieces %s\n", lineB);
         std::ofstream file(set + "/pieces-report.txt", std::ios::binary);
-        file << report << line << "\n";
+        file << report << line << "\n" << lineB << "\n";
         return ok;
     }
 } // namespace MMAP::MeshPieces

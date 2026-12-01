@@ -110,6 +110,19 @@
 //    height, along each stretch with one thing across (open, the tile's box,
 //    another piece), the same way from either side so that neighbours keep the
 //    same points.
+// 9. Part b (params.finish). A chain of a loop between fixed points (a change of
+//    what lies across, a tile corner, a place of three regions) is straightened
+//    within params.straighten seen from above, or params.straightenSteep where
+//    it parts steep from plain terrain, and params.lineHeight in height; a piece
+//    whose straightened loops fail the check or fold keeps its chains within
+//    the snap (a round at a time: a chain is shared, so its neighbour changes
+//    alike). Then what lies within params.margin of an open border seen from
+//    above goes, except within params.margin of a border with another piece or
+//    the tile's box, where both sides keep their points (so neighbours and
+//    tiles keep sharing them); a part narrower than twice the margin goes
+//    whole. The cut is Clipper2's (deps/clipper2), on the lattice; a new corner
+//    takes its height from the faces of its region. A piece whose cut fails
+//    the check stays as it was.
 // The header's field report counts what was dropped, joined, moved and cut, by
 // cause (PA.13).
 namespace MMAP::MeshPieces
@@ -129,8 +142,8 @@ namespace MMAP::MeshPieces
                                         // edge cuts it
         double gap = 0.3;               // yd, seen from above: a gap between open edges this wide is crossed
         double step = 1.07;             // yd: the height a join or a gap may cross
-        double margin = 0.53;           // yd: how deep a lower floor under a nosing is trimmed
-                                        // (and part b's margin)
+        double margin = 0.53;           // yd: what goes along an open border (part b), and how
+                                        // deep a lower floor under a nosing is trimmed
         double realArea = 4.0;          // sq yd: a group that reaches nothing and is smaller goes
         double straighten = 0.21;       // yd: part b's straightening
         double straightenSteep = 1.0;   // yd: and between steep and plain terrain
@@ -143,6 +156,7 @@ namespace MMAP::MeshPieces
         double cell = 1.0 / 30.0;       // yd: the header's cell; points lie on half of it across
         double cellHeight = 1.0 / 30.0; // yd: and on this up
         std::uint8_t steep = STEEP_KEEP;
+        bool finish = true; // part b: straighten and cut the margin (off: part a's loops, for its selftest)
     };
 
     // a parameter by its command-line name (snap, gap, step, margin, real-area,
@@ -252,7 +266,7 @@ namespace MMAP::MeshPieces
         double areaGround = 0.0; // sq yd inside the box, of the pieces
         double areaSteep = 0.0;
         std::vector<Cluster> clusterList;
-        std::vector<std::string> traceList; // unbalanced borders and one-fan pinches, the first of each
+        std::vector<std::string> traceList; // first places: unbalanced borders, pinches, refused cuts, parted joins
         std::uint64_t coverCuts = 0;        // faces cut where a floor they are joined to lies over them within the step
         double coverArea = 0.0;             // sq yd so given way (the lower floor's, and buried ends)
         std::uint64_t borderWelds = 0;      // places moved onto another's within the snap, heights within the step
@@ -275,6 +289,34 @@ namespace MMAP::MeshPieces
         // wide cut pairs: overlap to the margin, deeper; gap to params.gap, to the margin, wider; touch
         std::uint64_t pairsWideCutBins[6] = { 0, 0, 0, 0, 0, 0 };
         std::vector<std::string> cutList; // the widest cut pairs
+        // part b (9) and the areas by cause it reports
+        double areaRule6 = 0.0;         // sq yd of class none by rule 6 ("no way up"), inside the box
+        double areaSteepLeft = 0.0;     // steep left out (--steep none)
+        std::uint64_t piecesBefore = 0; // pieces and points before the margin
+        std::uint64_t pointsBefore = 0;
+        std::uint64_t straightChains = 0; // chains straightened within params.straighten(Steep)
+        std::uint64_t straightKept = 0;   // chains kept within the snap: their piece failed the check
+        double straightLost = 0.0;        // sq yd the straightening took from loops
+        double straightGained = 0.0;      // and gave to them
+        std::uint64_t marginPieces = 0;   // pieces the margin cut
+        std::uint64_t marginParts = 0;    // the pieces they became
+        double marginArea = 0.0;          // sq yd within the margin of an open border, gone
+        double marginKeptArea = 0.0;      // within it, but also within the margin of another piece or the box: kept
+        std::uint64_t marginRefused = 0;  // pieces left uncut: the cut failed the check
+        // of them by the first fault: a loop of no area, a shared point, a double place, a crossing, a point
+        // on a segment
+        std::uint64_t marginRefusedBy[5] = { 0, 0, 0, 0, 0 };
+        double marginRefusedArea = 0.0;    // what their cut would have taken
+        std::uint64_t narrowPieces = 0;    // pieces gone whole under the margin
+        double narrowArea = 0.0;           // sq yd of parts narrower than twice the margin, gone
+        std::uint64_t joinsBefore = 0;     // join rows whose floors were one piece or shared a border before it
+        std::uint64_t joinsAfter = 0;      // of them, floors still joined after it
+        std::uint64_t joinsGone = 0;       // of them, a floor's face holds nothing that stays
+        std::uint64_t joinsSplit = 0;      // of them, both floors stay but apart
+        std::uint64_t marginWider = 0;     // pieces cut a lattice step wider after a cut that failed the check
+        std::uint64_t steepPoints = 0;     // loop points of steep pieces
+        std::uint64_t steepPlainEdges = 0; // loop edges of steep pieces with a ground piece across
+        double steepPlainLength = 0.0;     // yd seen from above
 
         std::string Json() const;
     };
@@ -291,7 +333,9 @@ namespace MMAP::MeshPieces
     void build(Input const& in, Result& out);
 
     // What stage 3 needs of a stage's loops, checked from the stage alone on the
-    // lattice of step `half`
+    // lattice of step `half` and on the stored float32 points, which stage 3 turns
+    // exactly (orient2d): a point the lattice puts beside a long segment can lie on
+    // it or across it once rounded
     struct Check
     {
         std::uint64_t crossings = 0;    // two segments of a piece cross
