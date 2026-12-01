@@ -33,8 +33,9 @@
 // and PA.31): the walkable faces of a tile's classes (floor and steep by the
 // final class) merged into few large pieces that need not be convex, written as
 // a stage file (stage "pieces": points, flags, pieces with an outer loop and
-// holes) that stage 3 triangulates. Obstacles are not cut out; liquids and the
-// floor under them make no piece yet (PA144). No game types: the selftest is
+// holes) that stage 3 triangulates. Obstacles and what lies within a bot's height
+// over a floor are cut out (8); liquids and the floor under them make no piece
+// yet (PA144 part c). No game types: the selftest is
 // tests/mesh-pieces-selftest.cpp.
 //
 // What is read: the tile's face and classes files and those of the tiles round
@@ -125,16 +126,27 @@
 //    edges and holes come out of the merge as without obstacles, and the floor ends at an obstacle as at any
 //    open border; along a strip the margin (9) counts from the obstacle's line, so a wall gets the margin and no
 //    more (two walls 1.2 yd apart keep a passage).
+//    Head room (PA144 part b) is cut the same way: a floor, hidden or steep face of another level that shares no
+//    corner with a floor face and lies over it by at most params.height takes the floor under it, seen from above
+//    its triangle (a floor above, a stair, a building's floor over terrain; terrain over a model's floor: the upper
+//    wins, counted), at joins too. Heights are compared on the two planes, so two faces that cross (a ramp rising
+//    out of terrain) are both cut at the line where their heights are equal, and the weld joins them there: one
+//    surface. Two faces within the snap of each other wherever they overlap cut nothing. A ceiling is not grown:
+//    an open edge along its cut gets no margin (9).
 // 9. Part b (params.finish). A chain of a loop between fixed points (a change of
 //    what lies across, a tile corner, a place of three regions) is straightened
 //    within params.straighten seen from above, or params.straightenSteep where
-//    it parts steep from plain terrain, and params.lineHeight in height; a piece
+//    it parts steep from plain terrain, and params.lineHeight in height; an open
+//    chain only outward, the floor growing by the snap at most (an obstacle's
+//    outline loses its notches: a fence of poles is one rectangle; a thin hole
+//    does not fold); a piece
 //    whose straightened loops fail the check or fold keeps its chains within
 //    the snap (a round at a time: a chain is shared, so its neighbour changes
 //    alike). Then what lies within params.margin of an open border seen from
 //    above goes, except within params.margin of a border with another piece or
 //    the tile's box, where both sides keep their points (so neighbours and
-//    tiles keep sharing them); a part narrower than twice the margin goes
+//    tiles keep sharing them), and none along a ceiling's cut (8, head room:
+//    not grown); a part narrower than twice the margin goes
 //    whole. The cut is Clipper2's (deps/clipper2), on the lattice; a new corner
 //    takes its height from the faces of its region; the margin's corners are
 //    mitred up to twice the margin (a square pillar's hole has 4 points). A cut
@@ -343,6 +355,13 @@ namespace MMAP::MeshPieces
         std::uint64_t obstacleGone = 0;       // of them, nothing is left
         double obstacleArea = 0.0;            // sq yd of floor under them, gone
         std::uint64_t passedFaces = 0;        // faces of class none a connection passes: no obstacle
+        std::uint64_t headFaces = 0;          // floor and steep faces that cut a floor under them (8, PA144 part b)
+        std::uint64_t headFloors = 0;         // floor faces they cut
+        std::uint64_t headGone = 0;           // of them, nothing is left
+        std::uint64_t headCrossCuts = 0;      // cuts where floor and ceiling cross: from the line where they meet
+        double headArea = 0.0;                // sq yd of floor under them, gone
+        double headTerrainArea = 0.0;         // of it, a model's floor under terrain (the upper wins)
+        std::uint64_t ceilingEdges = 0;       // open edges along a ceiling's cut: no margin (10)
         std::uint64_t steepPoints = 0;        // loop points of steep pieces
         std::uint64_t steepPlainEdges = 0;    // loop edges of steep pieces with a ground piece across
         double steepPlainLength = 0.0;        // yd seen from above
