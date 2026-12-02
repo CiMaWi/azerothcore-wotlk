@@ -158,6 +158,9 @@
         "src/tools/mmaps_generator/MeshPointsCheck.cpp",
         "src/tools/mmaps_generator/MeshRules.cpp",
         "src/tools/mmaps_generator/MeshStage.cpp",
+        "src/tools/mmaps_generator/MeshClasses.cpp",
+        "src/tools/mmaps_generator/MeshFaceHeights.cpp",
+        "src/tools/mmaps_generator/MeshFaces.cpp",
         "src/tools/mmaps_generator/MeshTriangles.cpp",
         "src/tools/mmaps_generator/MeshTrianglesCheck.cpp",
         "deps/recastnavigation/Recast/Source/Recast.cpp",
@@ -174,6 +177,36 @@
       "success": "mesh-triangles: \\d+ passed, 0 failed"
     },
     {
+      "file": "mesh-face-heights-selftest.cpp",
+      "includes": [
+        "src/tools/mmaps_generator",
+        "deps/recastnavigation/Recast/Include"
+      ],
+      "sources": [
+        "src/tools/mmaps_generator/MeshBorders.cpp",
+        "src/tools/mmaps_generator/MeshClasses.cpp",
+        "src/tools/mmaps_generator/MeshFaces.cpp",
+        "src/tools/mmaps_generator/MeshPoints.cpp",
+        "src/tools/mmaps_generator/MeshPointsCheck.cpp",
+        "src/tools/mmaps_generator/MeshRules.cpp",
+        "src/tools/mmaps_generator/MeshStage.cpp",
+        "src/tools/mmaps_generator/MeshFaceHeights.cpp",
+        "src/tools/mmaps_generator/MeshTriangles.cpp",
+        "src/tools/mmaps_generator/MeshTrianglesCheck.cpp",
+        "deps/recastnavigation/Recast/Source/Recast.cpp",
+        "deps/recastnavigation/Recast/Source/RecastAlloc.cpp",
+        "deps/recastnavigation/Recast/Source/RecastArea.cpp",
+        "deps/recastnavigation/Recast/Source/RecastAssert.cpp",
+        "deps/recastnavigation/Recast/Source/RecastFilter.cpp",
+        "deps/recastnavigation/Recast/Source/RecastRasterization.cpp"
+      ],
+      "flags": [
+        "/O2"
+      ],
+      "args": [],
+      "success": "mesh-face-heights: \\d+ passed, 0 failed"
+    },
+    {
       "file": "mesh-polygons-selftest.cpp",
       "includes": [
         "src/tools/mmaps_generator",
@@ -187,6 +220,9 @@
         "src/tools/mmaps_generator/MeshPointsCheck.cpp",
         "src/tools/mmaps_generator/MeshRules.cpp",
         "src/tools/mmaps_generator/MeshStage.cpp",
+        "src/tools/mmaps_generator/MeshClasses.cpp",
+        "src/tools/mmaps_generator/MeshFaceHeights.cpp",
+        "src/tools/mmaps_generator/MeshFaces.cpp",
         "src/tools/mmaps_generator/MeshTriangles.cpp",
         "src/tools/mmaps_generator/MeshTrianglesCheck.cpp",
         "deps/recastnavigation/Recast/Source/Recast.cpp",

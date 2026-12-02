@@ -35,6 +35,7 @@
 // over the tolerance; a changed triangle is weighed again over its own cells only, never the piece.
 
 #include "MeshTriangles.h"
+#include "MeshFaceHeights.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -1046,13 +1047,6 @@ namespace MMAP::MeshTriangles
     // ---------------------------------------------------------------------------------------------------------
     // The floor: the rule's own arithmetic and the heights file by piece and row
 
-    namespace
-    {
-        // yd2: a place that makes a larger triangle with a border edge is far beyond what the file's arithmetic
-        // can turn over (its rounding stays below 1e-6 yd2 anywhere on a map), so it is not asked
-        constexpr double THIN_AREA = 1e-4;
-    }
-
     double surfaceAt(float const* a, float const* b, float const* c, float const* place)
     {
         // from the corner lowest in x, then y: the same sums whichever corner the triangle starts from
@@ -1257,6 +1251,7 @@ namespace MMAP::MeshTriangles
                         }
                     }
                     j.error = std::fabs(surfaceAt(a, b, c, place) - Height(j.slot));
+                    j.height = Height(j.slot);
                     out.push_back(j);
                 }
             }
@@ -1285,6 +1280,7 @@ namespace MMAP::MeshTriangles
             std::int32_t col = 0;
             std::uint8_t where = 0;         // as JudgedCell's, on the triangle as it was weighed
             std::uint8_t index = 0;
+            double height = 0.0;            // yd: the place's height it was weighed against
         };
 
         // Which of two sets of n triangles (up to 3) is nearer the floor: -1 the first, 1 the second, 0 neither.
@@ -1337,7 +1333,7 @@ namespace MMAP::MeshTriangles
         class Fit
         {
         public:
-            Fit(Stage& out, FloorIndex const& floor, PieceMesh& mesh, TrianglesParams const& params, double tolerance,
+            Fit(Stage& out, HeightIndex const& floor, PieceMesh& mesh, TrianglesParams const& params, double tolerance,
                 FitCounts& counts)
                 : out_(out), floor_(floor), mesh_(mesh), counts_(counts), limit_(tolerance - FIT_MARGIN),
                   pairs_(params.lookAhead > 1)
@@ -1570,6 +1566,7 @@ namespace MMAP::MeshTriangles
                     s.col = c.col;
                     s.where = c.where;
                     s.index = c.index;
+                    s.height = c.height;
                 }
                 return s;
             }
@@ -1735,8 +1732,8 @@ namespace MMAP::MeshTriangles
             bool Insert(std::uint32_t t)
             {
                 Score const sc = score_[t];
-                float const place[3] = { floor_.CentreX(sc.row), floor_.CentreY(sc.col),
-                                         static_cast<float>(floor_.Height(sc.slot)) };
+                float place[3] = { 0.0f, 0.0f, static_cast<float>(sc.height) };
+                floor_.PlaceXY(sc.slot, sc.row, sc.col, place);
                 int beside = -1; // the edge of t whose triangle with the place the file would not take
                 bool ok = true;
                 Quad q;
@@ -1790,7 +1787,7 @@ namespace MMAP::MeshTriangles
             }
 
             Stage& out_;
-            FloorIndex const& floor_;
+            HeightIndex const& floor_;
             PieceMesh& mesh_;
             FitCounts& counts_;
             double limit_;
@@ -1811,8 +1808,9 @@ namespace MMAP::MeshTriangles
         };
     }
 
-    bool triangulate(Stage const& points, FloorHeights const* floor, TrianglesParams const& params,
-                     TrianglesResult& result, std::string& error)
+    // the stage with stage 1's cells (`floor`), the pieces' faces (`faces`, PA145) or neither
+    static bool triangulateOn(Stage const& points, FloorHeights const* floor, MeshFaceHeights::FaceIndex* faces,
+                              TrianglesParams const& params, TrianglesResult& result, std::string& error)
     {
         result = TrianglesResult();
         Stage& out = result.stage;
@@ -1848,17 +1846,30 @@ namespace MMAP::MeshTriangles
             if (!index.Build(*floor, points, error))
                 return false;
         }
+        else if (faces)
+            tolerance = params.heightTolerance > 0.0
+                            ? params.heightTolerance
+                            : MeshStage::param(points, "heightTolerance", MeshFaceHeights::TOLERANCE);
+        bool const fitting = floor || faces;
+        HeightIndex const& heights = faces ? static_cast<HeightIndex const&>(*faces) : index;
         PieceMesh mesh;
-        Fit fit(out, index, mesh, params, tolerance, rep.fit);
+        Fit fit(out, heights, mesh, params, tolerance, rep.fit);
+        std::vector<std::uint32_t> outline; // a piece's triangles before the fit
         for (std::uint32_t p = 0; p < points.pieces.size(); ++p)
         {
             if (!mesh.Build(out, p, error))
                 return false;
-            if (floor)
+            if (faces)
+            {
+                outline.clear();
+                mesh.Emit(outline);
+                faces->Prepare(p, out, outline);
+            }
+            if (fitting)
                 fit.Piece(p);
             std::size_t const first = out.tris.size();
             mesh.Emit(out.tris);
-            if (floor)
+            if (fitting)
                 fit.Compact(first);
             out.triPiece.resize(out.tris.size() / 3, p);
             // stage 3 keeps the stage file's rule before PA124b2 (an area in doubles on absolute coordinates): a
@@ -1881,7 +1892,7 @@ namespace MMAP::MeshTriangles
         }
         rep.triangles = out.triPiece.size();
         rep.innerPoints = out.flags.size() - points.flags.size();
-        if (floor)
+        if (fitting)
         {
             bool named = false;
             for (auto& [name, value] : out.params)
@@ -1906,12 +1917,31 @@ namespace MMAP::MeshTriangles
             result.floor = checkFloor(out, *floor, tolerance);
             out.fields.push_back({ "floor", result.floor.Json() });
         }
+        else if (faces)
+        {
+            MeshFaceHeights::Cover cover;
+            result.floor = MeshFaceHeights::checkFaces(out, *faces, tolerance, cover);
+            out.fields.push_back({ "floor", result.floor.Json() });
+            out.fields.push_back({ "faces", faces->Json(cover) });
+        }
         return true;
+    }
+
+    bool triangulate(Stage const& points, FloorHeights const* floor, TrianglesParams const& params,
+                     TrianglesResult& result, std::string& error)
+    {
+        return triangulateOn(points, floor, nullptr, params, result, error);
+    }
+
+    bool triangulate(Stage const& pieces, MeshFaceHeights::FaceIndex& faces, TrianglesParams const& params,
+                     TrianglesResult& result, std::string& error)
+    {
+        return triangulateOn(pieces, nullptr, &faces, params, result, error);
     }
 
     bool triangulate(Stage const& points, TrianglesResult& result, std::string& error)
     {
-        return triangulate(points, nullptr, TrianglesParams(), result, error);
+        return triangulateOn(points, nullptr, nullptr, TrianglesParams(), result, error);
     }
 
     bool runStage(std::string const& set, int map, std::vector<std::pair<int, int>> const& tiles,
@@ -1937,10 +1967,14 @@ namespace MMAP::MeshTriangles
             std::string const name = MeshStage::fileName(map, tileX, tileY);
             Stage points;
             FloorHeights floor;
+            std::vector<MeshFaceHeights::Tile> faceFiles;
+            MeshFaceHeights::FaceIndex faces;
             std::string error;
             bool read = MeshStage::readFile(in + "/" + name, points, error) &&
-                        (pieces || MeshStage::readFloorFile(heights + "/" + MeshStage::floorFileName(map, tileX, tileY),
-                                                            floor, error));
+                        (pieces ? MeshFaceHeights::load(set, map, tileX, tileY, faceFiles, error) &&
+                                      faces.Build(faceFiles, points, error)
+                                : MeshStage::readFloorFile(heights + "/" + MeshStage::floorFileName(map, tileX, tileY),
+                                                           floor, error));
             if (read && points.stage != params.in)
             {
                 error = in + "/" + name + " is a " + points.stage + " stage, not a " + params.in + " stage";
@@ -1949,7 +1983,8 @@ namespace MMAP::MeshTriangles
             double const readSeconds = since(start);
             auto const fitStart = Clock::now();
             TrianglesResult result;
-            if (!read || !triangulate(points, pieces ? nullptr : &floor, params, result, error))
+            if (!read || !(pieces ? triangulate(points, faces, params, result, error)
+                                  : triangulate(points, &floor, params, result, error)))
             {
                 std::printf("triangles %s: REFUSED %s\n", name.c_str(), error.c_str());
                 ok = false;
