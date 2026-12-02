@@ -135,10 +135,14 @@ namespace MMAP::MeshTiles
             Overlap o;
             o.lo = std::max(double(a.u0), double(b.u0));
             o.hi = std::min(double(a.u1), double(b.u1));
-            if (o.hi - o.lo <= 0.001)
+            // the heights 0.01 yd in from both ends, as Detour's overlapSlabs judges them: edges that only touch at
+            // an end are not linked
+            double const lo = o.lo + 0.01;
+            double const hi = o.hi - 0.01;
+            if (lo > hi)
                 return o;
-            double const d0 = b.height(o.lo) - a.height(o.lo);
-            double const d1 = b.height(o.hi) - a.height(o.hi);
+            double const d0 = b.height(lo) - a.height(lo);
+            double const d1 = b.height(hi) - a.height(hi);
             o.within = d0 * d1 < 0.0 || (std::fabs(d0) <= climb + 0.001 && std::fabs(d1) <= climb + 0.001);
             return o;
         }
@@ -185,9 +189,11 @@ namespace MMAP::MeshTiles
                count(lost) + ",\"lostYards\":" + number(lostYards) + ",\"split\":" + count(split) +
                ",\"splitYards\":" + number(splitYards) + ",\"links\":" + count(links) + ",\"joined\":" +
                count(joined) + ",\"walls\":" + count(walls) + ",\"wallYards\":" + number(wallYards) +
-               ",\"stacked\":" + count(stacked) + ",\"stackedYards\":" + number(stackedYards) + ",\"open\":" +
+               ",\"stacked\":" + count(stacked) + ",\"stackedYards\":" + number(stackedYards) +
+               ",\"fourLinks\":" + count(fourLinks) + ",\"fourLinksYards\":" + number(fourLinksYards) + ",\"open\":" +
                count(open) + ",\"polygons\":" + count(polygons) + ",\"linksJoined\":" + count(linksJoined) +
-               ",\"gridError\":" + number(gridError) + ",\"first\":\"" + quoted + "\"}";
+               ",\"gridError\":" + number(gridError) + ",\"first\":\"" + quoted + "\",\"fourLinksFirst\":\"" +
+               fourLinksFirst + "\"}";
     }
 
     bool buildTile(MeshStage::Stage const& st, TileParams const& params, std::vector<std::uint8_t>& data,
@@ -587,11 +593,15 @@ namespace MMAP::MeshTiles
 
                     // where floor continues across within the climb
                     std::vector<std::pair<double, double>> continues;
+                    std::vector<int> acrossPolys;
                     for (LineEdge const& o : across)
                     {
                         Overlap const over = overlap(edge, o, climb);
-                        if (over.within)
-                            continues.emplace_back(over.lo, over.hi);
+                        if (!over.within)
+                            continue;
+                        continues.emplace_back(over.lo, over.hi);
+                        if (std::find(acrossPolys.begin(), acrossPolys.end(), o.poly) == acrossPolys.end())
+                            acrossPolys.push_back(o.poly);
                     }
 
                     // Detour's links, each to the first portal edge of its polygon on the line that overlaps this one
@@ -657,6 +667,15 @@ namespace MMAP::MeshTiles
                         ++check.walls;
                         check.wallYards += length;
                     }
+                    else if (lost > 0.02 && partners == 4 && acrossPolys.size() > 4 && !unmatched && !beyond)
+                    {
+                        // Detour links an edge to four polygons at most (connectExtLinks): its limit, no fault
+                        ++check.fourLinks;
+                        check.fourLinksYards += lost;
+                        if (check.fourLinksFirst.empty())
+                            check.fourLinksFirst = where + ": " + number(lost) + " yd, " +
+                                                   std::to_string(acrossPolys.size()) + " polygons across";
+                    }
                     else if (lost > 0.02)
                     {
                         check.lostYards += lost;
@@ -669,11 +688,13 @@ namespace MMAP::MeshTiles
                         fault(check.stacked, where + " is also linked to floor beyond the climb (" +
                                                  std::to_string(partners) + " partner(s))");
                     }
+                    else if (partners && !unmatched && !beyond)
+                        ++check.joined; // seams overlap (PA.14): every link within the climb, the floor across covered
                     else
                     {
                         check.splitYards += length;
                         fault(check.split, where + " has " + std::to_string(partners) +
-                                               " partner(s), not one with its ends");
+                                               " partner(s), not all on the line within the climb");
                     }
                 }
             }

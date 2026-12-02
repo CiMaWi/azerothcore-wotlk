@@ -36,6 +36,7 @@ namespace MMAP::MeshPolygons
     using MeshStage::FloorHeights;
     using MeshStage::Stage;
     using MeshTriangles::FloorIndex;
+    using MeshTriangles::HeightIndex;
     using MeshTriangles::JudgedCell;
 
     namespace
@@ -132,7 +133,7 @@ namespace MMAP::MeshPolygons
         class Merger
         {
         public:
-            Merger(Stage const& st, FloorIndex const& index, std::vector<std::uint8_t> const& onLoop, double tolerance,
+            Merger(Stage const& st, HeightIndex const& index, std::vector<std::uint8_t> const& onLoop, double tolerance,
                    std::size_t cap, MergeCounts& counts)
                 : st_(st), index_(index), onLoop_(onLoop), tolerance_(tolerance), cap_(cap), counts_(counts),
                   stamp_(st.flags.size(), 0)
@@ -275,6 +276,18 @@ namespace MMAP::MeshPolygons
                 return false;
             }
 
+            // the corner at `at` is straight between three points of the tile's edge: the polygon would hold two
+            // edges on one tile side, and Detour links one edge per polygon there (findConnectingPolys)
+            bool TileLine(std::size_t at) const
+            {
+                std::size_t const n = merged_.size();
+                std::uint32_t const a = merged_[(at + n - 1) % n];
+                std::uint32_t const b = merged_[at];
+                std::uint32_t const d = merged_[(at + 1) % n];
+                auto const edge = [this](std::uint32_t i) { return (st_.flags[i] & MeshStage::POINT_TILE_EDGE) != 0; };
+                return edge(a) && edge(b) && edge(d) && MeshTriangles::orient2d(At(a), At(b), At(d)) == 0;
+            }
+
             void Join(Candidate const& cand)
             {
                 // P grows: the one of more corners (the older on a tie)
@@ -321,6 +334,11 @@ namespace MMAP::MeshPolygons
                 }
                 if (!Turns(0) || !Turns(np - 1))
                     return;
+                if (TileLine(0) || TileLine(np - 1))
+                {
+                    ++counts_.tileLine;
+                    return;
+                }
                 bool file = fileArea2(st_.points, merged_) > 0.0;
                 for (std::size_t k = 0; k < n && file; ++k)
                     file = readerTurn(At(merged_[(k + n - 1) % n]), At(merged_[k]), At(merged_[(k + 1) % n])) >= 0.0;
@@ -366,7 +384,7 @@ namespace MMAP::MeshPolygons
             }
 
             Stage const& st_;
-            FloorIndex const& index_;
+            HeightIndex const& index_;
             std::vector<std::uint8_t> const& onLoop_;
             double tolerance_;
             std::size_t cap_;
@@ -404,7 +422,7 @@ namespace MMAP::MeshPolygons
         std::pair<char const*, std::uint64_t> const counts[] = {
             { "tries", merge.tries },           { "merges", merge.merges },       { "cap", merge.cap },
             { "twice", merge.twice },           { "turn", merge.turn },           { "turnHair", merge.turnHair },
-            { "file", merge.file },             { "noStart", merge.noStart },
+            { "tileLine", merge.tileLine },     { "file", merge.file },           { "noStart", merge.noStart },
             { "floor", merge.floor },           { "keptStart", merge.keptStart }, { "otherStart", merge.otherStart },
             { "newStart", merge.newStart },     { "fans", merge.fans },           { "scanned", merge.scanned }
         };
@@ -419,140 +437,168 @@ namespace MMAP::MeshPolygons
                ",\"byCorners\":[" + by + "],\"merge\":{" + m + "}}";
     }
 
+    namespace
+    {
+        // The merge over a judge of the places (the floor's cells or the faces' places): everything of mergePolygons
+        // but the floor check and its fields
+        bool mergeOn(Stage const& tri, HeightIndex const& index, PolygonsParams const& params, PolygonsResult& result,
+                     std::string& error)
+        {
+            result = PolygonsResult();
+            if (tri.stage != "triangles" || tri.tris.size() != tri.triPiece.size() * 3 ||
+                tri.points.size() != tri.flags.size() * 3)
+            {
+                error = "the input is a " + tri.stage + " stage, not a triangles stage this reads";
+                return false;
+            }
+            double const before = MeshStage::param(tri, "heightTolerance", 0.0);
+            double const tolerance = params.heightTolerance > 0.0 ? params.heightTolerance : before;
+            if (!(tolerance > 0.0))
+            {
+                error = "no height tolerance: the triangles stage names none and none is given";
+                return false;
+            }
+            if (tolerance < before - 1e-9)
+            {
+                error = "the height tolerance " + std::to_string(tolerance) +
+                        " yd is smaller than the triangles stage's " + std::to_string(before) +
+                        ": its triangles cannot meet it";
+                return false;
+            }
+            if (params.cornerCap != 0 && (params.cornerCap < 3 || params.cornerCap > MAX_CORNERS))
+            {
+                error = "the corner cap " + std::to_string(params.cornerCap) + " is not 0 (none) or 3 to " +
+                        std::to_string(MAX_CORNERS);
+                return false;
+            }
+            std::size_t const n = tri.flags.size();
+            std::size_t const pieces = tri.pieces.size();
+            std::vector<std::uint8_t> onLoop(n, 0);
+            std::size_t base = 0; // the points stage's points: every loop point lies before it
+            for (MeshStage::Piece const& pc : tri.pieces)
+            {
+                for (auto const& loop : pc.loops)
+                {
+                    for (std::uint32_t const i : loop)
+                    {
+                        if (i >= n)
+                        {
+                            error = "a loop names point " + std::to_string(i) + ", the stage has " + std::to_string(n);
+                            return false;
+                        }
+                        onLoop[i] = 1;
+                        base = std::max<std::size_t>(base, i + 1ull);
+                    }
+                }
+            }
+            std::vector<std::vector<std::uint32_t>> byPiece(pieces);
+            for (std::size_t t = 0; t < tri.triPiece.size(); ++t)
+            {
+                std::uint32_t const p = tri.triPiece[t];
+                if (p >= pieces || tri.tris[t * 3] >= n || tri.tris[t * 3 + 1] >= n || tri.tris[t * 3 + 2] >= n)
+                {
+                    error = "triangle " + std::to_string(t) + " names a piece or a point the stage has not";
+                    return false;
+                }
+                byPiece[p].push_back(static_cast<std::uint32_t>(t));
+            }
+
+            PolygonsReport& rep = result.report;
+            std::size_t const cap = params.cornerCap ? static_cast<std::size_t>(params.cornerCap) : MAX_CORNERS;
+            std::vector<MeshStage::Poly> polys;
+            Merger merger(tri, index, onLoop, tolerance, cap, rep.merge);
+            for (std::uint32_t p = 0; p < pieces; ++p)
+                merger.Piece(p, byPiece[p], polys);
+
+            // the points: the points stage's as they are, then the inner points some polygon uses
+            Stage& out = result.stage;
+            out.map = tri.map;
+            out.tileX = tri.tileX;
+            out.tileY = tri.tileY;
+            out.stage = "polygons";
+            out.params = tri.params;
+            setParam(out, "heightTolerance", tolerance);
+            setParam(out, "cornerCap", static_cast<double>(params.cornerCap));
+            out.pieces = tri.pieces;
+            std::vector<std::uint32_t> renumber(n, NONE);
+            for (std::size_t i = 0; i < base; ++i)
+                renumber[i] = static_cast<std::uint32_t>(i);
+            for (MeshStage::Poly const& poly : polys)
+                for (std::uint32_t const v : poly.corners)
+                    if (v >= base)
+                        renumber[v] = 0;
+            out.points.assign(tri.points.begin(), tri.points.begin() + base * 3);
+            out.flags.assign(tri.flags.begin(), tri.flags.begin() + base);
+            for (std::size_t i = base; i < n; ++i)
+            {
+                if (renumber[i] == NONE)
+                    continue;
+                renumber[i] = static_cast<std::uint32_t>(out.flags.size());
+                out.points.insert(out.points.end(), tri.points.begin() + i * 3, tri.points.begin() + i * 3 + 3);
+                out.flags.push_back(tri.flags[i]);
+            }
+            out.polys = std::move(polys);
+            for (MeshStage::Poly& poly : out.polys)
+            {
+                for (std::uint32_t& v : poly.corners)
+                    v = renumber[v];
+                std::size_t const k = poly.corners.size();
+                bool inner = false;
+                for (std::size_t c = 0; c < k; ++c)
+                {
+                    inner = inner || poly.corners[c] >= base;
+                    rep.straight += MeshTriangles::orient2d(&out.points[poly.corners[(c + k - 1) % k] * 3ull],
+                                                            &out.points[poly.corners[c] * 3ull],
+                                                            &out.points[poly.corners[(c + 1) % k] * 3ull]) == 0
+                                        ? 1
+                                        : 0;
+                }
+                rep.atInner += inner ? 1 : 0;
+                rep.corners += k;
+                rep.maxCorners = std::max<std::uint64_t>(rep.maxCorners, k);
+                ++rep.byCorners[std::min<std::size_t>(k, 16) - 3];
+            }
+            rep.pieces = pieces;
+            rep.triangles = tri.triPiece.size();
+            rep.innerPoints = n - base;
+            rep.innerKept = out.flags.size() - base;
+            rep.points = out.flags.size();
+            rep.polygons = out.polys.size();
+
+            result.check = checkPolygons(tri, out);
+            for (char const* const name : { "edges", "faceHash", "links" })
+                if (std::string const* text = MeshStage::field(tri, name))
+                    out.fields.push_back({ name, *text });
+            out.fields.push_back({ "report", rep.Json() });
+            out.fields.push_back({ "check", result.check.Json() });
+            return true;
+        }
+    } // namespace
+
     bool mergePolygons(Stage const& tri, FloorHeights const& floor, PolygonsParams const& params,
                        PolygonsResult& result, std::string& error)
     {
-        result = PolygonsResult();
-        if (tri.stage != "triangles" || tri.tris.size() != tri.triPiece.size() * 3 ||
-            tri.points.size() != tri.flags.size() * 3)
-        {
-            error = "the input is a " + tri.stage + " stage, not a triangles stage this reads";
-            return false;
-        }
-        double const before = MeshStage::param(tri, "heightTolerance", 0.0);
-        double const tolerance = params.heightTolerance > 0.0 ? params.heightTolerance : before;
-        if (!(tolerance > 0.0))
-        {
-            error = "no height tolerance: the triangles stage names none and none is given";
-            return false;
-        }
-        if (tolerance < before - 1e-9)
-        {
-            error = "the height tolerance " + std::to_string(tolerance) + " yd is smaller than the triangles stage's " +
-                    std::to_string(before) + ": its triangles cannot meet it";
-            return false;
-        }
-        if (params.cornerCap != 0 && (params.cornerCap < 3 || params.cornerCap > MAX_CORNERS))
-        {
-            error = "the corner cap " + std::to_string(params.cornerCap) + " is not 0 (none) or 3 to " +
-                    std::to_string(MAX_CORNERS);
-            return false;
-        }
         FloorIndex index;
-        if (!index.Build(floor, tri, error))
+        if (!index.Build(floor, tri, error) || !mergeOn(tri, index, params, result, error))
             return false;
-        std::size_t const n = tri.flags.size();
-        std::size_t const pieces = tri.pieces.size();
-        std::vector<std::uint8_t> onLoop(n, 0);
-        std::size_t base = 0; // the points stage's points: every loop point lies before it
-        for (MeshStage::Piece const& pc : tri.pieces)
-        {
-            for (auto const& loop : pc.loops)
-            {
-                for (std::uint32_t const i : loop)
-                {
-                    if (i >= n)
-                    {
-                        error = "a loop names point " + std::to_string(i) + ", the stage has " + std::to_string(n);
-                        return false;
-                    }
-                    onLoop[i] = 1;
-                    base = std::max<std::size_t>(base, i + 1ull);
-                }
-            }
-        }
-        std::vector<std::vector<std::uint32_t>> byPiece(pieces);
-        for (std::size_t t = 0; t < tri.triPiece.size(); ++t)
-        {
-            std::uint32_t const p = tri.triPiece[t];
-            if (p >= pieces || tri.tris[t * 3] >= n || tri.tris[t * 3 + 1] >= n || tri.tris[t * 3 + 2] >= n)
-            {
-                error = "triangle " + std::to_string(t) + " names a piece or a point the stage has not";
-                return false;
-            }
-            byPiece[p].push_back(static_cast<std::uint32_t>(t));
-        }
+        result.floor = checkPolygonFloor(result.stage, floor, MeshStage::param(result.stage, "heightTolerance", 0.0));
+        result.stage.fields.push_back({ "floor", result.floor.Json() });
+        return true;
+    }
 
-        PolygonsReport& rep = result.report;
-        std::size_t const cap = params.cornerCap ? static_cast<std::size_t>(params.cornerCap) : MAX_CORNERS;
-        std::vector<MeshStage::Poly> polys;
-        Merger merger(tri, index, onLoop, tolerance, cap, rep.merge);
-        for (std::uint32_t p = 0; p < pieces; ++p)
-            merger.Piece(p, byPiece[p], polys);
-
-        // the points: the points stage's as they are, then the inner points some polygon uses
-        Stage& out = result.stage;
-        out.map = tri.map;
-        out.tileX = tri.tileX;
-        out.tileY = tri.tileY;
-        out.stage = "polygons";
-        out.params = tri.params;
-        setParam(out, "heightTolerance", tolerance);
-        setParam(out, "cornerCap", static_cast<double>(params.cornerCap));
-        out.pieces = tri.pieces;
-        std::vector<std::uint32_t> renumber(n, NONE);
-        for (std::size_t i = 0; i < base; ++i)
-            renumber[i] = static_cast<std::uint32_t>(i);
-        for (MeshStage::Poly const& poly : polys)
-            for (std::uint32_t const v : poly.corners)
-                if (v >= base)
-                    renumber[v] = 0;
-        out.points.assign(tri.points.begin(), tri.points.begin() + base * 3);
-        out.flags.assign(tri.flags.begin(), tri.flags.begin() + base);
-        for (std::size_t i = base; i < n; ++i)
-        {
-            if (renumber[i] == NONE)
-                continue;
-            renumber[i] = static_cast<std::uint32_t>(out.flags.size());
-            out.points.insert(out.points.end(), tri.points.begin() + i * 3, tri.points.begin() + i * 3 + 3);
-            out.flags.push_back(tri.flags[i]);
-        }
-        out.polys = std::move(polys);
-        for (MeshStage::Poly& poly : out.polys)
-        {
-            for (std::uint32_t& v : poly.corners)
-                v = renumber[v];
-            std::size_t const k = poly.corners.size();
-            bool inner = false;
-            for (std::size_t c = 0; c < k; ++c)
-            {
-                inner = inner || poly.corners[c] >= base;
-                rep.straight += MeshTriangles::orient2d(&out.points[poly.corners[(c + k - 1) % k] * 3ull],
-                                                        &out.points[poly.corners[c] * 3ull],
-                                                        &out.points[poly.corners[(c + 1) % k] * 3ull]) == 0
-                                    ? 1
-                                    : 0;
-            }
-            rep.atInner += inner ? 1 : 0;
-            rep.corners += k;
-            rep.maxCorners = std::max<std::uint64_t>(rep.maxCorners, k);
-            ++rep.byCorners[std::min<std::size_t>(k, 16) - 3];
-        }
-        rep.pieces = pieces;
-        rep.triangles = tri.triPiece.size();
-        rep.innerPoints = n - base;
-        rep.innerKept = out.flags.size() - base;
-        rep.points = out.flags.size();
-        rep.polygons = out.polys.size();
-
-        result.check = checkPolygons(tri, out);
-        result.floor = checkPolygonFloor(out, floor, tolerance);
-        for (char const* const name : { "edges", "links" })
-            if (std::string const* text = MeshStage::field(tri, name))
-                out.fields.push_back({ name, *text });
-        out.fields.push_back({ "report", rep.Json() });
-        out.fields.push_back({ "check", result.check.Json() });
-        out.fields.push_back({ "floor", result.floor.Json() });
+    bool mergePolygons(Stage const& tri, std::vector<MeshFaceHeights::Tile> const& faces, PolygonsParams const& params,
+                       PolygonsResult& result, std::string& error)
+    {
+        MeshFaceHeights::FaceIndex index;
+        MeshFaceHeights::Cover cover;
+        if (!prepareFaces(tri, faces, index, error) || !mergeOn(tri, index, params, result, error))
+            return false;
+        // judged again by an index made from the polygons' own fans, as a check of the file alone would
+        if (!checkPolygonFloor(result.stage, faces, MeshStage::param(result.stage, "heightTolerance", 0.0),
+                               result.floor, cover, error))
+            return false;
+        result.stage.fields.push_back({ "floor", result.floor.Json() });
+        result.stage.fields.push_back({ "faces", index.Json(cover) });
         return true;
     }
 
@@ -582,10 +628,15 @@ namespace MMAP::MeshPolygons
             std::string const name = MeshStage::fileName(map, tileX, tileY);
             Stage tri;
             FloorHeights floor;
+            std::vector<MeshFaceHeights::Tile> faceFiles;
             std::string error;
-            bool const read = MeshStage::readFile(in + "/" + name, tri, error) &&
-                              MeshStage::readFloorFile(heights + "/" + MeshStage::floorFileName(map, tileX, tileY),
-                                                       floor, error);
+            // triangles made on pieces name their faces (a faces field): the polygons are judged against them, with
+            // no heights file; the sampled route's triangles (no such field) against its heights file
+            bool read = MeshStage::readFile(in + "/" + name, tri, error);
+            bool const onFaces = read && MeshStage::field(tri, "faces") != nullptr;
+            read = read && (onFaces ? MeshFaceHeights::load(set, map, tileX, tileY, faceFiles, error)
+                                    : MeshStage::readFloorFile(
+                                          heights + "/" + MeshStage::floorFileName(map, tileX, tileY), floor, error));
             double const readSeconds = since(start);
             if (!read)
             {
@@ -595,7 +646,7 @@ namespace MMAP::MeshPolygons
             }
 
             // the pieces' size classes: the smallest class that holds the piece's area (outer loop less its holes)
-            double const cell = MeshStage::param(tri, "cell", floor.cellSize);
+            double const cell = MeshStage::param(tri, "cell", onFaces ? 0.0 : floor.cellSize);
             double const limits[CLASSES] = { 1.5 * cell * cell, 0.25, 1.0 };
             std::vector<std::uint8_t> sizeClass(tri.pieces.size(), CLASSES);
             std::uint64_t classPieces[CLASSES] = {};
@@ -623,7 +674,8 @@ namespace MMAP::MeshPolygons
                 PolygonsParams capParams = params;
                 capParams.cornerCap = cap;
                 PolygonsResult r;
-                if (!mergePolygons(tri, floor, capParams, r, error))
+                if (!(onFaces ? mergePolygons(tri, faceFiles, capParams, r, error)
+                              : mergePolygons(tri, floor, capParams, r, error)))
                 {
                     good = false;
                     fault = error;

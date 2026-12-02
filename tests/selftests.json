@@ -186,6 +186,8 @@
         "src/tools/mmaps_generator/MeshBorders.cpp",
         "src/tools/mmaps_generator/MeshClasses.cpp",
         "src/tools/mmaps_generator/MeshFaces.cpp",
+        "src/tools/mmaps_generator/MeshPolygons.cpp",
+        "src/tools/mmaps_generator/MeshPolygonsCheck.cpp",
         "src/tools/mmaps_generator/MeshPoints.cpp",
         "src/tools/mmaps_generator/MeshPointsCheck.cpp",
         "src/tools/mmaps_generator/MeshRules.cpp",

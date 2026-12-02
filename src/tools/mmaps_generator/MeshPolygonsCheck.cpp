@@ -387,4 +387,36 @@ namespace MMAP::MeshPolygons
     {
         return MeshTriangles::checkFloor(fanOf(polygons), floor, tolerance);
     }
+
+    bool prepareFaces(Stage const& triangles, std::vector<MeshFaceHeights::Tile> const& faces,
+                      MeshFaceHeights::FaceIndex& index, std::string& error)
+    {
+        if (!index.Build(faces, triangles, error))
+            return false;
+        std::vector<std::vector<std::uint32_t>> byPiece(triangles.pieces.size());
+        for (std::size_t t = 0; t < triangles.triPiece.size(); ++t)
+        {
+            std::uint32_t const p = triangles.triPiece[t];
+            if (p >= byPiece.size() || t * 3 + 2 >= triangles.tris.size())
+            {
+                error = "triangle " + std::to_string(t) + " names a piece the stage has not";
+                return false;
+            }
+            byPiece[p].insert(byPiece[p].end(), triangles.tris.begin() + t * 3, triangles.tris.begin() + t * 3 + 3);
+        }
+        for (std::uint32_t p = 0; p < byPiece.size(); ++p)
+            index.Prepare(p, triangles, byPiece[p]);
+        return true;
+    }
+
+    bool checkPolygonFloor(Stage const& polygons, std::vector<MeshFaceHeights::Tile> const& faces, double tolerance,
+                           MeshTriangles::FloorCheck& floor, MeshFaceHeights::Cover& cover, std::string& error)
+    {
+        Stage const fan = fanOf(polygons);
+        MeshFaceHeights::FaceIndex index;
+        if (!prepareFaces(fan, faces, index, error))
+            return false;
+        floor = MeshFaceHeights::checkFaces(fan, index, tolerance, cover);
+        return true;
+    }
 }

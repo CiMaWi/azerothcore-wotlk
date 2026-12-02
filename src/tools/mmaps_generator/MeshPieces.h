@@ -165,7 +165,11 @@
 //    mitred up to twice the margin (a square pillar's hole has 4 points). A cut
 //    that fails the check is tried a lattice step wider, then with the floor
 //    within the margin of each fault left as it was (four rounds); a piece whose
-//    cut still fails stays as it was. All counted.
+//    cut still fails stays as it was. All counted. Points are shared by place,
+//    but not by two pieces that both lie on the left of an edge from the point
+//    to another both hold (a level folded over itself, a sliver at a corner:
+//    stage 5 would hold it twice): the one with the shorter borders to other
+//    pieces there takes a point of its own; the floor stays (counted, PA145).
 // The header's field report counts what was dropped, joined, moved and cut, by
 // cause (PA.13).
 namespace MMAP::MeshPieces
@@ -376,6 +380,13 @@ namespace MMAP::MeshPieces
         std::uint64_t headCrossCuts = 0;      // cuts where floor and ceiling cross: from the line where they meet
         double headArea = 0.0;                // sq yd of floor under them, gone
         double headTerrainArea = 0.0;         // of it, a model's floor under terrain (the upper wins)
+        std::uint64_t overlapPoints = 0;      // points the bound after 10 gave a piece of its own (PA145)
+        double overlapArea = 0.0;             // sq yd the pieces of those points overlap seen from above, kept
+        double overlapUnlinked = 0.0;         // yd of links lost between pieces (as stage-check counts them)
+        std::uint64_t overlapLinksLost = 0;   // links lost: edges of two places whose sides name other points
+        double overlapX = 0.0;                // the first such point: x,
+        double overlapY = 0.0;                // y
+        double overlapZ = 0.0;                // and height
         std::uint64_t ceilingEdges = 0;       // open edges along a ceiling's cut: no margin (10)
         std::uint64_t waterFloorFaces = 0;    // floor faces a liquid's surface lies over (8, PA144 part c)
         std::uint64_t waterCutFaces = 0;      // liquid faces terrain lies over
@@ -420,7 +431,9 @@ namespace MMAP::MeshPieces
     // What stage 3 needs of a stage's loops, checked from the stage alone on the
     // lattice of step `half` and on the stored float32 points, which stage 3 turns
     // exactly (orient2d): a point the lattice puts beside a long segment can lie on
-    // it or across it once rounded
+    // it or across it once rounded. Across pieces: two pieces that share points p
+    // and q do not both lie on the left of p to q (stage 5 would hold that edge
+    // twice where both triangulations take it)
     struct Check
     {
         std::uint64_t crossings = 0;               // two segments of a piece cross
@@ -428,13 +441,23 @@ namespace MMAP::MeshPieces
         std::uint64_t sharedPoints = 0;            // two loops of a piece share a point, or a loop has one twice
         std::uint64_t doublePlaces = 0;            // a place seen from above holds two points of a piece
         std::uint64_t nested = 0;                  // a hole lies outside its outer loop or inside another hole
+        std::uint64_t overlapping = 0;             // two pieces both hold an edge on its left (see checkLoops)
         std::string first;                         // the first fault in words
         std::vector<std::array<double, 2>> places; // where the faults lie, seen from above
 
-        bool Ok() const { return !crossings && !onSegment && !sharedPoints && !doublePlaces && !nested; }
+        bool Ok() const
+        {
+            return !crossings && !onSegment && !sharedPoints && !doublePlaces && !nested && !overlapping;
+        }
     };
 
     Check checkLoops(MeshStage::Stage const& stage, double half);
+
+    // The bound of 9's sharing by place, after step 10 (PA145): where two pieces share points p and q and both lie
+    // on the left of p to q (checkLoops' overlapping), one of the two takes a point of its own at p, with the
+    // pieces linked to it there by a border held both ways, never the other: only the borders between the two
+    // sides at p are not linked. Into stats' overlap fields; the junction flags are recounted when a point moved
+    void separateOverlaps(MeshStage::Stage& stage, Stats& stats);
 
     // --stage pieces: per tile of the list (stage file names' x, y),
     // <set>/faces/<name>.mface and <set>/classes/<name>.mclass of the tile and of

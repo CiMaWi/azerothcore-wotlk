@@ -390,6 +390,94 @@ namespace MMAP::MeshPieces
             }
             return in;
         }
+
+        // two pieces x < y that share a point `at` and another point q, and both lie on the left of at to q:
+        // stage 5 would hold that edge twice where both triangulations take it (checkLoops, the bound after 10)
+        struct Overlap
+        {
+            std::uint32_t at, x, y, q;
+        };
+
+        // the way to q lies in the wedges of both at the point, exact on the stored float32 points. A wedge runs
+        // counter-clockwise from the edge out of the point (included) to the edge into it (not): the piece's
+        // side. One whose two edges run the same way is not judged; two wedges that do not overlap (neighbours)
+        // are not searched; pieces that overlap by a sliver, sharing no such q, pass. One per two wedges
+        std::vector<Overlap> overlapsOf(Stage const& stage)
+        {
+            std::vector<Overlap> found;
+            if (stage.pieces.size() < 2)
+                return found;
+            struct Wedge
+            {
+                std::uint32_t at, piece, out, in;
+            };
+            std::vector<Wedge> wedges;
+            for (std::uint32_t pi = 0; pi < stage.pieces.size(); ++pi)
+                for (auto const& loop : stage.pieces[pi].loops)
+                    for (std::size_t k = 0; k < loop.size(); ++k)
+                        wedges.push_back(
+                            { loop[k], pi, loop[(k + 1) % loop.size()], loop[(k + loop.size() - 1) % loop.size()] });
+            auto const order = [](Wedge const& x, Wedge const& y)
+            { return x.at != y.at ? x.at < y.at : x.piece < y.piece; };
+            std::sort(wedges.begin(), wedges.end(), order);
+            std::vector<std::vector<std::uint32_t>> pointsOf(stage.pieces.size());
+            for (Wedge const& w : wedges)
+                if (pointsOf[w.piece].empty() || pointsOf[w.piece].back() != w.at)
+                    pointsOf[w.piece].push_back(w.at);
+            auto P = [&](std::uint32_t p) { return &stage.points[std::size_t(p) * 3]; };
+            auto turn = [&](std::uint32_t a, std::uint32_t b, std::uint32_t c)
+            { return MeshStage::orient2d(P(a), P(b), P(c)); };
+            // b and c on one ray from a (differences of floats are exact in doubles; the two products alike)
+            auto ahead = [&](std::uint32_t a, std::uint32_t b, std::uint32_t c)
+            {
+                return (double(P(b)[0]) - double(P(a)[0])) * (double(P(c)[0]) - double(P(a)[0])) +
+                           (double(P(b)[1]) - double(P(a)[1])) * (double(P(c)[1]) - double(P(a)[1])) >
+                       0.0;
+            };
+            auto empty = [&](Wedge const& w) { return turn(w.at, w.out, w.in) == 0 && ahead(w.at, w.out, w.in); };
+            // the way from the wedge's point to d lies in the wedge
+            auto within = [&](Wedge const& w, std::uint32_t d)
+            {
+                int const fromOut = turn(w.at, w.out, d);
+                if (fromOut == 0 && ahead(w.at, w.out, d))
+                    return true;
+                int const fromIn = turn(w.at, w.in, d);
+                int const wide = turn(w.at, w.out, w.in);
+                if (wide > 0)
+                    return fromOut > 0 && fromIn < 0;
+                if (wide < 0)
+                    return !(fromIn == 0 && ahead(w.at, w.in, d)) && !(fromIn > 0 && fromOut < 0);
+                return fromOut > 0;
+            };
+            for (std::size_t i = 0; i < wedges.size();)
+            {
+                std::size_t j = i;
+                while (j < wedges.size() && wedges[j].at == wedges[i].at)
+                    ++j;
+                for (std::size_t a = i; a < j; ++a)
+                    for (std::size_t b = a + 1; b < j; ++b)
+                    {
+                        Wedge const& x = wedges[a];
+                        Wedge const& y = wedges[b];
+                        if (x.piece == y.piece || empty(x) || empty(y) || !(within(x, y.out) || within(y, x.out)))
+                            continue;
+                        // the points both hold (sorted: the wedges are in point order)
+                        std::vector<std::uint32_t> both;
+                        std::set_intersection(pointsOf[x.piece].begin(), pointsOf[x.piece].end(),
+                                              pointsOf[y.piece].begin(), pointsOf[y.piece].end(),
+                                              std::back_inserter(both));
+                        for (std::uint32_t q : both)
+                        {
+                            if (q == x.at || !within(x, q) || !within(y, q))
+                                continue;
+                            found.push_back({ x.at, x.piece, y.piece, q });
+                            break;
+                        }
+                    }
+                i = j;
+            }
+            return found;
+        }
     } // namespace
 
     std::string Stats::Json() const
@@ -543,6 +631,13 @@ namespace MMAP::MeshPieces
         u("headCrossCuts", headCrossCuts);
         d("headArea", headArea);
         d("headTerrainArea", headTerrainArea);
+        u("overlapPoints", overlapPoints);
+        d("overlapArea", overlapArea);
+        d("overlapUnlinked", overlapUnlinked);
+        u("overlapLinksLost", overlapLinksLost);
+        d("overlapX", overlapX);
+        d("overlapY", overlapY);
+        d("overlapZ", overlapZ);
         u("ceilingEdges", ceilingEdges);
         u("waterFloorFaces", waterFloorFaces);
         u("waterCutFaces", waterCutFaces);
@@ -5408,10 +5503,8 @@ namespace MMAP::MeshPieces
                 made.insert(made.end(), partsBy[p].begin(), partsBy[p].end());
             }
 
-            // the stage again from what was made; flags of the tile's edge kept, junctions counted again
-            std::map<Place, std::uint8_t> edgeFlag;
-            for (std::size_t id = 0; id < placeOf.size(); ++id)
-                edgeFlag[placeOf[id]] = std::uint8_t(st.flags[id] & MeshStage::POINT_TILE_EDGE);
+            // the stage again from what was made; a place on the tile's box is flagged as in 9 (a margin cut's new
+            // place there too), junctions counted again
             st.points.clear();
             st.flags.clear();
             st.pieces.clear();
@@ -5446,8 +5539,8 @@ namespace MMAP::MeshPieces
                             st.points.push_back(float(double(q.x) * h));
                             st.points.push_back(float(double(q.y) * h));
                             st.points.push_back(float(double(q.z) * ch));
-                            auto const f = edgeFlag.find(q);
-                            st.flags.push_back(f != edgeFlag.end() ? f->second : 0);
+                            bool const onBox = q.x == boxL[0] || q.x == boxL[2] || q.y == boxL[1] || q.y == boxL[3];
+                            st.flags.push_back(onBox ? MeshStage::POINT_TILE_EDGE : 0);
                             use.push_back(0);
                         }
                         ids.push_back(it->second);
@@ -5498,6 +5591,11 @@ namespace MMAP::MeshPieces
                     for (auto const& ids : piece.loops)
                         stats.steepPoints += ids.size();
         }
+
+        // the bound of 9's sharing by place (PA145): two pieces that both lie on the left of an edge from a point
+        // they share (a level folded over itself, two pieces overlapping by a sliver at a corner) do not share
+        // that point, or stage 5 holds the edge twice (separateOverlaps). The floor stays; counted
+        separateOverlaps(st, stats);
 
         // 11. the header's edge digest, in stage 1's format (MeshBorders.cpp): per side, the stage's points on the
         // tile's edge across which the neighbour tile holds floor, judged from the neighbour's own faces (those that
@@ -5588,12 +5686,15 @@ namespace MMAP::MeshPieces
             }
             std::uint64_t points[4] = { 0, 0, 0, 0 };
             std::uint64_t hash[4] = { 0, 0, 0, 0 };
+            std::set<std::array<std::uint64_t, 3>> seen; // a place once (the bound above may hold it twice)
             for (std::uint32_t i = 0; i < st.flags.size(); ++i)
             {
                 if (!(st.flags[i] & MeshStage::POINT_TILE_EDGE))
                     continue;
-                ++stats.edgePoints;
                 float const* p = &st.points[std::size_t(i) * 3];
+                if (!seen.insert({ bitsOf(p[0]), bitsOf(p[1]), bitsOf(p[2]) }).second)
+                    continue;
+                ++stats.edgePoints;
                 for (int s = 0; s < 4; ++s)
                 {
                     int const across = (s & 1) ? 0 : 1;
@@ -5844,7 +5945,234 @@ namespace MMAP::MeshPieces
                 }
             }
         }
+        // two pieces that share a point p and a point q next to p in a loop of either do not both lie on the left
+        // of p to q, or stage 5 holds that edge twice (overlapsOf; the bound after step 10 leaves none)
+        for (Overlap const& o : overlapsOf(stage))
+        {
+            ++check.overlapping;
+            note("pieces " + std::to_string(o.x) + " and " + std::to_string(o.y) + " both hold the edge from point " +
+                 std::to_string(o.at) + " to " + std::to_string(o.q));
+            place(o.at);
+        }
         return check;
+    }
+
+    // at a fault (two pieces at a point p and a point q), one side takes a copy of p or of q: of the four, the
+    // move that unlinks the shorter borders (p before q, then the later side if equal); one move per point and
+    // round, eight rounds at most. Counted: points, the pieces' overlap seen from above (once per pair, whole
+    // pieces: an upper bound), the first point, and at the end the links lost by place as stage-check counts
+    // them (an edge's sides paired off; a pair of other points is lost: where two pieces lie on one side of a
+    // third's border, only one of them keeps the link)
+    void separateOverlaps(Stage& st, Stats& stats)
+    {
+        std::set<std::pair<std::uint32_t, std::uint32_t>> pairs;
+        for (int round = 0; round < 8; ++round)
+        {
+            std::vector<Overlap> const found = overlapsOf(st);
+            if (found.empty())
+                break;
+            std::map<std::pair<std::uint32_t, std::uint32_t>, std::uint32_t> owner; // directed edge: its piece
+            for (std::uint32_t q = 0; q < st.pieces.size(); ++q)
+                for (auto const& ids : st.pieces[q].loops)
+                    for (std::size_t k = 0; k < ids.size(); ++k)
+                        owner[{ ids[k], ids[(k + 1) % ids.size()] }] = q;
+            auto length = [&](std::uint32_t a, std::uint32_t b)
+            {
+                double const dx = double(st.points[a * 3]) - double(st.points[b * 3]);
+                double const dy = double(st.points[a * 3 + 1]) - double(st.points[b * 3 + 1]);
+                return std::sqrt(dx * dx + dy * dy);
+            };
+            // the pieces linked to `from` at the point by a border held both ways, through any but `never`
+            auto groupOf = [&](std::uint32_t from, std::uint32_t never, std::uint32_t at)
+            {
+                std::vector<std::uint32_t> group = { from };
+                for (std::size_t g = 0; g < group.size(); ++g)
+                    for (auto const& ids : st.pieces[group[g]].loops)
+                        for (std::size_t k = 0; k < ids.size(); ++k)
+                        {
+                            std::uint32_t const a = ids[k];
+                            std::uint32_t const b = ids[(k + 1) % ids.size()];
+                            if (a != at && b != at)
+                                continue;
+                            auto const it = owner.find({ b, a });
+                            if (it != owner.end() && it->second != never &&
+                                std::find(group.begin(), group.end(), it->second) == group.end())
+                                group.push_back(it->second);
+                        }
+                return group;
+            };
+            // the group's borders at the point with pieces outside it (yd): what moving it unlinks
+            auto unlinks = [&](std::vector<std::uint32_t> const& group, std::uint32_t at)
+            {
+                double yards = 0.0;
+                for (std::uint32_t piece : group)
+                    for (auto const& ids : st.pieces[piece].loops)
+                        for (std::size_t k = 0; k < ids.size(); ++k)
+                        {
+                            std::uint32_t const a = ids[k];
+                            std::uint32_t const b = ids[(k + 1) % ids.size()];
+                            if (a != at && b != at)
+                                continue;
+                            auto const it = owner.find({ b, a });
+                            if (it != owner.end() && std::find(group.begin(), group.end(), it->second) == group.end())
+                                yards += length(a, b);
+                        }
+                return yards;
+            };
+            auto holds = [&](std::uint32_t piece, std::uint32_t id)
+            {
+                for (auto const& ids : st.pieces[piece].loops)
+                    if (std::find(ids.begin(), ids.end(), id) != ids.end())
+                        return true;
+                return false;
+            };
+            auto paths = [&](std::uint32_t piece)
+            {
+                C2::PathsD out;
+                for (auto const& ids : st.pieces[piece].loops)
+                {
+                    C2::PathD path;
+                    for (std::uint32_t id : ids)
+                        path.push_back(C2::PointD(double(st.points[id * 3]), double(st.points[id * 3 + 1])));
+                    out.push_back(path);
+                }
+                return out;
+            };
+            std::set<std::uint32_t> movedAt;
+            for (Overlap const& o : found)
+            {
+                if (movedAt.count(o.at))
+                    continue; // judged again in the next round
+                // a move at another point may have parted the two already
+                if (!holds(o.x, o.at) || !holds(o.y, o.at) || !holds(o.x, o.q) || !holds(o.y, o.q))
+                    continue;
+                // per point the side that unlinks less (the later if equal); q only if it has not moved
+                std::uint32_t at = o.at;
+                std::vector<std::uint32_t> moving;
+                double cut = 0.0;
+                for (std::uint32_t const pt : { o.at, o.q })
+                {
+                    if (pt == o.q && movedAt.count(o.q))
+                        continue;
+                    std::vector<std::uint32_t> ofX = groupOf(o.x, o.y, pt);
+                    std::vector<std::uint32_t> ofY = groupOf(o.y, o.x, pt);
+                    double const cutX = unlinks(ofX, pt);
+                    double const cutY = unlinks(ofY, pt);
+                    if (pt == o.at || std::min(cutX, cutY) < cut)
+                    {
+                        at = pt;
+                        cut = std::min(cutX, cutY);
+                        moving = cutX < cutY ? std::move(ofX) : std::move(ofY);
+                    }
+                }
+                movedAt.insert(at);
+                std::uint32_t const own = std::uint32_t(st.flags.size());
+                for (int c = 0; c < 3; ++c)
+                    st.points.push_back(st.points[std::size_t(at) * 3 + std::size_t(c)]);
+                st.flags.push_back(st.flags[at]);
+                // the moved pieces' edges at the point keep their owners under the new point
+                for (std::uint32_t piece : moving)
+                    for (auto& ids : st.pieces[piece].loops)
+                    {
+                        for (std::size_t k = 0; k < ids.size(); ++k)
+                        {
+                            std::uint32_t const a = ids[k];
+                            std::uint32_t const b = ids[(k + 1) % ids.size()];
+                            if (a != at && b != at)
+                                continue;
+                            auto const it = owner.find({ a, b });
+                            if (it != owner.end() && it->second == piece)
+                                owner.erase(it);
+                            owner[{ a == at ? own : a, b == at ? own : b }] = piece;
+                        }
+                        std::replace(ids.begin(), ids.end(), at, own);
+                    }
+                if (!stats.overlapPoints)
+                {
+                    stats.overlapX = double(st.points[std::size_t(own) * 3]);
+                    stats.overlapY = double(st.points[std::size_t(own) * 3 + 1]);
+                    stats.overlapZ = double(st.points[std::size_t(own) * 3 + 2]);
+                }
+                ++stats.overlapPoints;
+                if (pairs.insert({ o.x, o.y }).second)
+                    stats.overlapArea += C2::Area(C2::Intersect(paths(o.x), paths(o.y), C2::FillRule::NonZero, 4));
+            }
+        }
+        if (!pairs.empty())
+        {
+            std::vector<std::set<std::uint32_t>> piecesAt(st.flags.size());
+            for (std::uint32_t q = 0; q < st.pieces.size(); ++q)
+                for (auto const& ids : st.pieces[q].loops)
+                    for (std::uint32_t id : ids)
+                        piecesAt[id].insert(q);
+            for (std::size_t id = 0; id < st.flags.size(); ++id)
+                st.flags[id] = std::uint8_t((st.flags[id] & ~MeshStage::POINT_JUNCTION) |
+                                            (piecesAt[id].size() >= 3 ? MeshStage::POINT_JUNCTION : 0));
+            stats.points = st.flags.size();
+            // the links lost: per edge of two places (the float32 bits) its holders by way round; the ways pair
+            // off as far as they can, a pair of the same two points is linked, the other pairs are lost
+            using Place = std::array<std::uint32_t, 3>;
+            auto placeOf = [&](std::uint32_t id)
+            {
+                Place b;
+                std::memcpy(b.data(), &st.points[std::size_t(id) * 3], sizeof(b));
+                return b;
+            };
+            struct Holder
+            {
+                bool forward;
+                std::pair<std::uint32_t, std::uint32_t> ids;
+            };
+            std::map<std::pair<Place, Place>, std::vector<Holder>> holders;
+            for (auto const& piece : st.pieces)
+                for (auto const& ids : piece.loops)
+                    for (std::size_t k = 0; k < ids.size(); ++k)
+                    {
+                        std::uint32_t const a = ids[k];
+                        std::uint32_t const b = ids[(k + 1) % ids.size()];
+                        Place const pa = placeOf(a);
+                        Place const pb = placeOf(b);
+                        bool const forward = pa < pb;
+                        holders[forward ? std::make_pair(pa, pb) : std::make_pair(pb, pa)].push_back(
+                            { forward, { std::min(a, b), std::max(a, b) } });
+                    }
+            for (auto const& [edge, hs] : holders)
+            {
+                if (hs.size() < 2)
+                    continue;
+                std::vector<std::pair<std::uint32_t, std::uint32_t>> back;
+                std::size_t ahead = 0;
+                for (Holder const& h : hs)
+                    if (h.forward)
+                        ++ahead;
+                    else
+                        back.push_back(h.ids);
+                std::size_t linked = 0;
+                for (Holder const& h : hs)
+                {
+                    if (!h.forward)
+                        continue;
+                    auto const it = std::find(back.begin(), back.end(), h.ids);
+                    if (it == back.end())
+                        continue;
+                    back.erase(it);
+                    ++linked;
+                }
+                std::size_t const lost = std::min(ahead, hs.size() - ahead) - linked;
+                if (!lost)
+                    continue;
+                float x0 = 0.0f;
+                float y0 = 0.0f;
+                float x1 = 0.0f;
+                float y1 = 0.0f;
+                std::memcpy(&x0, &edge.first[0], sizeof(x0));
+                std::memcpy(&y0, &edge.first[1], sizeof(y0));
+                std::memcpy(&x1, &edge.second[0], sizeof(x1));
+                std::memcpy(&y1, &edge.second[1], sizeof(y1));
+                stats.overlapLinksLost += lost;
+                stats.overlapUnlinked += double(lost) * std::hypot(double(x1) - double(x0), double(y1) - double(y0));
+            }
+        }
     }
 
     bool runStage(std::string const& set, int map, std::vector<std::pair<int, int>> const& tiles, Params const& params,
@@ -5983,7 +6311,8 @@ namespace MMAP::MeshPieces
                 peakMegabytes ? peakMegabytes() : 0.0, written ? "" : "; NOT WRITTEN: ", written ? "" : error.c_str());
             std::printf("pieces %s: joined floors: %llu share a border at the row, %llu elsewhere; apart %llu touch, "
                         "%llu overlap, %llu gap; no piece %llu; other tile %llu; floor small %llu, liquid %llu, "
-                        "other %llu; check: crossings %llu, on segment %llu, shared points %llu, double places %llu; "
+                        "other %llu; check: crossings %llu, on segment %llu, shared points %llu, double places %llu, "
+                        "overlapping %llu; "
                         "traced: %llu, %llu, %llu, %llu; union: %llu splits, %llu inside, %llu left, %llu unbalanced; "
                         "pinches %llu (one fan %llu, rounds out %llu); folded loops %llu (%.1f sq yd); slits %llu "
                         "(%.1f sq yd), orphan holes %llu (%.1f sq yd)\n",
@@ -5994,13 +6323,14 @@ namespace MMAP::MeshPieces
                         (unsigned long long)s.rowsFloorLiquid, (unsigned long long)s.rowsFloorOther,
                         (unsigned long long)check.crossings, (unsigned long long)check.onSegment,
                         (unsigned long long)check.sharedPoints, (unsigned long long)check.doublePlaces,
-                        (unsigned long long)s.tracedCrossings, (unsigned long long)s.tracedOnSegment,
-                        (unsigned long long)s.tracedShared, (unsigned long long)s.tracedDouble,
-                        (unsigned long long)s.unionSplits, (unsigned long long)s.unionInside,
-                        (unsigned long long)s.unionLeft, (unsigned long long)s.borderUnbalanced,
-                        (unsigned long long)s.pinches, (unsigned long long)s.pinchesOneWedge,
-                        (unsigned long long)s.pinchRoundsOut, (unsigned long long)s.loopsFolded, s.areaFolded,
-                        (unsigned long long)s.slits, s.slitArea, (unsigned long long)s.orphanHoles, s.orphanHoleArea);
+                        (unsigned long long)check.overlapping, (unsigned long long)s.tracedCrossings,
+                        (unsigned long long)s.tracedOnSegment, (unsigned long long)s.tracedShared,
+                        (unsigned long long)s.tracedDouble, (unsigned long long)s.unionSplits,
+                        (unsigned long long)s.unionInside, (unsigned long long)s.unionLeft,
+                        (unsigned long long)s.borderUnbalanced, (unsigned long long)s.pinches,
+                        (unsigned long long)s.pinchesOneWedge, (unsigned long long)s.pinchRoundsOut,
+                        (unsigned long long)s.loopsFolded, s.areaFolded, (unsigned long long)s.slits, s.slitArea,
+                        (unsigned long long)s.orphanHoles, s.orphanHoleArea);
             std::printf(
                 "pieces %s: risers %llu here, %llu elsewhere, cut %llu touch, %llu overlap, %llu gap (0.5 yd and "
                 "wider: %llu, %llu, cut %llu, %llu, %llu); floor pairs %llu here, %llu elsewhere, cut %llu "
@@ -6109,6 +6439,16 @@ namespace MMAP::MeshPieces
             sum.headCrossCuts += s.headCrossCuts;
             sum.headArea += s.headArea;
             sum.headTerrainArea += s.headTerrainArea;
+            if (!sum.overlapPoints && s.overlapPoints)
+            {
+                sum.overlapX = s.overlapX;
+                sum.overlapY = s.overlapY;
+                sum.overlapZ = s.overlapZ;
+            }
+            sum.overlapPoints += s.overlapPoints;
+            sum.overlapArea += s.overlapArea;
+            sum.overlapUnlinked += s.overlapUnlinked;
+            sum.overlapLinksLost += s.overlapLinksLost;
             sum.ceilingEdges += s.ceilingEdges;
             sum.marginRefusedArea += s.marginRefusedArea;
             sum.narrowPieces += s.narrowPieces;
@@ -6221,22 +6561,26 @@ namespace MMAP::MeshPieces
             sum.areaDropped, sum.coverArea, sum.areaFolded, sum.areaHidden, sum.areaLiquid, sum.areaSteepLeft,
             sum.areaRule6);
         std::printf("pieces %s\n", lineB);
-        char lineC[900];
-        std::snprintf(lineC, sizeof(lineC),
-                      "sum obstacles: %llu faces of class none cut %llu floor faces (%llu whole), %.1f sq yd; "
-                      "%llu faces a connection passes; head room: %llu ceilings cut %llu floor faces (%llu whole), "
-                      "%.1f sq yd (%.1f of a model's floor under terrain), %llu cuts where two cross, %llu open edges "
-                      "along a ceiling; liquid: %llu pieces, %.1f sq yd; a liquid's surface cut %llu floor faces "
-                      "under it, %.1f sq yd; %llu liquid faces cut (%llu faces whole, both), %.1f sq yd under "
-                      "terrain; %.1f sq yd kept where a layer lies between",
-                      (unsigned long long)sum.obstacleFaces, (unsigned long long)sum.obstacleFloors,
-                      (unsigned long long)sum.obstacleGone, sum.obstacleArea, (unsigned long long)sum.passedFaces,
-                      (unsigned long long)sum.headFaces, (unsigned long long)sum.headFloors,
-                      (unsigned long long)sum.headGone, sum.headArea, sum.headTerrainArea,
-                      (unsigned long long)sum.headCrossCuts, (unsigned long long)sum.ceilingEdges,
-                      (unsigned long long)sum.piecesWater, sum.areaWater, (unsigned long long)sum.waterFloorFaces,
-                      sum.waterFloorArea, (unsigned long long)sum.waterCutFaces, (unsigned long long)sum.waterGone,
-                      sum.waterTerrainArea, sum.waterKeptArea);
+        char lineC[1300];
+        std::snprintf(
+            lineC, sizeof(lineC),
+            "sum obstacles: %llu faces of class none cut %llu floor faces (%llu whole), %.1f sq yd; "
+            "%llu faces a connection passes; head room: %llu ceilings cut %llu floor faces (%llu whole), "
+            "%.1f sq yd (%.1f of a model's floor under terrain), %llu cuts where two cross, %llu open edges "
+            "along a ceiling; pieces overlapping at a shared point: %llu points of their own, %.1f sq yd kept, "
+            "%llu links lost (%.1f yd), the first at %.1f %.1f %.1f; liquid: %llu pieces, %.1f sq yd; a liquid's "
+            "surface cut %llu floor faces under it, %.1f sq yd; %llu liquid faces cut (%llu faces whole, both), %.1f "
+            "sq yd under "
+            "terrain; %.1f sq yd kept where a layer lies between",
+            (unsigned long long)sum.obstacleFaces, (unsigned long long)sum.obstacleFloors,
+            (unsigned long long)sum.obstacleGone, sum.obstacleArea, (unsigned long long)sum.passedFaces,
+            (unsigned long long)sum.headFaces, (unsigned long long)sum.headFloors, (unsigned long long)sum.headGone,
+            sum.headArea, sum.headTerrainArea, (unsigned long long)sum.headCrossCuts,
+            (unsigned long long)sum.ceilingEdges, (unsigned long long)sum.overlapPoints, sum.overlapArea,
+            (unsigned long long)sum.overlapLinksLost, sum.overlapUnlinked, sum.overlapX, sum.overlapY, sum.overlapZ,
+            (unsigned long long)sum.piecesWater, sum.areaWater, (unsigned long long)sum.waterFloorFaces,
+            sum.waterFloorArea, (unsigned long long)sum.waterCutFaces, (unsigned long long)sum.waterGone,
+            sum.waterTerrainArea, sum.waterKeptArea);
         std::printf("pieces %s\n", lineC);
         char lineD[400];
         std::snprintf(lineD, sizeof(lineD),

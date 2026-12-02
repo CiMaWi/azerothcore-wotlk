@@ -21,8 +21,14 @@
 //   6. a piece whose border lies off its faces (unseeded): counted, its
 //      places judged against every face under it;
 // and the same bytes from a second run (the header's run field aside).
+// Part c (stage 4 on the same set, no heights file): the polygons stage runs
+// and its checks pass, merges (fewer polygons than triangles on the plane and
+// the hill), is judged against the faces by checkPolygonFloor on the file
+// alone, which fails a corner raised 3 yd, and gives the same bytes twice.
 #include "MeshClasses.h"
+#include "MeshFaceHeights.h"
 #include "MeshFaces.h"
+#include "MeshPolygons.h"
 #include "MeshStage.h"
 #include "MeshTriangles.h"
 #include <algorithm>
@@ -408,16 +414,67 @@ namespace
               "triangles over the gap counted: " + std::to_string(number(faces, "noFace")));
     }
 
-    // the stage's bytes without the header's run field (its seconds)
+    // the stage's bytes without the header's seconds (run, and the polygons' caps)
     std::vector<std::uint8_t> bytesOf(Stage st)
     {
-        st.fields.erase(
-            std::remove_if(st.fields.begin(), st.fields.end(), [](auto const& f) { return f.first == "run"; }),
-            st.fields.end());
+        st.fields.erase(std::remove_if(st.fields.begin(), st.fields.end(),
+                                       [](auto const& f) { return f.first == "run" || f.first == "caps"; }),
+                        st.fields.end());
         std::vector<std::uint8_t> bytes;
         std::string error;
         MeshStage::serialize(st, bytes, error);
         return bytes;
+    }
+
+    // stage 4 of the same set: the polygons from the triangles file, the faces read again, no heights file
+    void polygons(Built const& b, std::string const& set, std::vector<std::pair<int, int>> const& tiles,
+                  Stage const& tris)
+    {
+        std::string const name = MeshStage::fileName(MAP, TILE_X, TILE_Y);
+        MeshPolygons::PolygonsParams pp;
+        check(MeshPolygons::runStage(set, MAP, tiles, pp, nullptr), "the polygons stage runs and its checks pass");
+        Stage polys;
+        std::string error;
+        if (!MeshStage::readFile(set + "/polygons/" + name, polys, error))
+        {
+            check(false, "the polygons file is read: " + error);
+            return;
+        }
+        std::string const* faces = MeshStage::field(polys, "faces");
+        check(faces && number(faces, "unseeded") == 1.0, "polygons: the faces field names the unseeded piece");
+        for (Scene const& s : b.scenes)
+        {
+            std::size_t polygonsOf = 0;
+            std::size_t trianglesOf = 0;
+            for (MeshStage::Poly const& poly : polys.polys)
+                polygonsOf += poly.piece == s.piece;
+            for (std::uint32_t const p : tris.triPiece)
+                trianglesOf += p == s.piece;
+            check(polygonsOf > 0, s.name + ": polygons exist");
+            if (s.name == "plane" || s.name == "hill")
+                check(polygonsOf * 2 <= trianglesOf, s.name + ": " + std::to_string(polygonsOf) + " polygons of " +
+                                                         std::to_string(trianglesOf) + " triangles, not merged");
+        }
+        // the polygons judged against the faces from the file alone
+        std::vector<MeshFaceHeights::Tile> files;
+        MeshFaceHeights::Cover cover;
+        MeshTriangles::FloorCheck floor;
+        bool const loaded = MeshFaceHeights::load(set, MAP, TILE_X, TILE_Y, files, error);
+        check(loaded, "polygons: the faces load: " + error);
+        if (!loaded)
+            return;
+        check(MeshPolygons::checkPolygonFloor(polys, files, TOLERANCE, floor, cover, error) && floor.Ok(),
+              "polygons: checkPolygonFloor on faces passes: " + error + floor.first);
+        Stage bad = polys;
+        std::uint32_t const at = bad.pieces[b.scenes[1].piece].loops[0][4];
+        bad.points[at * 3ull + 2] += 3.0f;
+        MeshTriangles::FloorCheck mutant;
+        check(MeshPolygons::checkPolygonFloor(bad, files, TOLERANCE, mutant, cover, error) && !mutant.Ok(),
+              "polygons: a corner raised 3 yd fails checkPolygonFloor");
+        Stage again;
+        bool const twice = MeshPolygons::runStage(set, MAP, tiles, pp, nullptr) &&
+                           MeshStage::readFile(set + "/polygons/" + name, again, error);
+        check(twice && bytesOf(polys) == bytesOf(again), "polygons: a second run gives the same bytes");
     }
 } // namespace
 
@@ -449,6 +506,7 @@ int main()
         bool const twice = MeshTriangles::runStage(set, MAP, tiles, tp, nullptr) &&
                            MeshStage::readFile(set + "/triangles/" + name, again, error);
         check(twice && bytesOf(first) == bytesOf(again), "a second run gives the same bytes");
+        polygons(b, set, tiles, first);
     }
     std::error_code ec;
     std::filesystem::remove_all(set, ec);

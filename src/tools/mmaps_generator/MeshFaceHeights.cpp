@@ -426,6 +426,12 @@ namespace MMAP::MeshFaceHeights
 
     void FaceIndex::Prepare(std::uint32_t piece, Stage const& stage, std::vector<std::uint32_t> const& tris)
     {
+        // a place that becomes a point lies on the stage's lattice (x, y in half cells, z in cell heights) as the
+        // tiles stage needs it; none where the stage names no cell
+        double const half = MeshStage::param(stage, "cell", 0.0) * 0.5;
+        double const cellHeight = MeshStage::param(stage, "cellHeight", 0.0);
+        auto const snap = [](double v, double step) -> float
+        { return static_cast<float>(step > 0.0 ? std::llround(v / step) * step : v); };
         if (piece >= pieces_.size())
             pieces_.resize(piece + 1);
         PieceData& pd = pieces_[piece];
@@ -599,7 +605,7 @@ namespace MMAP::MeshFaceHeights
             }
             std::uint32_t const place = static_cast<std::uint32_t>(Places());
             kept[key(cx, cy)].push_back(place);
-            placeXY_.insert(placeXY_.end(), { corner.x, corner.y });
+            placeXY_.insert(placeXY_.end(), { snap(corner.x, half), snap(corner.y, half) });
             found.assign(1, corner.z);
             for (std::int64_t ix = grid.CellX(corner.x - hold); ix <= grid.CellX(corner.x + hold); ++ix)
             {
@@ -626,6 +632,8 @@ namespace MMAP::MeshFaceHeights
             }
             std::sort(found.begin() + 1, found.end());
             counts.layered += found.size() > 1 ? 1 : 0;
+            for (float& z : found)
+                z = snap(z, cellHeight);
             heights_.insert(heights_.end(), found.begin(), found.end());
             heightStart_.push_back(static_cast<std::uint32_t>(heights_.size()));
             minX = std::min(minX, double(corner.x));

@@ -798,20 +798,20 @@ namespace MMAP
                 continue;
             }
 
-            // the configuration the tile's header names must be the one the stage was built with
+            // the configuration's bot (height, climb and radius, in yards) must be the one the stage was built with;
+            // the lattice (cell, cell height) is the stage's own, finer than the configuration's for a pieces stage
             ResolvedMeshConfig const cfg = m_config->GetConfigForTile(mapID, tileX, tileY);
             double const cell = MeshStage::param(*stage, "cell", 0.0);
-            double const cellHeight = MeshStage::param(*stage, "cellHeight", 0.0);
-            if (std::fabs(double(cfg.cellSizeHorizontal) - cell) > 1e-4 ||
-                std::fabs(double(cfg.cellSizeVertical) - cellHeight) > 1e-4 ||
-                MeshStage::param(*stage, "walkableHeight", -1.0) != double(cfg.walkableHeight) ||
-                MeshStage::param(*stage, "walkableClimb", -1.0) != double(cfg.walkableClimb) ||
-                MeshStage::param(*stage, "walkableRadius", -1.0) != double(cfg.walkableRadius))
+            double const configCell = double(cfg.cellSizeHorizontal);
+            auto const botDiffers = [&](char const* name, int cells)
+            { return std::fabs(MeshStage::param(*stage, name, -1.0) * cell - double(cells) * configCell) > 1e-3; };
+            if (!(cell > 0.0) || botDiffers("walkableHeight", cfg.walkableHeight) ||
+                botDiffers("walkableClimb", cfg.walkableClimb) || botDiffers("walkableRadius", cfg.walkableRadius))
             {
-                printf("tiles %s: REFUSED the configuration's cell (%.6f, %.6f yd) or walkable cells (%d, %d, %d) "
-                       "are not the stage's\n",
-                       name.c_str(), cfg.cellSizeHorizontal, cfg.cellSizeVertical, cfg.walkableHeight,
-                       cfg.walkableClimb, cfg.walkableRadius);
+                printf("tiles %s: REFUSED the configuration's height, climb and radius (%.4f, %.4f, %.4f yd) are not "
+                       "the stage's\n",
+                       name.c_str(), cfg.walkableHeight * configCell, cfg.walkableClimb * configCell,
+                       cfg.walkableRadius * configCell);
                 ok = false;
                 continue;
             }

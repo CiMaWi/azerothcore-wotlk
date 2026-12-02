@@ -81,26 +81,30 @@ namespace MMAP::MeshTiles
 
     struct TilesCheck
     {
-        std::uint64_t tiles = 0;      // loaded
-        std::uint64_t notLoaded = 0;  // a tile Detour refuses
-        std::uint64_t corners = 0;    // a polygon whose corners are not the stage's, in order from corner 0
-        std::uint64_t inner = 0;      // an inner edge not linked both ways
-        std::uint64_t lost = 0;       // a portal edge where floor continues across within the climb, not linked there
-        std::uint64_t split = 0;      // any other portal edge without one partner of its ends (the tiles cut it apart)
-        std::uint64_t links = 0;      // a link not joined at an end whose tile is loaded
-        std::uint64_t joined = 0;     // portal edges joined to one partner of their ends (no fault)
-        std::uint64_t walls = 0;      // portal edges with no floor across within the climb, and no link (no fault)
-        std::uint64_t stacked = 0;    // a portal edge also linked to floor beyond the climb: a move the mesh does
-                                      // not carry (our Detour links tile edges within one climb, PA124b review)
-        std::uint64_t open = 0;       // portal edges toward a tile not loaded (no fault)
-        std::uint64_t polygons = 0;   // (no fault)
+        std::uint64_t tiles = 0;       // loaded
+        std::uint64_t notLoaded = 0;   // a tile Detour refuses
+        std::uint64_t corners = 0;     // a polygon whose corners are not the stage's, in order from corner 0
+        std::uint64_t inner = 0;       // an inner edge not linked both ways
+        std::uint64_t lost = 0;        // a portal edge where floor continues across within the climb, not linked there
+        std::uint64_t split = 0;       // any other portal edge: a link off the line's edges (the tiles cut it apart)
+        std::uint64_t links = 0;       // a link not joined at an end whose tile is loaded
+        std::uint64_t joined = 0;      // portal edges whose links all lie within the climb (no fault)
+        std::uint64_t walls = 0;       // portal edges with no floor across within the climb, and no link (no fault)
+        std::uint64_t stacked = 0;     // a portal edge also linked to floor beyond the climb: a move the mesh does
+                                       // not carry (our Detour links tile edges within one climb, PA124b review)
+        std::uint64_t fourLinks = 0;   // a portal edge with floor across in more than four polygons: Detour links
+                                       // four (its limit, no fault; the rest of the floor across is not linked)
+        std::uint64_t open = 0;        // portal edges toward a tile not loaded (no fault)
+        std::uint64_t polygons = 0;    // (no fault)
         std::uint64_t linksJoined = 0; // (no fault)
-        double lostYards = 0.0;       // the length not linked
-        double splitYards = 0.0;      // the edges' lengths (along the tile's side), as the next three
+        double lostYards = 0.0;        // the length not linked
+        double splitYards = 0.0;       // the edges' lengths (along the tile's side), as the next three
         double wallYards = 0.0;
         double stackedYards = 0.0;
-        double gridError = 0.0;       // the largest distance of a read-back corner from the stage's point
-        std::string first;            // the first fault in words
+        double fourLinksYards = 0.0;   // the length not linked at those edges
+        double gridError = 0.0;        // the largest distance of a read-back corner from the stage's point
+        std::string first;             // the first fault in words
+        std::string fourLinksFirst;    // the first edge at Detour's four links, in words (a name and numbers)
         std::vector<std::string> rows; // the first faults in words, up to MAX_ROWS
 
         static constexpr std::size_t MAX_ROWS = 20;
@@ -114,9 +118,9 @@ namespace MMAP::MeshTiles
     // polygon has the stage's corners in order within GRID_TOLERANCE, every inner edge is linked both ways, every
     // link is joined at its ends. A portal edge toward a loaded tile is judged against the neighbour's polygon edges
     // on the shared side: wherever one overlaps it at a height within the walkable climb (floor continues), Detour's
-    // links must cover that overlap (else `lost`); an edge with one partner of its ends is `joined`, one with no
-    // floor across and no link a `wall`; one also linked to floor beyond the climb `stacked` (a fault); the rest
-    // `split`.
+    // links must cover that overlap (else `lost`); an edge with no floor across and no link is a `wall`; one also
+    // linked to floor beyond the climb `stacked` (a fault); one whose links all go to the line's edges within the
+    // climb `joined`: one partner of its ends, or several where seams overlap (PA.14); the rest `split`.
     TilesCheck checkTiles(std::vector<TileInput> const& tiles, TileParams const& params);
 }
 

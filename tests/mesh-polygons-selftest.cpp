@@ -755,6 +755,37 @@ void handScenes(Totals& t)
                 }
             }
             {
+                // the same rectangle with its v = 0 side on the tile's edge: no polygon holds two edges of that
+                // side (Detour links one edge per polygon on a tile side), the straight corner is refused
+                Hand h(o, cell);
+                h.piece({ L(
+                    { { 0, 0 }, { 20, 0 }, { 40, 0 }, { 40, 10 }, { 40, 20 }, { 20, 20 }, { 0, 20 }, { 0, 10 } }) });
+                FloorHeights const fl = floorOf(h, flat);
+                std::string const name = "a flat rectangle on the tile's edge" + at;
+                if (trianglesOf(name, h.st, fl, tol, tri))
+                {
+                    std::uint32_t const a = h.P(0, 0);
+                    std::uint32_t const b = h.P(20 * k, 0);
+                    std::uint32_t const d = h.P(40 * k, 0);
+                    for (std::uint32_t const i : { a, b, d })
+                        tri.flags[i] |= MeshStage::POINT_TILE_EDGE;
+                    Merged const m = merged(name, tri, fl, 8);
+                    bool both = false;
+                    for (MeshStage::Poly const& poly : m.r.stage.polys)
+                    {
+                        std::size_t const n = poly.corners.size();
+                        for (std::size_t k = 0; k < n; ++k)
+                            both = both || (poly.corners[k] == b &&
+                                            ((poly.corners[(k + n - 1) % n] == a && poly.corners[(k + 1) % n] == d) ||
+                                             (poly.corners[(k + n - 1) % n] == d && poly.corners[(k + 1) % n] == a)));
+                    }
+                    check(m.ok && !both && m.r.report.merge.tileLine > 0,
+                          name + ": no polygon runs along the tile's edge through the straight corner (" +
+                              std::to_string(m.r.report.polygons) + " polygons, " +
+                              std::to_string(m.r.report.merge.tileLine) + " refused)");
+                }
+            }
+            {
                 // a wide stair alone: one sloped polygon
                 Hand h(o, cell);
                 h.piece({ L(rect(20, 0, 40, 30)) });

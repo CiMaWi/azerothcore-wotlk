@@ -20,7 +20,10 @@
 //      the neighbour has a portal); and a polygon whose corners are read
 //      against another corner 0, a link whose start lies on no floor;
 //   5. what the check passes: a floor that ends on the shared side with none
-//      across (a wall, no link), two floors 14 cells apart on both tiles (each
+//      across (a wall, no link), a steep floor across that meets it within
+//      0.01 yd of an end (walls: Detour judges 0.01 yd in from the ends), five
+//      polygons across one edge (Detour links four: counted, not lost), two
+//      floors 14 cells apart on both tiles (each
 //      joined to its own alone: our Detour links tile edges within one climb,
 //      where upstream's overlapSlabs took twice the climb and linked each to
 //      the other floor too, which the check refuses as stacked; this case
@@ -221,6 +224,21 @@ int main()
     expect(check.linksJoined == 1, "the link joins: " + check.Json());
     MeshTiles::TilesCheck const alone = MeshTiles::checkTiles({ { &a.st, &dataA } }, params(false));
     expect(alone.Ok() && alone.open == 2 && alone.joined == 0, "alone, tile A's portals are open: " + alone.Json());
+    {
+        // seams overlap (PA.14): the neighbour's ground in two polygons whose edges on the line each cover half of
+        // tile A's one; every edge's links cover the floor across within the climb, so all of them are joined
+        Scene s(32);
+        std::uint32_t const ground = s.piece(1);
+        std::uint32_t const upper = s.piece(1);
+        s.poly(ground, { { 100, -30, LOW }, { 115, -30, LOW }, { 115, 0, LOW }, { 100, 0, LOW } });
+        s.poly(ground, { { 115, -30, LOW }, { 130, -30, LOW }, { 130, 0, LOW }, { 115, 0, LOW } });
+        s.poly(upper, { { 100, -30, HIGH }, { 130, -30, HIGH }, { 130, 0, HIGH }, { 100, 0, HIGH } });
+        std::vector<std::uint8_t> data;
+        expect(build(s, params(false), data, error), "the neighbour in two polygons builds: " + error);
+        MeshTiles::TilesCheck const c = MeshTiles::checkTiles({ { &a.st, &dataA }, { &s.st, &data } }, params(false));
+        expect(c.Ok() && c.split == 0 && c.lost == 0 && c.joined == 5,
+               "seams that overlap within the climb are joined: " + c.Json());
+    }
 
     // the polygon's corner 0 and Detour's area kept
     {
@@ -310,6 +328,39 @@ int main()
                                                               params(false));
         expect(c.Ok() && c.walls == 1 && c.joined == 4 && c.wallYards > 1.9 && c.wallYards < 2.1,
                "a floor ending on the shared side with none across is a wall: " + c.Json());
+    }
+    {
+        // a steep floor across that meets the flat one within 0.01 yd of an end: Detour judges the heights 0.01 yd
+        // in from both ends and links nothing there, so both edges are walls, not lost
+        Scene flatA = sceneA();
+        Scene steepB = sceneB(false);
+        flatA.poly(0, { { 200, 0, LOW }, { 230, 0, LOW }, { 230, 15, LOW }, { 200, 15, LOW } });
+        steepB.poly(0, { { 200, -15, LOW + 600 }, { 230, -15, LOW - 1 }, { 230, 0, LOW - 1 }, { 200, 0, LOW + 600 } });
+        std::vector<std::uint8_t> dA;
+        std::vector<std::uint8_t> dB;
+        expect(build(flatA, params(false), dA, error) && build(steepB, params(false), dB, error),
+               "the tiles with floors meeting at an end build: " + error);
+        MeshTiles::TilesCheck const c =
+            MeshTiles::checkTiles({ { &flatA.st, &dA }, { &steepB.st, &dB } }, params(false));
+        expect(c.Ok() && c.lost == 0 && c.walls == 2 && c.joined == 4,
+               "floors meeting within 0.01 yd of an end are walls: " + c.Json());
+    }
+    {
+        // the neighbour's floor in five polygons across one edge: Detour links four (connectExtLinks), the fifth's
+        // stretch stays unlinked; counted at Detour's limit, not lost
+        Scene oneA = sceneA();
+        Scene fiveB = sceneB(false);
+        oneA.poly(0, { { 400, 0, LOW }, { 450, 0, LOW }, { 450, 15, LOW }, { 400, 15, LOW } });
+        for (long long w = 400; w < 450; w += 10)
+            fiveB.poly(0, { { w, -15, LOW }, { w + 10, -15, LOW }, { w + 10, 0, LOW }, { w, 0, LOW } });
+        std::vector<std::uint8_t> dA;
+        std::vector<std::uint8_t> dB;
+        expect(build(oneA, params(false), dA, error) && build(fiveB, params(false), dB, error),
+               "the tiles with five polygons across one build: " + error);
+        MeshTiles::TilesCheck const c = MeshTiles::checkTiles({ { &oneA.st, &dA }, { &fiveB.st, &dB } }, params(false));
+        expect(c.Ok() && c.lost == 0 && c.fourLinks == 1 && c.fourLinksYards > 0.6 && c.fourLinksYards < 0.7 &&
+                   c.joined == 9,
+               "five polygons across one edge: four linked, at Detour's limit: " + c.Json());
     }
     {
         Scene upperA = sceneA();

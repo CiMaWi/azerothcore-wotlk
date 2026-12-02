@@ -963,6 +963,90 @@ namespace
                   "terrain over a model's floor: the upper wins, counted (" + std::to_string(r.stats.headTerrainArea) +
                       " sq yd)");
         }
+        {
+            Scene s;
+            // a tread that folds back over the floor it rises from, one level (the two share an edge): from the
+            // floor's edge at MX + 4 back to MX + 2.5, 0.4 yd over it (a stair model's treads, PA145). The fold is a
+            // region of its own (7) and both floors stay, the stage valid
+            s.Quad(MX, MY, MX + 4, MY + 4, 0.0);
+            s.Add({ MX + 4, MY, 0.0 }, { MX + 4, MY + 4, 0.0 }, { MX + 2.5, MY + 4, 0.4 }, FLOOR, FLOOR);
+            s.Add({ MX + 4, MY, 0.0 }, { MX + 2.5, MY + 4, 0.4 }, { MX + 2.5, MY, 0.4 }, FLOOR, FLOOR);
+            auto const r = s.Build(32, 32, full);
+            Valid(r, "floor under its own fold");
+            check(PiecesAt(r, MX + 1, MY + 2) == 1 && PiecesAt(r, MX + 3.2, MY + 2) == 2,
+                  "floor under its own fold: both floors kept (" + std::to_string(PiecesAt(r, MX + 3.2, MY + 2)) +
+                      " at MX + 3.2)");
+        }
+        {
+            // the check: two pieces on one side of an edge from a shared point to another (a square and a triangle
+            // on its first edge) fail; two either side of a shared edge (two squares), or sharing a point with a
+            // sliver between their borders (a triangle under the square's corner), pass
+            MeshStage::Stage st;
+            st.points = { 0, 0, 0, 2, 0, 0, 2, 2, 0, 0, 2, 0, 1, 0.5f, 0, 1, 0.05f, 0, 4, 0, 0, 4, 2, 0, -1, -1, 0 };
+            st.pieces.push_back({ 1, { { 0, 1, 2, 3 } } });
+            st.pieces.push_back({ 1, { { 1, 6, 7, 2 } } });
+            st.pieces.push_back({ 1, { { 0, 8, 5 } } });
+            MeshPieces::Check const apart = MeshPieces::checkLoops(st, 1.0 / 60.0);
+            st.pieces.push_back({ 1, { { 0, 1, 4 } } });
+            MeshPieces::Check const over = MeshPieces::checkLoops(st, 1.0 / 60.0);
+            check(apart.Ok() && over.overlapping == 1 && !over.Ok(),
+                  "the check: two pieces on one side of an edge (" + apart.first + "; " + over.first + ")");
+            // a kite over a square from its corner to the opposite one: the two share both corners, next to each
+            // other in neither loop, and both lie on the left of the diagonal
+            MeshStage::Stage kite;
+            kite.points = { 0, 0, 0, 2, 0, 0, 2, 2, 0, 0, 2, 0, 1.5f, 0.2f, 0, 0.2f, 1.5f, 0 };
+            kite.pieces.push_back({ 1, { { 0, 1, 2, 3 } } });
+            kite.pieces.push_back({ 1, { { 0, 4, 2, 5 } } });
+            MeshPieces::Check const diagonal = MeshPieces::checkLoops(kite, 1.0 / 60.0);
+            check(diagonal.overlapping == 2, "the check: a kite over a square's diagonal (" + diagonal.first + ")");
+            // the bound: the kite and the square with a piece across each one's border at corner 0 (the square's
+            // is the longer). The kite takes a point of its own at 0 together with its neighbour there, so no
+            // border is unlinked (moving the kite alone unlinks 1.5 yd); one point moves, corner 2's fault with it
+            kite.points.insert(kite.points.end(), { -1, 1, 0, 1, -1, 0 });
+            kite.flags.assign(8, 0);
+            kite.pieces.push_back({ 1, { { 0, 5, 6 } } });
+            kite.pieces.push_back({ 1, { { 1, 0, 7 } } });
+            MeshPieces::Stats bound;
+            MeshPieces::separateOverlaps(kite, bound);
+            MeshPieces::Check const apartNow = MeshPieces::checkLoops(kite, 1.0 / 60.0);
+            check(apartNow.Ok() && bound.overlapPoints == 1 && bound.overlapUnlinked == 0.0 &&
+                      kite.pieces[1].loops[0][0] == 8 && kite.pieces[2].loops[0][0] == 8 &&
+                      kite.pieces[0].loops[0][0] == 0 && kite.pieces[3].loops[0][1] == 0,
+                  "the bound: a kite moves off a square with its neighbour (" + std::to_string(bound.overlapPoints) +
+                      " points, " + std::to_string(bound.overlapUnlinked) + " yd unlinked; " + apartNow.first + ")");
+            // two pieces linked by a border from p (0) to r (1), folded over each other at p toward a point q (3)
+            // both hold on no border of theirs: copying p unlinks the 2 yd border, copying q nothing; q moves
+            MeshStage::Stage fold;
+            fold.points = { 0, 0, 0, 0, 2, 0, -2, 0, 0, 0.68f, -1.88f, 0, 1, -1.73f, 0, 0.35f, -1.97f, 0, 3, 0, 0 };
+            fold.flags.assign(7, 0);
+            fold.pieces.push_back({ 1, { { 0, 1, 2, 3, 4 } } });
+            fold.pieces.push_back({ 1, { { 1, 0, 5, 3, 6 } } });
+            MeshPieces::Check const folded = MeshPieces::checkLoops(fold, 1.0 / 60.0);
+            MeshPieces::Stats atQ;
+            MeshPieces::separateOverlaps(fold, atQ);
+            MeshPieces::Check const unfolded = MeshPieces::checkLoops(fold, 1.0 / 60.0);
+            check(folded.overlapping > 0 && unfolded.overlapping == 0 && atQ.overlapPoints == 1 &&
+                      atQ.overlapLinksLost == 0 && atQ.overlapUnlinked == 0.0 && fold.pieces[1].loops[0][3] == 7 &&
+                      fold.pieces[0].loops[0][3] == 3 && fold.pieces[1].loops[0][1] == 0,
+                  "the bound: a fold at a linked border's end copies the other point (" +
+                      std::to_string(atQ.overlapPoints) + " points, " + std::to_string(atQ.overlapLinksLost) +
+                      " links lost, " + std::to_string(atQ.overlapUnlinked) + " yd; " + unfolded.first + ")");
+            // a link the bound cannot keep is counted as stage-check counts it: three pieces on one border, the
+            // third on the second's side with other points, and the first's copy of its points
+            MeshStage::Stage three;
+            three.points = { 0, 0, 0, 0, 2, 0, -2, 1, 0, 2, 1, 0, 0, 0, 0, 0, 2, 0, 1, 1, 0 };
+            three.flags.assign(7, 0);
+            three.pieces.push_back({ 1, { { 0, 1, 2 } } });
+            three.pieces.push_back({ 1, { { 1, 0, 3 } } });
+            three.pieces.push_back({ 1, { { 5, 4, 6 } } });
+            three.pieces.push_back({ 1, { { 0, 1, 2 } } }); // the first twice: one fault for the bound to move
+            MeshPieces::Stats counted;
+            MeshPieces::separateOverlaps(three, counted);
+            check(counted.overlapPoints >= 1 && counted.overlapLinksLost == 1 &&
+                      std::abs(counted.overlapUnlinked - 2.0) < 1e-9,
+                  "the bound: links lost counted by place (" + std::to_string(counted.overlapLinksLost) + ", " +
+                      std::to_string(counted.overlapUnlinked) + " yd)");
+        }
     }
 
     // part a of PA144: obstacles, with the margin (a stair with its risers under a
