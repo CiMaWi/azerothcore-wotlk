@@ -2180,6 +2180,49 @@ namespace
                                            " / " + std::to_string(eb.size()) + ")");
     }
 
+    // PA145d2: terrain round a corner beside a fence's posts, as built (0005029 at -9808.38 1595.78, reduced from 629
+    // faces to 14). The weld of places within the snap moves the terrain's corner 0.07 yd, along cut points each
+    // within the snap of the next, onto a cut point where another region's parts meet; a whole face beside it was
+    // judged round the place by its corners as loaded, missed the fan, and the pinch was left (one fan: the check
+    // failed). The fan is judged by the welded polygons the loops are traced from
+    void CasesWeldedFan()
+    {
+        MeshPieces::Params const full;
+        double const pts[14][9] = {
+            { -9808.33301, 1600, 39.5729637, -9808.33301, 1595.83337, 39.8322029, -9806.25, 1597.91663, 39.7171555 },
+            { -9808.33301, 1595.83337, 39.8322029, -9806.25, 1593.75, 39.9625893, -9804.16699, 1595.83337, 39.8812904 },
+            { -9808.33301, 1595.83337, 39.8322029, -9808.33301, 1591.66663, 40.0009384, -9806.25, 1593.75, 39.9625893 },
+            { -9810.41602, 1597.91663, 39.5346146, -9808.33301, 1595.83337, 39.8322029, -9808.33301, 1600, 39.5729637 },
+            { -9810.41602, 1597.91663, 39.5346146, -9812.5, 1595.83337, 39.3167877, -9808.33301, 1595.83337,
+              39.8322029 },
+            { -9812.5, 1600, 39.2308884, -9810.41602, 1597.91663, 39.5346146, -9808.33301, 1600, 39.5729637 },
+            { -9812.5, 1600, 39.2308884, -9812.5, 1595.83337, 39.3167877, -9810.41602, 1597.91663, 39.5346146 },
+            { -9810.41602, 1593.75, 39.7861824, -9808.33301, 1591.66663, 40.0009384, -9808.33301, 1595.83337,
+              39.8322029 },
+            { -9810.41602, 1593.75, 39.7861824, -9812.5, 1591.66663, 39.6281853, -9808.33301, 1591.66663, 40.0009384 },
+            { -9812.5, 1595.83337, 39.3167877, -9810.41602, 1593.75, 39.7861824, -9808.33301, 1595.83337, 39.8322029 },
+            { -9812.5, 1595.83337, 39.3167877, -9812.5, 1591.66663, 39.6281853, -9810.41602, 1593.75, 39.7861824 },
+            { -9809.76367, 1595.96997, 38.4252396, -9810.08691, 1595.8916, 39.9294701, -9810.20898, 1592.745,
+              38.4595795 },
+            { -9810.08691, 1595.8916, 39.9294701, -9810.65625, 1592.98181, 39.8699837, -9810.20898, 1592.745,
+              38.4595795 },
+            { -9811.90137, 1594.61987, 40.8858986, -9812.23828, 1594.6394, 42.093277, -9805.98438, 1596.58325,
+              41.877018 },
+        };
+        Scene s;
+        for (int i = 0; i < 14; ++i)
+        {
+            std::uint8_t const cls = i < 11 ? FLOOR : NONE; // terrain, then the posts' sides
+            s.Add({ pts[i][0], pts[i][1], pts[i][2] }, { pts[i][3], pts[i][4], pts[i][5] },
+                  { pts[i][6], pts[i][7], pts[i][8] }, cls, cls);
+        }
+        auto const r = s.Build(50, 29, full);
+        Valid(r, "a welded corner in a fan");
+        check(r.stats.pinchesOneWedge == 0 && r.stats.pinchSplits > 0,
+              "a welded corner in a fan: the pinch is parted (" + std::to_string(r.stats.pinchSplits) + " splits, " +
+                  std::to_string(r.stats.pinchesOneWedge) + " one-fan pinches)");
+    }
+
     // stage 3 takes a hole inside another hole, or outside its outer loop, for floor: the check refuses both, so a
     // straightening that carries a border chain across a small hole beside it is undone (0004830, PA144a)
     void CasesNested()
@@ -2233,6 +2276,7 @@ int main(int argc, char** argv)
     CasesNested();
     CasesWater();
     CasesSeam();
+    CasesWeldedFan();
     for (std::uint64_t k = 0; k < 20; ++k)
         Seeded(seed + k);
     std::cout << "mesh-pieces: " << passed << " passed, " << failed << " failed\n";

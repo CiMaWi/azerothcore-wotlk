@@ -1917,31 +1917,41 @@ namespace MMAP::MeshPieces
                                     fan.push_back(k);
                                 continue;
                             }
-                            Face const& f = faces[g];
-                            bool in = true;
-                            for (int c = 0; c < 3 && in; ++c)
+                            // a whole face by its polygon as clipped at the box and welded above, which the loops
+                            // are traced from: the weld can move a corner farther than the snap, along places each
+                            // within the snap of the next (0005029 at -9808.38 1595.78, PA145d2)
+                            std::vector<Place> const& poly = partPolys[k][0];
+                            std::size_t const n = poly.size();
+                            auto PX = [&](std::size_t c) { return double(poly[c % n].x) * h; };
+                            auto PY = [&](std::size_t c) { return double(poly[c % n].y) * h; };
+                            double area2 = 0.0;
+                            for (std::size_t c = 1; c + 1 < n; ++c)
+                                area2 += (PX(c) - PX(0)) * (PY(c + 1) - PY(0)) - (PX(c + 1) - PX(0)) * (PY(c) - PY(0));
+                            bool in = area2 > 0.0;
+                            for (std::size_t c = 0; c < n && in; ++c)
                             {
-                                double const ax = X(f.p[c]);
-                                double const ay = Y(f.p[c]);
-                                double const bx = X(f.p[(c + 1) % 3]);
-                                double const by = Y(f.p[(c + 1) % 3]);
+                                double const ax = PX(c);
+                                double const ay = PY(c);
+                                double const bx = PX(c + 1);
+                                double const by = PY(c + 1);
                                 double const len = std::sqrt((bx - ax) * (bx - ax) + (by - ay) * (by - ay));
-                                in = len > 0.0 && ((bx - ax) * (py - ay) - (by - ay) * (px - ax)) / len >= -snap;
+                                in = len <= 0.0 || ((bx - ax) * (py - ay) - (by - ay) * (px - ax)) / len >= -snap;
                             }
-                            // a face with a corner within the snap of its opposite edge has no width once that edge
-                            // is cut there (a corner moved at a passage): it joins no two sides of the fan
-                            for (int c = 0; c < 3 && in; ++c)
-                            {
-                                double const ax = X(f.p[(c + 1) % 3]);
-                                double const ay = Y(f.p[(c + 1) % 3]);
-                                double const dx = X(f.p[(c + 2) % 3]) - ax;
-                                double const dy = Y(f.p[(c + 2) % 3]) - ay;
-                                double const qx = X(f.p[c]) - ax;
-                                double const qy = Y(f.p[c]) - ay;
-                                double const len2 = dx * dx + dy * dy;
-                                double const t = len2 > 0.0 ? (qx * dx + qy * dy) / len2 : 0.0;
-                                in = !(t > 0.0 && t < 1.0 && std::abs(qx * dy - qy * dx) <= snap * std::sqrt(len2));
-                            }
+                            // a face with a corner within the snap of an edge it does not end has no width once that
+                            // edge is cut there (a corner moved at a passage): it joins no two sides of the fan
+                            for (std::size_t c = 0; c < n && in; ++c)
+                                for (std::size_t e = c + 1; e + 1 < c + n && in; ++e)
+                                {
+                                    double const ax = PX(e);
+                                    double const ay = PY(e);
+                                    double const dx = PX(e + 1) - ax;
+                                    double const dy = PY(e + 1) - ay;
+                                    double const qx = PX(c) - ax;
+                                    double const qy = PY(c) - ay;
+                                    double const len2 = dx * dx + dy * dy;
+                                    double const t = len2 > 0.0 ? (qx * dx + qy * dy) / len2 : 0.0;
+                                    in = !(t > 0.0 && t < 1.0 && std::abs(qx * dy - qy * dx) <= snap * std::sqrt(len2));
+                                }
                             if (in)
                                 fan.push_back(k);
                         }
