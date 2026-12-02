@@ -47,7 +47,6 @@
 
 namespace MMAP::MeshTriangles
 {
-    using MeshStage::FloorHeights;
     using MeshStage::Stage;
 
     namespace
@@ -1045,7 +1044,7 @@ namespace MMAP::MeshTriangles
     }
 
     // ---------------------------------------------------------------------------------------------------------
-    // The floor: the rule's own arithmetic and the heights file by piece and row
+    // The floor: the rule's own arithmetic
 
     double surfaceAt(float const* a, float const* b, float const* c, float const* place)
     {
@@ -1078,184 +1077,6 @@ namespace MMAP::MeshTriangles
     bool fileTakes(float const* a, float const* b, float const* c)
     {
         return fileArea2(a, b, c) > 0.0 && fileArea2(b, c, a) > 0.0 && fileArea2(c, a, b) > 0.0;
-    }
-
-    bool FloorIndex::Build(FloorHeights const& floor, Stage const& stage, std::string& error)
-    {
-        floor_ = &floor;
-        std::size_t const pieces = stage.pieces.size();
-        std::size_t const runs = floor.runRow.size();
-        if (floor.pieceRuns.size() != pieces + 1 || floor.runCol.size() != runs || floor.runLen.size() != runs ||
-            floor.pieceRuns[pieces] != runs)
-        {
-            error = "the heights file is not this stage's: it holds " +
-                    std::to_string(floor.pieceRuns.empty() ? 0 : floor.pieceRuns.size() - 1) +
-                    " pieces, the stage " + std::to_string(pieces);
-            return false;
-        }
-        double const cell = MeshStage::param(stage, "cell", floor.cellSize);
-        if (!(floor.cellSize > 0.0) || !(floor.cellHeight > 0.0) || std::fabs(cell - floor.cellSize) > 1e-9)
-        {
-            error = "the heights file is not this stage's: its cells are " + std::to_string(floor.cellSize) +
-                    " yd, the stage's " + std::to_string(cell);
-            return false;
-        }
-        cellStart_.assign(runs + 1, 0);
-        for (std::size_t r = 0; r < runs; ++r)
-            cellStart_[r + 1] = cellStart_[r] + floor.runLen[r];
-        row0_.assign(pieces, 0);
-        rowOff_.assign(pieces + 1, 0);
-        rowRun_.clear();
-        bool ok = cellStart_[runs] == floor.heights.size();
-        for (std::size_t p = 0; ok && p < pieces; ++p)
-        {
-            std::uint32_t const first = floor.pieceRuns[p];
-            std::uint32_t const last = floor.pieceRuns[p + 1];
-            rowOff_[p] = static_cast<std::uint32_t>(rowRun_.size());
-            ok = first <= last && last <= runs;
-            if (!ok || first == last)
-                continue;
-            for (std::uint32_t r = first + 1; r < last; ++r)
-                ok = ok && floor.runRow[r] >= floor.runRow[r - 1];
-            row0_[p] = floor.runRow[first];
-            std::uint32_t run = first;
-            for (std::int64_t row = floor.runRow[first]; row <= static_cast<std::int64_t>(floor.runRow[last - 1]) + 1;
-                 ++row)
-            {
-                while (run < last && floor.runRow[run] < row)
-                    ++run;
-                rowRun_.push_back(run);
-            }
-        }
-        rowOff_[pieces] = static_cast<std::uint32_t>(rowRun_.size());
-        if (!ok)
-            error = "the heights file is not this stage's: its runs are not in the order of piece and row";
-        return ok;
-    }
-
-    void FloorIndex::Judge(std::uint32_t piece, float const* a, float const* b, float const* c, bool const border[3],
-                           std::vector<JudgedCell>& out) const
-    {
-        out.clear();
-        std::uint32_t const base = rowOff_[piece];
-        std::int64_t const span = static_cast<std::int64_t>(rowOff_[piece + 1] - base) - 1; // rows of the piece
-        if (span < 1)
-            return;
-        FloorHeights const& fl = *floor_;
-        float const* const corner[3] = { a, b, c };
-        double const cell = fl.cellSize;
-        double const minX = std::min({ a[0], b[0], c[0] });
-        double const maxX = std::max({ a[0], b[0], c[0] });
-        // one row and one column more on each side than the centres can reach: every candidate is weighed exactly
-        std::int64_t const r0 =
-            std::max(static_cast<std::int64_t>(std::floor(minX / cell)) - fl.x0 - 1, row0_[piece]);
-        std::int64_t const r1 =
-            std::min(static_cast<std::int64_t>(std::floor(maxX / cell)) - fl.x0 + 1, row0_[piece] + span - 1);
-        for (std::int64_t row = r0; row <= r1; ++row)
-        {
-            float place[2] = { CentreX(row), 0.0f };
-            double const x = place[0];
-            if (x < minX || x > maxX)
-                continue;
-            // the triangle's reach along this row's line
-            double lo = 1e300;
-            double hi = -1e300;
-            for (int k = 0; k < 3; ++k)
-            {
-                float const* const p = corner[k];
-                float const* const q = corner[(k + 1) % 3];
-                double const px = p[0];
-                double const qx = q[0];
-                if (x < std::min(px, qx) || x > std::max(px, qx))
-                    continue;
-                if (px == qx)
-                {
-                    lo = std::min(lo, static_cast<double>(std::min(p[1], q[1])));
-                    hi = std::max(hi, static_cast<double>(std::max(p[1], q[1])));
-                    continue;
-                }
-                double const y = p[1] + (x - px) / (qx - px) * (static_cast<double>(q[1]) - p[1]);
-                lo = std::min(lo, y);
-                hi = std::max(hi, y);
-            }
-            if (lo > hi)
-                continue;
-            std::int64_t const c0 = static_cast<std::int64_t>(std::floor(lo / cell)) - fl.y0 - 1;
-            std::int64_t const c1 = static_cast<std::int64_t>(std::floor(hi / cell)) - fl.y0 + 1;
-            std::uint32_t first = rowRun_[base + (row - row0_[piece])];
-            std::uint32_t const last = rowRun_[base + (row - row0_[piece]) + 1];
-            // the row's first run that ends beyond c0 (its runs are in the order of column and do not touch)
-            for (std::uint32_t count = last - first; count > 0;)
-            {
-                std::uint32_t const half = count / 2;
-                std::uint32_t const mid = first + half;
-                if (static_cast<std::int64_t>(fl.runCol[mid]) + fl.runLen[mid] <= c0)
-                {
-                    first = mid + 1;
-                    count -= half + 1;
-                }
-                else
-                    count = half;
-            }
-            for (std::uint32_t run = first; run < last && fl.runCol[run] <= c1; ++run)
-            {
-                std::int64_t const from = std::max<std::int64_t>(c0, fl.runCol[run]);
-                std::int64_t const to = std::min<std::int64_t>(c1, fl.runCol[run] + fl.runLen[run] - 1);
-                for (std::int64_t col = from; col <= to; ++col)
-                {
-                    place[1] = CentreY(col);
-                    int side[3];
-                    side[0] = orient2d(a, b, place);
-                    if (side[0] < 0)
-                        continue;
-                    side[1] = orient2d(b, c, place);
-                    if (side[1] < 0)
-                        continue;
-                    side[2] = orient2d(c, a, place);
-                    if (side[2] < 0)
-                        continue;
-                    JudgedCell j;
-                    j.slot = cellStart_[run] + static_cast<std::uint32_t>(col - fl.runCol[run]);
-                    j.row = static_cast<std::int32_t>(row);
-                    j.col = static_cast<std::int32_t>(col);
-                    j.exempt = 0;
-                    int const zeros = (side[0] == 0) + (side[1] == 0) + (side[2] == 0);
-                    if (zeros >= 2)
-                    {
-                        j.where = 2; // corner k lies between edge k - 1 and edge k
-                        j.index = side[0] == 0 && side[2] == 0 ? 0 : side[0] == 0 ? 1 : 2;
-                    }
-                    else if (zeros == 1)
-                    {
-                        j.where = 1;
-                        j.index = side[0] == 0 ? 0 : side[1] == 0 ? 1 : 2;
-                        j.exempt = border[j.index] ? 1 : 0;
-                    }
-                    else
-                    {
-                        j.where = 0;
-                        j.index = 0;
-                        for (int e = 0; e < 3 && !j.exempt; ++e)
-                        {
-                            if (!border[e])
-                                continue;
-                            float const* const p = corner[e];
-                            float const* const q = corner[(e + 1) % 3];
-                            double const y = place[1];
-                            double const area = (p[0] - x) * (q[1] - y) - (q[0] - x) * (p[1] - y);
-                            if (area < THIN_AREA && !fileTakes(p, q, place))
-                            {
-                                j.exempt = 1;
-                                j.index = static_cast<std::uint8_t>(e);
-                            }
-                        }
-                    }
-                    j.error = std::fabs(surfaceAt(a, b, c, place) - Height(j.slot));
-                    j.height = Height(j.slot);
-                    out.push_back(j);
-                }
-            }
-        }
     }
 
     // ---------------------------------------------------------------------------------------------------------
@@ -1808,9 +1629,23 @@ namespace MMAP::MeshTriangles
         };
     }
 
-    // the stage with stage 1's cells (`floor`), the pieces' faces (`faces`, PA145) or neither
-    static bool triangulateOn(Stage const& points, FloorHeights const* floor, MeshFaceHeights::FaceIndex* faces,
-                              TrianglesParams const& params, TrianglesResult& result, std::string& error)
+    // a fit without places: the triangulation alone
+    namespace
+    {
+        class NoHeights : public HeightIndex
+        {
+          public:
+            bool Rows(std::uint32_t) const override { return false; }
+            void Judge(std::uint32_t, float const*, float const*, float const*, bool const[3],
+                       std::vector<JudgedCell>&) const override
+            { }
+            void PlaceXY(std::uint32_t, std::int32_t, std::int32_t, float[2]) const override { }
+        };
+    } // namespace
+
+    // the stage with the pieces' faces (`faces`, PA145) or without
+    static bool triangulateOn(Stage const& points, MeshFaceHeights::FaceIndex* faces, TrianglesParams const& params,
+                              TrianglesResult& result, std::string& error)
     {
         result = TrianglesResult();
         Stage& out = result.stage;
@@ -1826,34 +1661,14 @@ namespace MMAP::MeshTriangles
         rep.pieces = points.pieces.size();
         rep.points = points.flags.size();
         double tolerance = 0.0;
-        FloorIndex index;
-        if (floor)
-        {
-            double const before = MeshStage::param(points, "heightTolerance", 0.0);
-            tolerance = params.heightTolerance > 0.0 ? params.heightTolerance : before;
-            if (!(tolerance > 0.0))
-            {
-                error = "no height tolerance: the points stage names none and none is given";
-                return false;
-            }
-            if (tolerance < before - 1e-9)
-            {
-                error = "the height tolerance " + std::to_string(tolerance) +
-                        " yd is smaller than the points stage's " + std::to_string(before) +
-                        ": its borders cannot meet it";
-                return false;
-            }
-            if (!index.Build(*floor, points, error))
-                return false;
-        }
-        else if (faces)
+        if (faces)
             tolerance = params.heightTolerance > 0.0
                             ? params.heightTolerance
                             : MeshStage::param(points, "heightTolerance", MeshFaceHeights::TOLERANCE);
-        bool const fitting = floor || faces;
-        HeightIndex const& heights = faces ? static_cast<HeightIndex const&>(*faces) : index;
+        bool const fitting = faces != nullptr;
+        NoHeights const none;
         PieceMesh mesh;
-        Fit fit(out, heights, mesh, params, tolerance, rep.fit);
+        Fit fit(out, faces ? static_cast<HeightIndex const&>(*faces) : none, mesh, params, tolerance, rep.fit);
         std::vector<std::uint32_t> outline; // a piece's triangles before the fit
         for (std::uint32_t p = 0; p < points.pieces.size(); ++p)
         {
@@ -1912,12 +1727,7 @@ namespace MMAP::MeshTriangles
                 out.fields.push_back({ name, *text });
         out.fields.push_back({ "report", rep.Json() });
         out.fields.push_back({ "check", result.check.Json() });
-        if (floor)
-        {
-            result.floor = checkFloor(out, *floor, tolerance);
-            out.fields.push_back({ "floor", result.floor.Json() });
-        }
-        else if (faces)
+        if (faces)
         {
             MeshFaceHeights::Cover cover;
             result.floor = MeshFaceHeights::checkFaces(out, *faces, tolerance, cover);
@@ -1927,21 +1737,15 @@ namespace MMAP::MeshTriangles
         return true;
     }
 
-    bool triangulate(Stage const& points, FloorHeights const* floor, TrianglesParams const& params,
-                     TrianglesResult& result, std::string& error)
-    {
-        return triangulateOn(points, floor, nullptr, params, result, error);
-    }
-
     bool triangulate(Stage const& pieces, MeshFaceHeights::FaceIndex& faces, TrianglesParams const& params,
                      TrianglesResult& result, std::string& error)
     {
-        return triangulateOn(pieces, nullptr, &faces, params, result, error);
+        return triangulateOn(pieces, &faces, params, result, error);
     }
 
     bool triangulate(Stage const& points, TrianglesResult& result, std::string& error)
     {
-        return triangulateOn(points, nullptr, nullptr, TrianglesParams(), result, error);
+        return triangulateOn(points, nullptr, TrianglesParams(), result, error);
     }
 
     bool runStage(std::string const& set, int map, std::vector<std::pair<int, int>> const& tiles,
@@ -1956,9 +1760,7 @@ namespace MMAP::MeshTriangles
             std::snprintf(buffer, sizeof(buffer), "%.3f", v);
             return std::string(buffer);
         };
-        bool const pieces = params.in == "pieces";
         std::string const in = set + "/" + params.in;
-        std::string const heights = set + "/borders";
         std::string const outDir = set + "/triangles";
         bool ok = true;
         for (auto const& [tileX, tileY] : tiles)
@@ -1966,15 +1768,12 @@ namespace MMAP::MeshTriangles
             auto const start = Clock::now();
             std::string const name = MeshStage::fileName(map, tileX, tileY);
             Stage points;
-            FloorHeights floor;
             std::vector<MeshFaceHeights::Tile> faceFiles;
             MeshFaceHeights::FaceIndex faces;
             std::string error;
             bool read = MeshStage::readFile(in + "/" + name, points, error) &&
-                        (pieces ? MeshFaceHeights::load(set, map, tileX, tileY, faceFiles, error) &&
-                                      faces.Build(faceFiles, points, error)
-                                : MeshStage::readFloorFile(heights + "/" + MeshStage::floorFileName(map, tileX, tileY),
-                                                           floor, error));
+                        MeshFaceHeights::load(set, map, tileX, tileY, faceFiles, error) &&
+                        faces.Build(faceFiles, points, error);
             if (read && points.stage != params.in)
             {
                 error = in + "/" + name + " is a " + points.stage + " stage, not a " + params.in + " stage";
@@ -1983,8 +1782,7 @@ namespace MMAP::MeshTriangles
             double const readSeconds = since(start);
             auto const fitStart = Clock::now();
             TrianglesResult result;
-            if (!read || !(pieces ? triangulate(points, faces, params, result, error)
-                                  : triangulate(points, &floor, params, result, error)))
+            if (!read || !triangulate(points, faces, params, result, error))
             {
                 std::printf("triangles %s: REFUSED %s\n", name.c_str(), error.c_str());
                 ok = false;

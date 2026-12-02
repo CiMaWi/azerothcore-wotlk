@@ -122,7 +122,7 @@ namespace MMAP::MeshFaces
                         std::vector<MeshRules::MarkedBox const*> const& marked, std::uint8_t* cls, std::uint8_t* rule,
                         std::uint16_t* mark);
 
-    // Today's areas of a solid list as stage 1 sets them before its cell rules (MeshBorders.cpp): AREA_GROUND,
+    // Today's areas of a solid list as the cell rules take them (MapBuilder.cpp): AREA_GROUND,
     // AREA_STEEP or RC_NULL_AREA
     std::vector<unsigned char> todaysAreas(float const* verts, int vertCount, int const* tris, int triCount,
                                            std::vector<MeshRules::MarkedBox const*> const& marked,

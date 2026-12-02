@@ -24,7 +24,6 @@
 #include "IntermediateValues.h"
 #include "MapDefines.h"
 #include "MapTree.h"
-#include "MeshBorders.h"
 #include "MeshFaces.h"
 #include "MeshRules.h"
 #include "MeshTiles.h"
@@ -284,35 +283,39 @@ namespace MMAP
         return polygons > 0;
     }
 
-    bool MapBuilder::buildBorders(uint32 mapID, std::vector<std::pair<uint32, uint32>> const& tiles,
-                                  std::string const& outRoot, double (*peakMegabytes)(), std::string const& trace)
-    {
-        bool ok = true;
-        TileBuilder tileBuilder(this, m_skipLiquid);
-        for (auto const& [tileX, tileY] : tiles)
-            ok = tileBuilder.buildBordersTile(mapID, tileX, tileY, outRoot + "/borders", peakMegabytes, trace) && ok;
-        return ok;
-    }
-
     namespace
     {
-        // stage 1's floor parameters of a map tile (the generator's tile x, y): the table one cell beyond the tile on
-        // every side, cell k of the map's grid beginning at k * GRID_SIZE / cells
-        MeshBorders::FloorParams stageFloorParams(ResolvedMeshConfig const& cfg, uint32 tileX, uint32 tileY)
+        // The window of a map tile's faces (the generator's tile x, y): the table one cell beyond the tile on every
+        // side, cell k of the map's grid beginning at k * GRID_SIZE / cells, and the margin beyond it that the
+        // classes of the faces at the tile's edge depend on
+        struct FaceWindow
         {
+            int cells = 0;                    // cells along the tile's edge
+            double cellSize = 0.0;            // yd
+            std::int64_t cellX0 = 0;          // the tile's first cell on the map's grid, along Recast x (world y)
+            std::int64_t cellZ0 = 0;          // and along Recast z (world x)
+            int margin = 0;                   // cells beyond the table that the window reaches
+            int squares = 0;                  // terrain squares beyond the tile that the window reaches
+            float walkableSlopeAngle = 60.0f; // degrees: steeper triangles are no floor
+            float steepSlopeAngle = 50.0f;    // degrees: steeper floor carries the steep tag
+        };
+
+        FaceWindow faceWindow(ResolvedMeshConfig const& cfg, uint32 tileX, uint32 tileY)
+        {
+            FaceWindow w;
             int const cells = cfg.vertexPerMapEdge;
-            MeshBorders::FloorParams fp;
-            fp.cells = cells + 2;
-            fp.cellSize = double(GRID_SIZE) / double(cells);
-            fp.cellHeight = double(cfg.cellSizeVertical);
-            fp.cellX0 = std::int64_t(31 - int(tileX)) * cells - 1;
-            fp.cellZ0 = std::int64_t(31 - int(tileY)) * cells - 1;
-            fp.walkableHeight = cfg.walkableHeight;
-            fp.walkableClimb = cfg.walkableClimb;
-            fp.walkableRadius = cfg.walkableRadius;
-            fp.ledgeReach = cfg.ledgeReach;
-            fp.walkableSlopeAngle = cfg.walkableSlopeAngle;
-            return fp;
+            w.cells = cells + 2;
+            w.cellSize = double(GRID_SIZE) / double(cells);
+            w.cellX0 = std::int64_t(31 - int(tileX)) * cells - 1;
+            w.cellZ0 = std::int64_t(31 - int(tileY)) * cells - 1;
+            w.walkableSlopeAngle = cfg.walkableSlopeAngle;
+            int const faces = MeshRules::stepFaceReach(cfg.walkableClimb, w.cellSize, double(cfg.cellSizeVertical),
+                                                       w.steepSlopeAngle) +
+                              1;
+            w.margin = std::max(cfg.walkableRadius, faces) + cfg.ledgeReach + 1;
+            double const square = static_cast<double>(533.3333f) / 128.0;
+            w.squares = static_cast<int>(std::ceil((w.margin + 1) * w.cellSize / square - 1e-9));
+            return w;
         }
 
         // The triangles that reach [lowX, highX] x [lowZ, highZ] (Recast's x and z), their vertices renumbered; kept:
@@ -344,235 +347,6 @@ namespace MMAP
         }
     }
 
-    // Stage 1 of the staged build (pathing PA121): a map tile's borders at fine cells by MeshBorders.h's rules. The
-    // table holds one cell more than the tile on every side (the apron), so a point on the tile's edge is made from
-    // the floors on both sides; cell k of the map's grid begins at k * GRID_SIZE / cells, so two neighbouring tiles
-    // place their shared corners on the same floats.
-    bool TileBuilder::buildBordersTile(uint32 mapID, uint32 tileX, uint32 tileY, std::string const& outDir,
-                                       double (*peakMegabytes)(), std::string const& trace)
-    {
-        using Clock = std::chrono::steady_clock;
-        auto since = [](Clock::time_point from) { return std::chrono::duration<double>(Clock::now() - from).count(); };
-        Clock::time_point const start = Clock::now();
-        // the stage's names: XX along world x (the generator's tile y), YY along world y (its tile x)
-        int const xx = int(tileY);
-        int const yy = int(tileX);
-        std::string const name = MeshStage::fileName(int(mapID), xx, yy);
-        Config const& config = m_mapBuilder->getConfig();
-        ResolvedMeshConfig const cfg = config.GetConfigForTile(mapID, tileX, tileY);
-
-        int const cells = cfg.vertexPerMapEdge;
-        MeshBorders::FloorParams fp = stageFloorParams(cfg, tileX, tileY);
-        if (std::fabs(double(cfg.cellSizeHorizontal) - fp.cellSize) > 1e-4)
-        {
-            printf("borders %s: REFUSED the map sets its cell in yards (%.4f), the stage takes the map's grid\n",
-                   name.c_str(), cfg.cellSizeHorizontal);
-            return false;
-        }
-
-        // The triangles that reach the table or the windows' margin beyond it, their vertices renumbered: the floor
-        // counts its heights from the lowest vertex it is given, so the far end of a large model would make the tile
-        // higher than it is.
-        int const margin = MeshBorders::floorMargin(fp);
-        if (MeshBorders::inputSquares(fp) > 1)
-        {
-            printf("borders %s: REFUSED the margin (%d cells) reaches beyond the one terrain square of each "
-                   "neighbouring tile that is loaded\n",
-                   name.c_str(), margin);
-            return false;
-        }
-        double const lowX = double(fp.cellX0 - margin) * fp.cellSize;
-        double const highX = double(fp.cellX0 + fp.cells + margin) * fp.cellSize;
-        double const lowZ = double(fp.cellZ0 - margin) * fp.cellSize;
-        double const highZ = double(fp.cellZ0 + fp.cells + margin) * fp.cellSize;
-        auto keep = [&](G3D::Array<float> const& verts, G3D::Array<int> const& tris, std::vector<float>& outVerts,
-                        std::vector<int>& outTris, std::vector<int>& kept)
-        {
-            keepWindow(verts, tris, lowX, highX, lowZ, highZ, outVerts, outTris, kept);
-        };
-
-        std::vector<float> solidVerts;
-        std::vector<float> liquidVerts;
-        std::vector<int> solidTris;
-        std::vector<int> liquidTris;
-        std::vector<unsigned char> liquidAreas;
-        std::vector<MeshBorders::LinkInput> links;
-        int loadedSolid = 0;
-        int loadedLiquid = 0;
-        {
-            MeshData meshData;
-            // what the table and the margin reach of the eight tiles around, corners too (MeshBorders::takesSquare)
-            m_terrainBuilder->loadMapAround(mapID, tileX, tileY, meshData);
-            m_terrainBuilder->loadVMap(mapID, tileY, tileX, meshData, 1);
-            TerrainBuilder::cleanVertices(meshData.solidVerts, meshData.solidTris);
-            TerrainBuilder::cleanVertices(meshData.liquidVerts, meshData.liquidTris);
-            m_terrainBuilder->loadOffMeshConnections(mapID, tileX, tileY, meshData, config.OffMeshConnections());
-            loadedSolid = meshData.solidTris.size() / 3;
-            loadedLiquid = meshData.liquidTris.size() / 3;
-            std::vector<int> solidKept;
-            std::vector<int> liquidKept;
-            keep(meshData.solidVerts, meshData.solidTris, solidVerts, solidTris, solidKept);
-            keep(meshData.liquidVerts, meshData.liquidTris, liquidVerts, liquidTris, liquidKept);
-            for (int t : liquidKept)
-                liquidAreas.push_back(meshData.liquidType[t]);
-            // a link is (world y, z, x) twice in the mesh data, (world x, y, z) in the stage
-            for (int i = 0; i + 6 <= meshData.offMeshConnections.size(); i += 6)
-            {
-                float const* v = &meshData.offMeshConnections[i];
-                links.push_back({ { v[2], v[0], v[1] }, { v[5], v[3], v[4] } });
-            }
-        }
-        std::vector<MeshRules::MarkedBox> marked;
-        for (Config::MarkedArea const& area : config.MarkedAreas())
-            if (area.mapId == mapID && area.maxX >= lowZ && area.minX <= highZ && area.maxY >= lowX &&
-                area.minY <= highX)
-                marked.push_back(area);
-        double const loadSeconds = since(start);
-        if (solidTris.empty() && liquidTris.empty())
-        {
-            printf("borders %s: no triangles\n", name.c_str());
-            return true;
-        }
-
-        MeshBorders::FloorInput in;
-        in.solidVerts = solidVerts.data();
-        in.solidVertCount = int(solidVerts.size() / 3);
-        in.solidTris = solidTris.data();
-        in.solidTriCount = int(solidTris.size() / 3);
-        in.liquidVerts = liquidVerts.data();
-        in.liquidVertCount = int(liquidVerts.size() / 3);
-        in.liquidTris = liquidTris.data();
-        in.liquidAreas = liquidAreas.data();
-        in.liquidTriCount = int(liquidTris.size() / 3);
-        in.marked = &marked;
-
-        // the traced column: the table's cell of world (x, y), Recast x along world y
-        std::string traceText;
-        double traceWorld[2] = { 0.0, 0.0 };
-        if (!trace.empty() && std::sscanf(trace.c_str(), "%lf,%lf", &traceWorld[0], &traceWorld[1]) == 2)
-        {
-            std::int64_t const tx = std::int64_t(std::floor(traceWorld[1] / fp.cellSize)) - fp.cellX0;
-            std::int64_t const tz = std::int64_t(std::floor(traceWorld[0] / fp.cellSize)) - fp.cellZ0;
-            if (tx >= 0 && tz >= 0 && tx < fp.cells && tz < fp.cells)
-            {
-                fp.traceX = int(tx);
-                fp.traceZ = int(tz);
-                fp.trace = &traceText;
-            }
-        }
-
-        std::string error;
-        MeshBorders::TileFloor floor;
-        MeshBorders::FloorStats fs;
-        Clock::time_point mark = Clock::now();
-        if (!MeshBorders::buildTileFloor(in, fp, floor, fs, error))
-        {
-            printf("borders %s: REFUSED %s\n", name.c_str(), error.c_str());
-            return false;
-        }
-        double const floorSeconds = since(mark);
-        if (fp.trace)
-            printf("borders %s: trace of world (%.2f, %.2f), table cell (%d, %d), heights in world yd, Detour's area "
-                   "ids:\n%s",
-                   name.c_str(), traceWorld[0], traceWorld[1], fp.traceX, fp.traceZ, traceText.c_str());
-
-        MeshBorders::BorderParams bp;
-        bp.map = int(mapID);
-        bp.tileX = xx;
-        bp.tileY = yy;
-        bp.apron = 1;
-        bp.walkableClimb = fp.walkableClimb;
-        bp.selfReach = fp.walkableRadius + fp.ledgeReach + 1;
-        // No island is dropped (PA.14: stage 1 drops no floor today's mesh keeps); those smaller than today's
-        // smallest region are counted.
-        int const regionSide = ScaleCells(60, cfg.cellScaleHorizontal);
-        bp.smallIslandCells = uint32(regionSide * regionSide);
-        bp.links = &links;
-        MeshBorders::Borders borders;
-        MeshStage::FloorHeights heights;
-        MeshStage::FloorHeights removed;
-        mark = Clock::now();
-        if (!MeshBorders::buildBorders(floor, bp, borders, error) ||
-            !MeshBorders::floorHeights(floor, bp, borders, heights, error) ||
-            !MeshBorders::removedCells(floor, bp, removed, error))
-        {
-            printf("borders %s: REFUSED %s\n", name.c_str(), error.c_str());
-            return false;
-        }
-        double const bordersSeconds = since(mark);
-        mark = Clock::now();
-        MeshBorders::BorderCheck const check = MeshBorders::checkBorders(floor, bp, borders, heights);
-        double const checkSeconds = since(mark);
-        double const peak = peakMegabytes ? peakMegabytes() : 0.0;
-
-        MeshStage::Stage& stage = borders.stage;
-        stage.params.push_back({ "walkableHeight", double(fp.walkableHeight) });
-        stage.params.push_back({ "walkableClimb", double(fp.walkableClimb) });
-        stage.params.push_back({ "walkableRadius", double(fp.walkableRadius) });
-        stage.params.push_back({ "ledgeReach", double(fp.ledgeReach) });
-        auto count = [](char const* key, std::uint64_t value)
-        {
-            return std::string(",\"") + key + "\":" + std::to_string(value);
-        };
-        stage.fields.push_back(
-            { "check", "{\"ok\":" + std::string(check.Ok() ? "true" : "false") + count("openLoops", check.openLoops) +
-                           count("crossings", check.crossings) + count("doubledPoints", check.doubledPoints) +
-                           count("misplacedPoints", check.misplacedPoints) +
-                           count("floorMismatch", check.floorMismatch) +
-                           count("unsharedBorders", check.unsharedBorders) + count("unpieced", check.unpieced) +
-                           count("sharedSteps", check.sharedSteps) + "}" });
-        char run[512];
-        std::snprintf(run, sizeof(run),
-                      "{\"triangles\":{\"solid\":%d,\"liquid\":%d,\"solidLoaded\":%d,\"liquidLoaded\":%d},"
-                      "\"marked\":%u,\"windows\":%d,\"margin\":%d,\"peakWindowSpans\":%u,"
-                      "\"maxFloorsInColumn\":%d,\"seconds\":{\"load\":%.2f,\"floor\":%.2f,\"borders\":%.2f,"
-                      "\"check\":%.2f},\"peakMB\":%.0f,\"removed\":{\"ledge\":%llu,\"lowCeiling\":%llu,"
-                      "\"blocked\":%llu,\"radius\":%llu},\"liquid\":{\"underFloor\":%llu,\"underRemoved\":%llu},"
-                      "\"steep\":{\"stepFaces\":%llu,\"kept\":%llu}}",
-                      in.solidTriCount, in.liquidTriCount, loadedSolid, loadedLiquid, unsigned(marked.size()),
-                      fs.windows, fs.margin, fs.peakWindowSpans, fs.maxFloorsInColumn, loadSeconds, floorSeconds,
-                      bordersSeconds, checkSeconds, peak,
-                      static_cast<unsigned long long>(fs.removed[MeshBorders::CUT_LEDGE]),
-                      static_cast<unsigned long long>(fs.removed[MeshBorders::CUT_LOW_CEILING]),
-                      static_cast<unsigned long long>(fs.removed[MeshBorders::CUT_BLOCKED]),
-                      static_cast<unsigned long long>(fs.removed[MeshBorders::CUT_RADIUS]),
-                      static_cast<unsigned long long>(fs.liquidUnderFloor),
-                      static_cast<unsigned long long>(fs.liquidUnderRemoved),
-                      static_cast<unsigned long long>(fs.stepFacesFreed),
-                      static_cast<unsigned long long>(fs.steepKept));
-        stage.fields.push_back({ "run", run });
-
-        std::error_code made;
-        std::filesystem::create_directories(outDir, made);
-        // the cut file: the removed spans by cause in the heights file's format (MeshBorders::removedCells)
-        if (!MeshStage::writeFile(outDir + "/" + name, stage, error) ||
-            !MeshStage::writeFloorFile(outDir + "/" + MeshStage::floorFileName(int(mapID), xx, yy), heights, error) ||
-            !MeshStage::writeFloorFile(outDir + "/" + name.substr(0, 7) + ".mcut", removed, error))
-        {
-            printf("borders %s: FAILED writing: %s\n", name.c_str(), error.c_str());
-            return false;
-        }
-
-        MeshBorders::BorderStats const& s = borders.stats;
-        std::string edges;
-        for (MeshBorders::EdgeDigest const& e : s.edges)
-        {
-            char digest[40];
-            std::snprintf(digest, sizeof(digest), " %u:%016llx", e.points, static_cast<unsigned long long>(e.hash));
-            edges += digest;
-        }
-        printf("borders %s: %d cells of %.4f yd, %.1f s (load %.1f, floor %.1f, borders %.1f, check %.1f), peak %.0f "
-               "MB; steep floors %llu made ground as step faces, %llu kept; %u pieces, %u loops, %u points, %u cuts, "
-               "%u small islands (%llu cells), %llu one-way links, %u stacked corners, %u link ends; edges%s; check "
-               "%s%s\n",
-               name.c_str(), cells, fp.cellSize, since(start), loadSeconds, floorSeconds, bordersSeconds,
-               checkSeconds, peak, static_cast<unsigned long long>(fs.stepFacesFreed),
-               static_cast<unsigned long long>(fs.steepKept), s.pieces, s.loops, s.points, s.cuts, s.smallIslands,
-               static_cast<unsigned long long>(s.smallIslandCells), static_cast<unsigned long long>(s.oneWayLinks),
-               s.stackedCorners, s.linkEnds, edges.c_str(), check.Ok() ? "ok" : "FAULT ", check.first.c_str());
-        return check.Ok();
-    }
-
     bool MapBuilder::buildFaces(uint32 mapID, std::vector<std::pair<uint32, uint32>> const& tiles,
                                 std::string const& outRoot, double (*peakMegabytes)())
     {
@@ -584,8 +358,7 @@ namespace MMAP
     }
 
     // The face stage (pathing PA140, PA.29): every source triangle of the map tile with its origin, identity,
-    // neighbours and class by slope (MeshFaces.h). Stage 1's load and window, so the window's solid and liquid counts
-    // are stage 1's run.triangles; the faces whose centroid lies in the tile are written.
+    // neighbours and class by slope (MeshFaces.h); the faces whose centroid lies in the tile are written.
     bool TileBuilder::buildFacesTile(uint32 mapID, uint32 tileX, uint32 tileY, std::string const& outDir,
                                      double (*peakMegabytes)())
     {
@@ -597,9 +370,9 @@ namespace MMAP
         std::string const name = MeshFaces::fileName(int(mapID), xx, yy);
         Config const& config = m_mapBuilder->getConfig();
         ResolvedMeshConfig const cfg = config.GetConfigForTile(mapID, tileX, tileY);
-        MeshBorders::FloorParams const fp = stageFloorParams(cfg, tileX, tileY);
-        int const margin = MeshBorders::floorMargin(fp);
-        if (MeshBorders::inputSquares(fp) > 1)
+        FaceWindow const fp = faceWindow(cfg, tileX, tileY);
+        int const margin = fp.margin;
+        if (fp.squares > 1)
         {
             printf("faces %s: REFUSED the margin (%d cells) reaches beyond the one terrain square of each "
                    "neighbouring tile that is loaded\n",

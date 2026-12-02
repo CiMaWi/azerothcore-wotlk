@@ -159,7 +159,7 @@ Classes Classify(Scene const& s, std::vector<MeshRules::MarkedBox const*> const&
     return c;
 }
 
-// today's calls exactly as MeshBorders.cpp makes them, written out here: the reference of the class function
+// today's calls exactly as MapBuilder.cpp makes them, written out here: the reference of the class function
 std::vector<unsigned char> TodaysCalls(Scene const& s, std::vector<MeshRules::MarkedBox const*> const& marked)
 {
     std::vector<MeshRules::MarkedBox const*> walkable;

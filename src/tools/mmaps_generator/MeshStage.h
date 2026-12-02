@@ -50,7 +50,7 @@ namespace MMAP::MeshStage
         int map = 0;
         int tileX = 0; // XX = floor(32 - world x / 533.33)
         int tileY = 0; // YY = floor(32 - world y / 533.33)
-        std::string stage; // borders, points, triangles or polygons
+        std::string stage;                                       // triangles, polygons or pieces
         std::vector<std::pair<std::string, double>> params;      // the stage's run parameters (cell, ...)
         std::vector<std::pair<std::string, std::string>> fields; // free header fields: a name and its JSON text
 
@@ -68,8 +68,8 @@ namespace MMAP::MeshStage
     int orient2d(float const* a, float const* b, float const* c);
 
     // whether p lies strictly inside the segment a-b on the half-cell lattice of step `half` (a stage point is k * half
-    // rounded, so k = round(coordinate / half) is its place there): its integer turn zero, between the ends. Stage 2
-    // keeps no segment through a loop point of its piece, which would close the floor to a point there (PA125)
+    // rounded, so k = round(coordinate / half) is its place there): its integer turn zero, between the ends.
+    // Pieces keep no segment through a loop point of their piece (PA125)
     bool latticeInside(double const* a, double const* b, double const* p, double half);
 
     // <MMMXXYY>.mstage
@@ -94,42 +94,6 @@ namespace MMAP::MeshStage
 
     // A free header field's JSON text, or null where the stage has none
     std::string const* field(Stage const& stage, std::string const& name);
-
-    // The borders stage's sidecar, <MMMXXYY>.mfloor beside the stage file: the floor's heights inside every piece,
-    // which the later stages and the score read (a borders file holds loop points only). Its format is described
-    // with the stage file's, in the hub's tools/nav/lib/mesh-stage.js. Piece i is the stage file's piece i; its cells
-    // are runs along a row, in the order of row and column; row r and column c are the cell from world x
-    // (x0 + r) * cellSize and world y (y0 + c) * cellSize, and a height h is world z (z0 + h) * cellHeight.
-    struct FloorHeights
-    {
-        int map = 0;
-        int tileX = 0;
-        int tileY = 0;
-        int cells = 0;           // along the tile's edge
-        double cellSize = 0.0;   // yd
-        double cellHeight = 0.0; // yd
-        std::int64_t x0 = 0;     // the tile's first row on the map's grid (along world x)
-        std::int64_t y0 = 0;     // its first column (along world y)
-        std::int64_t z0 = 0;     // the grid height of height 0
-        std::vector<std::uint32_t> pieceRuns; // pieces + 1: piece i's runs are pieceRuns[i] .. pieceRuns[i + 1] - 1
-        std::vector<std::uint16_t> runRow;
-        std::vector<std::uint16_t> runCol;
-        std::vector<std::uint16_t> runLen;
-        std::vector<std::uint16_t> heights;   // per cell, run after run
-    };
-
-    // <MMMXXYY>.mfloor
-    std::string floorFileName(int map, int tileX, int tileY);
-
-    bool serializeFloor(FloorHeights const& floor, std::vector<std::uint8_t>& bytes, std::string& error);
-
-    bool writeFloorFile(std::string const& path, FloorHeights const& floor, std::string& error);
-
-    // The heights file read back (readFloor's codes: truncated, trailing, bad-magic, bad-version, bad-end, header,
-    // bad-index, bad-run)
-    bool parseFloor(std::uint8_t const* data, std::size_t size, FloorHeights& floor, std::string& error);
-
-    bool readFloorFile(std::string const& path, FloorHeights& floor, std::string& error);
 }
 
 #endif

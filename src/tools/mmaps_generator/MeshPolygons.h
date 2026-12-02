@@ -34,7 +34,7 @@
 // its first corner (corner 0, then corners j - 1 and j for j = 2 .. n - 1). So corner 0 is part of the result.
 //
 // The rules (checkPolygons and checkPolygonFloor assert them from the triangles stage, the polygons stage and the
-// heights file alone, with the rule's own definitions orient2d, surfaceAt, fileTakes and checkFloor):
+// faces alone, with the rule's own definitions orient2d, surfaceAt, fileTakes and checkFaces):
 //   - The triangles stage's points before its inner points, its pieces and loops are kept as they are; of its inner
 //     points those some polygon uses follow, in their order, without a flag. No point is moved or added.
 //   - Every polygon of a piece is simple (no point twice), turns left or straight at every corner (exactly; a
@@ -143,15 +143,12 @@ namespace MMAP::MeshPolygons
     // file's arithmetic (fileTakes). `at`: the corner. The points are x, y, z per point; the indices are valid.
     int polygonFault(std::vector<float> const& points, std::vector<std::uint32_t> const& corners, std::size_t& at);
 
-    // The polygons stage of a tile from its triangles stage and the borders stage's heights file: the points as the
-    // rules above say, the pieces and loops as they are, every piece's polygons (piece ascending, the same bytes for
-    // the same input), the header's params (heightTolerance and cornerCap set) and its fields edges and links
-    // copied, report, check and floor (checkPolygonFloor's verdict) added. False with `error` set where the input
-    // is not a triangles stage this reads, the tolerance is below the triangles stage's, or the cap is out of range.
-    bool mergePolygons(MeshStage::Stage const& triangles, MeshStage::FloorHeights const& floor,
-                       PolygonsParams const& params, PolygonsResult& result, std::string& error);
-
-    // As above, from the triangles stage of pieces and the faces of its tile (MeshFaceHeights::load): the merge judges
+    // The polygons stage of a tile from its triangles stage of pieces and the faces of its tile
+    // (MeshFaceHeights::load): the points as the rules above say, the pieces and loops as they are, every piece's
+    // polygons (piece ascending, the same bytes for the same input), the header's params (heightTolerance and
+    // cornerCap set) and its fields edges and links copied, report, check and floor added. False with `error` set
+    // where the input is not a triangles stage this reads, the tolerance is below the triangles stage's, or the cap
+    // is out of range. The merge judges
     // a fan against the places of the piece's own faces (FaceIndex), and the floor field (checkPolygonFloor on faces
     // with an index made again from the polygons' fans) and a faces field (the counts, as stage 3's) are added.
     bool mergePolygons(MeshStage::Stage const& triangles, std::vector<MeshFaceHeights::Tile> const& faces,
@@ -163,10 +160,6 @@ namespace MMAP::MeshPolygons
 
     // The fan of every polygon from its corner 0 as a triangles stage: Detour's surface
     MeshStage::Stage fanOf(MeshStage::Stage const& polygons);
-
-    // The floor rule on the fans: checkFloor of fanOf
-    MeshTriangles::FloorCheck checkPolygonFloor(MeshStage::Stage const& polygons,
-                                                MeshStage::FloorHeights const& floor, double tolerance);
 
     // The floor rule on the fans against faces: the index of the polygons' own pieces and fans (prepareFaces), then
     // MeshFaceHeights::checkFaces. False with `error` set where the faces are not the stage's tile.
@@ -182,9 +175,8 @@ namespace MMAP::MeshPolygons
     // DT_VERTS_PER_POLYGON is read from these counts
     inline constexpr int COUNTED_CAPS[] = { 6, 8, 12, 0 };
 
-    // --stage polygons: per tile of the list (stage file names' x, y), <set>/triangles/<name>.mstage and the heights
-    // (the faces of <set>/faces and classes/ when the triangles stage names them; else the file
-    // <set>/borders/<name>.mfloor) become <set>/polygons/<name>.mstage at params.cornerCap. The merge runs at
+    // --stage polygons: per tile of the list (stage file names' x, y), <set>/triangles/<name>.mstage and the faces
+    // of <set>/faces and classes/ become <set>/polygons/<name>.mstage at params.cornerCap. The merge runs at
     // each of COUNTED_CAPS too; the header's field caps holds each run's seconds and report, specks the pieces of
     // the size classes one cell (an area up to 1.5 cells), up to 0.25 and up to 1 square yard (each class holds the
     // smaller ones) and per cap the polygons they hold, run the seconds and the peak MB. One printed line per tile;

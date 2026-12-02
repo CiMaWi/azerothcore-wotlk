@@ -5607,7 +5607,7 @@ namespace MMAP::MeshPieces
         // that point, or stage 5 holds the edge twice (separateOverlaps). The floor stays; counted
         separateOverlaps(st, stats);
 
-        // 11. the header's edge digest, in stage 1's format (MeshBorders.cpp): per side, the stage's points on the
+        // 11. the header's edge digest, in the staged format: per side, the stage's points on the
         // tile's edge across which the neighbour tile holds floor, judged from the neighbour's own faces (those that
         // cross or touch the line, floor or liquid of a piece's kind, within a step in height), and their hash
         {

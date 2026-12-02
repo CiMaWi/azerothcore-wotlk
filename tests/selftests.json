@@ -26,29 +26,6 @@
       "success": "corner-path: \\d+ passed, 0 failed"
     },
     {
-      "file": "mesh-borders-selftest.cpp",
-      "includes": [
-        "src/tools/mmaps_generator",
-        "deps/recastnavigation/Recast/Include"
-      ],
-      "sources": [
-        "src/tools/mmaps_generator/MeshBorders.cpp",
-        "src/tools/mmaps_generator/MeshRules.cpp",
-        "src/tools/mmaps_generator/MeshStage.cpp",
-        "deps/recastnavigation/Recast/Source/Recast.cpp",
-        "deps/recastnavigation/Recast/Source/RecastAlloc.cpp",
-        "deps/recastnavigation/Recast/Source/RecastArea.cpp",
-        "deps/recastnavigation/Recast/Source/RecastAssert.cpp",
-        "deps/recastnavigation/Recast/Source/RecastFilter.cpp",
-        "deps/recastnavigation/Recast/Source/RecastRasterization.cpp"
-      ],
-      "flags": [
-        "/O2"
-      ],
-      "args": [],
-      "success": "mesh-borders: \\d+ passed, 0 failed"
-    },
-    {
       "file": "mesh-faces-selftest.cpp",
       "includes": [
         "src/tools/mmaps_generator",
@@ -122,40 +99,12 @@
       "success": "mesh-pieces: \\d+ passed, 0 failed"
     },
     {
-      "file": "mesh-points-selftest.cpp",
-      "includes": [
-        "src/tools/mmaps_generator",
-        "deps/recastnavigation/Recast/Include"
-      ],
-      "sources": [
-        "src/tools/mmaps_generator/MeshBorders.cpp",
-        "src/tools/mmaps_generator/MeshPoints.cpp",
-        "src/tools/mmaps_generator/MeshPointsCheck.cpp",
-        "src/tools/mmaps_generator/MeshRules.cpp",
-        "src/tools/mmaps_generator/MeshStage.cpp",
-        "deps/recastnavigation/Recast/Source/Recast.cpp",
-        "deps/recastnavigation/Recast/Source/RecastAlloc.cpp",
-        "deps/recastnavigation/Recast/Source/RecastArea.cpp",
-        "deps/recastnavigation/Recast/Source/RecastAssert.cpp",
-        "deps/recastnavigation/Recast/Source/RecastFilter.cpp",
-        "deps/recastnavigation/Recast/Source/RecastRasterization.cpp"
-      ],
-      "flags": [
-        "/O2"
-      ],
-      "args": [],
-      "success": "mesh-points: \\d+ passed, 0 failed"
-    },
-    {
       "file": "mesh-triangles-selftest.cpp",
       "includes": [
         "src/tools/mmaps_generator",
         "deps/recastnavigation/Recast/Include"
       ],
       "sources": [
-        "src/tools/mmaps_generator/MeshBorders.cpp",
-        "src/tools/mmaps_generator/MeshPoints.cpp",
-        "src/tools/mmaps_generator/MeshPointsCheck.cpp",
         "src/tools/mmaps_generator/MeshRules.cpp",
         "src/tools/mmaps_generator/MeshStage.cpp",
         "src/tools/mmaps_generator/MeshClasses.cpp",
@@ -183,13 +132,10 @@
         "deps/recastnavigation/Recast/Include"
       ],
       "sources": [
-        "src/tools/mmaps_generator/MeshBorders.cpp",
         "src/tools/mmaps_generator/MeshClasses.cpp",
         "src/tools/mmaps_generator/MeshFaces.cpp",
         "src/tools/mmaps_generator/MeshPolygons.cpp",
         "src/tools/mmaps_generator/MeshPolygonsCheck.cpp",
-        "src/tools/mmaps_generator/MeshPoints.cpp",
-        "src/tools/mmaps_generator/MeshPointsCheck.cpp",
         "src/tools/mmaps_generator/MeshRules.cpp",
         "src/tools/mmaps_generator/MeshStage.cpp",
         "src/tools/mmaps_generator/MeshFaceHeights.cpp",
@@ -215,11 +161,8 @@
         "deps/recastnavigation/Recast/Include"
       ],
       "sources": [
-        "src/tools/mmaps_generator/MeshBorders.cpp",
-        "src/tools/mmaps_generator/MeshPoints.cpp",
         "src/tools/mmaps_generator/MeshPolygons.cpp",
         "src/tools/mmaps_generator/MeshPolygonsCheck.cpp",
-        "src/tools/mmaps_generator/MeshPointsCheck.cpp",
         "src/tools/mmaps_generator/MeshRules.cpp",
         "src/tools/mmaps_generator/MeshStage.cpp",
         "src/tools/mmaps_generator/MeshClasses.cpp",

@@ -33,9 +33,7 @@
 
 namespace MMAP::MeshPolygons
 {
-    using MeshStage::FloorHeights;
     using MeshStage::Stage;
-    using MeshTriangles::FloorIndex;
     using MeshTriangles::HeightIndex;
     using MeshTriangles::JudgedCell;
 
@@ -575,17 +573,6 @@ namespace MMAP::MeshPolygons
         }
     } // namespace
 
-    bool mergePolygons(Stage const& tri, FloorHeights const& floor, PolygonsParams const& params,
-                       PolygonsResult& result, std::string& error)
-    {
-        FloorIndex index;
-        if (!index.Build(floor, tri, error) || !mergeOn(tri, index, params, result, error))
-            return false;
-        result.floor = checkPolygonFloor(result.stage, floor, MeshStage::param(result.stage, "heightTolerance", 0.0));
-        result.stage.fields.push_back({ "floor", result.floor.Json() });
-        return true;
-    }
-
     bool mergePolygons(Stage const& tri, std::vector<MeshFaceHeights::Tile> const& faces, PolygonsParams const& params,
                        PolygonsResult& result, std::string& error)
     {
@@ -615,7 +602,6 @@ namespace MMAP::MeshPolygons
             return std::string(buffer);
         };
         std::string const in = set + "/triangles";
-        std::string const heights = set + "/borders";
         std::string const outDir = set + "/polygons";
         std::vector<int> caps(std::begin(COUNTED_CAPS), std::end(COUNTED_CAPS));
         if (std::find(caps.begin(), caps.end(), params.cornerCap) == caps.end())
@@ -627,16 +613,16 @@ namespace MMAP::MeshPolygons
             auto const start = Clock::now();
             std::string const name = MeshStage::fileName(map, tileX, tileY);
             Stage tri;
-            FloorHeights floor;
             std::vector<MeshFaceHeights::Tile> faceFiles;
             std::string error;
-            // triangles made on pieces name their faces (a faces field): the polygons are judged against them, with
-            // no heights file; the sampled route's triangles (no such field) against its heights file
+            // triangles made on pieces name their faces (a faces field): the polygons are judged against them
             bool read = MeshStage::readFile(in + "/" + name, tri, error);
-            bool const onFaces = read && MeshStage::field(tri, "faces") != nullptr;
-            read = read && (onFaces ? MeshFaceHeights::load(set, map, tileX, tileY, faceFiles, error)
-                                    : MeshStage::readFloorFile(
-                                          heights + "/" + MeshStage::floorFileName(map, tileX, tileY), floor, error));
+            if (read && MeshStage::field(tri, "faces") == nullptr)
+            {
+                error = in + "/" + name + " names no faces: it was not made on a pieces stage";
+                read = false;
+            }
+            read = read && MeshFaceHeights::load(set, map, tileX, tileY, faceFiles, error);
             double const readSeconds = since(start);
             if (!read)
             {
@@ -646,7 +632,7 @@ namespace MMAP::MeshPolygons
             }
 
             // the pieces' size classes: the smallest class that holds the piece's area (outer loop less its holes)
-            double const cell = MeshStage::param(tri, "cell", onFaces ? 0.0 : floor.cellSize);
+            double const cell = MeshStage::param(tri, "cell", 0.0);
             double const limits[CLASSES] = { 1.5 * cell * cell, 0.25, 1.0 };
             std::vector<std::uint8_t> sizeClass(tri.pieces.size(), CLASSES);
             std::uint64_t classPieces[CLASSES] = {};
@@ -674,8 +660,7 @@ namespace MMAP::MeshPolygons
                 PolygonsParams capParams = params;
                 capParams.cornerCap = cap;
                 PolygonsResult r;
-                if (!(onFaces ? mergePolygons(tri, faceFiles, capParams, r, error)
-                              : mergePolygons(tri, floor, capParams, r, error)))
+                if (!mergePolygons(tri, faceFiles, capParams, r, error))
                 {
                     good = false;
                     fault = error;

@@ -37,7 +37,6 @@
 
 namespace MMAP::MeshPolygons
 {
-    using MeshStage::FloorHeights;
     using MeshStage::Stage;
 
     namespace
@@ -381,11 +380,6 @@ namespace MMAP::MeshPolygons
             }
         }
         return fan;
-    }
-
-    MeshTriangles::FloorCheck checkPolygonFloor(Stage const& polygons, FloorHeights const& floor, double tolerance)
-    {
-        return MeshTriangles::checkFloor(fanOf(polygons), floor, tolerance);
     }
 
     bool prepareFaces(Stage const& triangles, std::vector<MeshFaceHeights::Tile> const& faces,

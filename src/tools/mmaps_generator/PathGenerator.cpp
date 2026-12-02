@@ -19,7 +19,6 @@
 #include "MapBuilder.h"
 #include "MeshClasses.h"
 #include "MeshPieces.h"
-#include "MeshPoints.h"
 #include "MeshPolygons.h"
 #include "MeshTriangles.h"
 #include "PathCommon.h"
@@ -70,9 +69,7 @@ bool handleArgs(int argc, char** argv,
                 char*& stage,
                 char*& out,
                 char*& tiles,
-                char*& trace,
                 char*& dataset,
-                double& borderDistance,
                 double& heightTolerance,
                 int& cornerCap,
                 std::vector<std::pair<std::string, std::string>>& stageOptions)
@@ -102,19 +99,15 @@ bool handleArgs(int argc, char** argv,
             silent = true;
         }
         else if (strcmp(argv[i], "--stage") == 0 || strcmp(argv[i], "--out") == 0 || strcmp(argv[i], "--tiles") == 0 ||
-                 strcmp(argv[i], "--trace") == 0 || strcmp(argv[i], "--dataset") == 0)
+                 strcmp(argv[i], "--dataset") == 0)
         {
-            char*& to = argv[i][2] == 's'   ? stage
-                        : argv[i][2] == 'o' ? out
-                        : argv[i][2] == 'd' ? dataset
-                        : argv[i][4] == 'l' ? tiles
-                                            : trace;
+            char*& to = argv[i][2] == 's' ? stage : argv[i][2] == 'o' ? out : argv[i][2] == 'd' ? dataset : tiles;
             param = argv[++i];
             if (!param)
                 return false;
             to = param;
         }
-        else if (strcmp(argv[i], "--border-distance") == 0 || strcmp(argv[i], "--height-tolerance") == 0)
+        else if (strcmp(argv[i], "--height-tolerance") == 0)
         {
             param = argv[++i];
             if (!param)
@@ -125,7 +118,7 @@ bool handleArgs(int argc, char** argv,
                 printf("%s takes yards above 0.\n", argv[i - 1]);
                 return false;
             }
-            (argv[i - 1][2] == 'b' ? borderDistance : heightTolerance) = yards;
+            heightTolerance = yards;
         }
         else if (strcmp(argv[i], "--in") == 0 || strcmp(argv[i], "--snap") == 0 || strcmp(argv[i], "--gap") == 0 ||
                  strcmp(argv[i], "--step") == 0 || strcmp(argv[i], "--margin") == 0 ||
@@ -160,51 +153,42 @@ bool handleArgs(int argc, char** argv,
     // --vessels
     if (!stage && !vessels)
     {
-        printf("The map-tile build is gone (pathing PA124b): build a map's tiles with --stage borders, points, "
-               "triangles, polygons and tiles; --vessels builds the vessels.\n");
+        printf("The map-tile build is gone (pathing PA124b): build a map's tiles with --stage faces, classes, "
+               "pieces, triangles, polygons and tiles; --vessels builds the vessels.\n");
         return false;
     }
 
-    // --stage borders writes stage 1 of the staged build for the tiles of its list (stage file names) into
-    // <out>/borders, --stage points stage 2 from <out>/borders into <out>/points, --stage triangles stage 3 from
-    // <out>/points and the heights in <out>/borders into <out>/triangles, --stage polygons stage 4 from
-    // <out>/triangles and the heights into <out>/polygons, --stage tiles the Detour tiles from <out>/polygons into
-    // <dataset>/mmaps at the origin of the dataset's <map>.mmap: no other mode beside them. --stage faces writes
-    // each listed tile's face file (pathing PA140: every source triangle with its origin and class by slope) into
-    // <out>/faces from the map data, as stage 1 loads it. --stage classes writes each listed tile's classes by
+    // --stage triangles stage 3 from <out>/pieces and the face and classes files into <out>/triangles, --stage
+    // polygons stage 4 from <out>/triangles and the faces into <out>/polygons, --stage tiles the Detour tiles from
+    // <out>/polygons into <dataset>/mmaps at the origin of the dataset's <map>.mmap: no other mode beside them.
+    // --stage faces writes each listed tile's face file (pathing PA140: every source triangle with its origin and
+    // class by slope) into <out>/faces from the map data. --stage classes writes each listed tile's classes by
     // surroundings (pathing PA142: the rules step and hillside) into <out>/classes from the face files in
     // <out>/faces of the tile and of the tiles round it: no map data and no configuration. --stage pieces writes
     // each listed tile's pieces (pathing PA143: the walkable faces merged) into <out>/pieces from the face and
     // classes files of the tile and the tiles round it; --stage triangles --in pieces triangulates them.
-    // --trace x,y prints the front half's spans of that world column (borders); --border-distance and
-    // --height-tolerance are stage 2's tolerances in yards, --height-tolerance also stage 3's and 4's (default: the
-    // stage before's); --corner-cap is stage 4's most corners of a polygon (0: none; default: the cap PA124a chose).
-    bool const borders = stage && strcmp(stage, "borders") == 0;
-    bool const points = stage && strcmp(stage, "points") == 0;
+    // --height-tolerance is stage 3's and 4's tolerance in yards (default: the stage before's); --corner-cap is
+    // stage 4's most corners of a polygon (0: none; default: the cap PA124a chose).
     bool const triangles = stage && strcmp(stage, "triangles") == 0;
     bool const polygons = stage && strcmp(stage, "polygons") == 0;
     bool const tileStage = stage && strcmp(stage, "tiles") == 0;
     bool const faces = stage && strcmp(stage, "faces") == 0;
     bool const classes = stage && strcmp(stage, "classes") == 0;
     bool const pieces = stage && strcmp(stage, "pieces") == 0;
-    // --in is stage 3's (points or pieces), the others the pieces stage's
+    // --in is stage 3's (pieces), the others the pieces stage's
     bool stageOptionsFit = true;
     for (auto const& [name, value] : stageOptions)
-        stageOptionsFit = stageOptionsFit && (name == "in" ? triangles && (value == "points" || value == "pieces")
-                                                           : pieces);
-    if ((stage && ((!borders && !points && !triangles && !polygons && !tileStage && !faces && !classes && !pieces) ||
-                   !out || !tiles || vessels)) ||
-        !stageOptionsFit ||
-        (trace && !borders) || (!dataset != !tileStage) || (borderDistance > 0.0 && !points) ||
-        (heightTolerance > 0.0 && !points && !triangles && !polygons) || (cornerCap >= 0 && !polygons))
+        stageOptionsFit = stageOptionsFit && (name == "in" ? triangles && value == "pieces" : pieces);
+    if ((stage &&
+         ((!triangles && !polygons && !tileStage && !faces && !classes && !pieces) || !out || !tiles || vessels)) ||
+        !stageOptionsFit || (!dataset != !tileStage) || (heightTolerance > 0.0 && !triangles && !polygons) ||
+        (cornerCap >= 0 && !polygons))
     {
-        printf("--stage borders takes --out <folder>, --tiles <MMMXXYY,...> and --trace <x,y>, --stage points "
-               "--out, --tiles, --border-distance <yd> and --height-tolerance <yd>, --stage triangles --out, --tiles "
-               "and --height-tolerance <yd>, --stage polygons --out, --tiles, --height-tolerance <yd> and "
-               "--corner-cap <corners>, --stage tiles --out, --tiles and --dataset <data folder>, --stage faces --out "
-               "and --tiles, --stage classes --out and --tiles, --stage pieces --out, --tiles, --snap, --gap, --step, "
-               "--margin <yd>, --real-area <sq yd>, --straighten, --straighten-steep <yd> and --steep "
-               "keep|floor|none; --stage triangles also --in points|pieces; no --vessels.\n");
+        printf("--stage triangles takes --out, --tiles and --height-tolerance <yd>, --stage polygons --out, --tiles, "
+               "--height-tolerance <yd> and --corner-cap <corners>, --stage tiles --out, --tiles and --dataset <data "
+               "folder>, --stage faces --out and --tiles, --stage classes --out and --tiles, --stage pieces --out, "
+               "--tiles, --snap, --gap, --step, --margin <yd>, --real-area <sq yd>, --straighten, --straighten-steep "
+               "<yd> and --steep keep|floor|none; --stage triangles also --in pieces; no --vessels.\n");
         return false;
     }
 
@@ -274,14 +258,12 @@ int main(int argc, char** argv)
     char* stage = nullptr;
     char* out = nullptr;
     char* tiles = nullptr;
-    char* trace = nullptr;
     char* dataset = nullptr;
-    double borderDistance = 0.0;
     double heightTolerance = 0.0;
     int cornerCap = -1;
     std::vector<std::pair<std::string, std::string>> stageOptions;
-    bool validParam = handleArgs(argc, argv, configFilePath, silent, vessels, stage, out, tiles, trace, dataset,
-                                 borderDistance, heightTolerance, cornerCap, stageOptions);
+    bool validParam = handleArgs(argc, argv, configFilePath, silent, vessels, stage, out, tiles, dataset,
+                                 heightTolerance, cornerCap, stageOptions);
     std::vector<std::pair<uint32, uint32>> stageTileList;
     if (validParam && stage && !stageTiles(tiles, mapnum, stageTileList))
     {
@@ -320,21 +302,7 @@ int main(int argc, char** argv)
         return MMAP::MeshPieces::runStage(out, mapnum, names, params, peakMegabytes) ? 0 : 1;
     }
 
-    // stage 2 reads stage 1's files only: no map data and no configuration
-    if (stage && strcmp(stage, "points") == 0)
-    {
-        MMAP::MeshPoints::PointsParams params;
-        if (borderDistance > 0.0)
-            params.borderDistance = borderDistance;
-        if (heightTolerance > 0.0)
-            params.heightTolerance = heightTolerance;
-        std::vector<std::pair<int, int>> names;
-        for (auto const& [generatorX, generatorY] : stageTileList)
-            names.emplace_back(int(generatorY), int(generatorX));
-        return MMAP::MeshPoints::runStage(out, mapnum, names, params, peakMegabytes) ? 0 : 1;
-    }
-
-    // stage 3 reads stage 2's files and stage 1's heights only
+    // stage 3 reads the pieces, face and classes files only (no map data and no configuration)
     if (stage && strcmp(stage, "triangles") == 0)
     {
         MMAP::MeshTriangles::TrianglesParams params;
@@ -348,7 +316,7 @@ int main(int argc, char** argv)
         return MMAP::MeshTriangles::runStage(out, mapnum, names, params, peakMegabytes) ? 0 : 1;
     }
 
-    // stage 4 reads stage 3's files and stage 1's heights only
+    // stage 4 reads stage 3's files and the faces only
     if (stage && strcmp(stage, "polygons") == 0)
     {
         // the cap PA124a chose from the counts at COUNTED_CAPS (the hub's measurements/nav/pa124-polygons.md)
@@ -381,15 +349,6 @@ int main(int argc, char** argv)
         bool const built = builder.buildFaces(uint32(mapnum), stageTileList, out, peakMegabytes);
         if (!silent)
             printf("Finished. The faces were built in %s\n",
-                   secsToTimeString(GetMSTimeDiffToNow(start) / 1000).c_str());
-        return built ? 0 : 1;
-    }
-
-    if (stage)
-    {
-        bool const built = builder.buildBorders(uint32(mapnum), stageTileList, out, peakMegabytes, trace ? trace : "");
-        if (!silent)
-            printf("Finished. The borders were built in %s\n",
                    secsToTimeString(GetMSTimeDiffToNow(start) / 1000).c_str());
         return built ? 0 : 1;
     }

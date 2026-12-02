@@ -60,10 +60,6 @@ namespace MMAP
         TileBuilder(TileBuilder&&) = default;
         ~TileBuilder();
 
-        // stage 1 of the staged build (pathing PA121): the tile's borders into <outDir>/<MMMXXYY>.mstage, .mfloor
-        // and .mcut; `trace` "x,y" (world yd) prints the front half's spans of that column when it is the tile's
-        bool buildBordersTile(uint32 mapID, uint32 tileX, uint32 tileY, std::string const& outDir,
-                              double (*peakMegabytes)(), std::string const& trace);
         // the face stage (pathing PA140): the tile's faces into <outDir>/<MMMXXYY>.mface; false when a face's class
         // differs from today's calls or the file is not written
         bool buildFacesTile(uint32 mapID, uint32 tileX, uint32 tileY, std::string const& outDir,
@@ -78,8 +74,8 @@ namespace MMAP
         rcContext* m_rcContext;
     };
 
-    // The map-tile build by Recast is gone (pathing PA124b): a map's tiles are built by stages (--stage borders,
-    // points, triangles, polygons, tiles); vessels still by Recast.
+    // The map-tile build by Recast is gone (pathing PA124b): a map's tiles are built by stages (--stage faces,
+    // classes, pieces, triangles, polygons, tiles); vessels still by Recast.
     class MapBuilder
     {
         friend class TileBuilder;
@@ -90,11 +86,6 @@ namespace MMAP
 
         // builds one navmesh tile per collision model of the display ids in the list, in the model's coordinates
         void buildVessels(char const* listFile);
-
-        // stage 1 of the staged build (pathing PA121): the borders of the listed tiles (the generator's tile x, y)
-        // into <outRoot>/borders, one line per tile; false when a tile fails
-        bool buildBorders(uint32 mapID, std::vector<std::pair<uint32, uint32>> const& tiles,
-                          std::string const& outRoot, double (*peakMegabytes)(), std::string const& trace);
 
         // the face stage (pathing PA140): the listed tiles' faces into <outRoot>/faces, one line per tile
         bool buildFaces(uint32 mapID, std::vector<std::pair<uint32, uint32>> const& tiles, std::string const& outRoot,

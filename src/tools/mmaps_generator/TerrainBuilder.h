@@ -101,8 +101,8 @@ namespace MMAP
         TerrainBuilder(TerrainBuilder const& tb) = delete;
 
         void loadMap(uint32 mapID, uint32 tileX, uint32 tileY, MeshData& meshData);
-        // the tile, a strip of each tile beside it and a corner square of each tile at its corners (stage 1's input,
-        // MeshBorders::takesSquare with one square)
+        // the tile, a strip of each tile beside it and a corner square of each tile at its corners (the faces' input;
+        // one square)
         void loadMapAround(uint32 mapID, uint32 tileX, uint32 tileY, MeshData& meshData);
         // `around` > 0: the spawns of the vmap tiles that far around it too, each once
         bool loadVMap(uint32 mapID, uint32 tileX, uint32 tileY, MeshData& meshData, int around = 0);

@@ -18,7 +18,6 @@
 #ifndef MESH_TRIANGLES_H
 #define MESH_TRIANGLES_H
 
-#include "MeshPoints.h"
 #include "MeshStage.h"
 #include <cstddef>
 #include <cstdint>
@@ -26,7 +25,7 @@
 #include <utility>
 #include <vector>
 
-// Stage 3 of the staged mesh build (pathing PA123, PA.25 item 3): every floor piece of the points stage as triangles.
+// Stage 3 of the staged mesh build (pathing PA123, PA.25 item 3): every floor piece of the pieces stage as triangles.
 // First the constrained triangulation (PA123a), then the floor fit on the same mesh (PA123b, below the mesh): inner
 // points where the floor's height needs them, and of two ways to join the same points the one nearer the floor.
 // Each has a check of its own. No game types; the selftest is tests/mesh-triangles-selftest.cpp (the hub's
@@ -51,7 +50,7 @@
 //     cannot have made the answer. So four points on one circle (the corners of a cell grid) end the flips, and a
 //     thin triangle is no fault.
 //
-// On pieces (PA145) the fit measures a piece against its own faces (MeshFaceHeights.h) instead of stage 1's cells.
+// On pieces (PA145) the fit measures a piece against its own faces (MeshFaceHeights.h) instead of sampled cells.
 namespace MMAP::MeshFaceHeights
 {
     class FaceIndex;
@@ -207,9 +206,8 @@ namespace MMAP::MeshTriangles
     // The floor fit (PA123b, PA.25 item 3): a piece's triangles within heightTolerance of its floor, from the
     // border points and as few inner points as the method finds.
     //
-    // The floor is the borders stage's heights file: the height of every cell of every piece. The place judged is
-    // a cell's centre as a stage file can hold it: float32 of (x0 + row + 0.5) * cell and (y0 + col + 0.5) * cell.
-    // The rule (checkFloor asserts it from the stage and the heights alone; the later stages are held to it):
+    // The floor is the pieces' faces (MeshFaceHeights): the places of every piece. The rule (checkFaces asserts it
+    // from the stage and the faces alone; the later stages are held to it):
     //   - A triangle is judged at the centres of its own piece's cells that lie on it, by exact turns: strictly
     //     inside, on an edge or at a corner. The surface's height there is surfaceAt, the error its distance from
     //     the cell's height. Two pieces over each other each read their own cells.
@@ -259,7 +257,7 @@ namespace MMAP::MeshTriangles
 
     struct JudgedCell
     {
-        std::uint32_t slot; // the cell: its index in the heights file's heights (faces: the place's index)
+        std::uint32_t slot; // the place's index
         std::int32_t row;
         std::int32_t col;
         std::uint8_t where;  // 0 strictly inside, 1 on an edge between its ends, 2 at a corner
@@ -284,51 +282,12 @@ namespace MMAP::MeshTriangles
         virtual void PlaceXY(std::uint32_t slot, std::int32_t row, std::int32_t col, float out[2]) const = 0;
     };
 
-    // The heights file by piece and row
-    class FloorIndex : public HeightIndex
-    {
-    public:
-        // False with `error` set where the heights file is not this stage's (pieces, cell size, run order)
-        bool Build(MeshStage::FloorHeights const& floor, MeshStage::Stage const& stage, std::string& error);
-
-        bool Rows(std::uint32_t piece) const override { return rowOff_[piece + 1] > rowOff_[piece]; } // it has cells
-        void PlaceXY(std::uint32_t, std::int32_t row, std::int32_t col, float out[2]) const override
-        {
-            out[0] = CentreX(row);
-            out[1] = CentreY(col);
-        }
-        float CentreX(std::int64_t row) const
-        {
-            return static_cast<float>((static_cast<double>(floor_->x0 + row) + 0.5) * floor_->cellSize);
-        }
-        float CentreY(std::int64_t col) const
-        {
-            return static_cast<float>((static_cast<double>(floor_->y0 + col) + 0.5) * floor_->cellSize);
-        }
-        double Height(std::uint32_t slot) const // world z of a cell
-        {
-            return static_cast<double>(floor_->z0 + floor_->heights[slot]) * floor_->cellHeight;
-        }
-
-        // The judged places of triangle a, b, c (x, y, z each; counter-clockwise) of a piece, in the order of row
-        // and column. `border`: edge e (from corner e) is a loop segment.
-        void Judge(std::uint32_t piece, float const* a, float const* b, float const* c, bool const border[3],
-                   std::vector<JudgedCell>& out) const override;
-
-    private:
-        MeshStage::FloorHeights const* floor_ = nullptr;
-        std::vector<std::uint32_t> cellStart_; // per run: the slot of its first cell
-        std::vector<std::int64_t> row0_;       // per piece: its first row
-        std::vector<std::uint32_t> rowOff_;    // per piece: where its rows start in rowRun_ (pieces + 1)
-        std::vector<std::uint32_t> rowRun_;    // per piece and row of its span, and one more: the row's first run
-    };
-
     struct TrianglesParams
     {
         double heightTolerance = 0.0; // yd: how far a judged place may lie from its triangle; 0: the points
                                       // stage's own (a smaller one is refused: its borders could not meet it)
         int lookAhead = 2;            // flips tried together before a place becomes a point: 1 or 2
-        std::string in = "points";    // the stage read: points (with stage 1's heights) or pieces (PA143, alone)
+        std::string in = "pieces";    // the stage read: pieces (PA143)
     };
 
     struct FitCounts
@@ -384,6 +343,19 @@ namespace MMAP::MeshTriangles
         std::string Json() const;
     };
 
+    // The distribution of the judged places' errors
+    struct Histogram
+    {
+        double bin = 0.01;                 // yd
+        std::vector<std::uint64_t> counts; // per bin; the last one also holds everything beyond it
+        std::uint64_t n = 0;
+        double max = 0.0;
+
+        void Add(double v);
+        double Quantile(double q) const; // the upper edge of the bin that holds it
+        std::string Json() const;
+    };
+
     // What the floor check counts for the pieces of one area id
     struct FloorArea
     {
@@ -417,7 +389,7 @@ namespace MMAP::MeshTriangles
         // place nearest the point is further than the tolerance from the point's: what the strict rule costs
         // beside borders that are themselves off the floor
         std::uint64_t nearBadBorder = 0;
-        MeshPoints::Histogram error;      // of the judged places, yd
+        Histogram error;                  // of the judged places, yd
         FloorArea byArea[17];             // by the piece's area id (ids above 16 with 16)
         std::string first;                // the first fault in words
         std::vector<std::uint32_t> blame; // points near a fault
@@ -432,23 +404,15 @@ namespace MMAP::MeshTriangles
         MeshStage::Stage stage; // the triangles stage, header fields included
         TrianglesReport report;
         TrianglesCheck check;
-        FloorCheck floor; // with a heights file only
+        FloorCheck floor; // with the faces
     };
 
     // The triangles stage of a tile: the stage's points, flags, pieces and loops as they are, every piece's
     // triangles (triPiece ascending, the same bytes for the same input), the header's params and its fields edges
-    // and links copied, report and check added. With the heights file the floor fit runs: inner points are
-    // appended (flags 0, at a cell's centre with its height), the header's heightTolerance and lookAhead are the
-    // fit's, and the field floor holds checkFloor's verdict (result.floor). False with `error` set where a piece
-    // cannot be triangulated (the tile fails; no piece is skipped) or the tolerance or the heights file is not
-    // this stage's. The checks' verdicts are in result.check and result.floor.
-    bool triangulate(MeshStage::Stage const& points, MeshStage::FloorHeights const* floor,
-                     TrianglesParams const& params, TrianglesResult& result, std::string& error);
-
-    // The same on a pieces stage, the fit measured against the pieces' faces (PA145): `faces` built for the stage's
-    // tile (MeshFaceHeights::FaceIndex::Build), each piece prepared here before its fit; the tolerance is the given
-    // one, else the stage's heightTolerance, else MeshFaceHeights::TOLERANCE. The field floor holds checkFaces'
-    // verdict (result.floor), the field faces the index's counts and the triangles off the faces.
+    // and links copied, report and check added. The fit is measured against the pieces' faces (PA145): `faces` built
+    // for the stage's tile (MeshFaceHeights::FaceIndex::Build), each piece prepared here before its fit; the tolerance
+    // is the given one, else the stage's heightTolerance, else MeshFaceHeights::TOLERANCE. The field floor holds
+    // checkFaces' verdict (result.floor), the field faces the index's counts and the triangles off the faces.
     bool triangulate(MeshStage::Stage const& pieces, MeshFaceHeights::FaceIndex& faces, TrianglesParams const& params,
                      TrianglesResult& result, std::string& error);
 
@@ -459,15 +423,10 @@ namespace MMAP::MeshTriangles
     // is used but orient2d
     TrianglesCheck checkCover(MeshStage::Stage const& points, MeshStage::Stage const& triangles);
 
-    // The floor rule, checked from the triangles stage and the heights file alone. Of the fit it uses nothing; of
-    // the stage's code the rule's own definitions: orient2d, surfaceAt and fileTakes.
-    FloorCheck checkFloor(MeshStage::Stage const& triangles, MeshStage::FloorHeights const& floor, double tolerance);
-
-    // --stage triangles: per tile of the list (stage file names' x, y), <set>/points/<name>.mstage and the heights
-    // file <set>/borders/<name>.mfloor become <set>/triangles/<name>.mstage, its header's field run the seconds and
-    // the peak MB. One printed line per tile; false where a tile is refused or a check fails. With params.in pieces
-    // the stage reads <set>/pieces and, for the fit, the face and classes files of the tile and those round it
-    // (MeshFaceHeights::load) instead of a heights file.
+    // --stage triangles: per tile of the list (stage file names' x, y), <set>/pieces/<name>.mstage becomes
+    // <set>/triangles/<name>.mstage, its header's field run the seconds and the peak MB. One printed line per tile;
+    // false where a tile is refused or a check fails. The fit reads the face and classes files of the tile and
+    // those round it (MeshFaceHeights::load).
     bool runStage(std::string const& set, int map, std::vector<std::pair<int, int>> const& tiles,
                   TrianglesParams const& params, double (*peakMegabytes)());
 }

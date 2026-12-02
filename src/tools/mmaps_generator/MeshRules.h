@@ -25,8 +25,8 @@
 
 // The generator's own rules for what is floor and of which kind, on Recast's heightfields: the steep tag, the order
 // of the area ids while a tile is rasterized, the ledge filter and the marked areas. One copy for the sub-tile build
-// (MapBuilder.cpp) and for stage 1 of the staged build (MeshBorders.cpp). No game types, so that the stages'
-// selftest (tests/mesh-borders-selftest.cpp) compiles them alone.
+// (MapBuilder.cpp) and for the staged build. No game types, so that the stages'
+// selftest compiles them alone.
 namespace MMAP::MeshRules
 {
     // Detour's area ids (NavTerrain in MapDefines.h; MapBuilder.cpp asserts that they agree)
@@ -146,7 +146,7 @@ namespace MMAP::MeshRules
     bool addLiquidSpan(rcContext* ctx, rcHeightfield& hf, int x, int z, unsigned short smin, unsigned short smax,
                        unsigned char area, int flagMergeThr, LiquidMerge& merge, unsigned char& stock);
 
-    // PA.1 at every cell size (stage 1's own rule, pathing PA121c2): a steep face that rises no more than one step is
+    // PA.1 at every cell size (pathing PA121c2): a steep face that rises no more than one step is
     // a step, ground for a bot; one that rises above one step keeps the steep tag. The span merge's order
     // (rasterArea) frees only the cells a face shares with plain ground, so on fine cells a strip of steep cells was
     // left across a face lower than one step, a piece of its own that the bots' filter refuses. Here each steep span
