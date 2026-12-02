@@ -2062,6 +2062,40 @@ namespace
         }
     }
 
+    // PA145 part a: floor across a tile line whose faces meet at a corner the snap inside the line (0004730 at
+    // -8330.05 533.38, 0004831 at -9066.62 141.72). An edge along the box was cut at that corner and left the line
+    // in that tile only, so its side was open there and the margin cut a gap the other tile did not
+    void CasesSeam()
+    {
+        MeshPieces::Params const full;
+        Scene s;
+        // west tile (32, 32): a fan round a corner 0.05 inside the line; the east tile (31, 32): one further on
+        W const c{ -0.05, MY + 5.0, 0.0 };
+        W const sq[4] = { { 0.0, MY, 0.0 }, { 0.0, MY + 10.0, 0.0 }, { -10.0, MY + 10.0, 0.0 }, { -10.0, MY, 0.0 } };
+        for (int k = 0; k < 4; ++k)
+            s.Add(c, sq[k], sq[(k + 1) % 4], FLOOR, FLOOR);
+        W const e{ 0.05, MY + 15.0, 0.0 };
+        W const se[4] = {
+            { 0.0, MY + 10.0, 0.0 }, { 10.0, MY + 10.0, 0.0 }, { 10.0, MY + 20.0, 0.0 }, { 0.0, MY + 20.0, 0.0 }
+        };
+        for (int k = 0; k < 4; ++k)
+            s.Add(e, se[k], se[(k + 1) % 4], FLOOR, FLOOR);
+        s.Quad(-10.0, MY + 10.0, 0.0, MY + 20.0, 0.0);
+        s.Quad(0.0, MY, 10.0, MY + 10.0, 0.0);
+        auto const a = s.Build(32, 32, full);
+        auto const b = s.Build(31, 32, full);
+        Valid(a, "seam (west)");
+        Valid(b, "seam (east)");
+        check(AreaAt(a, -0.3, MY + 5.0) == 1 && AreaAt(a, -0.3, MY + 15.0) == 1,
+              "seam: the west tile keeps its floor to the line beside the corner inside");
+        check(AreaAt(b, 0.3, MY + 5.0) == 1 && AreaAt(b, 0.3, MY + 15.0) == 1,
+              "seam: the east tile keeps its floor to the line beside the corner inside");
+        auto const ea = OnEdge(a);
+        auto const eb = OnEdge(b);
+        check(!ea.empty() && ea == eb, "seam: the same points on the line on both sides (" + std::to_string(ea.size()) +
+                                           " / " + std::to_string(eb.size()) + ")");
+    }
+
     // stage 3 takes a hole inside another hole, or outside its outer loop, for floor: the check refuses both, so a
     // straightening that carries a border chain across a small hole beside it is undone (0004830, PA144a)
     void CasesNested()
@@ -2114,6 +2148,7 @@ int main(int argc, char** argv)
     CasesCrossing();
     CasesNested();
     CasesWater();
+    CasesSeam();
     for (std::uint64_t k = 0; k < 20; ++k)
         Seeded(seed + k);
     std::cout << "mesh-pieces: " << passed << " passed, " << failed << " failed\n";

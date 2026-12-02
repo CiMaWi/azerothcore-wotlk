@@ -3330,6 +3330,20 @@ namespace MMAP::MeshPieces
                     std::vector<std::pair<std::uint32_t, std::uint32_t>> directed;
                     std::vector<std::pair<double, std::uint32_t>> cuts;
                     std::vector<std::pair<double, std::uint32_t>> fcuts;
+                    // an edge along the tile's box is cut at places on the box only: a place within the snap inside
+                    // would take it off the line in this tile alone (the neighbour's box clips that place away), and
+                    // the floor there would end at an open border, with the margin, where the neighbour's goes on
+                    auto offBoxLine = [&](Place const& A, Place const& B, Place const& Q)
+                    {
+                        for (int line = 0; line < 4; ++line)
+                        {
+                            bool const alongX = line == 0 || line == 2; // the line x = const
+                            std::int64_t const v = boxL[line];
+                            if ((alongX ? A.x : A.y) == v && (alongX ? B.x : B.y) == v)
+                                return (alongX ? Q.x : Q.y) != v;
+                        }
+                        return false;
+                    };
                     // places of other regions on a piece of edge the region's own places leave, heights within the
                     // step: the piece is cut there too, so a border two regions share has the same points on both
                     // sides; judged on the piece, so the two faces of an inner edge cut it alike (judged on each
@@ -3363,7 +3377,8 @@ namespace MMAP::MeshPieces
                                     double const t = (qx * dx + qy * dy) / len2;
                                     if (t <= 0.0 || t >= 1.0 || std::abs(qx * dy - qy * dx) / std::sqrt(len2) > snapL ||
                                         std::abs(double(c.at.z) - (double(A.z) + t * double(B.z - A.z))) >
-                                            double(stepL))
+                                            double(stepL) ||
+                                        offBoxLine(A, B, c.at))
                                         continue;
                                     // not where the region has a place
                                     bool own = false;
@@ -3448,7 +3463,7 @@ namespace MMAP::MeshPieces
                                         if (t <= 0.0 || t >= 1.0)
                                             continue;
                                         double const dist = std::abs(qx * dy - qy * dx) / std::sqrt(len2);
-                                        if (dist <= snapL)
+                                        if (dist <= snapL && !offBoxLine(A, B, wp[q]))
                                             cuts.push_back({ t, q });
                                     }
                                 }

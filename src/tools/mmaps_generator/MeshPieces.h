@@ -107,7 +107,9 @@
 //    points only;
 //    edges are cut at corners within the snap, a region's also at other
 //    regions' corners (on the pieces its own corners leave, so both faces
-//    of an inner edge cut it alike); edges two faces have in opposite
+//    of an inner edge cut it alike), an edge along the box only at corners
+//    on the box (one inside would take it off the line in this tile alone:
+//    an open border where the neighbour's floor goes on); edges two faces have in opposite
 //    directions cancel. What is left is traced with the region on its left,
 //    taking the next edge clockwise at a corner, into counter-clockwise outer
 //    loops and clockwise holes; each outer loop with the holes inside it is a
