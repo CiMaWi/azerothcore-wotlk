@@ -28,7 +28,7 @@
 // up. The stage reads the face files (MeshFaces.h) of a map tile and of the eight tiles round it, with their marks
 // tables, and writes <set>/classes/<MMMXXYY>.mclass: per face of the tile's face file, in its order, the class the
 // rules give (rcls), the rule, the floor patch, the user's mark and the final class (cls: the mark's where one hits,
-// else rcls), and the joins: the places where a step leads from one floor to another. Nothing is sampled or
+// else rcls), with accepted stair fronts classified as floor and no exported joins. Nothing is sampled or
 // rasterized: the rules judge the faces' own corners. They name no place and no model; what they get wrong is the
 // user's mark. Each pass collects its verdicts before any is written and reads the face file's classes and the
 // passes before it only, so no class depends on the order of the faces or of the files.
@@ -66,7 +66,7 @@
 //    No step touches an object: an object's face is no riser, no face of a run and no floor to a riser; it only
 //    stands on a step as a wall does. A face Hillside frees is no riser either. The result is rows (a riser, the
 //    lower floor, the upper floor, the stretch along the riser where both meet it and their heights at its two
-//    ends), never a face's class: a riser keeps its class by slope.
+//    ends), used internally to recognize stairs; an accepted riser becomes floor (rule 5).
 // 3. Real floors. A patch that is no object's, of params.realArea in plan view at least, with a place
 //    params.realWidth wide: a face's incentre, a corner or the middle of an edge that lies half that width or more
 //    from every border edge of the patch (an edge with no face of the patch across it), in plan view, among the
@@ -76,7 +76,7 @@
 //    only where a held floor that is no object's comes within params.gap of it in space (level, through it, across
 //    the gap); it holds nothing else.
 // 5. Classes. A floor patch that is not held is none (rule 6, "no way up"). Every other face keeps the face
-//    file's class. The joins the file keeps: the rows whose upper patch is held (the lower one then is too).
+//    file's class. A riser becomes floor where its upper patch is held. The exported join table stays empty.
 // Hillside (rule 7), as built: a steep terrain face is floor where floor terrain lies across two of its three edges
 //   (terrain triangles that alternate between floor and steep along a hillside, PA.2). The whole-slope reading
 //   (PA.3's cut-back) is counted, not applied.
@@ -94,7 +94,8 @@
 namespace MMAP::MeshClasses
 {
     inline constexpr std::uint8_t RULE_UNCHANGED = 0; // the class is the face file's, and so is the rule
-    inline constexpr std::uint8_t RULE_NO_WAY_UP = 6; // a floor patch that is not held (5 was Step: no longer written)
+    inline constexpr std::uint8_t RULE_STEP = 5; // an accepted stair front is walkable
+    inline constexpr std::uint8_t RULE_NO_WAY_UP = 6; // a floor patch that is not held
     inline constexpr std::uint8_t RULE_HILLSIDE = 7;
 
     inline constexpr std::uint16_t NO_MARK = 0xffffu;

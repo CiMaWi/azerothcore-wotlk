@@ -1110,7 +1110,7 @@ namespace MMAP::MeshClasses
                 std::uint8_t const rule = f.rule[i];
                 std::string const at = "face " + std::to_string(i);
                 if (c > MeshFaces::CLASS_LIQUID || r > MeshFaces::CLASS_LIQUID ||
-                    (rule != RULE_UNCHANGED && rule != RULE_NO_WAY_UP && rule != RULE_HILLSIDE))
+                    (rule != RULE_UNCHANGED && rule != RULE_STEP && rule != RULE_NO_WAY_UP && rule != RULE_HILLSIDE))
                     return fail(error, "bad-class", at + ": a class or a rule out of range");
                 if ((rule == RULE_HILLSIDE && r != MeshFaces::CLASS_FLOOR) ||
                     (rule == RULE_NO_WAY_UP && r != MeshFaces::CLASS_NONE))
@@ -2014,7 +2014,10 @@ namespace MMAP::MeshClasses
                     continue;
                 }
                 ++stats.joinsKept;
-                out.joins.push_back(p.join);
+                // Surrounding floors recognize a stair front; the front itself is the walkable surface.
+                // No separate navigation connection is emitted.
+                out.rcls[p.join.riser] = MeshFaces::CLASS_FLOOR;
+                out.rule[p.join.riser] = RULE_STEP;
                 if (p.rim)
                 {
                     // without the tile that is not loaded its upper floor may be none
@@ -2295,7 +2298,7 @@ namespace MMAP::MeshClasses
         std::snprintf(hash, sizeof(hash), "%08x", out.faceHash);
         std::string h = ",\"faces\":" + count(n) + ",\"faceHash\":\"" + hash +
                         "\",\"classes\":[\"none\",\"steep\",\"floor\",\"liquid\"],\"rules\":{\"0\":\"unchanged\","
-                        "\"6\":\"no way up\",\"7\":\"hillside\"},\"params\":{\"step\":" +
+                        "\"5\":\"step face\",\"6\":\"no way up\",\"7\":\"hillside\"},\"params\":{\"step\":" +
                         number(double(in.params.step), "%g") + ",\"reach\":" + number(double(in.params.reach), "%g") +
                         ",\"touch\":" + number(double(in.params.touch), "%g") + ",\"guard\":" +
                         number(double(in.params.guard), "%g") + ",\"gap\":" + number(double(in.params.gap), "%g") +
