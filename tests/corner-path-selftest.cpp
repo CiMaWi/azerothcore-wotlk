@@ -2419,6 +2419,79 @@ ContactsMesh MakeContacts()
     return m;
 }
 
+// A step between two floors whose riser has a vertex inside it: low (h = 0) south of z = 10, high (h = 2) north of
+// it, and the riser between them on the line z = 10 cut into four triangles without area round c = (10, 10, 1). The
+// triangles go once round c, each linked to the next, and on the map all four lie on one line through c: a straight
+// piece that passes them may come back into one it has crossed (the navmesh's risers and fronts, cut into tile
+// polygons, hold such vertices).
+//
+//   z=20 +---------+---------+
+//        |       high        |
+//   z=10 +=========c=========+   riser: bottom (0..20, h 0) | right (20) | top (20..0, h 2) | left (0), round c
+//        |        low        |
+//   z=0  +---------+---------+
+//       x=0       10        20
+struct RiserMesh
+{
+    std::unique_ptr<BuiltMesh> mesh;
+    int low, high, bottom, right, top, left;
+};
+
+RiserMesh MakeRiser()
+{
+    MeshPlan plan("riser", 64, 0.0f, 0.0f, 0.0f);
+    RiserMesh m;
+    // Both floors reach on to x = 30, where their edges on z = 10 are a cliff of 2 yd: a way along z = 10 runs
+    // along the riser's pieces on the map and on past them.
+    m.low = plan.Poly({{0, 0, 0}, {0, 10, 0}, {20, 10, 0}, {30, 10, 0}, {30, 0, 0}});
+    m.high = plan.Poly({{0, 10, 2}, {0, 20, 2}, {30, 20, 2}, {30, 10, 2}, {20, 10, 2}});
+    // Pieces without area: the builder cannot turn them, so each names its shared edges against its neighbour's.
+    m.bottom = plan.Poly({{20, 10, 0}, {0, 10, 0}, {10, 10, 1}});
+    m.right = plan.Poly({{20, 10, 0}, {10, 10, 1}, {20, 10, 2}});
+    m.top = plan.Poly({{0, 10, 2}, {20, 10, 2}, {10, 10, 1}});
+    m.left = plan.Poly({{10, 10, 1}, {0, 10, 0}, {0, 10, 2}});
+    m.mesh = plan.Build();
+    return m;
+}
+
+// A flight of stairs: FLIGHT_STEPS + 1 floors of 20 by 10 yd, each 2 yd above the one before, and between every two
+// a riser without area on their shared line, cut into four pieces round a vertex inside it as the riser above. Every
+// corner of a riser is a place to turn, in several runs of polygons, and each of them sees the floors above: the
+// search once crossed the flight from every one of them (12,786 nodes on the way to the island, which grew with the
+// square of the steps). An island apart from it.
+constexpr int FLIGHT_STEPS = 16;
+
+struct FlightMesh
+{
+    std::unique_ptr<BuiltMesh> mesh;
+    int low = -1;
+    int top = -1;
+    int isle = -1;
+};
+
+FlightMesh MakeFlight()
+{
+    MeshPlan plan("flight", 256, 0.0f, 0.0f, 0.0f);
+    FlightMesh m;
+    for (int i = 0; i <= FLIGHT_STEPS; ++i)
+    {
+        m.top = plan.Rect(0, 10 * i, 20, 10 * i + 10, 2 * i);
+        m.low = i ? m.low : m.top;
+    }
+    for (int i = 0; i < FLIGHT_STEPS; ++i)
+    {
+        int const z = 10 * i + 10;
+        int const h = 2 * i;
+        plan.Poly({{20, z, h}, {0, z, h}, {10, z, h + 1}});
+        plan.Poly({{20, z, h}, {10, z, h + 1}, {20, z, h + 2}});
+        plan.Poly({{0, z, h + 2}, {20, z, h + 2}, {10, z, h + 1}});
+        plan.Poly({{10, z, h + 1}, {0, z, h}, {0, z, h + 2}});
+    }
+    m.isle = plan.Rect(100, 0, 104, 4);
+    m.mesh = plan.Build();
+    return m;
+}
+
 // A ledge of 6 yd: up (h = 6) on the west, low (h = 0) on the east, a ramp rp between their north ends. The
 // connection jump leads one way from up to low, the connection drop one way from low into the pit, which has no way
 // out. An island beside it all.
@@ -3486,6 +3559,8 @@ int Run(Options const& options)
     TilesMesh const tiles = MakeTiles();
     MagmaMesh const magma = MakeMagma();
     ContactsMesh const contacts = MakeContacts();
+    RiserMesh const riser = MakeRiser();
+    FlightMesh const flight = MakeFlight();
     LedgeMesh const ledge = MakeLedge();
     MarshMesh const strips = MakeStrips();
     MarshMesh const horseshoe = MakeHorseshoe();
@@ -3513,6 +3588,7 @@ int Run(Options const& options)
         meshes.push_back(twins.mesh.get());
     for (RingMesh const& ring : ringMeshes)
         meshes.push_back(ring.mesh.get());
+    meshes.push_back(flight.mesh.get());
     for (BuiltMesh const* mesh : meshes)
         if (!mesh)
         {
@@ -4050,6 +4126,69 @@ int Run(Options const& options)
                 At(m, contacts.sb, 18, 66))
                 .Costs(std::sqrt(272.0))
                 .Turns({}));
+    }
+
+    // riser: a straight piece crosses each polygon once, also where polygons without area go round a vertex
+    {
+        BuiltMesh const& m = *riser.mesh;
+        add(Way("riser/up through the riser's inner vertex", m, At(m, riser.low, 5, 5), At(m, riser.high, 15, 15))
+                .Costs(std::sqrt(200.0))
+                .Turns({})
+                .Limit(2000));
+        add(Way("riser/up beside the riser's inner vertex", m, At(m, riser.low, 5, 5), At(m, riser.high, 17, 15))
+                .Costs(std::sqrt(244.0))
+                .Turns({})
+                .Limit(2000));
+        add(Way("riser/down beside the riser's inner vertex", m, At(m, riser.high, 3, 17), At(m, riser.low, 13, 3))
+                .Costs(std::sqrt(296.0))
+                .Turns({})
+                .Limit(2000));
+        add(Way("riser/along the riser's line below", m, At(m, riser.low, 1, 10), At(m, riser.low, 28, 10))
+                .Costs(27.0)
+                .Turns({})
+                .Limit(2000));
+        add(Way("riser/along the riser's line above", m, At(m, riser.high, 1, 10), At(m, riser.high, 28, 10))
+                .Costs(27.0)
+                .Turns({})
+                .Limit(2000));
+        add(Way("riser/from the inner vertex's place along the line", m, At(m, riser.low, 10, 10),
+                At(m, riser.low, 28, 10))
+                .Costs(18.0)
+                .Turns({})
+                .Limit(2000));
+        add(Way("riser/up across the line at a shallow angle", m, At(m, riser.low, 1, 9.9), At(m, riser.high, 28, 10.1))
+                .Costs(std::sqrt(729.04))
+                .Turns({})
+                .Limit(2000));
+        add(Way("riser/down across the line at a shallow angle, at the inner vertex", m, At(m, riser.high, 1, 10.1),
+                At(m, riser.low, 19, 9.9))
+                .Costs(std::sqrt(324.04))
+                .Turns({})
+                .Limit(2000));
+    }
+
+    // flight: a window is opened only where it brings something new to its doorway, so the roots at the risers'
+    // corners do not each cross the flight
+    {
+        BuiltMesh const& m = *flight.mesh;
+        float const north = 10.0f * FLIGHT_STEPS + 9.0f;
+        float const height = 2.0f * FLIGHT_STEPS;
+        add(Way("flight/straight up", m, At(m, flight.low, 5, 1), At(m, flight.top, 5, north, height))
+                .Costs(north - 1.0)
+                .Turns({})
+                .Limit(1000));
+        add(Way("flight/up across", m, At(m, flight.low, 1, 1), At(m, flight.top, 19, north, height))
+                .Costs(std::hypot(18.0, north - 1.0))
+                .Turns({})
+                .Limit(1000));
+        add(Way("flight/to an island: the flight is crossed once", m, At(m, flight.low, 1, 1),
+                At(m, flight.isle, 102, 2))
+                .Wants(Status::NO_CONNECTION)
+                .Limit(4000));
+        add(Outward("flight/outward to an island: the flight is crossed once", m, At(m, flight.low, 1, 1),
+                    {At(m, flight.isle, 102, 2)})
+                .Wants(Status::NO_CONNECTION)
+                .Limit(4000));
     }
 
     // ledge: off-mesh connections are walked, one way where they are
