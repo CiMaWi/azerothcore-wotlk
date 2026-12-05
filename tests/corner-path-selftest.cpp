@@ -285,17 +285,17 @@ private:
 
     // What Detour's builder wants for an edge without a neighbour in its tile: a portal on the border it lies on, or
     // a wall.
-    static unsigned short BorderCode(unsigned short const* a, unsigned short const* b, int tileCells)
+    static unsigned int BorderCode(unsigned short const* a, unsigned short const* b, int tileCells)
     {
         if (a[0] == 0 && b[0] == 0)
-            return 0x8000 | 0;  // x-
+            return 0x80000000u | 0;  // x-
         if (a[2] == tileCells && b[2] == tileCells)
-            return 0x8000 | 1;  // z+
+            return 0x80000000u | 1;  // z+
         if (a[0] == tileCells && b[0] == tileCells)
-            return 0x8000 | 2;  // x+
+            return 0x80000000u | 2;  // x+
         if (a[2] == 0 && b[2] == 0)
-            return 0x8000 | 3;  // z-
-        return 0xffff;
+            return 0x80000000u | 3;  // z-
+        return 0xffffffffu;
     }
 
     bool BuildTile(BuiltMesh& built, int tileX, int tileZ, std::vector<int> const& polys,
@@ -303,9 +303,9 @@ private:
     {
         int const nvp = DT_VERTS_PER_POLYGON;
         int const tileCells = _tileYards * CELLS;
-        std::map<std::array<int, 4>, unsigned short> vertexOf;
+        std::map<std::array<int, 4>, unsigned int> vertexOf;
         std::vector<unsigned short> verts;
-        std::vector<std::vector<unsigned short>> rings;
+        std::vector<std::vector<unsigned int>> rings;
         std::vector<unsigned short> flags;
         std::vector<unsigned char> areas;
         for (int number : polys)
@@ -323,7 +323,7 @@ private:
             }
             if (twice > 0)  // counter-clockwise with x to the right and z up
                 std::reverse(pts.begin(), pts.end());
-            std::vector<unsigned short> ring;
+            std::vector<unsigned int> ring;
             for (P3 const& p : pts)
             {
                 std::array<int, 4> const key = {(p.x - tileX * _tileYards) * CELLS, p.h * CELLS,
@@ -333,7 +333,7 @@ private:
                 auto found = vertexOf.find(key);
                 if (found == vertexOf.end())
                 {
-                    found = vertexOf.emplace(key, static_cast<unsigned short>(verts.size() / 3)).first;
+                    found = vertexOf.emplace(key, static_cast<unsigned int>(verts.size() / 3)).first;
                     for (int axis = 0; axis < 3; ++axis)
                         verts.push_back(static_cast<unsigned short>(key[static_cast<std::size_t>(axis)]));
                 }
@@ -344,16 +344,16 @@ private:
             areas.push_back(plan.area);
         }
 
-        std::map<std::pair<unsigned short, unsigned short>, unsigned short> edgeOwner;
+        std::map<std::pair<unsigned int, unsigned int>, unsigned int> edgeOwner;
         for (std::size_t r = 0; r < rings.size(); ++r)
             for (std::size_t k = 0; k < rings[r].size(); ++k)
-                edgeOwner[{rings[r][k], rings[r][(k + 1) % rings[r].size()]}] = static_cast<unsigned short>(r);
-        std::vector<unsigned short> polyData(rings.size() * 2 * static_cast<std::size_t>(nvp), 0xffff);
+                edgeOwner[{rings[r][k], rings[r][(k + 1) % rings[r].size()]}] = static_cast<unsigned int>(r);
+        std::vector<unsigned int> polyData(rings.size() * 2 * static_cast<std::size_t>(nvp), 0xffffffffu);
         for (std::size_t r = 0; r < rings.size(); ++r)
             for (std::size_t k = 0; k < rings[r].size(); ++k)
             {
-                unsigned short const a = rings[r][k];
-                unsigned short const b = rings[r][(k + 1) % rings[r].size()];
+                unsigned int const a = rings[r][k];
+                unsigned int const b = rings[r][(k + 1) % rings[r].size()];
                 auto const other = edgeOwner.find({b, a});
                 std::size_t const at = r * 2 * static_cast<std::size_t>(nvp) + k;
                 polyData[at] = a;
@@ -694,7 +694,7 @@ bool BorderDoorway(BuiltMesh const& mesh, dtMeshTile const* tile, dtPoly const* 
     XZ b = CornerOf(mesh, tile, poly, link.edge + 1);
     if (along(a) > along(b))
         std::swap(a, b);
-    unsigned short const facing = static_cast<unsigned short>(DT_EXT_LINK | ((link.side + 4) & 7));
+    unsigned int const facing = DT_EXT_LINK | static_cast<unsigned int>((link.side + 4) & 7);
     bool any = false;
     XZ low = a;
     XZ high = a;
@@ -2432,6 +2432,79 @@ ContactsMesh MakeContacts()
     return m;
 }
 
+// A step between two floors whose riser has a vertex inside it: low (h = 0) south of z = 10, high (h = 2) north of
+// it, and the riser between them on the line z = 10 cut into four triangles without area round c = (10, 10, 1). The
+// triangles go once round c, each linked to the next, and on the map all four lie on one line through c: a straight
+// piece that passes them may come back into one it has crossed (the navmesh's risers and fronts, cut into tile
+// polygons, hold such vertices).
+//
+//   z=20 +---------+---------+
+//        |       high        |
+//   z=10 +=========c=========+   riser: bottom (0..20, h 0) | right (20) | top (20..0, h 2) | left (0), round c
+//        |        low        |
+//   z=0  +---------+---------+
+//       x=0       10        20
+struct RiserMesh
+{
+    std::unique_ptr<BuiltMesh> mesh;
+    int low, high, bottom, right, top, left;
+};
+
+RiserMesh MakeRiser()
+{
+    MeshPlan plan("riser", 64, 0.0f, 0.0f, 0.0f);
+    RiserMesh m;
+    // Both floors reach on to x = 30, where their edges on z = 10 are a cliff of 2 yd: a way along z = 10 runs
+    // along the riser's pieces on the map and on past them.
+    m.low = plan.Poly({{0, 0, 0}, {0, 10, 0}, {20, 10, 0}, {30, 10, 0}, {30, 0, 0}});
+    m.high = plan.Poly({{0, 10, 2}, {0, 20, 2}, {30, 20, 2}, {30, 10, 2}, {20, 10, 2}});
+    // Pieces without area: the builder cannot turn them, so each names its shared edges against its neighbour's.
+    m.bottom = plan.Poly({{20, 10, 0}, {0, 10, 0}, {10, 10, 1}});
+    m.right = plan.Poly({{20, 10, 0}, {10, 10, 1}, {20, 10, 2}});
+    m.top = plan.Poly({{0, 10, 2}, {20, 10, 2}, {10, 10, 1}});
+    m.left = plan.Poly({{10, 10, 1}, {0, 10, 0}, {0, 10, 2}});
+    m.mesh = plan.Build();
+    return m;
+}
+
+// A flight of stairs: FLIGHT_STEPS + 1 floors of 20 by 10 yd, each 2 yd above the one before, and between every two
+// a riser without area on their shared line, cut into four pieces round a vertex inside it as the riser above. Every
+// corner of a riser is a place to turn, in several runs of polygons, and each of them sees the floors above: the
+// search once crossed the flight from every one of them (12,786 nodes on the way to the island, which grew with the
+// square of the steps). An island apart from it.
+constexpr int FLIGHT_STEPS = 16;
+
+struct FlightMesh
+{
+    std::unique_ptr<BuiltMesh> mesh;
+    int low = -1;
+    int top = -1;
+    int isle = -1;
+};
+
+FlightMesh MakeFlight()
+{
+    MeshPlan plan("flight", 256, 0.0f, 0.0f, 0.0f);
+    FlightMesh m;
+    for (int i = 0; i <= FLIGHT_STEPS; ++i)
+    {
+        m.top = plan.Rect(0, 10 * i, 20, 10 * i + 10, 2 * i);
+        m.low = i ? m.low : m.top;
+    }
+    for (int i = 0; i < FLIGHT_STEPS; ++i)
+    {
+        int const z = 10 * i + 10;
+        int const h = 2 * i;
+        plan.Poly({{20, z, h}, {0, z, h}, {10, z, h + 1}});
+        plan.Poly({{20, z, h}, {10, z, h + 1}, {20, z, h + 2}});
+        plan.Poly({{0, z, h + 2}, {20, z, h + 2}, {10, z, h + 1}});
+        plan.Poly({{10, z, h + 1}, {0, z, h}, {0, z, h + 2}});
+    }
+    m.isle = plan.Rect(100, 0, 104, 4);
+    m.mesh = plan.Build();
+    return m;
+}
+
 // A ledge of 6 yd: up (h = 6) on the west, low (h = 0) on the east, a ramp rp between their north ends. The
 // connection jump leads one way from up to low, the connection drop one way from low into the pit, which has no way
 // out. An island beside it all.
@@ -2839,8 +2912,8 @@ RandomMesh MakeRandom(std::uint64_t seed, bool describe, bool nudged = false)
                 sides[side].push_back(z0 + 1 + rng.Below(z1 - z0 - 1));
         }
         int const room = DT_VERTS_PER_POLYGON - 4 - (below >= 0 ? 1 : 0);
-        // what does not fit into six vertices is left out, and now and then one more: a seam that stays unjoined, a
-        // wall inside the tile
+        // what does not fit into DT_VERTS_PER_POLYGON vertices is left out, and now and then one more: a seam that
+        // stays unjoined, a wall inside the tile
         int leftOut = std::max(0, Size(sides[0]) + Size(sides[1]) - room);
         if (rng.Chance(8) && Size(sides[0]) + Size(sides[1]) > leftOut)
             ++leftOut;
@@ -3466,6 +3539,44 @@ FoldMesh MakeFold(int south)
     return made;
 }
 
+// A tile of 512 yd whose indices do not fit into 16 bits (PA124b): 260 x 260 squares of 1 yd at x 252..512, z 0..260,
+// 68,121 vertices and 67,590 polygons, so a vertex, a polygon and an internal neighbour above 65,535 (and 32,766, where
+// the old DT_EXT_LINK bit sat). A wall of one column at x 507..508 runs from z 95 to 105. The east tile holds a column
+// of squares at x 512..514 that meet the last column one to one across the border, and two islands. Connection a leads
+// from a square above 65,535 to island a, one way; connection b from island b to a square above 65,535, both ways.
+// Any vertex, polygon or neighbour index that a 16-bit type cuts somewhere breaks one of its checks.
+constexpr int LARGE_COLUMNS = 260;
+
+struct LargeMesh
+{
+    std::unique_ptr<BuiltMesh> mesh;
+    std::vector<std::vector<int>> grid;  // [column][row]: the square's number, -1 in the wall
+    std::vector<int> east;               // [row]
+    int islandA = -1;
+    int islandB = -1;
+    int conA = -1;
+    int conB = -1;
+};
+
+LargeMesh MakeLarge()
+{
+    LargeMesh made;
+    MeshPlan plan("large indices", 512, 0.0f, 0.0f, 0.0f);
+    made.grid.assign(LARGE_COLUMNS, std::vector<int>(LARGE_COLUMNS, -1));
+    for (int c = 0; c < LARGE_COLUMNS; ++c)
+        for (int r = 0; r < LARGE_COLUMNS; ++r)
+            if (c != 255 || r < 95 || r >= 105)
+                made.grid[c][r] = plan.Rect(252 + c, r, 253 + c, r + 1);
+    for (int r = 0; r < LARGE_COLUMNS; ++r)
+        made.east.push_back(plan.Rect(512, r, 514, r + 1));
+    made.islandA = plan.Rect(600, 100, 604, 104);
+    made.islandB = plan.Rect(700, 100, 704, 104);
+    made.conA = plan.Con({510, 100, 0}, {602, 102, 0}, false);
+    made.conB = plan.Con({702, 102, 0}, {509, 200, 0}, true);
+    made.mesh = plan.Build();
+    return made;
+}
+
 int Run(Options const& options)
 {
     WallMesh const wall = MakeWall();
@@ -3476,6 +3587,8 @@ int Run(Options const& options)
     TilesMesh const tiles = MakeTiles();
     MagmaMesh const magma = MakeMagma();
     ContactsMesh const contacts = MakeContacts();
+    RiserMesh const riser = MakeRiser();
+    FlightMesh const flight = MakeFlight();
     LedgeMesh const ledge = MakeLedge();
     MarshMesh const strips = MakeStrips();
     MarshMesh const horseshoe = MakeHorseshoe();
@@ -3503,6 +3616,7 @@ int Run(Options const& options)
         meshes.push_back(twins.mesh.get());
     for (RingMesh const& ring : ringMeshes)
         meshes.push_back(ring.mesh.get());
+    meshes.push_back(flight.mesh.get());
     for (BuiltMesh const* mesh : meshes)
         if (!mesh)
         {
@@ -4040,6 +4154,69 @@ int Run(Options const& options)
                 At(m, contacts.sb, 18, 66))
                 .Costs(std::sqrt(272.0))
                 .Turns({}));
+    }
+
+    // riser: a straight piece crosses each polygon once, also where polygons without area go round a vertex
+    {
+        BuiltMesh const& m = *riser.mesh;
+        add(Way("riser/up through the riser's inner vertex", m, At(m, riser.low, 5, 5), At(m, riser.high, 15, 15))
+                .Costs(std::sqrt(200.0))
+                .Turns({})
+                .Limit(2000));
+        add(Way("riser/up beside the riser's inner vertex", m, At(m, riser.low, 5, 5), At(m, riser.high, 17, 15))
+                .Costs(std::sqrt(244.0))
+                .Turns({})
+                .Limit(2000));
+        add(Way("riser/down beside the riser's inner vertex", m, At(m, riser.high, 3, 17), At(m, riser.low, 13, 3))
+                .Costs(std::sqrt(296.0))
+                .Turns({})
+                .Limit(2000));
+        add(Way("riser/along the riser's line below", m, At(m, riser.low, 1, 10), At(m, riser.low, 28, 10))
+                .Costs(27.0)
+                .Turns({})
+                .Limit(2000));
+        add(Way("riser/along the riser's line above", m, At(m, riser.high, 1, 10), At(m, riser.high, 28, 10))
+                .Costs(27.0)
+                .Turns({})
+                .Limit(2000));
+        add(Way("riser/from the inner vertex's place along the line", m, At(m, riser.low, 10, 10),
+                At(m, riser.low, 28, 10))
+                .Costs(18.0)
+                .Turns({})
+                .Limit(2000));
+        add(Way("riser/up across the line at a shallow angle", m, At(m, riser.low, 1, 9.9), At(m, riser.high, 28, 10.1))
+                .Costs(std::sqrt(729.04))
+                .Turns({})
+                .Limit(2000));
+        add(Way("riser/down across the line at a shallow angle, at the inner vertex", m, At(m, riser.high, 1, 10.1),
+                At(m, riser.low, 19, 9.9))
+                .Costs(std::sqrt(324.04))
+                .Turns({})
+                .Limit(2000));
+    }
+
+    // flight: a window is opened only where it brings something new to its doorway, so the roots at the risers'
+    // corners do not each cross the flight
+    {
+        BuiltMesh const& m = *flight.mesh;
+        float const north = 10.0f * FLIGHT_STEPS + 9.0f;
+        float const height = 2.0f * FLIGHT_STEPS;
+        add(Way("flight/straight up", m, At(m, flight.low, 5, 1), At(m, flight.top, 5, north, height))
+                .Costs(north - 1.0)
+                .Turns({})
+                .Limit(1000));
+        add(Way("flight/up across", m, At(m, flight.low, 1, 1), At(m, flight.top, 19, north, height))
+                .Costs(std::hypot(18.0, north - 1.0))
+                .Turns({})
+                .Limit(1000));
+        add(Way("flight/to an island: the flight is crossed once", m, At(m, flight.low, 1, 1),
+                At(m, flight.isle, 102, 2))
+                .Wants(Status::NO_CONNECTION)
+                .Limit(4000));
+        add(Outward("flight/outward to an island: the flight is crossed once", m, At(m, flight.low, 1, 1),
+                    {At(m, flight.isle, 102, 2)})
+                .Wants(Status::NO_CONNECTION)
+                .Limit(4000));
     }
 
     // ledge: off-mesh connections are walked, one way where they are
@@ -4988,6 +5165,86 @@ int Run(Options const& options)
                 }
             }
             tile->header->detailMeshCount = details;
+        }
+    }
+
+    // ----- indices above 16 bits: Detour's tables and the search on a tile of 68,121 vertices and 67,590 polygons
+    {
+        LargeMesh const large = MakeLarge();
+        Check(large.mesh != nullptr, "large indices: built");
+        if (large.mesh)
+        {
+            BuiltMesh const& m = *large.mesh;
+            auto const r = [&m](int poly) { return m.polys[static_cast<std::size_t>(poly)]; };
+            auto const g = [&large, &r](int c, int row) { return r(large.grid[c][row]); };
+            dtMeshTile const* tile = nullptr;
+            PolyOf(*m.nav, g(0, 0), &tile);
+            dtPolyRef const conA = m.cons[static_cast<std::size_t>(large.conA)];
+            dtPolyRef const conB = m.cons[static_cast<std::size_t>(large.conB)];
+            std::cout << "corner-path: large indices: " << (tile ? tile->header->vertCount : 0) << " vertices, "
+                      << (tile ? tile->header->polyCount : 0) << " polygons in the west tile\n";
+            Check(tile && tile->header->vertCount == 261 * 261 + 2 && tile->header->polyCount == 67590 + 1 &&
+                      tile->header->offMeshConCount == 1,
+                  "large indices: the west tile holds every vertex, polygon and connection");
+            Check(Linked(m, g(200, 5), g(200, 6)) && Linked(m, g(200, 6), g(200, 5)) &&
+                      Linked(m, g(258, 259), g(259, 259)) && Linked(m, g(259, 259), g(258, 259)),
+                  "large indices: polygons above 32,766 and 65,535 are linked inside the tile");
+            Check(Linked(m, g(259, 200), r(large.east[200])) && Linked(m, r(large.east[200]), g(259, 200)) &&
+                      Linked(m, g(259, 0), r(large.east[0])) && Linked(m, r(large.east[259]), g(259, 259)),
+                  "large indices: the last column is linked over the border, both ways");
+            bool fromA = false;
+            bool toB = false;
+            bool backB = false;
+            for (int c : {256, 257, 258})
+                for (int row : {99, 100, 199, 200})
+                {
+                    fromA = fromA || Linked(m, g(c, row), conA);
+                    toB = toB || Linked(m, conB, g(c, row));
+                    backB = backB || Linked(m, g(c, row), conB);
+                }
+            Check(fromA && Linked(m, conA, r(large.islandA)),
+                  "large indices: connection a leads from its square to island a");
+            Check(toB && backB && Linked(m, r(large.islandB), conB) && Linked(m, conB, r(large.islandB)),
+                  "large indices: connection b joins island b and its square, both ways");
+
+            Settings settings;
+            settings.filter = &FilterOf(FilterKind::BOTS);
+            auto const ask = [&](std::string const& what, Place const& from, Place const& to, double cost,
+                                 std::vector<XZ> const& through, std::uint64_t most)
+            {
+                // bounded as the fields are: a 16-bit leftover that misroutes a link ends in LIMIT, not in a search of
+                // the whole tile's states (gigabytes)
+                settings.maxNodes = static_cast<std::size_t>(most + most / 2);
+                Answer const a = FindPath(*m.nav, settings, from, to);
+                std::string told = std::string(Name(a.status)) + ", cost " + Num(a.cost) + " (" + Num(cost) + "), " +
+                                   std::to_string(a.counters.nodesMade) + " nodes (at most " + std::to_string(most) +
+                                   "), " + std::to_string(a.points.size()) + " points:";
+                for (PathPoint const& p : a.points)
+                    told += " (" + Num(p.pos[0]) + ", " + Num(p.pos[2]) + ")";
+                bool passes = true;
+                for (XZ const& want : through)
+                {
+                    bool any = false;
+                    for (PathPoint const& p : a.points)
+                        any = any || Dist(m.MapOf(p.pos), want) < 1e-3;
+                    passes = passes && any;
+                }
+                std::cout << "corner-path: large indices, " << what << ": " << told << "\n";
+                Check(a.status == Status::FOUND && std::fabs(a.cost - cost) <= 0.01 && passes &&
+                          a.counters.nodesMade <= most,
+                      "large indices, " + what + ": " + told);
+            };
+            ask("round the wall into the east tile", At(m, large.grid[48][100], 300.5f, 100.5f),
+                At(m, large.east[100], 513.0f, 100.5f), std::hypot(206.5, 4.5) + 1.0 + std::hypot(5.0, 4.5),
+                {{507.0, 105.0}, {508.0, 105.0}}, 300000);
+            ask("over connection a", At(m, large.grid[258][100], 510.25f, 100.25f),
+                At(m, large.islandA, 602.5f, 102.5f),
+                std::hypot(0.25, 0.25) + std::hypot(92.0, 2.0) + std::hypot(0.5, 0.5), {{510.0, 100.0}, {602.0, 102.0}},
+                75);
+            ask("over connection b, backwards", At(m, large.grid[256][199], 508.5f, 199.5f),
+                At(m, large.islandB, 702.5f, 102.5f),
+                std::hypot(0.5, 0.5) + std::hypot(193.0, 98.0) + std::hypot(0.5, 0.5), {{509.0, 200.0}, {702.0, 102.0}},
+                175);
         }
     }
 

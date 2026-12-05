@@ -18,6 +18,7 @@
 #ifndef _MMAP_TERRAIN_BUILDER_H
 #define _MMAP_TERRAIN_BUILDER_H
 
+#include "MeshFaces.h"
 #include "WorldModel.h"
 
 #include "G3D/Array.h"
@@ -32,7 +33,12 @@ namespace MMAP
         RIGHT   = 2,
         LEFT    = 3,
         BOTTOM  = 4,
-        ENTIRE  = 5
+        ENTIRE  = 5,
+        // one square at a corner of a map tile (the corner of its TOP or BOTTOM row and LEFT or RIGHT column)
+        TOP_LEFT     = 6,
+        TOP_RIGHT    = 7,
+        BOTTOM_LEFT  = 8,
+        BOTTOM_RIGHT = 9
     };
 
     enum Grid
@@ -71,6 +77,19 @@ namespace MMAP
         G3D::Array<unsigned char> offMeshConnectionDirs;
         G3D::Array<unsigned char> offMeshConnectionsAreas;
         G3D::Array<unsigned short> offMeshConnectionsFlags;
+
+        // The face stage (pathing PA140): where each triangle comes from, filled by the loaders only when
+        // trackSources is set (one Source per triangle of solidTris, liquidTris and hiddenTris; the placed models
+        // in `models`, a model Source's owner its place there). hiddenTris: the terrain loadMap drops because a
+        // liquid's surface lies above it, its vertices in solidVerts (no other caller reads it). drops: what loadMap
+        // drops of the tile itself (portion ENTIRE).
+        bool trackSources = false;
+        std::vector<MeshFaces::Source> solidSource;
+        std::vector<MeshFaces::Source> liquidSource;
+        G3D::Array<int> hiddenTris;
+        std::vector<MeshFaces::Source> hiddenSource;
+        std::vector<MeshFaces::Model> models;
+        MeshFaces::Drops drops;
     };
 
     class TerrainBuilder
@@ -82,7 +101,11 @@ namespace MMAP
         TerrainBuilder(TerrainBuilder const& tb) = delete;
 
         void loadMap(uint32 mapID, uint32 tileX, uint32 tileY, MeshData& meshData);
-        bool loadVMap(uint32 mapID, uint32 tileX, uint32 tileY, MeshData& meshData);
+        // the tile, a strip of each tile beside it and a corner square of each tile at its corners (stage 1's input,
+        // MeshBorders::takesSquare with one square)
+        void loadMapAround(uint32 mapID, uint32 tileX, uint32 tileY, MeshData& meshData);
+        // `around` > 0: the spawns of the vmap tiles that far around it too, each once
+        bool loadVMap(uint32 mapID, uint32 tileX, uint32 tileY, MeshData& meshData, int around = 0);
         void loadOffMeshConnections(uint32 mapID, uint32 tileX, uint32 tileY, MeshData& meshData, std::vector<std::string> const& offMeshLines);
 
         [[nodiscard]] bool usesLiquids() const { return !m_skipLiquid; }

@@ -102,3 +102,316 @@ index e85c0d2..79d77e4 100644
 -- 
 2.9.0.windows.1
 
+
+From: azerothcore-wotlk plan/pathing
+Date: Tue, 1 Dec 2026
+Subject: [PATCH] Detour tiles with 32-bit vertex and polygon indices (pathing PA124b)
+
+dtPoly::verts/neis and dtOffMeshConnection::poly become 32 bit, DT_EXT_LINK 0x80000000,
+dtNavMeshCreateParams::polys 32 bit (null 0xffffffff, portal 0x80000000 | dir), the 65,535
+vertex refusal a 31-bit bound, DT_VERTS_PER_POLYGON 8, DT_NAVMESH_VERSION 8. Vertex
+coordinates stay 16-bit cell units.
+
+---
+diff --git a/Detour/Include/DetourCommon.h b/Detour/Include/DetourCommon.h
+index 113e8c336..6134a974f 100644
+--- a/Detour/Include/DetourCommon.h
++++ b/Detour/Include/DetourCommon.h
+@@ -422,7 +422,7 @@ float dtDistancePtSegSqr2D(const float* pt, const float* p, const float* q, floa
+ ///  @param[in]		idx		The polygon indices. [(vertIndex) * @p nidx]
+ ///  @param[in]		nidx	The number of indices in the polygon. [Limit: >= 3]
+ ///  @param[in]		verts	The polygon vertices. [(x, y, z) * vertCount]
+-void dtCalcPolyCenter(float* tc, const unsigned short* idx, int nidx, const float* verts);
++void dtCalcPolyCenter(float* tc, const unsigned int* idx, int nidx, const float* verts);
+ 
+ /// Determines if the two convex polygons overlap on the xz-plane.
+ ///  @param[in]		polya		Polygon A vertices.	[(x, y, z) * @p npolya]
+diff --git a/Detour/Include/DetourNavMesh.h b/Detour/Include/DetourNavMesh.h
+index 6fe655703..ffe70f660 100644
+--- a/Detour/Include/DetourNavMesh.h
++++ b/Detour/Include/DetourNavMesh.h
+@@ -70,7 +70,7 @@ typedef unsigned int dtTileRef;
+ 
+ /// The maximum number of vertices per navigation polygon.
+ /// @ingroup detour
+-static const int DT_VERTS_PER_POLYGON = 6;
++static const int DT_VERTS_PER_POLYGON = 8;
+ 
+ /// @{
+ /// @name Tile Serialization Constants
+@@ -82,7 +82,7 @@ static const int DT_VERTS_PER_POLYGON = 6;
+ static const int DT_NAVMESH_MAGIC = 'D'<<24 | 'N'<<16 | 'A'<<8 | 'V';
+ 
+ /// A version number used to detect compatibility of navigation tile data.
+-static const int DT_NAVMESH_VERSION = 7;
++static const int DT_NAVMESH_VERSION = 8;
+ 
+ /// A magic number used to detect the compatibility of navigation tile states.
+ static const int DT_NAVMESH_STATE_MAGIC = 'D'<<24 | 'N'<<16 | 'M'<<8 | 'S';
+@@ -94,7 +94,7 @@ static const int DT_NAVMESH_STATE_VERSION = 1;
+ 
+ /// A flag that indicates that an entity links to an external entity.
+ /// (E.g. A polygon edge is a portal that links to another polygon.)
+-static const unsigned short DT_EXT_LINK = 0x8000;
++static const unsigned int DT_EXT_LINK = 0x80000000;
+ 
+ /// A value that indicates the entity does not link to anything.
+ static const unsigned int DT_NULL_LINK = 0xffffffff;
+@@ -171,10 +171,10 @@ struct dtPoly
+ 
+ 	/// The indices of the polygon's vertices.
+ 	/// The actual vertices are located in dtMeshTile::verts.
+-	unsigned short verts[DT_VERTS_PER_POLYGON];
++	unsigned int verts[DT_VERTS_PER_POLYGON];
+ 
+ 	/// Packed data representing neighbor polygons references and flags for each edge.
+-	unsigned short neis[DT_VERTS_PER_POLYGON];
++	unsigned int neis[DT_VERTS_PER_POLYGON];
+ 
+ 	/// The user defined polygon flags.
+ 	unsigned short flags;
+@@ -242,7 +242,7 @@ struct dtOffMeshConnection
+ 	float rad;		
+ 
+ 	/// The polygon reference of the connection within the tile.
+-	unsigned short poly;
++	unsigned int poly;
+ 
+ 	/// Link flags. 
+ 	/// @note These are not the connection's user defined flags. Those are assigned via the 
+@@ -735,7 +735,7 @@ Basically, if the storage structure of a tile changes, its associated
+ tile reference changes.
+ 
+ 
+-@var unsigned short dtPoly::neis[DT_VERTS_PER_POLYGON]
++@var unsigned int dtPoly::neis[DT_VERTS_PER_POLYGON]
+ @par
+ 
+ Each entry represents data for the edge starting at the vertex of the same index. 
+diff --git a/Detour/Include/DetourNavMeshBuilder.h b/Detour/Include/DetourNavMeshBuilder.h
+index 9425a7a78..db0a6119f 100644
+--- a/Detour/Include/DetourNavMeshBuilder.h
++++ b/Detour/Include/DetourNavMeshBuilder.h
+@@ -33,7 +33,7 @@ struct dtNavMeshCreateParams
+ 
+ 	const unsigned short* verts;			///< The polygon mesh vertices. [(x, y, z) * #vertCount] [Unit: vx]
+ 	int vertCount;							///< The number vertices in the polygon mesh. [Limit: >= 3]
+-	const unsigned short* polys;			///< The polygon data. [Size: #polyCount * 2 * #nvp]
++	const unsigned int* polys;				///< The polygon data. [Size: #polyCount * 2 * #nvp] (null index 0xffffffff, portal 0x80000000 | dir)
+ 	const unsigned short* polyFlags;		///< The user defined flags assigned to each polygon. [Size: #polyCount]
+ 	const unsigned char* polyAreas;			///< The user defined area ids assigned to each polygon. [Size: #polyCount]
+ 	int polyCount;							///< Number of polygons in the mesh. [Limit: >= 1]
+diff --git a/Detour/Source/DetourCommon.cpp b/Detour/Source/DetourCommon.cpp
+index b89d7512c..23d8bc26e 100644
+--- a/Detour/Source/DetourCommon.cpp
++++ b/Detour/Source/DetourCommon.cpp
+@@ -183,7 +183,7 @@ float dtDistancePtSegSqr2D(const float* pt, const float* p, const float* q, floa
+ 	return dx*dx + dz*dz;
+ }
+ 
+-void dtCalcPolyCenter(float* tc, const unsigned short* idx, int nidx, const float* verts)
++void dtCalcPolyCenter(float* tc, const unsigned int* idx, int nidx, const float* verts)
+ {
+ 	tc[0] = 0.0f;
+ 	tc[1] = 0.0f;
+diff --git a/Detour/Source/DetourNavMesh.cpp b/Detour/Source/DetourNavMesh.cpp
+index a655d1d89..ca53625bf 100644
+--- a/Detour/Source/DetourNavMesh.cpp
++++ b/Detour/Source/DetourNavMesh.cpp
+@@ -309,7 +309,7 @@ int dtNavMesh::findConnectingPolys(const float* va, const float* vb,
+ 
+ 	// Remove links pointing to 'side' and compact the links array. 
+ 	float bmin[2], bmax[2];
+-	unsigned short m = DT_EXT_LINK | (unsigned short)side;
++	unsigned int m = DT_EXT_LINK | (unsigned int)side;
+ 	int n = 0;
+ 	
+ 	dtPolyRef base = getPolyRefBase(tile);
+@@ -394,7 +394,7 @@ void dtNavMesh::connectExtLinks(dtMeshTile* tile, dtMeshTile* target, int side)
+ 		dtPoly* poly = &tile->polys[i];
+ 
+ 		// Create new links.
+-//		unsigned short m = DT_EXT_LINK | (unsigned short)side;
++//		unsigned int m = DT_EXT_LINK | (unsigned int)side;
+ 		
+ 		const int nv = poly->vertCount;
+ 		for (int j = 0; j < nv; ++j)
+@@ -505,7 +505,7 @@ void dtNavMesh::connectExtOffMeshLinks(dtMeshTile* tile, dtMeshTile* target, int
+ 			unsigned int tidx = allocLink(tile);
+ 			if (tidx != DT_NULL_LINK)
+ 			{
+-				const unsigned short landPolyIdx = (unsigned short)decodePolyIdPoly(ref);
++				const unsigned int landPolyIdx = (unsigned int)decodePolyIdPoly(ref);
+ 				dtPoly* landPoly = &tile->polys[landPolyIdx];
+ 				dtLink* link = &tile->links[tidx];
+ 				link->ref = getPolyRefBase(target) | (dtPolyRef)(targetCon->poly);
+@@ -602,7 +602,7 @@ void dtNavMesh::baseOffMeshLinks(dtMeshTile* tile)
+ 		unsigned int tidx = allocLink(tile);
+ 		if (tidx != DT_NULL_LINK)
+ 		{
+-			const unsigned short landPolyIdx = (unsigned short)decodePolyIdPoly(ref);
++			const unsigned int landPolyIdx = (unsigned int)decodePolyIdPoly(ref);
+ 			dtPoly* landPoly = &tile->polys[landPolyIdx];
+ 			dtLink* link = &tile->links[tidx];
+ 			link->ref = base | (dtPolyRef)(con->poly);
+diff --git a/Detour/Source/DetourNavMeshBuilder.cpp b/Detour/Source/DetourNavMeshBuilder.cpp
+index e93a97629..ba49bb018 100644
+--- a/Detour/Source/DetourNavMeshBuilder.cpp
++++ b/Detour/Source/DetourNavMeshBuilder.cpp
+@@ -27,7 +27,8 @@
+ #include "DetourAlloc.h"
+ #include "DetourAssert.h"
+ 
+-static unsigned short MESH_NULL_IDX = 0xffff;
++static const unsigned int MESH_NULL_IDX = 0xffffffff;
++static const unsigned int MESH_PORTAL = 0x80000000;
+ 
+ 
+ struct BVItem
+@@ -206,7 +207,7 @@ static int createBVTree(dtNavMeshCreateParams* params, dtBVNode* nodes, int /*nn
+ 		}
+ 		else
+ 		{
+-			const unsigned short* p = &params->polys[i*params->nvp * 2];
++			const unsigned int* p = &params->polys[i*params->nvp * 2];
+ 			it.bmin[0] = it.bmax[0] = params->verts[p[0] * 3 + 0];
+ 			it.bmin[1] = it.bmax[1] = params->verts[p[0] * 3 + 1];
+ 			it.bmin[2] = it.bmax[2] = params->verts[p[0] * 3 + 2];
+@@ -281,7 +282,7 @@ bool dtCreateNavMeshData(dtNavMeshCreateParams* params, unsigned char** outData,
+ {
+ 	if (params->nvp > DT_VERTS_PER_POLYGON)
+ 		return false;
+-	if (params->vertCount >= 0xffff)
++	if (params->vertCount < 0 || params->vertCount >= 0x7fffffff)
+ 		return false;
+ 	if (!params->vertCount || !params->verts)
+ 		return false;
+@@ -367,15 +368,15 @@ bool dtCreateNavMeshData(dtNavMeshCreateParams* params, unsigned char** outData,
+ 	int portalCount = 0;
+ 	for (int i = 0; i < params->polyCount; ++i)
+ 	{
+-		const unsigned short* p = &params->polys[i*2*nvp];
++		const unsigned int* p = &params->polys[i*2*nvp];
+ 		for (int j = 0; j < nvp; ++j)
+ 		{
+ 			if (p[j] == MESH_NULL_IDX) break;
+ 			edgeCount++;
+ 			
+-			if (p[nvp+j] & 0x8000)
++			if (p[nvp+j] & MESH_PORTAL)
+ 			{
+-				unsigned short dir = p[nvp+j] & 0xf;
++				unsigned int dir = p[nvp+j] & 0xf;
+ 				if (dir != 0xf)
+ 					portalCount++;
+ 			}
+@@ -393,7 +394,7 @@ bool dtCreateNavMeshData(dtNavMeshCreateParams* params, unsigned char** outData,
+ 		detailTriCount = params->detailTriCount;
+ 		for (int i = 0; i < params->polyCount; ++i)
+ 		{
+-			const unsigned short* p = &params->polys[i*nvp*2];
++			const unsigned int* p = &params->polys[i*nvp*2];
+ 			int ndv = params->detailMeshes[i*4+1];
+ 			int nv = 0;
+ 			for (int j = 0; j < nvp; ++j)
+@@ -412,7 +413,7 @@ bool dtCreateNavMeshData(dtNavMeshCreateParams* params, unsigned char** outData,
+ 		detailTriCount = 0;
+ 		for (int i = 0; i < params->polyCount; ++i)
+ 		{
+-			const unsigned short* p = &params->polys[i*nvp*2];
++			const unsigned int* p = &params->polys[i*nvp*2];
+ 			int nv = 0;
+ 			for (int j = 0; j < nvp; ++j)
+ 			{
+@@ -512,7 +513,7 @@ bool dtCreateNavMeshData(dtNavMeshCreateParams* params, unsigned char** outData,
+ 	
+ 	// Store polygons
+ 	// Mesh polys
+-	const unsigned short* src = params->polys;
++	const unsigned int* src = params->polys;
+ 	for (int i = 0; i < params->polyCount; ++i)
+ 	{
+ 		dtPoly* p = &navPolys[i];
+@@ -524,10 +525,10 @@ bool dtCreateNavMeshData(dtNavMeshCreateParams* params, unsigned char** outData,
+ 		{
+ 			if (src[j] == MESH_NULL_IDX) break;
+ 			p->verts[j] = src[j];
+-			if (src[nvp+j] & 0x8000)
++			if (src[nvp+j] & MESH_PORTAL)
+ 			{
+ 				// Border or portal edge.
+-				unsigned short dir = src[nvp+j] & 0xf;
++				unsigned int dir = src[nvp+j] & 0xf;
+ 				if (dir == 0xf) // Border
+ 					p->neis[j] = 0;
+ 				else if (dir == 0) // Portal x-
+@@ -558,8 +559,8 @@ bool dtCreateNavMeshData(dtNavMeshCreateParams* params, unsigned char** outData,
+ 		{
+ 			dtPoly* p = &navPolys[offMeshPolyBase+n];
+ 			p->vertCount = 2;
+-			p->verts[0] = (unsigned short)(offMeshVertsBase + n*2+0);
+-			p->verts[1] = (unsigned short)(offMeshVertsBase + n*2+1);
++			p->verts[0] = (unsigned int)(offMeshVertsBase + n*2+0);
++			p->verts[1] = (unsigned int)(offMeshVertsBase + n*2+1);
+ 			p->flags = params->offMeshConFlags[i];
+ 			p->setArea(params->offMeshConAreas[i]);
+ 			p->setType(DT_POLYTYPE_OFFMESH_CONNECTION);
+@@ -572,7 +573,7 @@ bool dtCreateNavMeshData(dtNavMeshCreateParams* params, unsigned char** outData,
+ 	// We compress the mesh data by skipping them and using the navmesh coordinates.
+ 	if (params->detailMeshes)
+ 	{
+-		unsigned short vbase = 0;
++		unsigned int vbase = 0;
+ 		for (int i = 0; i < params->polyCount; ++i)
+ 		{
+ 			dtPolyDetail& dtl = navDMeshes[i];
+@@ -587,7 +588,7 @@ bool dtCreateNavMeshData(dtNavMeshCreateParams* params, unsigned char** outData,
+ 			if (ndv-nv)
+ 			{
+ 				memcpy(&navDVerts[vbase*3], &params->detailVerts[(vb+nv)*3], sizeof(float)*3*(ndv-nv));
+-				vbase += (unsigned short)(ndv-nv);
++				vbase += (unsigned int)(ndv-nv);
+ 			}
+ 		}
+ 		// Store triangles.
+@@ -635,7 +636,7 @@ bool dtCreateNavMeshData(dtNavMeshCreateParams* params, unsigned char** outData,
+ 		if (offMeshConClass[i*2+0] == 0xff)
+ 		{
+ 			dtOffMeshConnection* con = &offMeshCons[n];
+-			con->poly = (unsigned short)(offMeshPolyBase + n);
++			con->poly = (unsigned int)(offMeshPolyBase + n);
+ 			// Copy connection end-points.
+ 			const float* endPts = &params->offMeshConVerts[i*2*3];
+ 			dtVcopy(&con->pos[0], &endPts[0]);
+-- 
+
+From: azerothcore-wotlk plan/pathing
+Date: Tue, 1 Dec 2026
+Subject: [PATCH] Tile-border links within one climb (pathing PA124b review)
+
+overlapSlabs joins two portal edges on a tile border when both ends of their overlap lie
+within the walkable climb (or the edges cross). Upstream took either end within twice the
+climb, which linked stacked floors up to two climbs apart: a move the mesh does not carry.
+Our tiles meet at shared points, so a real join has the same heights on both sides.
+
+---
+diff --git a/Detour/Source/DetourNavMesh.cpp b/Detour/Source/DetourNavMesh.cpp
+index ca53625bf..3e31b01fb 100644
+--- a/Detour/Source/DetourNavMesh.cpp
++++ b/Detour/Source/DetourNavMesh.cpp
+@@ -56,9 +56,11 @@ inline bool overlapSlabs(const float* amin, const float* amax,
+ 	if (dmin*dmax < 0)
+ 		return true;
+ 		
+-	// Check for overlap at endpoints.
+-	const float thr = dtSqr(py*2);
+-	if (dmin*dmin <= thr || dmax*dmax <= thr)
++	// Check for overlap at endpoints: both ends within the climb (pathing PA124b; upstream takes either end within
++	// twice the climb, which links stacked floors up to two climbs apart: a move the mesh does not carry. Our tiles
++	// meet at shared points, so a real join has the same heights on both sides.)
++	const float thr = dtSqr(py);
++	if (dmin*dmin <= thr && dmax*dmax <= thr)
+ 		return true;
+ 		
+ 	return false;
+-- 

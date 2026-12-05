@@ -122,9 +122,16 @@
 // answer is not always a way (rule 2), and not always the shortest one.
 //
 // Across every link the two polygons lie on opposite sides of their shared edge on the map (rule 8 needs it). That
-// holds when all polygons wind the same way (dtTriArea2D > 0), as Recast builds them. Where one winds the other way,
-// the answer is still a way by rules 1 to 7, but not always the shortest one: it may be longer than the answer to the
-// same question asked backwards.
+// holds when all polygons wind the same way (dtTriArea2D > 0), as Recast builds them. Where one winds the other way
+// (a riser that leans back over the floor it rises from), the search takes it as it lies on the map: a straight piece
+// crosses it against the order of its row and comes out nearer to where it started than it went in. That piece is no
+// way by rule 2, and the answer then costs less than a way does: by about twice the polygon's width on the map where
+// the piece crosses it, by more where it runs along it. The answer may also be longer than the answer to the same
+// question asked backwards.
+//
+// The search's work stays bounded on a mesh that breaks either of the two: whatever lies over what on the map, every
+// place to turn is searched once, and a doorway is passed again only where that reaches a point of it cheaper than
+// before (CornerPath.cpp: the open list's order, and the windows of a doorway).
 //
 // The game's tiles break each of the two in about one floor polygon of 100,000. Those are faults of the mesh and are
 // repaired there; the search does not look for them.

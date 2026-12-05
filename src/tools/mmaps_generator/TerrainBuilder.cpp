@@ -125,6 +125,15 @@ namespace MMAP
                 loopEnd = V8_SIZE_SQ;
                 loopInc = 1;
                 break;
+            case TOP_LEFT:
+            case TOP_RIGHT:
+            case BOTTOM_LEFT:
+            case BOTTOM_RIGHT:
+                loopStart = (portion == TOP_LEFT || portion == TOP_RIGHT ? 0 : V8_SIZE_SQ - V8_SIZE) +
+                            (portion == TOP_LEFT || portion == BOTTOM_LEFT ? 0 : V8_SIZE - 1);
+                loopEnd = loopStart + 1;
+                loopInc = 1;
+                break;
         }
     }
 
@@ -137,6 +146,22 @@ namespace MMAP
             loadMap(mapID, tileX - 1, tileY, meshData, RIGHT);
             loadMap(mapID, tileX, tileY + 1, meshData, TOP);
             loadMap(mapID, tileX, tileY - 1, meshData, BOTTOM);
+        }
+    }
+
+    /**************************************************************************/
+    void TerrainBuilder::loadMapAround(uint32 mapID, uint32 tileX, uint32 tileY, MeshData& meshData)
+    {
+        if (loadMap(mapID, tileX, tileY, meshData, ENTIRE))
+        {
+            loadMap(mapID, tileX + 1, tileY, meshData, LEFT);
+            loadMap(mapID, tileX - 1, tileY, meshData, RIGHT);
+            loadMap(mapID, tileX, tileY + 1, meshData, TOP);
+            loadMap(mapID, tileX, tileY - 1, meshData, BOTTOM);
+            loadMap(mapID, tileX + 1, tileY + 1, meshData, TOP_LEFT);
+            loadMap(mapID, tileX - 1, tileY + 1, meshData, TOP_RIGHT);
+            loadMap(mapID, tileX + 1, tileY - 1, meshData, BOTTOM_LEFT);
+            loadMap(mapID, tileX - 1, tileY - 1, meshData, BOTTOM_RIGHT);
         }
     }
 
@@ -415,6 +440,12 @@ namespace MMAP
                 useTerrain = true;
                 useLiquid = true;
                 uint8 liquidType = MAP_LIQUID_TYPE_NO_WATER;
+                // why a triangle is dropped, for the face stage (MeshData::drops)
+                bool darkWater = false;
+                bool hole = false;
+                bool liquidNoHeight = false;
+                bool underLiquid = false;
+                bool liquidUnderTerrain = false;
                 // FIXME: "warning: the address of ‘liquid_type’ will always evaluate as ‘true’"
 
                 // if there is no liquid, don't use liquid
@@ -445,6 +476,7 @@ namespace MMAP
                             // players should not be here, so logically neither should creatures
                             useTerrain = false;
                             useLiquid = false;
+                            darkWater = true;
                             break;
                     }
                 }
@@ -483,12 +515,18 @@ namespace MMAP
 
                     // no valid vertexes - don't use this poly at all
                     if (validCount == 0)
+                    {
                         useLiquid = false;
+                        liquidNoHeight = true;
+                    }
                 }
 
                 // if there is a hole here, don't use the terrain
                 if (useTerrain && fheader.holesSize != 0)
+                {
                     useTerrain = !isHole(i, holes);
+                    hole = !useTerrain;
+                }
 
                 // we use only one terrain kind per quad - pick higher one
                 if (useTerrain && useLiquid)
@@ -519,11 +557,17 @@ namespace MMAP
 
                     // terrain under the liquid?
                     if (minLLevel > maxTLevel)
+                    {
                         useTerrain = false;
+                        underLiquid = true;
+                    }
 
                     //liquid under the terrain?
                     if (minTLevel > maxLLevel)
+                    {
                         useLiquid = false;
+                        liquidUnderTerrain = true;
+                    }
                 }
 
                 // store the result
@@ -537,6 +581,38 @@ namespace MMAP
                 if (useTerrain)
                     for (int k = 0; k < 3 * tTriCount / 2; ++k)
                         meshData.solidTris.append(ttris[k]);
+
+                // the face stage: each triangle's square and place in it; terrain under a liquid kept aside
+                if (meshData.trackSources)
+                {
+                    MeshFaces::Source source;
+                    source.owner = MeshFaces::terrainOwner(int(tileY), int(tileX));
+                    source.group = std::uint32_t((i / V8_SIZE / 8) * 16 + (i % V8_SIZE) / 8);
+                    if (useLiquid)
+                    {
+                        source.surface = liquidType;
+                        source.index = std::uint32_t(i * 2 + j);
+                        meshData.liquidSource.push_back(source);
+                        source.surface = 0;
+                    }
+                    for (int k = 0; k < tTriCount / 2 && (useTerrain || underLiquid); ++k)
+                    {
+                        source.index = std::uint32_t(i * 4 + j * 2 + k);
+                        (useTerrain ? meshData.solidSource : meshData.hiddenSource).push_back(source);
+                        if (!useTerrain)
+                            for (int c = 0; c < 3; ++c)
+                                meshData.hiddenTris.append(ttris[k * 3 + c]);
+                    }
+                    if (portion == ENTIRE)
+                    {
+                        std::uint64_t const terrain = ttriangles.size() ? 2 : 0;
+                        meshData.drops.holes += hole ? terrain : 0;
+                        meshData.drops.darkWater += darkWater ? terrain + 1 : 0;
+                        meshData.drops.underLiquid += underLiquid ? terrain : 0;
+                        meshData.drops.liquidNoHeight += liquidNoHeight ? 1 : 0;
+                        meshData.drops.liquidUnderTerrain += liquidUnderTerrain ? 1 : 0;
+                    }
+                }
 
                 // advance to next set of triangles
                 ltris += 3;
@@ -674,7 +750,7 @@ namespace MMAP
     }
 
     /**************************************************************************/
-    bool TerrainBuilder::loadVMap(uint32 mapID, uint32 tileX, uint32 tileY, MeshData& meshData)
+    bool TerrainBuilder::loadVMap(uint32 mapID, uint32 tileX, uint32 tileY, MeshData& meshData, int around)
     {
         std::string const mapFileName = VMapMgr2::getMapFileName(mapID);
         std::unique_ptr<StaticMapTree> staticTree = std::make_unique<StaticMapTree>(mapID, m_vmapsPath);
@@ -682,6 +758,12 @@ namespace MMAP
             return false;
 
         staticTree->LoadMapTile(tileX, tileY);
+        // a spawn in several of these tiles is loaded once (the tree counts its references)
+        for (int dy = -around; dy <= around; ++dy)
+            for (int dx = -around; dx <= around; ++dx)
+                if ((dx || dy) && int(tileX) + dx >= 0 && int(tileX) + dx < 64 && int(tileY) + dy >= 0 &&
+                    int(tileY) + dy < 64)
+                    staticTree->LoadMapTile(uint32(int(tileX) + dx), uint32(int(tileY) + dy));
 
         bool retval = false;
 
@@ -719,8 +801,34 @@ namespace MMAP
                 position.x -= 32 * GRID_SIZE;
                 position.y -= 32 * GRID_SIZE;
 
+                // the face stage: the placed model, its place in the table is its triangles' owner
+                std::uint32_t const modelIndex = std::uint32_t(meshData.models.size());
+                if (meshData.trackSources)
+                {
+                    MeshFaces::Model model;
+                    // a vmap's M2 name may end in NUL bytes; the name ends there, so every copy has one name
+                    model.name = instance.name.substr(0, instance.name.find('\0'));
+                    model.id = instance.ID;
+                    model.adtId = instance.adtId;
+                    model.m2 = isM2;
+                    float const place[7] = { -position.x, -position.y, position.z, instance.iRot.x, instance.iRot.y,
+                                             instance.iRot.z, instance.iScale };
+                    std::copy(place, place + 7, model.place);
+                    for (GroupModel const& group : groupModels)
+                    {
+                        model.groupWmo.push_back(group.GetWmoID());
+                        model.groupMogp.push_back(group.GetMogpFlags());
+                    }
+                    meshData.models.push_back(std::move(model));
+                }
+                std::uint32_t groupIndex = 0;
+
                 for (auto & groupModel : groupModels)
                 {
+                    MeshFaces::Source source;
+                    source.origin = isM2 ? MeshFaces::ORIGIN_M2 : MeshFaces::ORIGIN_WMO;
+                    source.owner = modelIndex;
+                    source.group = groupIndex++;
                     std::vector<G3D::Vector3> tempVertices;
                     std::vector<G3D::Vector3> transformedVertices;
                     std::vector<MeshTriangle> tempTriangles;
@@ -735,6 +843,11 @@ namespace MMAP
 
                     copyVertices(transformedVertices, meshData.solidVerts);
                     copyIndices(tempTriangles, meshData.solidTris, offset, isM2);
+                    for (std::size_t t = 0; meshData.trackSources && t < tempTriangles.size(); ++t)
+                    {
+                        source.index = std::uint32_t(t);
+                        meshData.solidSource.push_back(source);
+                    }
 
                     // now handle liquid data
                     if (liquid && liquid->GetFlagsStorage())
@@ -819,6 +932,12 @@ namespace MMAP
                         {
                             meshData.liquidTris.append(liqTris[j * 3 + 1] + liqOffset, liqTris[j * 3 + 2] + liqOffset, liqTris[j * 3] + liqOffset);
                             meshData.liquidType.append(type);
+                            if (meshData.trackSources)
+                            {
+                                source.surface = type;
+                                source.index = j;
+                                meshData.liquidSource.push_back(source);
+                            }
                         }
                     }
                 }

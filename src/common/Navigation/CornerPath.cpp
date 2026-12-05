@@ -46,6 +46,23 @@
 //     from the mirror image of its root across the edge, that way is a straight line through the second doorway: so
 //     a node that has come into a polygon through an edge leaves it through another doorway of the same edge with
 //     its root mirrored (Fold), and the answer lists the point where it touched.
+//   - A straight piece crosses a polygon once (Crossed). The polygon is convex, so from where the line was in it to
+//     where it would come back, the piece inside the polygon is no longer and makes no entry. On a mesh that lies
+//     flat on the map no line comes back; where polygons overlap on the map (polygons without area that go round a
+//     vertex, as a riser cut into tile polygons holds them, or a polygon wound the other way) a line could go round
+//     them for ever at no cost.
+//   - A window is opened only where it brings something new to its doorway (Reached). The windows opened through a
+//     doorway are kept with it, both ways. A window of which every point was reached before, in the same polygon and
+//     layer and at no higher cost, lies on no way that is cheaper than every other: it is dropped, and the way may
+//     still turn at the doorway's ends. So the roots that see one stretch of floor do not each cross it. Where
+//     polygons without area go round a vertex (a riser's pieces) every polygon is a run of its own and the vertex a
+//     root in each; the search once crossed a flight of stairs from every one of them.
+//   - The open list's order never goes back (_floor, Floored). A node stands in the list no lower than the node it was
+//     made from, and a root costs no less than that order allows. On a mesh that lies flat on the map this changes
+//     nothing: along a way the cost and its estimate only grow. Where floor lies over itself on the map (a polygon
+//     wound the other way) a straight piece may come out nearer to its root than it went in, and its estimate
+//     falls; a root made there costs what the order says. So no root is reached cheaper after its state was opened,
+//     and no state is opened twice, on any mesh.
 //   - Opening a node cuts each doorway of its polygon to the wedge. Where the cut keeps a doorway's own end, the way
 //     may turn there: a new root behind the doorway, which sees the half plane on that end's side.
 //   - The open list is ordered by the cost so far plus the straight distance through the node's interval to the goal.
@@ -91,6 +108,8 @@ constexpr double AT = 1e-7;
 constexpr double SAME_COST = 1e-9;
 // A wedge narrower than this (the sine of its angle) is a ray.
 constexpr double RAY = 1e-9;
+// How near to an edge of its polygon, in yards, a window's two ends lie when it has come in by that edge.
+constexpr double ON_EDGE = 1e-6;
 constexpr double FULL_TURN = 6.283185307179586;
 constexpr double HALF_TURN = 3.141592653589793;
 // A border vertex nearer than this to its border's line of the grid is taken on the line (Detour's own slack for
@@ -98,6 +117,8 @@ constexpr double HALF_TURN = 3.141592653589793;
 constexpr double WELD = 0.01;
 // More polygons round one vertex than this are not followed.
 constexpr std::size_t FAN_MOST = 32;
+// So often the windows of a doorway are gone through for one that asks whether they cover it (Reached).
+constexpr int REACHED_PASSES = 4;
 constexpr std::uint32_t NONE = 0xffffffffu;
 
 // What the one table keeps apart: the first part of a key.
@@ -108,6 +129,8 @@ constexpr std::uint64_t KEY_RAY = 4ull << 56;
 constexpr std::uint64_t KEY_FAN = 5ull << 56;
 constexpr std::uint64_t KEY_RING = 6ull << 56;
 constexpr std::uint64_t KEY_MIRROR = 7ull << 56;
+constexpr std::uint64_t KEY_CROSSED = 8ull << 56;
+constexpr std::uint64_t KEY_DOOR = 9ull << 56;
 
 struct Vec
 {
@@ -192,6 +215,27 @@ Vec Meet(Vec from, Vec to, Vec a, Vec b)
     return Along(a, b, std::clamp(Cross(a - from, d) / den, 0.0, 1.0));
 }
 
+// By how much, at most, a point of the stretch from a to b lies farther from `far` than from `near`.
+double MostFarther(Vec far, Vec near, Vec a, Vec b)
+{
+    auto const farther = [far, near](Vec p) { return Dist(far, p) - Dist(near, p); };
+    double most = std::max(farther(a), farther(b));
+    // Between its ends the difference turns only where both see the point under one angle to the stretch: on the
+    // line through the two, or through one and the other's mirror image.
+    Vec const e = b - a;
+    for (Vec const& second : {near, Mirror(near, a, b)})
+    {
+        Vec const d = second - far;
+        double const den = Cross(e, d);
+        if (std::fabs(den) <= 1e-12 * Length(e) * Length(d))
+            continue;
+        double const t = Cross(far - a, d) / den;
+        if (t > 0.0 && t < 1.0)
+            most = std::max(most, farther(Along(a, b, t)));
+    }
+    return most;
+}
+
 // The directions in which a root sees a polygon: from `right` counter-clockwise to `left` (unit vectors, at most a
 // half turn apart), every direction, or one ray. A ray also says how far along it the polygon is entered.
 struct Wedge
@@ -225,7 +269,8 @@ struct Cut
     bool ownB = false;
 };
 
-// pa is the doorway's end on the left as the root sees it, pb the one on the right. False when the wedge misses it.
+// pa is the doorway's end on the left as the root sees it, pb the one on the right. False when the wedge misses it,
+// or when all that is left of it is the root's own place: a ray needs a direction.
 bool Clip(Vec pa, Vec pb, Vec root, Wedge const& wedge, Cut& cut)
 {
     double t0 = 0.0;
@@ -293,6 +338,8 @@ bool Clip(Vec pa, Vec pb, Vec root, Wedge const& wedge, Cut& cut)
     if (point || Cross(cut.wedge.right, cut.wedge.left) <= RAY)
     {
         Vec const first = Dot(toA, toA) <= Dot(toB, toB) ? toA : toB;
+        if (Length(first) <= AT)
+            return false;
         cut.wedge.left = cut.wedge.right = Unit(first);
         cut.wedge.from = Length(first);
         cut.wedge.ray = true;
@@ -482,7 +529,7 @@ void ReadRim(dtMeshTile const* tile, std::uint8_t* sides)
         {
             if (!(poly.neis[j] & DT_EXT_LINK))
                 continue;
-            for (unsigned short vertex : {poly.verts[j], poly.verts[(j + 1) % poly.vertCount]})
+            for (unsigned int vertex : {poly.verts[j], poly.verts[(j + 1) % poly.vertCount]})
                 sides[vertex] |= static_cast<std::uint8_t>(1u << ((poly.neis[j] & 7) / 2));
         }
     }
@@ -561,6 +608,22 @@ struct Open
 {
     double key = 0.0;
     std::uint32_t node = 0;
+};
+
+// A window that has been opened, in the row of those that came through the same doorway (Reached).
+struct Seen
+{
+    std::uint32_t node = 0;
+    std::uint32_t next = NONE;
+};
+
+// What a window's way has cost up to its root's side of the doorway and behind it, and its layer on either side.
+struct Spent
+{
+    double before = 0.0;
+    double after = 0.0;
+    std::uint32_t hadBefore = 0;
+    std::uint32_t hadAfter = 0;
 };
 
 bool Later(Open const& l, Open const& r) { return l.key > r.key || (l.key == r.key && l.node > r.node); }
@@ -698,6 +761,7 @@ public:
             std::pop_heap(_open.begin(), _open.end(), Later);
             std::uint32_t const index = _open.back().node;
             double const key = _open.back().key;
+            _floor = key;
             _open.pop_back();
             if (several && !several->ends.empty() && key > bound)
                 break;  // the list is left in the order of cost and estimate: every end still to come is dearer
@@ -748,7 +812,7 @@ public:
         answer.counters.bytes = _nodes.capacity() * sizeof(Node) + _open.capacity() * sizeof(Open) +
                                 _roots.capacity() * sizeof(Root) + _states.capacity() * sizeof(State) +
                                 _sectors.capacity() * sizeof(Sector) + _seats.capacity() * sizeof(Seat) +
-                                _table.Bytes();
+                                _seen.capacity() * sizeof(Seen) + _table.Bytes();
         answer.counters.polysTouched = _touched;
         return answer;
     }
@@ -957,7 +1021,7 @@ private:
     // meet there one number for it. Each tile holds its border vertices a rounding step beside that line, and not
     // the same step: taken as they are, the two tiles would overlap in a strip or leave one open between them.
     // Along the border nothing is moved: every polygon keeps its shape but for that step across the border.
-    Vec Spot(dtMeshTile const* tile, unsigned short vertex)
+    Vec Spot(dtMeshTile const* tile, unsigned int vertex)
     {
         Vec at = MapOf(&tile->verts[vertex * 3]);
         std::uint8_t const sides = SidesOf(tile)[vertex];
@@ -991,7 +1055,7 @@ private:
         if (!forward)
             std::swap(lo, hi);
         double const line = upright ? lo.at.x : lo.at.z;
-        unsigned short const facing = static_cast<unsigned short>(DT_EXT_LINK | ((link.side + 4) & 7));
+        unsigned int const facing = DT_EXT_LINK | static_cast<unsigned int>((link.side + 4) & 7);
         bool any = false;
         End low;
         End high;
@@ -1122,7 +1186,7 @@ private:
     {
         int const count = from.poly->vertCount;
         int const edge = left ? from.index : (from.index + count - 1) % count;
-        unsigned short const nei = from.poly->neis[edge];
+        unsigned int const nei = from.poly->neis[edge];
         if (!nei)
             return Round::WALL;
         if (!(nei & DT_EXT_LINK))
@@ -1444,11 +1508,38 @@ private:
         return _estimate ? Least([at](Vec goal) { return Dist(at, goal); }) + Toll(wet, layer) : 0.0;
     }
 
+    // What a root at this place costs at least, when the way to it has cost so much: no less than the list's order
+    // has come to. On a mesh that lies flat on the map a way's cost and its estimate never fall behind that order,
+    // and this changes nothing. Where polygons lie over each other on the map (a riser that leans back, a fold) a
+    // straight piece may come out nearer to its root than it went in, by the width of such a polygon. The root then
+    // costs what the order says, a little more than its way: so no root is ever reached cheaper after it was
+    // opened, and none is opened twice. `wet` and `layer` are those of the node the root is pushed with (Ahead).
+    double Floored(double cost, Vec at, bool wet, std::uint32_t layer) const
+    {
+        return std::max(cost, _floor - Ahead(at, wet, layer));
+    }
+
+    // Whether the straight piece from the root, up to the node `from`, has been in the polygon (a piece crosses a
+    // polygon once). The table answers at once for a polygon the root has never stepped into.
+    bool Crossed(std::uint32_t from, std::uint32_t root, dtPolyRef poly)
+    {
+        bool fresh = false;
+        _table.At(Key{{KEY_CROSSED | root, poly, 0, 0}}, 0, fresh);
+        if (fresh)
+            return false;
+        for (std::uint32_t at = from; at != NONE && _nodes[at].root == root; at = _nodes[at].parent)
+            if (_nodes[at].poly == poly)
+                return true;
+        return false;
+    }
+
+    // The list's order never goes back: a node stands in it no lower than the node it was made from (_floor), and a
+    // root costs no less than that order allows (Floored).
     std::uint32_t Push(Node const& node, double key)
     {
         std::uint32_t const index = static_cast<std::uint32_t>(_nodes.size());
         _nodes.push_back(node);
-        _open.push_back({key, index});
+        _open.push_back({std::max(key, _floor), index});
         std::push_heap(_open.begin(), _open.end(), Later);
         return index;
     }
@@ -1498,8 +1589,10 @@ private:
     }
 
     // The way turns at a doorway's own end, behind the doorway: it sees the half plane on that end's side.
-    void Turn(std::uint32_t through, View const& view, Door const& door, End const& end, bool left, Root const& from,
-              double cost, std::uint32_t had)
+    // `through` is the window that came to the doorway, NONE when it was not opened: `step` is then put down as a
+    // link of this way's chain.
+    void Turn(std::uint32_t& through, Node const& step, View const& view, Door const& door, End const& end, bool left,
+              Root const& from, double cost, std::uint32_t had)
     {
         Vec const d = end.at - from.at;
         double const length = Length(d);
@@ -1519,7 +1612,8 @@ private:
         dtPolyRef last = 0;
         if (!stepped && !from.mirror && end.poly == view.ref && !Reach(view, end, door, left, last))
             return;
-        std::uint32_t const made = MakeRoot(Stands(door, at), at.at, cost + reach,
+        double const price = Floored(cost + reach, at.at, door.wet, had);
+        std::uint32_t const made = MakeRoot(Stands(door, at), at.at, price,
                                             stepped ? Side::ALL
                                             : left  ? Side::LEFT
                                                     : Side::RIGHT,
@@ -1530,6 +1624,11 @@ private:
         _roots[made].vertexPoly = at.poly;
         _roots[made].vertexIndex = at.index;
         _roots[made].last = last;
+        if (through == NONE)
+        {
+            through = static_cast<std::uint32_t>(_nodes.size());
+            _nodes.push_back(step);
+        }
         Node node;
         node.wedge.full = stepped;
         node.wedge.left = left ? Back(dir) : dir;
@@ -1542,7 +1641,7 @@ private:
         node.atRoot = true;
         bool fresh = false;
         _table.At(Key{{KEY_AT_ROOT | made, door.to, 0, 0}}, 0, fresh);
-        Push(node, cost + reach + Ahead(at.at, door.wet, had));
+        Push(node, price + Ahead(at.at, door.wet, had));
     }
 
     // The row round a corner (rule 4) steps over a tile border in place, and the two tiles may hold the corner at two
@@ -1551,9 +1650,9 @@ private:
     // behind the doorway. The step runs along the border, a turn of its own: the twin sees all round.
     void Across(Root const& from, Door const& door, End const& twin, Node const& step, double cost)
     {
-        double const reach = Dist(from.at, twin.at);
-        std::uint32_t const made =
-            MakeRoot(Stands(door, twin), twin.at, cost + reach, Side::ALL, Vec(), Layer(from.had, step.pens));
+        std::uint32_t const layer = Layer(from.had, step.pens);
+        double const price = Floored(cost + Dist(from.at, twin.at), twin.at, door.wet, layer);
+        std::uint32_t const made = MakeRoot(Stands(door, twin), twin.at, price, Side::ALL, Vec(), layer);
         if (made == NONE)
             return;
         _roots[made].vert = twin.vert;
@@ -1572,7 +1671,7 @@ private:
         node.atRoot = true;
         bool fresh = false;
         _table.At(Key{{KEY_AT_ROOT | made, door.to, 0, 0}}, 0, fresh);
-        Push(node, cost + reach + Ahead(twin.at, door.wet, Layer(from.had, step.pens)));
+        Push(node, price + Ahead(twin.at, door.wet, layer));
     }
 
     // Rule 5: to the connection's end, onto it, along it and off: a root at its far end, which sees all round.
@@ -1587,6 +1686,7 @@ private:
         View land;
         Fill(land, hop.land);
         Vec const at = Into(land, hop.off.at);
+        cost = Floored(cost, at, hop.landWet, Layer(had, more));
         std::uint32_t const made = MakeRoot(hop.land, at, cost, Side::ALL, Vec(), Layer(had, more));
         if (made == NONE)
             return;
@@ -1622,6 +1722,28 @@ private:
         Root const root = _roots[node.root];
         View view;
         Fill(view, node.poly);
+        // the edge a window has come in by
+        int entered = -1;
+        for (int i = 0; i < view.count && !node.atRoot && entered < 0; ++i)
+        {
+            Vec const va = view.v[i];
+            Vec const vb = view.v[(i + 1) % view.count];
+            if (Dist(va, vb) > AT && DistToSegment(node.a, va, vb) <= ON_EDGE &&
+                DistToSegment(node.b, va, vb) <= ON_EDGE)
+                entered = i;
+        }
+        if (entered >= 0 && node.parent != NONE)
+        {
+            // a window is opened only where it brings something new to its doorway
+            dtPolyRef const from = _nodes[node.parent].poly;
+            if (Reached(from, node, view.v[entered], view.v[(entered + 1) % view.count]))
+                return;
+            bool fresh = false;
+            std::uint32_t& row =
+                _table.At(Key{{KEY_DOOR, std::min(from, node.poly), std::max(from, node.poly), 0}}, NONE, fresh);
+            _seen.push_back({index, row});
+            row = static_cast<std::uint32_t>(_seen.size() - 1);
+        }
         ReadDoors(view);
         ++_touched;
         double const base = root.cost + Paid(root.had, node.pens);
@@ -1712,6 +1834,8 @@ private:
     // Cuts the doorway to the wedge and steps through what is left of it; the way may turn at the doorway's own ends.
     void Leave(Node next, View const& view, Door const& door, Root const& root, Wedge const& wedge, double cost)
     {
+        if (Crossed(next.parent, next.root, next.poly))
+            return;
         Cut cut;
         if (!Clip(door.a.at, door.b.at, root.at, wedge, cut))
             return;
@@ -1731,11 +1855,117 @@ private:
         double const ahead = _estimate ? Least([&](Vec goal) { return Through(root.at, cut.a, cut.b, goal); }) +
                                              Toll(door.wet, Layer(root.had, next.pens))
                                        : DistToSegment(root.at, cut.a, cut.b);
-        std::uint32_t const made = Push(next, cost + ahead);
+        // A window that brings nothing new to its doorway is not opened. A way may still turn at its ends: whether
+        // such a turn is worth a root is the root's own question (MakeRoot).
+        std::uint32_t made = NONE;
+        if (!Reached(view.ref, next, door.a.at, door.b.at))
+            made = Push(next, cost + ahead);
         if (cut.ownA && Turns(view, door.a))
-            Turn(made, view, door, door.a, true, root, cost, Layer(root.had, next.pens));
+            Turn(made, next, view, door, door.a, true, root, cost, Layer(root.had, next.pens));
         if (cut.ownB && Turns(view, door.b))
-            Turn(made, view, door, door.b, false, root, cost, Layer(root.had, next.pens));
+            Turn(made, next, view, door, door.b, false, root, cost, Layer(root.had, next.pens));
+    }
+
+    Spent SpentOf(Node const& node) const
+    {
+        Root const& root = _roots[node.root];
+        std::uint32_t const pens = node.pens - (node.entry ? 1u : 0u);
+        return {root.cost + Paid(root.had, pens), root.cost + Paid(root.had, node.pens), Layer(root.had, pens),
+                Layer(root.had, node.pens)};
+    }
+
+    // Whether the window brings nothing new to its doorway: every point of it has been reached, on the same side of
+    // the doorway and in the same layer, at no higher cost by windows that were opened before it. `from` is the
+    // polygon it leaves, la and lb the doorway's edge.
+    //
+    // Such a window lies on no way that is cheaper than every other. Let a way pass it in the point p, and let an
+    // opened window reach p as cheaply, in the polygon the way is in there. The other window's way to p and this
+    // way from p on are a way too, and no dearer. It bends in p unless both roots and p lie on one line. Where it
+    // bends, p is a point inside the doorway and the bend can be cut short, so a cheaper way exists; or p is the
+    // doorway's own end, where the other window has turned (Leave). Where it does not bend, it is the other
+    // window's own straight piece. The windows through a doorway in the other direction are held against it too:
+    // a point of the doorway lies in both polygons.
+    //
+    // The same holds for a whole stretch that several windows cover between them. Only stretches that reach one of
+    // the window's ends are taken off it, so what is left is one stretch.
+    bool Reached(dtPolyRef from, Node const& node, Vec la, Vec lb) const
+    {
+        std::uint32_t const* row =
+            _table.Find(Key{{KEY_DOOR, std::min(from, node.poly), std::max(from, node.poly), 0}});
+        double const length = Dist(la, lb);
+        if (!row || *row == NONE || length <= AT)
+            return false;
+        Vec const along = {(lb.x - la.x) / length, (lb.z - la.z) / length};
+        Vec const at = _roots[node.root].at;
+        Spent const toll = SpentOf(node);
+        double lo = Dot(node.a - la, along);
+        double hi = Dot(node.b - la, along);
+        if (lo > hi)
+            std::swap(lo, hi);
+        bool const point = hi - lo <= AT;
+        for (int pass = 0; pass < REACHED_PASSES; ++pass)
+        {
+            bool cut = false;
+            for (std::uint32_t i = *row; i != NONE; i = _seen[i].next)
+            {
+                Node const& other = _nodes[_seen[i].node];
+                if (std::fabs(Cross(along, other.a - la)) > ON_EDGE || std::fabs(Cross(along, other.b - la)) > ON_EDGE)
+                    continue;  // another doorway between the same two polygons
+                double low = Dot(other.a - la, along);
+                double high = Dot(other.b - la, along);
+                if (low > high)
+                    std::swap(low, high);
+                bool const atLow = low <= lo + AT && high >= lo - AT;
+                bool const atHigh = high >= hi - AT && low <= hi + AT;
+                if (!atLow && !atHigh)
+                    continue;
+                // by how much the other's way is cheaper at its root, where both stand in one polygon
+                Spent const paid = SpentOf(other);
+                double margin = -1.0;
+                bool held = false;
+                auto const hold = [&margin, &held](double mine, std::uint32_t had, double its, std::uint32_t hadIts)
+                {
+                    if (had == hadIts && (!held || mine - its > margin))
+                    {
+                        margin = mine - its;
+                        held = true;
+                    }
+                };
+                if (_nodes[other.parent].poly == from && other.poly == node.poly)
+                {
+                    hold(toll.before, toll.hadBefore, paid.before, paid.hadBefore);
+                    hold(toll.after, toll.hadAfter, paid.after, paid.hadAfter);
+                }
+                else
+                {
+                    hold(toll.before, toll.hadBefore, paid.after, paid.hadAfter);
+                    hold(toll.after, toll.hadAfter, paid.before, paid.hadBefore);
+                }
+                if (!held)
+                    continue;
+                Vec const its = _roots[other.root].at;
+                double const apart = Dist(its, at);
+                if (margin + SAME_COST < -apart)
+                    continue;
+                double const start = std::max(lo, low);
+                double const end = std::max(start, std::min(hi, high));
+                if (apart > margin + SAME_COST && MostFarther(its, at, Along(la, lb, start / length),
+                                                              Along(la, lb, end / length)) > margin + SAME_COST)
+                    continue;
+                if (point)
+                    return true;
+                if (atLow)
+                    lo = std::max(lo, high);
+                else
+                    hi = std::min(hi, low);
+                if (hi - lo <= AT)
+                    return true;
+                cut = true;
+            }
+            if (!cut || point)
+                break;
+        }
+        return false;
     }
 
     // A fold: the node has come into the polygon through this edge, and the edge has another doorway, to a floor that
@@ -1942,12 +2172,14 @@ private:
     std::vector<double> _worse;  // per pair of layers (Prices)
     std::uint32_t _most = 0;     // the last layer
     double _dryEnd = 0.0;        // what a way that has made an entry pays at a dry end (GOAL_FREE)
+    double _floor = 0.0;         // where the open list's order stands: the key of the node that is being opened
     std::uint64_t _touched = 0;
     std::vector<Target> _ends;
     std::vector<Root> _roots;
     std::vector<State> _states;
     std::vector<Node> _nodes;
     std::vector<Open> _open;
+    std::vector<Seen> _seen;
     std::vector<Door> _doors;
     std::vector<Hop> _hops;
     std::vector<Spoke> _spokes;

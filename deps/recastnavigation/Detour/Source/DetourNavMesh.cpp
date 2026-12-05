@@ -56,9 +56,11 @@ inline bool overlapSlabs(const float* amin, const float* amax,
 	if (dmin*dmax < 0)
 		return true;
 		
-	// Check for overlap at endpoints.
-	const float thr = dtSqr(py*2);
-	if (dmin*dmin <= thr || dmax*dmax <= thr)
+	// Check for overlap at endpoints: both ends within the climb (pathing PA124b; upstream takes either end within
+	// twice the climb, which links stacked floors up to two climbs apart: a move the mesh does not carry. Our tiles
+	// meet at shared points, so a real join has the same heights on both sides.)
+	const float thr = dtSqr(py);
+	if (dmin*dmin <= thr && dmax*dmax <= thr)
 		return true;
 		
 	return false;
@@ -309,7 +311,7 @@ int dtNavMesh::findConnectingPolys(const float* va, const float* vb,
 
 	// Remove links pointing to 'side' and compact the links array. 
 	float bmin[2], bmax[2];
-	unsigned short m = DT_EXT_LINK | (unsigned short)side;
+	unsigned int m = DT_EXT_LINK | (unsigned int)side;
 	int n = 0;
 	
 	dtPolyRef base = getPolyRefBase(tile);
@@ -394,7 +396,7 @@ void dtNavMesh::connectExtLinks(dtMeshTile* tile, dtMeshTile* target, int side)
 		dtPoly* poly = &tile->polys[i];
 
 		// Create new links.
-//		unsigned short m = DT_EXT_LINK | (unsigned short)side;
+//		unsigned int m = DT_EXT_LINK | (unsigned int)side;
 		
 		const int nv = poly->vertCount;
 		for (int j = 0; j < nv; ++j)
@@ -505,7 +507,7 @@ void dtNavMesh::connectExtOffMeshLinks(dtMeshTile* tile, dtMeshTile* target, int
 			unsigned int tidx = allocLink(tile);
 			if (tidx != DT_NULL_LINK)
 			{
-				const unsigned short landPolyIdx = (unsigned short)decodePolyIdPoly(ref);
+				const unsigned int landPolyIdx = (unsigned int)decodePolyIdPoly(ref);
 				dtPoly* landPoly = &tile->polys[landPolyIdx];
 				dtLink* link = &tile->links[tidx];
 				link->ref = getPolyRefBase(target) | (dtPolyRef)(targetCon->poly);
@@ -602,7 +604,7 @@ void dtNavMesh::baseOffMeshLinks(dtMeshTile* tile)
 		unsigned int tidx = allocLink(tile);
 		if (tidx != DT_NULL_LINK)
 		{
-			const unsigned short landPolyIdx = (unsigned short)decodePolyIdPoly(ref);
+			const unsigned int landPolyIdx = (unsigned int)decodePolyIdPoly(ref);
 			dtPoly* landPoly = &tile->polys[landPolyIdx];
 			dtLink* link = &tile->links[tidx];
 			link->ref = base | (dtPolyRef)(con->poly);

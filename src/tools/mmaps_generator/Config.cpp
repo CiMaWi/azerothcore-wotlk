@@ -18,6 +18,7 @@
 #include "Config.h"
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fkYAML/node.hpp>
 #include "PathCommon.h"
@@ -167,6 +168,19 @@ namespace MMAP
 
         if (mapOverride && mapOverride->cellSizeVertical.has_value())
             config.cellSizeVertical = *mapOverride->cellSizeVertical;
+
+        // The cell counts (walkableRadius, walkableHeight, walkableClimb and the generator's own constants) are
+        // written for the reference resolution: at another verticesPerMapEdge they are scaled so that each keeps its
+        // size in yards. A direction whose cell size the map sets in yards keeps its counts as written.
+        float const scale = float(vertexPerMap) / float(REFERENCE_VERTICES_PER_MAP_EDGE);
+        bool const fixedHorizontal = mapOverride && mapOverride->cellSizeHorizontal.has_value();
+        bool const fixedVertical = mapOverride && mapOverride->cellSizeVertical.has_value();
+        config.cellScaleHorizontal = fixedHorizontal ? 1.0f : scale;
+        config.cellScaleVertical = fixedVertical ? 1.0f : scale;
+        config.walkableRadius = ScaleCells(config.walkableRadius, config.cellScaleHorizontal);
+        config.walkableHeight = ScaleCells(config.walkableHeight, config.cellScaleVertical);
+        config.walkableClimb = ScaleCells(config.walkableClimb, config.cellScaleVertical);
+        config.ledgeReach = std::max(1, ScaleCells(1, config.cellScaleHorizontal));
 
         return config;
     }
@@ -384,24 +398,5 @@ namespace MMAP
                 _dataDir = execPath;
 
         return true;
-    }
-
-    bool Config::MarkedArea::Contains(float x, float y, float z) const
-    {
-        if (x < minX || x > maxX || y < minY || y > maxY || z < minZ || z > maxZ)
-            return false;
-        if (outline.empty())
-            return true;
-
-        // even-odd rule over the outline's edges
-        bool inside = false;
-        for (std::size_t i = 0, j = outline.size() - 1; i < outline.size(); j = i++)
-        {
-            auto const& [xi, yi] = outline[i];
-            auto const& [xj, yj] = outline[j];
-            if ((yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi)
-                inside = !inside;
-        }
-        return inside;
     }
 }
