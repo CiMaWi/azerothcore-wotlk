@@ -137,7 +137,11 @@ constexpr double ON_EDGE = 1e-6;
 // doorway (a root just off it sees the doorway as a near half turn, the same answer), a cut down to a point, the
 // entry along a ray, the side in front of the root. A vertex comes from the mesh as it is, so one place is one
 // double, and two corners a float apart are two corners (a hairpin round two doorway ends 0.004 yd apart on two
-// floors: PA149). WELD takes a border vertex on its line from further off.
+// floors: PA149). WELD takes a border vertex on its line from further off. Four tests near lines keep their
+// tolerances from before PA149, not proven at ON_LINE: a spoke is plain only if no other edge of its polygon passes
+// within AT of its vertex (Look); a root within AT of an interval's line sees it flat (RegionThrough); a window came
+// in by an edge whose line holds both its ends within ON_EDGE (the entry in Expand), and two windows lie on one
+// doorway line when both ends of one lie within ON_EDGE of the other's (Leave).
 constexpr double ON_LINE = 0.004;
 constexpr double FULL_TURN = 6.283185307179586;
 constexpr double HALF_TURN = 3.141592653589793;
