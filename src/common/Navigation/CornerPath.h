@@ -165,7 +165,8 @@ enum class Status : std::uint8_t
     NO_CONNECTION,  // no way exists (rule 9)
     BAD_INPUT,      // no filter, a start or an end that is not a place on the floor, or settings out of range
     LIMIT,          // the search gave up at Settings::maxNodes; nothing is known
-    TOO_LONG        // no way costs Settings::maxCost or less (rule 10); a dearer one may exist
+    TOO_LONG,       // no way costs Settings::maxCost or less (rule 10); a dearer one may exist
+    SHORT           // FindRegion: no point of the region is reachable; the way to the reachable point nearest it
 };
 
 // A start or an end: a position and the polygon it lies in. The polygon is named, never looked up by position: two
@@ -260,7 +261,7 @@ struct Counters
 struct Answer
 {
     Status status = Status::NOT_ANSWERED;
-    // Start, turns, end (rule 8). At least two when FOUND, else empty.
+    // Start, turns, end (rule 8). At least two when FOUND or SHORT, else empty.
     std::vector<PathPoint> points;
     // The row of rule 2, connections included: from the start's polygon to the end's, each linked to the next. The
     // piece from points[i] to points[i + 1] crosses polys[points[i].firstPoly] .. polys[points[i + 1].firstPoly]. A
@@ -271,9 +272,11 @@ struct Answer
     // Yards walked on the map, hops included.
     double mapLength = 0.0;
     // mapLength + WaterCost(settings, waterEntries.size(), whether the end's polygon is water) (rule 7); under the
-    // flat rule mapLength + waterEntryPenalty * waterEntries.size().
+    // flat rule mapLength + waterEntryPenalty * waterEntries.size(). FindRegion adds endPrice.
     double cost = 0.0;
-    // Which end was reached: its index in the caller's list (0 for FindPath). -1 unless FOUND.
+    // FindRegion: what the end's side of the target adds to the cost (Region::front); 0 for every other answer.
+    double endPrice = 0.0;
+    // Which end was reached: its index in the caller's list (0 for FindPath and FindRegion). -1 unless FOUND or SHORT.
     int end = -1;
     Counters counters;
 };
@@ -445,6 +448,72 @@ struct NearestEnds
 NearestEnds FindNearestEnds(dtNavMesh const& mesh, Settings const& settings, Place const& start,
                             std::vector<Place> const& ends, std::size_t most, double reach,
                             Pieces const* pieces = nullptr, Rims const* rims = nullptr);
+
+// A region round a target (pathing PA.40): a walk to a creature or an object ends anywhere in it, not on a point picked
+// before the search. The floor points of the region are those
+//   - whose distance on the map from the centre lies between least and greatest (both included; least == greatest is
+//     a ring),
+//   - whose floor height lies within the centre's height less `below` and plus `above` (both included): the height
+//     of the polygon's ground at the point, on its detail mesh's triangles (MapHeights.h), so a floor over or under
+//     the target's is no part of it,
+//   - and that lie no nearer to an occupant on the map than its `apart` (a point at exactly that distance is free).
+// The centre need not lie on the floor: an ore, a chest, an NPC behind a counter stand off the mesh. All distances
+// are on the map, in yards; positions are Detour's.
+struct Region
+{
+    // A unit that stands or is headed there: no end lies nearer to it than `apart` on the map. The caller lists those
+    // of the target's floor.
+    struct Occupant
+    {
+        float pos[3] = {0.0f, 0.0f, 0.0f};
+        double apart = 0.0;
+    };
+
+    float centre[3] = {0.0f, 0.0f, 0.0f};
+    double least = 0.0;
+    double greatest = 0.0;
+    double below = 0.0;
+    double above = 0.0;
+    std::vector<Occupant> occupants;
+    // A target with a front (a creature): an end beside it costs `beside` yards more, one behind it `behind` more.
+    // Seen from the centre, an end within 45 degrees of the facing is in front, one more than 135 degrees off it
+    // behind, every other one beside it; on a bound it takes the cheaper side. The price is on the end only: it
+    // changes which end is taken, never the lengths of a way. Without a front no end pays anything.
+    bool front = false;
+    // The facing as the game holds an orientation: radians from the world's x axis towards its y axis.
+    float facing = 0.0f;
+    double beside = 0.0;
+    double behind = 0.0;
+};
+
+// The way of the lowest cost from start to any floor point of the region (pathing PA.40). The cost is FindPath's
+// (rule 7) plus the end's side price (Answer::endPrice), and the way is a way by rules 1 to 8 to that point:
+//   - Any point, not a sampled set. In each polygon the search reaches, the end is the cheapest point of the region
+//     that the node's root sees there, worked out exactly: the polygon, cut to the root's wedge, to the band (on
+//     each triangle of its ground where the polygon is not wholly in it) and to the side sectors, meets the annulus
+//     and lies outside the occupants' discs; the cheapest point of such a piece lies at the root, on a straight
+//     side, on a circle where it faces the root, or where two of those meet. A polygon whose ground is not wholly in
+//     the band takes its ends on its triangles cut to the band.
+//   - The estimate is the straight distance to the centre less `greatest` (never below 0); when occupants or a front
+//     cut the region, the straight distance to its nearest point outside the occupants' discs plus that side's
+//     price (the band is not asked), taken through the node's interval. So a crowd or a front on the start's side
+//     does not open every place as near as the rim. The ends leave the list in the order of their cost, side prices
+//     included, and the first taken is the answer. A start inside the region answers the start, at no length.
+//   - A region no point of which is reachable answers Status::SHORT: the way to the reachable floor point nearest
+//     the centre on the map (whatever its height), with no side price. Without pieces the search finds it on its
+//     way: it keeps the point of each polygon it opens that lies nearest the centre, and answers the nearest once it
+//     has run dry. With pieces, a region whose floor polygons all lie apart from the start (or that holds none) is
+//     not searched: the polygon of the start's piece nearest the centre is looked up tile by tile, and the answer is
+//     FindPath's way to its nearest point. A region whose every point an occupant takes is
+//     not searched either with pieces (the occupants' discs are held against each floor polygon of the region
+//     before the search); without pieces it is searched to the end of its piece like one that is not reachable.
+//     Settings::maxNodes and maxCost bound it as FindPath.
+//   - Limits as FindPath: LIMIT, TOO_LONG. BAD_INPUT for a bad start, a radius or band below 0, greatest below
+//     least, an occupant's apart or a side price below 0, or a value that is not finite.
+// Spread (PA.40 item 3) needs no chance here: the caller draws a radius per walk and passes it as least == greatest
+// or as a narrow annulus, and the occupants keep the ends of several walks apart.
+Answer FindRegion(dtNavMesh const& mesh, Settings const& settings, Place const& start, Region const& region,
+                  Pieces const* pieces = nullptr, Rims const* rims = nullptr);
 
 // Why the search does not take a place (Status::BAD_INPUT), for a caller's log.
 enum class PlaceFault : std::uint8_t

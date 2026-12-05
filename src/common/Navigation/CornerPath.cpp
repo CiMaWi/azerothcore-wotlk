@@ -4,6 +4,7 @@
  */
 
 #include "CornerPath.h"
+#include "MapHeights.h"
 
 #include <algorithm>
 #include <cmath>
@@ -95,6 +96,16 @@
 //     made an entry pays the penalty at a dry end. The outward form may hold ends of both kinds.
 //   - The pieces are flooded over every link between two floor polygons, both ways, also over a link the search does
 //     not walk. So two polygons of different pieces are joined by no way, whichever way the links lead.
+//   - A region (FindRegion) is a goal of many points. Opening a node, the search takes the cheapest point of the region
+//     its root sees in the polygon (RegionEnds) and puts it in the list as an end with its full cost, the side price
+//     included; the estimate aims at the region's rim (the distance to the centre less the greatest radius), or, when
+//     occupants or sides cut the region, at the region itself (RegionNear, RegionThrough: the exact least over its
+//     points, so it holds along a way as the rim's does). Every
+//     floor point a way reaches is seen from the root of a node that is opened before the way's end leaves the list,
+//     as for a single end, so the first region end taken is the cheapest of all. The cheapest point of a piece (a
+//     convex polygon met with an annulus and cut by discs) is the root itself, a point of a straight side nearest the
+//     root, the point of a circle that faces the root, or a point where two of those meet (NearestIn): along a side or
+//     an arc the distance from the root has no other low point. The region's work is done in a frame at its centre.
 //
 // Everything is measured in doubles on the map (Detour x and z). A float holds a vertex exactly as a double, so no
 // frame is needed.
@@ -180,6 +191,15 @@ std::uint64_t Bits(double value)
     return bits;
 }
 
+// Two values in one key part, each as a float.
+std::uint64_t Pair(double high, double low)
+{
+    float const parts[2] = {static_cast<float>(high) + 0.0f, static_cast<float>(low) + 0.0f};
+    std::uint32_t bits[2] = {0, 0};
+    std::memcpy(bits, parts, sizeof(bits));
+    return (static_cast<std::uint64_t>(bits[0]) << 32) | bits[1];
+}
+
 // The shortest way from the root through the interval to the goal, as if nothing stood behind the interval: a
 // lower bound for every way that passes it.
 double Through(Vec root, Vec a, Vec b, Vec goal)
@@ -213,6 +233,40 @@ Vec Meet(Vec from, Vec to, Vec a, Vec b)
     if (std::fabs(den) <= 1e-12 * Length(d) * Length(e))
         return Dist(from, a) <= Dist(from, b) ? a : b;
     return Along(a, b, std::clamp(Cross(a - from, d) / den, 0.0, 1.0));
+}
+
+// Through, with the point of the interval that way passes (a region's estimate, Search::RegionThrough).
+double ThroughAt(Vec root, Vec a, Vec b, Vec goal, Vec& at)
+{
+    Vec const e = b - a;
+    double const sq = Dot(e, e);
+    double const viaA = Dist(root, a) + Dist(a, goal);
+    at = a;
+    if (sq <= 0.0)
+        return viaA;
+    double const viaB = Dist(root, b) + Dist(b, goal);
+    double const sideGoal = Cross(e, goal - a);
+    Vec mirrored = goal;
+    if (Cross(e, root - a) * sideGoal > 0.0)
+    {
+        double const k = 2.0 * sideGoal / sq;
+        mirrored = {goal.x + k * e.z, goal.z - k * e.x};
+    }
+    double const c1 = Cross(a - root, mirrored - root);
+    double const c2 = Cross(b - root, mirrored - root);
+    double best = viaA;
+    if (viaB < best)
+    {
+        best = viaB;
+        at = b;
+    }
+    double const straight = Dist(root, mirrored);
+    if (((c1 <= 0.0 && c2 >= 0.0) || (c1 >= 0.0 && c2 <= 0.0)) && straight < best)
+    {
+        best = straight;
+        at = Meet(root, mirrored, a, b);
+    }
+    return best;
 }
 
 // By how much, at most, a point of the stretch from a to b lies farther from `away` than from `close`. (Not `far`
@@ -611,6 +665,19 @@ struct Open
     std::uint32_t node = 0;
 };
 
+// The key of a step at its root into a polygon (KEY_AT_ROOT, KEY_NARROW): the root (in `kind`), the polygon, and the
+// wedge the way leaves the root by. The ways of one root leave it by one wedge, but a way that came along a doorway's
+// line through a polygon of no area stands at its root with a narrower one: its step does not close the polygon to
+// the root's own. The whole round is (0, 0); a ray is its direction and where it begins.
+Key StepKey(std::uint64_t kind, dtPolyRef poly, Wedge const& wedge)
+{
+    if (wedge.full)
+        return Key{{kind, poly, 0, 0}};
+    std::uint64_t const ray = 0x7fc00001ull;  // a NaN: no direction's part
+    return Key{{kind, poly, Pair(wedge.left.x, wedge.left.z),
+                wedge.ray ? (Pair(wedge.from, 0.0) & ~0xffffffffull) | ray : Pair(wedge.right.x, wedge.right.z)}};
+}
+
 // A window that has been opened, in the row of those that came through the same doorway (Reached).
 struct Seen
 {
@@ -635,6 +702,7 @@ struct Target
     Vec at;
     std::uint32_t index = 0;
     bool wet = false;
+    double reach = 0.0;  // a region's greatest radius: the estimate aims at its rim
 };
 
 // A point of the answer while it is written.
@@ -661,12 +729,333 @@ struct Soak
     Vec at;
 };
 
+// How far a clip keeps a point outside its line, and how far a region's point may lie outside the region's parts and
+// still count as in them (yards).
+constexpr double CLIP_SLACK = 1e-9;
+constexpr double REGION_SLACK = 1e-6;
+
+Vec Plus(Vec l, Vec r) { return {l.x + r.x, l.z + r.z}; }
+Vec Times(Vec v, double k) { return {v.x * k, v.z * k}; }
+Vec Turned(Vec v, double angle)
+{
+    return {v.x * std::cos(angle) - v.z * std::sin(angle), v.x * std::sin(angle) + v.z * std::cos(angle)};
+}
+
+// A half plane: the points p with Dot(normal, p - at) >= 0.
+struct Half
+{
+    Vec at;
+    Vec normal;
+};
+
+// Cuts a convex polygon (either winding; also a stretch or a point) to the half plane.
+void Keep(std::vector<Vec>& poly, Half const& half, std::vector<Vec>& scratch)
+{
+    scratch.clear();
+    std::size_t const count = poly.size();
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        Vec const p = poly[i];
+        Vec const q = poly[(i + 1) % count];
+        double const fp = Dot(half.normal, p - half.at);
+        double const fq = Dot(half.normal, q - half.at);
+        bool const inP = fp >= -CLIP_SLACK;
+        if (inP)
+            scratch.push_back(p);
+        if (count > 1 && inP != (fq >= -CLIP_SLACK))
+            scratch.push_back(Along(p, q, std::clamp(fp / (fp - fq), 0.0, 1.0)));
+    }
+    poly.clear();
+    for (Vec const& p : scratch)
+        if (poly.empty() || Dist(poly.back(), p) > CLIP_SLACK)
+            poly.push_back(p);
+    while (poly.size() > 1 && Dist(poly.front(), poly.back()) <= CLIP_SLACK)
+        poly.pop_back();
+}
+
+// Whether the point lies in the convex polygon (either winding; also a stretch or a point), within `slack`.
+bool InConvex(std::vector<Vec> const& poly, Vec p, double slack)
+{
+    std::size_t const count = poly.size();
+    if (!count)
+        return false;
+    if (count == 1)
+        return Dist(poly[0], p) <= slack;
+    double area = 0.0;
+    for (std::size_t i = 0; i < count; ++i)
+        area += Cross(poly[i], poly[(i + 1) % count]);
+    double const sign = area < 0.0 ? -1.0 : 1.0;
+    Vec low = poly[0];
+    Vec high = poly[0];
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        Vec const a = poly[i];
+        Vec const b = poly[(i + 1) % count];
+        low = {std::min(low.x, a.x), std::min(low.z, a.z)};
+        high = {std::max(high.x, a.x), std::max(high.z, a.z)};
+        double const length = Dist(a, b);
+        if (length > 0.0 && sign * Cross(b - a, p - a) < -slack * length)
+            return false;
+    }
+    return p.x >= low.x - slack && p.x <= high.x + slack && p.z >= low.z - slack && p.z <= high.z + slack;
+}
+
+// The point of a stretch nearest p.
+Vec OnSegment(Vec p, Vec a, Vec b)
+{
+    Vec const e = b - a;
+    double const sq = Dot(e, e);
+    return sq > 0.0 ? Along(a, b, std::clamp(Dot(p - a, e) / sq, 0.0, 1.0)) : a;
+}
+
+// The point of the convex polygon nearest p.
+Vec NearestOf(std::vector<Vec> const& poly, Vec p)
+{
+    if (poly.size() > 2 && InConvex(poly, p, 0.0))
+        return p;
+    Vec best = poly[0];
+    for (std::size_t i = 0; i < poly.size(); ++i)
+    {
+        Vec const q = OnSegment(p, poly[i], poly[(i + 1) % poly.size()]);
+        if (Dist(p, q) < Dist(p, best))
+            best = q;
+    }
+    return best;
+}
+
+struct Circle
+{
+    Vec at;
+    double radius = 0.0;
+};
+
+// The point nearest `from` of the convex piece that lies in the annulus round the origin (least .. greatest) and in
+// no hole (an open disc). The distance from `from` turns low only at `from` itself, at the point of a straight side
+// nearest it, at the point of a circle that faces it, or where two sides or circles meet: those are all tried.
+// `circles` holds the annulus's circles and the holes' (Search::Aim).
+bool NearestIn(std::vector<Vec> const& piece, Vec from, double least, double greatest, std::vector<Circle> const& holes,
+               std::vector<Circle> const& circles, Vec& best, double& bestDist)
+{
+    std::size_t const count = piece.size();
+    // InConvex's test within REGION_SLACK, with the piece's sides as half planes worked out once: it is asked for
+    // many points (an estimate asks this for most nodes it makes)
+    constexpr std::size_t MOST_SIDES = 32;
+    Half sides[MOST_SIDES];
+    std::size_t walls = 0;
+    bool const listed = count > 1 && count <= MOST_SIDES;
+    Vec low = count ? piece[0] : Vec();
+    Vec high = low;
+    if (listed)
+    {
+        double area = 0.0;
+        for (std::size_t i = 0; i < count; ++i)
+            area += Cross(piece[i], piece[(i + 1) % count]);
+        double const sign = area < 0.0 ? -1.0 : 1.0;
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            Vec const a = piece[i];
+            Vec const e = piece[(i + 1) % count] - a;
+            low = {std::min(low.x, a.x), std::min(low.z, a.z)};
+            high = {std::max(high.x, a.x), std::max(high.z, a.z)};
+            double const length = Length(e);
+            if (length > 0.0)
+                sides[walls++] = {a, Times(Vec{-e.z, e.x}, sign / length)};
+        }
+    }
+    auto const inside = [&](Vec p)
+    {
+        if (!listed)
+            return InConvex(piece, p, REGION_SLACK);
+        for (std::size_t k = 0; k < walls; ++k)
+            if (Dot(sides[k].normal, p - sides[k].at) < -REGION_SLACK)
+                return false;
+        return p.x >= low.x - REGION_SLACK && p.x <= high.x + REGION_SLACK && p.z >= low.z - REGION_SLACK &&
+               p.z <= high.z + REGION_SLACK;
+    };
+    double const most = (greatest + REGION_SLACK) * (greatest + REGION_SLACK);
+    double const fewest = least > REGION_SLACK ? (least - REGION_SLACK) * (least - REGION_SLACK) : 0.0;
+    auto const free = [&](Vec p)
+    {
+        double const sq = Dot(p, p);
+        if (sq > most || sq < fewest)
+            return false;
+        for (Circle const& hole : holes)
+        {
+            double const clear = hole.radius - REGION_SLACK;
+            Vec const d = p - hole.at;
+            if (clear > 0.0 && Dot(d, d) < clear * clear)
+                return false;
+        }
+        return inside(p);
+    };
+    // squared distances: the order is the same
+    bool found = false;
+    double bestSq = 0.0;
+    auto const offer = [&](Vec p)
+    {
+        Vec const d = p - from;
+        double const sq = Dot(d, d);
+        if ((!found || sq < bestSq) && free(p))
+        {
+            found = true;
+            best = p;
+            bestSq = sq;
+        }
+    };
+    // no point of a circle lies nearer to `from` than this
+    auto const beyond = [&](Circle const& circle)
+    {
+        double const gap = std::fabs(Dist(from, circle.at) - circle.radius);
+        return found && gap * gap >= bestSq;
+    };
+    offer(from);
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        offer(piece[i]);
+        offer(OnSegment(from, piece[i], piece[(i + 1) % count]));
+    }
+    std::size_t const made = circles.size();
+    for (std::size_t c = 0; c < made; ++c)
+    {
+        Circle const& circle = circles[c];
+        if (beyond(circle))
+            continue;
+        Vec const d = from - circle.at;
+        double const length = Length(d);
+        offer(Plus(circle.at, length > 0.0 ? Times(d, circle.radius / length) : Vec{circle.radius, 0.0}));
+        // where the circle crosses a side
+        for (std::size_t i = 0; i < count && count > 1; ++i)
+        {
+            Vec const a = piece[i];
+            Vec const e = piece[(i + 1) % count] - a;
+            double const sq = Dot(e, e);
+            if (sq <= 0.0)
+                continue;
+            Vec const f = a - circle.at;
+            double const half = Dot(f, e);
+            double const off = std::fabs(Cross(e, f)) / std::sqrt(sq);
+            if (off > circle.radius + REGION_SLACK)
+                continue;
+            double const rr = circle.radius * circle.radius;
+            double const root = std::sqrt(std::max(0.0, half * half - sq * (Dot(f, f) - rr)));
+            for (double const t : {(-half - root) / sq, (-half + root) / sq})
+                if (t >= -REGION_SLACK && t <= 1.0 + REGION_SLACK)
+                    offer(Plus(a, Times(e, std::clamp(t, 0.0, 1.0))));
+        }
+        // where it crosses another circle
+        for (std::size_t o = c + 1; o < made; ++o)
+        {
+            Circle const& other = circles[o];
+            Vec const g = other.at - circle.at;
+            double const apart = Length(g);
+            if (apart <= 0.0 || apart > circle.radius + other.radius + REGION_SLACK ||
+                apart < std::fabs(circle.radius - other.radius) - REGION_SLACK || beyond(other))
+                continue;
+            double const along =
+                (circle.radius * circle.radius - other.radius * other.radius + apart * apart) / (2.0 * apart);
+            double const side = std::sqrt(std::max(0.0, circle.radius * circle.radius - along * along));
+            Vec const u = Times(g, 1.0 / apart);
+            Vec const mid = Plus(circle.at, Times(u, along));
+            offer(Plus(mid, Vec{-u.z * side, u.x * side}));
+            offer(Plus(mid, Vec{u.z * side, -u.x * side}));
+        }
+    }
+    if (found)
+        bestDist = std::sqrt(bestSq);
+    return found;
+}
+
+// A sector of the directions from a region's centre, with its price (Region::front): from `right` counter-clockwise
+// to `left`, a quarter turn.
+struct Face
+{
+    Vec right;
+    Vec left;
+    double price = 0.0;
+    std::vector<Vec> area;  // the sector met with a square round the region's rim: convex, it holds the sector's part
+};
+
 class Search
 {
 public:
     Search(dtNavMesh const& mesh, Settings const& settings, Rims const* rims)
         : _mesh(mesh), _settings(settings), _known(rims)
     {
+    }
+
+    // Makes the next Run a region search (FindRegion); false when the region is no good one (BAD_INPUT).
+    bool Aim(Region const& region)
+    {
+        auto const finite = [](double value) { return std::isfinite(value); };
+        bool good = finite(region.least) && finite(region.greatest) && finite(region.below) &&
+                    finite(region.above) && region.least >= 0.0 && region.greatest >= region.least &&
+                    region.below >= 0.0 && region.above >= 0.0 && finite(region.centre[0]) &&
+                    finite(region.centre[1]) && finite(region.centre[2]);
+        for (Region::Occupant const& occupant : region.occupants)
+            good = good && finite(occupant.apart) && occupant.apart >= 0.0 && finite(occupant.pos[0]) &&
+                   finite(occupant.pos[2]);
+        if (region.front)
+            good = good && finite(region.facing) && finite(region.beside) && finite(region.behind) &&
+                   region.beside >= 0.0 && region.behind >= 0.0;
+        if (!good)
+            return false;
+        _region = &region;
+        _centre = MapOf(region.centre);
+        _low = static_cast<double>(region.centre[1]) - region.below;
+        _high = static_cast<double>(region.centre[1]) + region.above;
+        _holes.clear();
+        for (Region::Occupant const& occupant : region.occupants)
+            _holes.push_back({MapOf(occupant.pos) - _centre, occupant.apart});
+        _faces.clear();
+        if (region.front && (region.beside > 0.0 || region.behind > 0.0))
+        {
+            // the facing on the map: the world's x is Detour's z, its y Detour's x
+            double const turn = static_cast<double>(region.facing);
+            Vec const facing = {std::sin(turn), std::cos(turn)};
+            double const prices[4] = {0.0, region.beside, region.behind, region.beside};
+            for (int i = 0; i < 4; ++i)
+                _faces.push_back({Turned(facing, (2 * i - 1) * HALF_TURN / 4.0),
+                                  Turned(facing, (2 * i + 1) * HALF_TURN / 4.0), prices[i], {}});
+        }
+        else
+            _faces.push_back({Vec(), Vec(), 0.0, {}});
+        _circles.clear();
+        _circles.push_back({Vec(), region.greatest});
+        if (region.least > 0.0)
+            _circles.push_back({Vec(), region.least});
+        for (Circle const& hole : _holes)
+            if (hole.radius > 0.0)
+                _circles.push_back(hole);
+        double const square = region.greatest + 1.0;
+        for (Face& face : _faces)
+        {
+            face.area = {{-square, -square}, {square, -square}, {square, square}, {-square, square}};
+            if (_faces.size() > 1)
+            {
+                Keep(face.area, {Vec(), {-face.right.z, face.right.x}}, _scratch);
+                Keep(face.area, {Vec(), {face.left.z, -face.left.x}}, _scratch);
+            }
+        }
+        // Occupants and sides cut the region: the estimate aims at what is left of it (RegionNear), when anything is.
+        // Where nothing is, the search runs dry on the rim's estimate and answers short.
+        _tight = false;
+        if (!_holes.empty() || _faces.size() > 1)
+            for (Face const& face : _faces)
+            {
+                Vec point;
+                double length = 0.0;
+                _tight = _tight || NearestIn(face.area, Vec(), region.least, region.greatest, _holes, _circles, point,
+                                             length);
+            }
+        return true;
+    }
+
+    // After a region search with pieces that did not search, because the region's floor lies apart from the start:
+    // true, and the floor point of the start's piece nearest the centre (ref 0 when there is none).
+    bool Apart(Place& nearest) const
+    {
+        nearest = _apartEnd;
+        return _apart;
     }
 
     // To the cheapest of the ends. With `estimate` the open list is ordered towards the nearest of them; else outward.
@@ -692,13 +1081,20 @@ public:
                 _ends.push_back(
                     {ends[i].ref, Into(there, MapOf(ends[i].pos)), static_cast<std::uint32_t>(i), there.wet});
         }
-        if (_ends.empty())
+        if (_ends.empty() && !_region)
         {
             answer.status = Status::BAD_INPUT;
             return answer;
         }
         // The ends no table holds apart from the start: the search waits for these alone and its estimate aims at them
         _goals = _ends;
+        if (_region)
+        {
+            Target rim;
+            rim.at = _centre;
+            rim.reach = _region->greatest;
+            _goals.assign(1, rim);
+        }
         if (pieces && pieces->BuiltFor(*_settings.filter))
         {
             // the pieces the way starts in: the start's own, or for a start that is no floor (rule 1) those of the
@@ -716,9 +1112,21 @@ public:
                     if (_settings.filter->passFilter(ref, tile, poly))
                         starts.push_back(ref);
                 }
+            // A region whose floor all lies apart is not searched: the caller goes to the nearest point of the piece
+            if (_region)
+            {
+                if (RegionApart(*pieces, starts))
+                {
+                    _apart = true;
+                    _apartEnd = NearestOfPiece(*pieces, starts, from);
+                    answer.status = Status::NO_CONNECTION;
+                    return answer;
+                }
+            }
             // An end that lies apart from every piece the way starts in is never reached: with all of them so there
             // is no way, and FindNearestEnds does not wait for such an end
-            _goals.clear();
+            if (!_region)
+                _goals.clear();
             for (Target const& end : _ends)
             {
                 bool apart = true;
@@ -776,7 +1184,7 @@ public:
             {
                 if (!several)
                 {
-                    Trace(index, start, ends, answer);
+                    Trace(index, start, _region ? _regionEnds.data() : ends, answer);
                     break;
                 }
                 // An end leaves the list first by its cheapest way: what comes later for the same end is not read
@@ -806,6 +1214,21 @@ public:
                 break;
             }
             Expand(index);
+        }
+        if (answer.status == Status::NOT_ANSWERED && _region && _nearNode != NONE)
+        {
+            // no point of the region was reached: the way to the reachable point nearest its centre
+            _regionEnds.push_back(_nearPlace);
+            _endPrice.push_back(0.0);
+            Node last;
+            last.poly = _nearPlace.ref;
+            last.parent = _nearNode;
+            last.root = _nodes[_nearNode].root;
+            last.pens = static_cast<std::uint32_t>(_regionEnds.size() - 1);
+            last.step = Step::END;
+            _nodes.push_back(last);
+            Trace(static_cast<std::uint32_t>(_nodes.size() - 1), start, _regionEnds.data(), answer);
+            answer.status = Status::SHORT;
         }
         if (answer.status == Status::NOT_ANSWERED)
             answer.status = Status::NO_CONNECTION;
@@ -851,7 +1274,7 @@ private:
         {
             // Told from the way's start: its first entry is the free one. A way to a dry end has none free and pays
             // for that one where it ends. With no end in water the rule is the flat one.
-            bool wet = false;
+            bool wet = _region != nullptr;  // a region's ends may lie in water or not
             for (Target const& end : _ends)
                 wet = wet || end.wet;
             if (wet)
@@ -1496,7 +1919,7 @@ private:
         bool first = true;
         for (Target const& goal : _goals)
         {
-            double const one = to(goal.at);
+            double const one = std::max(0.0, to(goal.at) - goal.reach);
             least = first ? one : std::min(least, one);
             first = false;
         }
@@ -1506,7 +1929,134 @@ private:
     // The estimate from a place in a polygon of this kind, for a way of this layer: to the nearest end.
     double Ahead(Vec at, bool wet, std::uint32_t layer) const
     {
-        return _estimate ? Least([at](Vec goal) { return Dist(at, goal); }) + Toll(wet, layer) : 0.0;
+        if (!_estimate)
+            return 0.0;
+        return (_tight ? RegionNear(at - _centre) : Least([at](Vec goal) { return Dist(at, goal); })) +
+               Toll(wet, layer);
+    }
+
+    // The estimate of a region that occupants or sides cut (_tight), from a point in the region's frame: the distance
+    // on the map to the nearest point of the annulus outside the occupants' discs, plus its side's price; the least
+    // over the sides. The band is not asked: the estimate stays below every end's cost. A side whose price alone
+    // reaches the best so far is not worked out (the rim's distance is a bound below each side's).
+    double RegionNear(Vec p) const
+    {
+        double const rim = std::max(0.0, Length(p) - _region->greatest);
+        if (RimFree(p))
+            return rim;
+        Vec point;
+        double value = 0.0;
+        return NearestRegion(p, point, value) ? value : rim;
+    }
+
+    // The point of the region whose distance from p plus its side's price is least, and that value; false when the
+    // region has no point outside the occupants' discs.
+    bool NearestRegion(Vec p, Vec& point, double& value) const
+    {
+        double const rim = std::max(0.0, Length(p) - _region->greatest);
+        bool found = false;
+        for (Face const& face : _faces)
+        {
+            Vec at;
+            double length = 0.0;
+            if ((!found || face.price + rim < value) &&
+                NearestIn(face.area, p, _region->least, _region->greatest, _holes, _circles, at, length) &&
+                (!found || length + face.price < value))
+            {
+                found = true;
+                value = length + face.price;
+                point = at;
+            }
+        }
+        return found;
+    }
+
+    // Whether the rim's estimate from p (in the region's frame) is the region's: the point it aims at (the rim's point
+    // that faces p, or p itself inside the rim) lies in the annulus, outside every occupant's disc, and in front.
+    bool RimFree(Vec p) const
+    {
+        double const out = Length(p);
+        Vec const aim = out > _region->greatest ? Times(p, _region->greatest / out) : p;
+        if (Length(aim) < _region->least)
+            return false;
+        for (Circle const& hole : _holes)
+            if (Dist(aim, hole.at) < hole.radius)
+                return false;
+        return _faces.size() == 1 || InConvex(_faces.front().area, aim, 0.0);
+    }
+
+    // The same estimate through a node's interval (a .. b, on the map) from its root: the least over the region's
+    // points g of the shortest way root -> interval -> g, as Through gives it for one goal. A point beyond the
+    // interval's line and in the wedge the root sees through it is reached straight; one on the root's side is
+    // reached as straight from the root mirrored in that line; every other way passes an end of the interval. So the
+    // least is the least of an end's distance plus the region's from that end, and of the nearest region point in
+    // each of the two wedges (cut to the side's square). With the root on the interval's line no wedge has room: the
+    // region's distance from the root itself stands in for them (it is below every way).
+    double RegionThrough(std::uint32_t rootIndex, Vec root, Vec a, Vec b)
+    {
+        Vec const r = root - _centre;
+        Vec const pa = a - _centre;
+        Vec const pb = b - _centre;
+        Vec passed;
+        double const rim = std::max(0.0, ThroughAt(r, pa, pb, Vec(), passed) - _region->greatest);
+        // the rim's way passes the interval at `passed` and goes straight on to the centre: where it meets the rim
+        // beyond the interval, at a free point in front, the region's estimate is the rim's
+        if (Length(passed) >= _region->greatest && RimFree(passed))
+            return rim;
+        Vec const e = pb - pa;
+        double const sq = Dot(e, e);
+        double const side = Cross(e, r - pa);
+        double const toA = Dist(r, pa);
+        double const toB = Dist(r, pb);
+        bool const flat = sq <= 0.0 || std::fabs(side) <= AT * std::sqrt(sq);
+        // the region's nearest point from the root, asked once per root: reached straight through the interval, it
+        // is the least of all
+        if (rootIndex >= _rootNear.size())
+            _rootNear.resize(rootIndex + 1);
+        RootNear& near = _rootNear[rootIndex];
+        if (!near.asked)
+        {
+            near.asked = true;
+            near.found = NearestRegion(r, near.at, near.value);
+        }
+        if (near.found && !flat && Cross(e, near.at - pa) * side < 0.0)
+        {
+            double const c1 = Cross(pa - r, near.at - r);
+            double const c2 = Cross(pb - r, near.at - r);
+            if ((c1 <= 0.0 && c2 >= 0.0) || (c1 >= 0.0 && c2 <= 0.0))
+                return near.value;
+        }
+        Vec const mirror = sq > 0.0 ? Vec{r.x + 2.0 * side / sq * e.z, r.z - 2.0 * side / sq * e.x} : r;
+        double best = toA + RegionNear(pa);
+        if (sq > 0.0 && toB + std::max(0.0, Length(pb) - _region->greatest) < best)
+            best = std::min(best, toB + RegionNear(pb));
+        if (flat)
+            return sq > 0.0 && near.found ? std::min(best, near.value) : best;
+        for (Face const& face : _faces)
+        {
+            if (face.price + rim >= best)
+                continue;
+            for (Vec const apex : {r, mirror})
+            {
+                if (std::max(0.0, Length(apex) - _region->greatest) + face.price >= best)
+                    continue;
+                // beyond the line for the root, on its own side for the mirror: the far side from the apex
+                Vec const u = pa - apex;
+                Vec const w = pb - apex;
+                double const turn = Cross(u, w) < 0.0 ? -1.0 : 1.0;
+                double const away = Cross(e, apex - pa) < 0.0 ? 1.0 : -1.0;
+                _cone = face.area;
+                Keep(_cone, {pa, Times(Vec{-e.z, e.x}, away)}, _scratch);
+                Keep(_cone, {apex, Times(Vec{-u.z, u.x}, turn)}, _scratch);
+                Keep(_cone, {apex, Times(Vec{w.z, -w.x}, turn)}, _scratch);
+                Vec point;
+                double length = 0.0;
+                if (!_cone.empty() &&
+                    NearestIn(_cone, apex, _region->least, _region->greatest, _holes, _circles, point, length))
+                    best = std::min(best, length + face.price);
+            }
+        }
+        return best;
     }
 
     // What a root at this place costs at least, when the way to it has cost so much: no less than the list's order
@@ -1641,7 +2191,7 @@ private:
         node.step = Step::TURN;
         node.atRoot = true;
         bool fresh = false;
-        _table.At(Key{{KEY_AT_ROOT | made, door.to, 0, 0}}, 0, fresh);
+        _table.At(StepKey(KEY_AT_ROOT | made, door.to, node.wedge), 0, fresh);
         Push(node, price + Ahead(at.at, door.wet, had));
     }
 
@@ -1671,7 +2221,7 @@ private:
         node.step = Step::TURN;
         node.atRoot = true;
         bool fresh = false;
-        _table.At(Key{{KEY_AT_ROOT | made, door.to, 0, 0}}, 0, fresh);
+        _table.At(StepKey(KEY_AT_ROOT | made, door.to, node.wedge), 0, fresh);
         Push(node, price + Ahead(twin.at, door.wet, layer));
     }
 
@@ -1712,7 +2262,7 @@ private:
         next.entry = entry;
         next.entryOff = entryOff;
         bool fresh = false;
-        _table.At(Key{{KEY_AT_ROOT | made, hop.land, 0, 0}}, 0, fresh);
+        _table.At(StepKey(KEY_AT_ROOT | made, hop.land, next.wedge), 0, fresh);
         Push(next, cost + Ahead(at, hop.landWet, Layer(had, more)));
     }
 
@@ -1761,6 +2311,8 @@ private:
                 last.step = Step::END;
                 Push(last, base + Dist(root.at, end.at) + (had && !end.wet ? _dryEnd : 0.0));
             }
+        if (_region)
+            RegionEnds(index, node, root, view, base, had);
         for (std::size_t h = 0; h < _hops.size(); ++h)
             if (Holds(node.wedge, root.at, _hops[h].on.at))
                 Walk(index, root, view, _hops[h], base, had);
@@ -1812,8 +2364,14 @@ private:
                 // the root lies in the doorway: a step of the row at that point, and the wedge stays (rule 4)
                 if (!onward)
                     continue;
-                std::uint32_t& best =
-                    _table.At(Key{{(node.atRoot ? KEY_AT_ROOT : KEY_NARROW) | node.root, door.to, 0, 0}}, pens, fresh);
+                std::uint64_t const kind = (node.atRoot ? KEY_AT_ROOT : KEY_NARROW) | node.root;
+                // a step of the root's whole round into the polygon holds every narrower one
+                std::uint32_t const* whole =
+                    node.wedge.full || !node.atRoot ? nullptr
+                                                    : _table.Find(Key{{KEY_AT_ROOT | node.root, door.to, 0, 0}});
+                if (whole && *whole <= pens)
+                    continue;
+                std::uint32_t& best = _table.At(StepKey(kind, door.to, node.wedge), pens, fresh);
                 if (!fresh && best <= pens)
                     continue;
                 best = pens;
@@ -1853,9 +2411,11 @@ private:
         next.wedge = cut.wedge;
         next.a = cut.a;
         next.b = cut.b;
-        double const ahead = _estimate ? Least([&](Vec goal) { return Through(root.at, cut.a, cut.b, goal); }) +
-                                             Toll(door.wet, Layer(root.had, next.pens))
-                                       : DistToSegment(root.at, cut.a, cut.b);
+        double const ahead =
+            _estimate ? (_tight ? RegionThrough(next.root, root.at, cut.a, cut.b)
+                                : Least([&](Vec goal) { return Through(root.at, cut.a, cut.b, goal); })) +
+                            Toll(door.wet, Layer(root.had, next.pens))
+                      : DistToSegment(root.at, cut.a, cut.b);
         // A window that brings nothing new to its doorway is not opened. A way may still turn at its ends: whether
         // such a turn is worth a root is the root's own question (MakeRoot).
         std::uint32_t made = NONE;
@@ -2159,6 +2719,310 @@ private:
         answer.cost = answer.mapLength + WaterCost(_settings, soaks.size(), Wet(endPoly));
         answer.end = static_cast<int>(_nodes[last].pens);
         answer.status = Status::FOUND;
+        if (_region)
+        {
+            answer.endPrice = _endPrice[_nodes[last].pens];
+            answer.cost += answer.endPrice;
+            answer.end = 0;
+        }
+    }
+
+    // The cheapest point of the region that the node's root sees in its polygon, put in the list as an end; and the
+    // point of the polygon nearest the centre, kept for a region that no way reaches.
+    void RegionEnds(std::uint32_t index, Node const& node, Root const& root, View const& view, double base,
+                    std::uint32_t had)
+    {
+        if (view.poly->getType() == DT_POLYTYPE_OFFMESH_CONNECTION ||
+            !_settings.filter->passFilter(view.ref, view.tile, view.poly))
+            return;  // a start's polygon that is no floor holds no end (rule 1)
+
+        // everything in the region's frame: the centre at the origin
+        Vec const from = root.at - _centre;
+        _cuts.clear();
+        if (node.wedge.ray)
+        {
+            Vec const n = {-node.wedge.right.z, node.wedge.right.x};
+            _cuts.push_back({from, n});
+            _cuts.push_back({from, Back(n)});
+            _cuts.push_back({Plus(from, Times(node.wedge.right, node.wedge.from)), node.wedge.right});
+        }
+        else if (!node.wedge.full)
+        {
+            _cuts.push_back({from, {node.wedge.left.z, -node.wedge.left.x}});
+            _cuts.push_back({from, {-node.wedge.right.z, node.wedge.right.x}});
+        }
+        _seenPart.clear();
+        for (int i = 0; i < view.count; ++i)
+            _seenPart.push_back(view.v[i] - _centre);
+        for (Half const& cut : _cuts)
+            Keep(_seenPart, cut, _scratch);
+        if (_seenPart.empty())
+            return;
+        double const dryEnd = had && !view.wet ? _dryEnd : 0.0;
+        Vec const nearest = NearestOf(_seenPart, Vec());
+        double const nearDist = Length(nearest);
+        if (!_regionPushed)
+        {
+            double const cost = base + Dist(from, nearest) + dryEnd;
+            if (_nearNode == NONE || nearDist < _nearDist - SAME_COST ||
+                (nearDist <= _nearDist + SAME_COST && cost < _nearCost))
+            {
+                _nearDist = nearDist;
+                _nearCost = cost;
+                _nearNode = index;
+                _nearPlace.ref = view.ref;
+                _nearPlace.pos[0] = static_cast<float>(nearest.x + _centre.x);
+                _nearPlace.pos[1] = static_cast<float>(
+                    NavHeights::GroundHeight(view.tile, view.poly, _centre.x, _centre.z, nearest.x, nearest.z));
+                _nearPlace.pos[2] = static_cast<float>(nearest.z + _centre.z);
+            }
+        }
+        double farthest = 0.0;
+        for (Vec const& p : _seenPart)
+            farthest = std::max(farthest, Length(p));
+        if (nearDist > _region->greatest + REGION_SLACK || farthest < _region->least - REGION_SLACK)
+            return;
+
+        // the ground's triangles against the band: the whole polygon when every one lies in it
+        int const triangles = NavHeights::TriangleCount(view.tile, view.poly);
+        bool whole = triangles > 0;
+        bool some = false;
+        for (int k = 0; k < triangles; ++k)
+        {
+            float const* corner[3];
+            NavHeights::Triangle(view.tile, view.poly, k, corner);
+            double const low = std::min({corner[0][1], corner[1][1], corner[2][1]});
+            double const high = std::max({corner[0][1], corner[1][1], corner[2][1]});
+            whole = whole && low >= _low && high <= _high;
+            some = some || (high >= _low && low <= _high);
+        }
+        if (!some)
+            return;
+        bool found = false;
+        Vec best;
+        double bestCost = 0.0;
+        double bestPrice = 0.0;
+        double bestHeight = 0.0;
+        bool bestOnPlane = false;
+        auto const solve = [&](std::vector<Vec> const& part, bool onPlane, double h0, Vec p0, Vec slope)
+        {
+            for (Face const& face : _faces)
+            {
+                _piece = part;
+                for (Half const& cut : _cuts)
+                    Keep(_piece, cut, _scratch);
+                if (_faces.size() > 1)
+                {
+                    Keep(_piece, {Vec(), {-face.right.z, face.right.x}}, _scratch);
+                    Keep(_piece, {Vec(), {face.left.z, -face.left.x}}, _scratch);
+                }
+                if (_piece.empty())
+                    continue;
+                Vec point;
+                double length = 0.0;
+                if (!NearestIn(_piece, from, _region->least, _region->greatest, _holes, _circles, point, length))
+                    continue;
+                double const cost = length + face.price;
+                if (!found || cost < bestCost)
+                {
+                    found = true;
+                    best = point;
+                    bestCost = cost;
+                    bestPrice = face.price;
+                    bestOnPlane = onPlane;
+                    bestHeight = h0 + Dot(slope, point - p0);
+                }
+            }
+        };
+        if (whole)
+        {
+            _part.clear();
+            for (int i = 0; i < view.count; ++i)
+                _part.push_back(view.v[i] - _centre);
+            solve(_part, false, 0.0, Vec(), Vec());
+        }
+        else
+            for (int k = 0; k < triangles; ++k)
+            {
+                float const* corner[3];
+                NavHeights::Triangle(view.tile, view.poly, k, corner);
+                double const low = std::min({corner[0][1], corner[1][1], corner[2][1]});
+                double const high = std::max({corner[0][1], corner[1][1], corner[2][1]});
+                if (high < _low || low > _high)
+                    continue;
+                Vec const p0 = MapOf(corner[0]) - _centre;
+                Vec const e1 = MapOf(corner[1]) - MapOf(corner[0]);
+                Vec const e2 = MapOf(corner[2]) - MapOf(corner[0]);
+                double const det = Cross(e1, e2);
+                if (std::fabs(det) <= 1e-12)
+                    continue;  // a triangle with no area on the map holds no floor of its own
+                double const h0 = corner[0][1];
+                double const dh1 = static_cast<double>(corner[1][1]) - h0;
+                double const dh2 = static_cast<double>(corner[2][1]) - h0;
+                Vec const slope = {(dh1 * e2.z - dh2 * e1.z) / det, (dh2 * e1.x - dh1 * e2.x) / det};
+                _part = {p0, Plus(p0, e1), Plus(p0, e2)};
+                double const steep = Length(slope);
+                if (steep > 1e-12)
+                {
+                    // the ground at h: h0 + slope . (p - p0); the band keeps _low <= h <= _high
+                    Vec const n = Times(slope, 1.0 / steep);
+                    Keep(_part, {Plus(p0, Times(slope, (_low - h0) / (steep * steep))), n}, _scratch);
+                    Keep(_part, {Plus(p0, Times(slope, (_high - h0) / (steep * steep))), Back(n)}, _scratch);
+                }
+                if (!_part.empty())
+                    solve(_part, true, h0, p0, slope);
+            }
+        if (!found)
+            return;
+        _regionPushed = true;
+        Place end;
+        end.ref = view.ref;
+        end.pos[0] = static_cast<float>(best.x + _centre.x);
+        end.pos[1] = static_cast<float>(
+            bestOnPlane ? bestHeight
+                        : NavHeights::GroundHeight(view.tile, view.poly, _centre.x, _centre.z, best.x, best.z));
+        end.pos[2] = static_cast<float>(best.z + _centre.z);
+        _regionEnds.push_back(end);
+        _endPrice.push_back(bestPrice);
+        Node last;
+        last.poly = view.ref;
+        last.parent = index;
+        last.root = node.root;
+        last.pens = static_cast<std::uint32_t>(_regionEnds.size() - 1);
+        last.step = Step::END;
+        Push(last, base + bestCost + dryEnd);
+    }
+
+    // Calls fn(ref, tile, poly) for every floor polygon of the tiles that cover the square round `at` out to `reach`.
+    template <class Fn>
+    void FloorAround(Vec at, double reach, Fn const& fn) const
+    {
+        float low[3] = {static_cast<float>(at.x - reach), 0.0f, static_cast<float>(at.z - reach)};
+        float high[3] = {static_cast<float>(at.x + reach), 0.0f, static_cast<float>(at.z + reach)};
+        int x0 = 0;
+        int y0 = 0;
+        int x1 = 0;
+        int y1 = 0;
+        _mesh.calcTileLoc(low, &x0, &y0);
+        _mesh.calcTileLoc(high, &x1, &y1);
+        for (int x = x0; x <= x1; ++x)
+            for (int y = y0; y <= y1; ++y)
+                FloorOfTile(x, y, fn);
+    }
+
+    template <class Fn>
+    void FloorOfTile(int x, int y, Fn const& fn) const
+    {
+        dtMeshTile const* tiles[32];
+        int const count = _mesh.getTilesAt(x, y, tiles, 32);
+        for (int t = 0; t < count; ++t)
+        {
+            dtPolyRef const base = _mesh.getPolyRefBase(tiles[t]);
+            for (int p = 0; p < tiles[t]->header->polyCount; ++p)
+            {
+                dtPoly const* poly = &tiles[t]->polys[p];
+                dtPolyRef const ref = base | static_cast<dtPolyRef>(p);
+                if (poly->getType() != DT_POLYTYPE_OFFMESH_CONNECTION && poly->vertCount >= 3 &&
+                    _settings.filter->passFilter(ref, tiles[t], poly))
+                    fn(ref, tiles[t], poly);
+            }
+        }
+    }
+
+    // Whether every floor polygon that may hold a point of the region lies apart from every polygon the way starts in.
+    // A polygon whose every point in the annulus an occupant's disc takes holds none: a region the occupants fill is
+    // not searched either.
+    bool RegionApart(Pieces const& pieces, std::vector<dtPolyRef> const& starts)
+    {
+        bool apart = true;
+        double const slack = NavHeights::SLACK;
+        FloorAround(_centre, _region->greatest + slack,
+                    [&](dtPolyRef ref, dtMeshTile const* tile, dtPoly const* poly)
+                    {
+                        if (!apart)
+                            return;
+                        View view;
+                        Fill(view, ref, tile, poly);
+                        _part.clear();
+                        double farthest = 0.0;
+                        for (int i = 0; i < view.count; ++i)
+                        {
+                            _part.push_back(view.v[i] - _centre);
+                            farthest = std::max(farthest, Length(_part.back()));
+                        }
+                        if (Length(NearestOf(_part, Vec())) > _region->greatest + slack ||
+                            farthest < _region->least - slack)
+                            return;
+                        bool band = false;
+                        for (int k = 0; k < NavHeights::TriangleCount(tile, poly) && !band; ++k)
+                        {
+                            float const* corner[3];
+                            NavHeights::Triangle(tile, poly, k, corner);
+                            band = std::max({corner[0][1], corner[1][1], corner[2][1]}) >= _low - slack &&
+                                   std::min({corner[0][1], corner[1][1], corner[2][1]}) <= _high + slack;
+                        }
+                        Vec at;
+                        double length = 0.0;
+                        bool const free = band && NearestIn(_part, Vec(), _region->least, _region->greatest, _holes,
+                                                            _circles, at, length);
+                        for (dtPolyRef const from : starts)
+                            apart = apart && (!free || pieces.Apart(from, ref));
+                    });
+        return apart;
+    }
+
+    // The floor point nearest the region's centre on the map of the polygons the pieces hold on one piece with a
+    // polygon the way starts in: tile by tile in rings round the centre's tile, until no nearer one can come.
+    Place NearestOfPiece(Pieces const& pieces, std::vector<dtPolyRef> const& starts, Vec start)
+    {
+        Place place;
+        double best = 0.0;
+        float centre[3] = {static_cast<float>(_centre.x), 0.0f, static_cast<float>(_centre.z)};
+        int cx = 0;
+        int cy = 0;
+        _mesh.calcTileLoc(centre, &cx, &cy);
+        dtNavMeshParams const* params = _mesh.getParams();
+        double const size = std::min(params->tileWidth, params->tileHeight);
+        auto const look = [&](dtPolyRef ref, dtMeshTile const* tile, dtPoly const* poly)
+        {
+            bool same = false;
+            for (dtPolyRef const from : starts)
+                same = same || pieces.Same(from, ref);
+            if (!same)
+                return;
+            View view;
+            Fill(view, ref, tile, poly);
+            _part.clear();
+            for (int i = 0; i < view.count; ++i)
+                _part.push_back(view.v[i] - _centre);
+            Vec const nearest = NearestOf(_part, Vec());
+            double const d = Length(nearest);
+            if (place.ref && d >= best)
+                return;
+            best = d;
+            place.ref = ref;
+            place.pos[0] = static_cast<float>(nearest.x + _centre.x);
+            place.pos[1] =
+                static_cast<float>(NavHeights::GroundHeight(tile, poly, _centre.x, _centre.z, nearest.x, nearest.z));
+            place.pos[2] = static_cast<float>(nearest.z + _centre.z);
+        };
+        if (!(size > 0.0))
+            return place;
+        // the start's own polygon lies on its piece: no ring beyond it is needed
+        double const last = Dist(start, _centre) / size + 2.0;
+        for (int ring = 0; ring <= last; ++ring)
+        {
+            if (place.ref && ring >= 1 && (ring - 1) * size > best)
+                break;
+            for (int x = cx - ring; x <= cx + ring; ++x)
+                for (int y = cy - ring; y <= cy + ring; y += (x == cx - ring || x == cx + ring) ? 1 : 2 * ring)
+                {
+                    FloorOfTile(x, y, look);
+                    if (!ring)
+                        break;
+                }
+        }
+        return place;
     }
 
     dtNavMesh const& _mesh;
@@ -2186,6 +3050,38 @@ private:
     std::vector<Spoke> _spokes;
     std::vector<Sector> _sectors;
     std::vector<Seat> _seats;
+    // a region search (FindRegion): the region, its centre on the map, its band, holes and sides
+    Region const* _region = nullptr;
+    Vec _centre;
+    double _low = 0.0;
+    double _high = 0.0;
+    std::vector<Circle> _holes;  // the occupants, in the region's frame
+    std::vector<Face> _faces;
+    std::vector<Circle> _circles;  // the annulus's and the holes' (NearestIn)
+    bool _tight = false;           // the estimate aims at the region itself, not its rim (RegionNear)
+    std::vector<Vec> _cone;
+    struct RootNear
+    {
+        bool asked = false;
+        bool found = false;
+        Vec at;
+        double value = 0.0;
+    };
+    std::vector<RootNear> _rootNear;  // by root: the region's nearest point from it (RegionThrough)
+    std::vector<Place> _regionEnds;  // the ends put in the list (RegionEnds), by Node::pens
+    std::vector<double> _endPrice;
+    bool _regionPushed = false;  // an end of the region is in the list: the search does not run dry
+    double _nearDist = 0.0;      // the polygon point nearest the centre among those the search has opened
+    double _nearCost = 0.0;
+    std::uint32_t _nearNode = NONE;
+    Place _nearPlace;
+    bool _apart = false;  // with pieces: the region's floor lies apart from the start, and was not searched
+    Place _apartEnd;
+    std::vector<Half> _cuts;
+    std::vector<Vec> _seenPart;
+    std::vector<Vec> _part;
+    std::vector<Vec> _piece;
+    std::vector<Vec> _scratch;
     std::vector<std::unique_ptr<Rim>> _rims;  // the tiles that _known does not hold, read by this search
     dtMeshTile const* _rimTile = nullptr;     // the tile asked for last, and its sides
     std::uint8_t const* _rimSides = nullptr;
@@ -2415,6 +3311,28 @@ Answer FindPath(dtNavMesh const& mesh, Settings const& settings, Place const& st
 {
     Search search(mesh, settings, rims);
     return search.Run(start, &goal, 1, true, pieces);
+}
+
+Answer FindRegion(dtNavMesh const& mesh, Settings const& settings, Place const& start, Region const& region,
+                  Pieces const* pieces, Rims const* rims)
+{
+    Search search(mesh, settings, rims);
+    if (!search.Aim(region))
+    {
+        Answer bad;
+        bad.status = Status::BAD_INPUT;
+        return bad;
+    }
+    Answer answer = search.Run(start, nullptr, 0, true, pieces);
+    Place nearest;
+    if (!search.Apart(nearest) || !nearest.ref)
+        return answer;
+    // the region's floor lies apart from the start: the way to the nearest point of the start's piece
+    Search to(mesh, settings, rims);
+    Answer way = to.Run(start, &nearest, 1, true, pieces);
+    if (way.status == Status::FOUND)
+        way.status = Status::SHORT;
+    return way;
 }
 
 PlaceFault JudgePlace(dtNavMesh const& mesh, Settings const& settings, Place const& place, bool start, double* off)
