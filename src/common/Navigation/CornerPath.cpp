@@ -121,6 +121,28 @@ constexpr double SAME_COST = 1e-9;
 constexpr double RAY = 1e-9;
 // How near to an edge of its polygon, in yards, a window's two ends lie when it has come in by that edge.
 constexpr double ON_EDGE = 1e-6;
+// How far beside the line of a polygon's edge, in yards, a root still lies on it. A vertex is a float: on the map
+// (|x|, |z| < 17,067 yd) a float holds a place to 2^-9 yd (0.00195 yd) at worst, so a vertex the mesher meant on the
+// line of an edge, or a corner where a seam goes on along a border in a straight line, may lie a float step or two
+// beside it. A root that near sees the edge along its length (a ray, which may turn at the edge's ends); counted as
+// outside, it would fold over the edge or see nothing through it (Kharanos: PA149). In the same way a place that near
+// a wedge's side lies in the wedge (Holds, Clip): a ray drawn through a rounded vertex tilts by the vertex's step, and
+// a corner further down a straight wall, or the way back along the line a turn came in by, lies beside it by as much
+// (PA149's rounded random meshes). And a root that near a doorway's line, beside its ends, sees the doorway edge-on:
+// a ray along the line, entered at the nearer end (Clip); as a thin wedge it would hold every place in front of the
+// root, also those of another floor before the doorway. One rule so: a place within ON_LINE of a line (an edge's, a
+// wedge side's, a doorway's) is on it, unless it lies within ON_LINE of the point the line is drawn from (the root,
+// a doorway's end); and the way so drawn may pass a wall by ON_LINE at most. What stays exact (AT) is identity, not
+// lines: a place within ON_LINE of the root beside a side (Beside), a root at a vertex, at a doorway's end or in a
+// doorway (a root just off it sees the doorway as a near half turn, the same answer), a cut down to a point, the
+// entry along a ray, the side in front of the root. A vertex comes from the mesh as it is, so one place is one
+// double, and two corners a float apart are two corners (a hairpin round two doorway ends 0.004 yd apart on two
+// floors: PA149). WELD takes a border vertex on its line from further off. Four tests near lines keep their
+// tolerances from before PA149, not proven at ON_LINE: a spoke is plain only if no other edge of its polygon passes
+// within AT of its vertex (Look); a root within AT of an interval's line sees it flat (RegionThrough); a window came
+// in by an edge whose line holds both its ends within ON_EDGE (the entry in Expand), and two windows lie on one
+// doorway line when both ends of one lie within ON_EDGE of the other's (Leave).
+constexpr double ON_LINE = 0.004;
 constexpr double FULL_TURN = 6.283185307179586;
 constexpr double HALF_TURN = 3.141592653589793;
 // A border vertex nearer than this to its border's line of the grid is taken on the line (Detour's own slack for
@@ -302,12 +324,22 @@ struct Wedge
     bool ray = false;
 };
 
+// How far beside a wedge's sides a place at d from the root may lie and still be on them: ON_LINE once it lies ahead
+// of the root along either side by more than that (a U-turned root's wedge is a half-plane, whose two sides are one
+// line: ahead along one is behind along the other), AT nearer the root or behind it (a place a float beside the root
+// is another place: identity is exact).
+double Beside(Vec d, Wedge const& wedge)
+{
+    return Dot(d, wedge.left) > ON_LINE || Dot(d, wedge.right) > ON_LINE ? ON_LINE : AT;
+}
+
 bool Holds(Wedge const& wedge, Vec root, Vec p)
 {
     if (wedge.full)
         return true;
     Vec const d = p - root;
-    if (Cross(d, wedge.left) < -AT || Cross(wedge.right, d) < -AT)
+    double const slack = Beside(d, wedge);
+    if (Cross(d, wedge.left) < -slack || Cross(wedge.right, d) < -slack)
         return false;
     if (wedge.ray)
         return Dot(d, wedge.right) >= wedge.from - AT;
@@ -339,14 +371,20 @@ bool Clip(Vec pa, Vec pb, Vec root, Wedge const& wedge, Cut& cut)
         double const sides[3][2] = {{Cross(da, wedge.left), Cross(db, wedge.left)},
                                     {Cross(wedge.right, da), Cross(wedge.right, db)},
                                     {Dot(da, wedge.right) - wedge.from, Dot(db, wedge.right) - wedge.from}};
+        // beside a side by ON_LINE is on it, ahead of the root (Beside); in front of the root, or of the ray's
+        // entry, is exact
+        double const slack[3][2] = {
+            {Beside(da, wedge), Beside(db, wedge)}, {Beside(da, wedge), Beside(db, wedge)}, {AT, AT}};
         int const rules = wedge.ray || Dot(wedge.left, wedge.right) > 0.0 ? 3 : 2;
         for (int i = 0; i < rules; ++i)
         {
             double const s0 = sides[i][0];
             double const s1 = sides[i][1];
-            if (s0 < -AT && s1 < -AT)
+            bool const out0 = s0 < -slack[i][0];
+            bool const out1 = s1 < -slack[i][1];
+            if (out0 && out1)
                 return false;
-            if (s0 < -AT)
+            if (out0)
             {
                 double const t = std::min(1.0, s0 / (s0 - s1));
                 if (t > t0)
@@ -355,7 +393,7 @@ bool Clip(Vec pa, Vec pb, Vec root, Wedge const& wedge, Cut& cut)
                     by0 = i + 1;
                 }
             }
-            else if (s1 < -AT)
+            else if (out1)
             {
                 double const t = std::max(0.0, s0 / (s0 - s1));
                 if (t < t1)
@@ -388,6 +426,22 @@ bool Clip(Vec pa, Vec pb, Vec root, Wedge const& wedge, Cut& cut)
         return true;
     }
     cut.wedge = Wedge();
+    Vec const e = pb - pa;
+    double const sq = Dot(e, e);
+    double const along = sq > 0.0 ? Dot(root - pa, e) / sq : 0.5;
+    if (!point && (along < 0.0 || along > 1.0) && std::fabs(Cross(e, root - pa)) <= ON_LINE * std::sqrt(sq) &&
+        DistToSegment(root, pa, pb) > ON_LINE)
+    {
+        // the root lies on the doorway's line (within ON_LINE), beyond its ends by more than that: it sees the
+        // doorway edge-on (a root at an end sees it whole)
+        Vec const toNear = Dot(toA, toA) <= Dot(toB, toB) ? toA : toB;
+        if (Length(toNear) <= AT)
+            return false;
+        cut.wedge.left = cut.wedge.right = Unit(along < 0.0 ? e : pa - pb);
+        cut.wedge.from = Dot(toNear, cut.wedge.right);
+        cut.wedge.ray = true;
+        return true;
+    }
     cut.wedge.left = by0 == 1 ? wedge.left : Unit(toA);
     cut.wedge.right = by1 == 2 ? wedge.right : Unit(toB);
     if (point || Cross(cut.wedge.right, cut.wedge.left) <= RAY)
@@ -989,8 +1043,8 @@ public:
         auto const finite = [](double value) { return std::isfinite(value); };
         bool good = finite(region.least) && finite(region.greatest) && finite(region.below) &&
                     finite(region.above) && region.least >= 0.0 && region.greatest >= region.least &&
-                    region.below >= 0.0 && region.above >= 0.0 && finite(region.centre[0]) &&
-                    finite(region.centre[1]) && finite(region.centre[2]);
+                    region.greatest <= REGION_GREATEST_MOST && region.below >= 0.0 && region.above >= 0.0 &&
+                    finite(region.centre[0]) && finite(region.centre[1]) && finite(region.centre[2]);
         for (Region::Occupant const& occupant : region.occupants)
             good = good && finite(occupant.apart) && occupant.apart >= 0.0 && finite(occupant.pos[0]) &&
                    finite(occupant.pos[2]);
@@ -1365,15 +1419,32 @@ private:
         for (int i = 0; i < view.count; ++i)
         {
             Vec const a = view.v[i];
-            Vec const b = view.v[(i + 1) % view.count];
             low = {std::min(low.x, a.x), std::min(low.z, a.z)};
             high = {std::max(high.x, a.x), std::max(high.z, a.z)};
-            double const length = Dist(a, b);
-            if (length > 0.0)
-                off = std::max(off, Cross(b - a, at - a) / length);
+            off = std::max(off, OutBy(view, i, at));
         }
         off = std::max({off, low.x - at.x, at.x - high.x, low.z - at.z, at.z - high.z});
         return off > PLACE_SLACK ? PlaceFault::OUTSIDE : PlaceFault::NONE;
+    }
+
+    // How far the place lies outside the polygon's edge `edge` on the map (negative inside): beside the edge's line,
+    // less the furthest any of the polygon's own vertices lies out there. A polygon is convex as the mesher makes it,
+    // and none of its vertices lies outside an edge; but a vertex meant on a straight side may lie a float or two
+    // beside the side's line, and a long side carries the bend a long way: a corner 8 yd up a side that bends by
+    // 0.004 yd over a 2 yd doorway lies 0.016 yd beside the doorway's line (PA149's rounded random meshes). A place at
+    // that corner, or anywhere in the polygon, lies no further out than the polygon's vertices do: a root there sees
+    // the doorway's end along the side and turns there (Expand), a place there is on its polygon (Fault).
+    static double OutBy(View const& view, int edge, Vec at)
+    {
+        Vec const a = view.v[edge];
+        Vec const b = view.v[(edge + 1) % view.count];
+        double const length = Dist(a, b);
+        if (length <= 0.0)
+            return 0.0;
+        double bend = 0.0;
+        for (int i = 0; i < view.count; ++i)
+            bend = std::max(bend, Cross(b - a, view.v[i] - a));
+        return (Cross(b - a, at - a) - bend) / length;
     }
 
     // The place itself when the polygon holds it, else the polygon's nearest point: the search walks from there.
@@ -2383,7 +2454,7 @@ private:
             }
             Vec const va = view.v[door.edge];
             Vec const vb = view.v[(door.edge + 1) % view.count];
-            if (Cross(vb - va, root.at - va) > AT * Dist(va, vb))
+            if (Cross(vb - va, root.at - va) > ON_LINE * Dist(va, vb) && OutBy(view, door.edge, root.at) > ON_LINE)
                 Fold(node, next, view, door, cost);  // the root lies outside this edge: no straight line leaves here
             else
                 Leave(next, view, door, root, node.wedge, cost);
@@ -2536,8 +2607,9 @@ private:
     // Two doorways that share one point only are no fold: the row round that vertex is walked in place.
     void Fold(Node const& node, Node next, View const& view, Door const& door, double cost)
     {
-        // The caller has found the root outside the edge. A root on the edge's line (every border vertex, by Spot)
-        // never comes here: its ways along the edge are walked in place and as rays.
+        // The caller has found the root outside the edge. A root on the edge's line (every border vertex, by Spot, and
+        // every root within ON_LINE of it, or no further out than the polygon's own vertices: OutBy) never comes
+        // here: its ways along the edge are walked in place and as rays.
         if (node.atRoot || node.wedge.ray || node.wedge.full || node.parent == NONE)
             return;
         dtPolyRef const before = _nodes[node.parent].poly;

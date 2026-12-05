@@ -19,6 +19,7 @@
 #include "CornerPath.h"
 #include "Creature.h"
 #include "DetourCommon.h"
+#include "GameTime.h"
 #include "Geometry.h"
 #include "Log.h"
 #include "MMapMgr.h"
@@ -780,6 +781,32 @@ void PathGenerator::BuildRayPath(G3D::Vector3 const& startPos, G3D::Vector3 cons
 
 namespace
 {
+    // Cut searches told per minute of game time at most (pathing PA149, PA.42 item 1): a mesh fault that cuts every
+    // search of a crowd (thousands of bots at one blind spot) would else write a line per search. The next line told
+    // says how many went untold before it, so the log keeps the count.
+    constexpr uint32 CUT_TOLD_PER_MINUTE = 10;
+
+    // True when a search cut at CORNER_PATH_MAX_NODES is told now; untold gets the cut searches not told since the
+    // last line. A minute's count is reset by the first search cut in the next minute; two threads that meet at the
+    // reset may tell one line more or less.
+    bool TellCutSearch(uint32& untold)
+    {
+        static std::atomic<int64> minute{-1};
+        static std::atomic<uint32> toldThisMinute{0};
+        static std::atomic<uint32> notTold{0};
+        int64 const now = int64(GameTime::GetGameTime().count() / 60);
+        int64 seen = minute.load(std::memory_order_relaxed);
+        if (seen != now && minute.compare_exchange_strong(seen, now, std::memory_order_relaxed))
+            toldThisMinute.store(0, std::memory_order_relaxed);
+        if (toldThisMinute.fetch_add(1, std::memory_order_relaxed) >= CUT_TOLD_PER_MINUTE)
+        {
+            notTold.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        untold = notTold.exchange(0, std::memory_order_relaxed);
+        return true;
+    }
+
     // The ground's height at t (0 .. 1) of a straight piece from its cut points (Acore::NavHeights::Piece), for
     // rising t: cut is the caller's place in the list. Without cut points, the line between the ends' heights.
     float CornerPieceHeight(std::vector<std::pair<double, double>> const& cuts, std::size_t& cut, double t,
@@ -971,6 +998,13 @@ PathType PathGenerator::BuildVesselPath(G3D::Vector3 const& start, G3D::Vector3 
     }
 
     CP::Answer const answer = CP::FindPath(*_navMesh, settings, from, goal);
+    uint32 untold = 0;
+    if (answer.status == CP::Status::LIMIT && TellCutSearch(untold))
+        LOG_ERROR("movement",
+                  "PathGenerator::BuildVesselPath: {} (bot {}) corner search cut at {} nodes on a vessel of map {} "
+                  "from ({}, {}, {}) to ({}, {}, {}) in the vessel's frame; {} cut searches untold before",
+                  _source->GetGUID().ToString(), _cornerBot, answer.counters.nodesMade, _source->GetMapId(), start.x,
+                  start.y, start.z, end.x, end.y, end.z, untold);
     if (answer.status == CP::Status::TOO_LONG)
         return PathType(PATHFIND_NOPATH | PATHFIND_SHORT);
 
@@ -1081,33 +1115,27 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
         hook(_cornerSearch);
     }
 
-    // A search of so many nodes held its map's thread for a tenth of a second or more (2,000,000, the limit, for two
-    // seconds). The first of them by units that are no bots are told, with the caller's length limit: a mover that
-    // picks its own point states one, and its search then ends there (pathing PA115d2). A bot's long walk makes such
-    // searches by its nature; its orders count them.
-    constexpr uint64 TOLD_NODES = 100000;
-    if (!_cornerBot && answer.counters.nodesMade >= TOLD_NODES)
+    // A search cut at CORNER_PATH_MAX_NODES is told for every unit kind, bots too (pathing PA.42 item 1), with the
+    // caller's length limit: a mover that picks its own point states one, and its search then ends there (pathing
+    // PA115d2). TellCutSearch bounds the lines per minute.
+    uint32 untold = 0;
+    if (answer.status == CP::Status::LIMIT && TellCutSearch(untold))
     {
-        static std::atomic<uint32> told{0};
-        if (told.fetch_add(1, std::memory_order_relaxed) < 20)
-        {
-            // the mover is the unit's movement generator at the call (MovementGeneratorType), which a spell's or a
-            // script's own search does not change; the victim, whom a chase follows, and its place (G504)
-            Unit const* mover = _source->ToUnit();
-            Unit const* victim = mover ? mover->GetVictim() : nullptr;
-            LOG_ERROR(
-                "movement",
-                "PathGenerator::BuildCornerPath: {} corner search of {} nodes, status {}, length limit {} yd, "
-                "mover {}, forced end {}, way {} yd, on floor {:#04x} of map {} from ({}, {}, {}) to {} ({}, {}, {}); "
-                "victim {} at ({}, {}, {})",
-                _source->GetGUID().ToString(), answer.counters.nodesMade, uint32(answer.status), _lengthLimit,
-                mover ? uint32(mover->GetMotionMaster()->GetCurrentMovementGeneratorType()) : 0u, _forceDestination,
-                answer.mapLength, kinds, _source->GetMapId(), startPos.x, startPos.y, startPos.z,
-                region ? "the region round" : "the point", endPos.x, endPos.y, endPos.z,
-                victim ? victim->GetGUID().ToString() : std::string("none"),
-                victim ? victim->GetPositionX() : 0.0f, victim ? victim->GetPositionY() : 0.0f,
-                victim ? victim->GetPositionZ() : 0.0f);
-        }
+        // the mover is the unit's movement generator at the call (MovementGeneratorType), which a spell's or a
+        // script's own search does not change; the victim, whom a chase follows, and its place (G504)
+        Unit const* mover = _source->ToUnit();
+        Unit const* victim = mover ? mover->GetVictim() : nullptr;
+        LOG_ERROR("movement",
+                  "PathGenerator::BuildCornerPath: {} (bot {}) corner search cut at {} nodes, length limit {} yd, "
+                  "mover {}, forced end {}, way {} yd, on floor {:#04x} of map {} from ({}, {}, {}) "
+                  "to {} ({}, {}, {}); "
+                  "victim {} at ({}, {}, {}); {} cut searches untold before",
+                  _source->GetGUID().ToString(), _cornerBot, answer.counters.nodesMade, _lengthLimit,
+                  mover ? uint32(mover->GetMotionMaster()->GetCurrentMovementGeneratorType()) : 0u, _forceDestination,
+                  answer.mapLength, kinds, _source->GetMapId(), startPos.x, startPos.y, startPos.z,
+                  region ? "the region round" : "the point", endPos.x, endPos.y, endPos.z,
+                  victim ? victim->GetGUID().ToString() : std::string("none"), victim ? victim->GetPositionX() : 0.0f,
+                  victim ? victim->GetPositionY() : 0.0f, victim ? victim->GetPositionZ() : 0.0f, untold);
     }
 
     // A region's way may be the start alone (a start in the region); its SHORT is a way, to the nearest point
@@ -1340,6 +1368,12 @@ PathGenerator::WalkEnds PathGenerator::NearestByWalk(Map const* map, G3D::Vector
     CP::NearestEnds const nearest =
         CP::FindNearestEnds(*mesh, settings, start, places, most, reachYards, &tables->cornerFloor, &tables->rims);
     answer.nodes = nearest.counters.nodesMade;
+    uint32 untold = 0;
+    if (nearest.status == CP::Status::LIMIT && TellCutSearch(untold))
+        LOG_ERROR("movement",
+                  "PathGenerator::NearestByWalk: corner search for {} ends cut at {} nodes on map {} from ({}, {}, {}) "
+                  "(the caller's unit is not known here); {} cut searches untold before",
+                  places.size(), nearest.counters.nodesMade, map->GetId(), from.x, from.y, from.z, untold);
     if (nearest.status != CP::Status::FOUND && nearest.status != CP::Status::NO_CONNECTION)
     {
         answer.known = false;  // the node limit before any end: nothing is known

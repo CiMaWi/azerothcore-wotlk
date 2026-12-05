@@ -459,6 +459,13 @@ NearestEnds FindNearestEnds(dtNavMesh const& mesh, Settings const& settings, Pla
 //   - and that lie no nearer to an occupant on the map than its `apart` (a point at exactly that distance is free).
 // The centre need not lie on the floor: an ore, a chest, an NPC behind a counter stand off the mesh. All distances
 // are on the map, in yards; positions are Detour's.
+// The greatest radius a region may have (yards; more is BAD_INPUT, pathing PA149): one map tile's width (533.33
+// yards). The pieces' look-ups (the region's floor before the search, the nearest polygon of a SHORT answer) read
+// every tile under the square round the centre, so a radius of a tile reads at most 3 x 3 tiles; a caller's slip of
+// units (feet, a squared length) would read thousands or overflow the tile index. Regions stand round a target at
+// a spell's or a melee range, far below it.
+inline constexpr double REGION_GREATEST_MOST = 533.3333;
+
 struct Region
 {
     // A unit that stands or is headed there: no end lies nearer to it than `apart` on the map. The caller lists those
@@ -498,7 +505,9 @@ struct Region
 //     cut the region, the straight distance to its nearest point outside the occupants' discs plus that side's
 //     price (the band is not asked), taken through the node's interval. So a crowd or a front on the start's side
 //     does not open every place as near as the rim. The ends leave the list in the order of their cost, side prices
-//     included, and the first taken is the answer. A start inside the region answers the start, at no length.
+//     included, and the first taken is the answer. A start inside the region answers the start, at no length,
+//     when no cheaper side lies nearer (with a front, a start behind the target pays `behind`, and a point beside
+//     or in front of it within that many yards wins).
 //   - A region no point of which is reachable answers Status::SHORT: the way to the reachable floor point nearest
 //     the centre on the map (whatever its height), with no side price. Without pieces the search finds it on its
 //     way: it keeps the point of each polygon it opens that lies nearest the centre, and answers the nearest once it
@@ -509,7 +518,8 @@ struct Region
 //     before the search); without pieces it is searched to the end of its piece like one that is not reachable.
 //     Settings::maxNodes and maxCost bound it as FindPath.
 //   - Limits as FindPath: LIMIT, TOO_LONG. BAD_INPUT for a bad start, a radius or band below 0, greatest below
-//     least, an occupant's apart or a side price below 0, or a value that is not finite.
+//     least, greatest above REGION_GREATEST_MOST, an occupant's apart or a side price below 0, or a value that is
+//     not finite.
 // Spread (PA.40 item 3) needs no chance here: the caller draws a radius per walk and passes it as least == greatest
 // or as a narrow annulus, and the occupants keep the ends of several walks apart.
 Answer FindRegion(dtNavMesh const& mesh, Settings const& settings, Place const& start, Region const& region,

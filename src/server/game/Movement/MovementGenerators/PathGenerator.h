@@ -31,9 +31,11 @@ class Map;
 class Unit;
 class WorldObject;
 
-// The most nodes one corner search makes before it answers with its limit's word (CornerPath.h, Settings::maxNodes;
-// 2,000,000 nodes are about 0.3 GB and 1 s per searching thread, pathing PA105). PA115e sets the final number.
-inline constexpr std::size_t CORNER_PATH_MAX_NODES = 2000000;
+// The most nodes one corner search makes before it answers with its limit's word (CornerPath.h, Settings::maxNodes):
+// the same bound for bots, creatures, pets and players, and every search it cuts is told with its unit and place
+// (pathing PA.42 item 1, the user 2026-12-06; PathGenerator.cpp, TellCutSearch). A search of 405,536 nodes held a
+// map thread for 1.17 s (PA146, Kharanos), so the bound keeps one search near a third of a second at worst.
+inline constexpr std::size_t CORNER_PATH_MAX_NODES = 100000;
 // Yards that every entry into water adds to the cost of a corner search's way (pathing PA.23, item 3)
 inline constexpr double CORNER_PATH_WATER_ENTRY_YARDS = 40.0;
 // How far from its polygon a corner search's start or end may lie (pathing PA107: today's bound)
