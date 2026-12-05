@@ -455,7 +455,8 @@ namespace MMAP::MeshFaces
                 std::size_t j = i;
                 while (j < edges.size() && edges[j].first == edges[i].first)
                     ++j;
-                if (j - i == 2)
+                // a face welded flat can hold one joint pair on two of its own edges: it is no neighbour of itself
+                if (j - i == 2 && edges[i].second / 3 != edges[i + 1].second / 3)
                 {
                     across[edges[i].second] = edges[i + 1].second / 3;
                     across[edges[i + 1].second] = edges[i].second / 3;
