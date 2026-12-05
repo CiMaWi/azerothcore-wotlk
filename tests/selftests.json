@@ -24,6 +24,20 @@
         "10000"
       ],
       "success": "corner-path: \\d+ passed, 0 failed"
+    },
+    {
+      "file": "move-pieces-selftest.cpp",
+      "includes": [
+        "src/server/game/Movement/Spline"
+      ],
+      "flags": [
+        "/O2"
+      ],
+      "args": [
+        "--ways",
+        "2000"
+      ],
+      "success": "move-pieces: \\d+ passed, 0 failed"
     }
   ]
 }

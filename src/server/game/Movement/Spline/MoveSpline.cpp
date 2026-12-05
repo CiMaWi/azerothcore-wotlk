@@ -157,6 +157,7 @@ namespace Movement
 
     void MoveSpline::Initialize(MoveSplineInitArgs const& args)
     {
+        rest.reset();
         splineflags = args.flags;
         facing = args.facing;
         m_Id = args.splineId;

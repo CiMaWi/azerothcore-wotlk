@@ -723,8 +723,11 @@ void Unit::UpdateSplineMovement(uint32 t_diff)
 
     bool arrived = movespline->Finalized();
 
+    // the rest of a way ordered by pieces (MoveSplineInit::Launch), taken before the spline's end drops it
+    std::unique_ptr<Movement::MoveSplineInitArgs> rest;
     if (arrived)
     {
+        rest = movespline->TakeRest();
         DisableSpline();
 
         if (movespline->HasAnimation() && IsCreature() && IsAlive())
@@ -735,6 +738,11 @@ void Unit::UpdateSplineMovement(uint32 t_diff)
     //m_movesplineTimer.Update(t_diff);
     //if (m_movesplineTimer.Passed() || arrived)
     UpdateSplinePosition();
+
+    // A piece's end is no arrival: the way goes on from here, before any movement generator sees its spline end
+    // (pathing G505)
+    if (rest)
+        Movement::MoveSplineInit::LaunchRest(this, std::move(*rest));
 }
 
 void Unit::UpdateSplinePosition()

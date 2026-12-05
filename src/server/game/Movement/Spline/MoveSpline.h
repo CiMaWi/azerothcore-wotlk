@@ -20,6 +20,7 @@
 
 #include "MoveSplineInitArgs.h"
 #include "Spline.h"
+#include <memory>
 
 namespace Movement
 {
@@ -68,6 +69,9 @@ namespace Movement
         int32           effect_start_time;
         int32           point_Idx;
         int32           point_Idx_offset;
+        // the rest of a way ordered by pieces (MoveSplineInit::Launch): launched where this piece ends
+        // (Unit::UpdateSplineMovement); a new spline, a stop and an interrupt drop it
+        std::unique_ptr<MoveSplineInitArgs> rest;
 
         void init_spline(MoveSplineInitArgs const& args);
 
@@ -88,10 +92,16 @@ namespace Movement
         [[nodiscard]] int32 _currentSplineIdx() const { return point_Idx; }
         [[nodiscard]] float Velocity() const { return velocity; }
         void _Finalize();
-        void _Interrupt() { splineflags.done = true; }
+        void _Interrupt()
+        {
+            splineflags.done = true;
+            rest.reset();
+        }
 
     public:
         void Initialize(MoveSplineInitArgs const&);
+        void SetRest(std::unique_ptr<MoveSplineInitArgs> next) { rest = std::move(next); }
+        [[nodiscard]] std::unique_ptr<MoveSplineInitArgs> TakeRest() { return std::move(rest); }
         [[nodiscard]] bool Initialized() const { return !spline.empty(); }
 
         MoveSpline();

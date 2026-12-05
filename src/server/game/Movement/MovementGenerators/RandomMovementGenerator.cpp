@@ -153,6 +153,12 @@ void RandomMovementGenerator<Creature>::_setRandomLocation(Creature* creature)
             else
                 _pathGenerator->Clear();
 
+            // The way may be MAX_PATH_LENGHT_FACTOR times the straight distance (below). A unit of the corner search
+            // says so before it asks: its search then looks no further (pathing PA115d2; a point under the floor the
+            // creature stands on is near on the map and far by any way).
+            if (_pathGenerator->IsCornerUnit())
+                _pathGenerator->SetPathLengthLimit(creature->GetExactDist(x, y, levelZ) * MAX_PATH_LENGHT_FACTOR);
+
             bool result = _pathGenerator->CalculatePath(x, y, levelZ, false);
             if (result && !(_pathGenerator->GetPathType() & PATHFIND_NOPATH))
             {

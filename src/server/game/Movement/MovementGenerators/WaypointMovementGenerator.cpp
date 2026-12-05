@@ -304,12 +304,14 @@ void WaypointMovementGenerator<Creature>::StartMove(Creature* creature, bool rel
         // Smooth transition for short paths (<=2 nodes): use previous spline endpoint as start
         if (waypoint.SmoothTransition && !creature->movespline->Finalized() && _lastSplineId == creature->movespline->GetId())
         {
-            init.MoveTo(creature->movespline->FinalDestination(), G3D::Vector3(waypoint.X, waypoint.Y, waypoint.Z));
+            init.MoveTo(creature->movespline->FinalDestination(), G3D::Vector3(waypoint.X, waypoint.Y, waypoint.Z),
+                        true, true);
             if (!init.Path().empty())
                 init.Path().insert(init.Path().begin(), PositionToVector3(creature->GetPosition()));
         }
         else
-            init.MoveTo(PositionToVector3(creature->GetPosition()), G3D::Vector3(waypoint.X, waypoint.Y, waypoint.Z));
+            init.MoveTo(PositionToVector3(creature->GetPosition()), G3D::Vector3(waypoint.X, waypoint.Y, waypoint.Z),
+                        true, true);
     }
 
     if (waypoint.Orientation.has_value() && waypoint.Delay > 0)
