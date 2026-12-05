@@ -1103,7 +1103,8 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
                 _source->GetGUID().ToString(), answer.counters.nodesMade, uint32(answer.status), _lengthLimit,
                 mover ? uint32(mover->GetMotionMaster()->GetCurrentMovementGeneratorType()) : 0u, _forceDestination,
                 answer.mapLength, kinds, _source->GetMapId(), startPos.x, startPos.y, startPos.z,
-                region ? "the region round" : "the point", endPos.x, endPos.y, endPos.z, victim ? victim->GetGUID().ToString() : std::string("none"),
+                region ? "the region round" : "the point", endPos.x, endPos.y, endPos.z,
+                victim ? victim->GetGUID().ToString() : std::string("none"),
                 victim ? victim->GetPositionX() : 0.0f, victim ? victim->GetPositionY() : 0.0f,
                 victim ? victim->GetPositionZ() : 0.0f);
         }

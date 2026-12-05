@@ -57,7 +57,8 @@ enum PathType
     PATHFIND_FARFROMPOLY_START = 0x40,   // start position is far from the mmap poligon
     PATHFIND_FARFROMPOLY_END   = 0x80,   // end positions is far from the mmap poligon
     PATHFIND_FARFROMPOLY       = PATHFIND_FARFROMPOLY_START | PATHFIND_FARFROMPOLY_END, // start or end positions are far from the mmap poligon
-    PATHFIND_SHORT_OF_REGION   = 0x100,  // a region search reached no point of its region: the way to the reachable floor point nearest its centre
+    // a region search reached no point of its region: the way to the reachable floor point nearest its centre
+    PATHFIND_SHORT_OF_REGION   = 0x100,
 };
 
 // A walk's goal as a region round a target (pathing PA.40; Acore::CornerPath::Region, which says which floor points
@@ -373,7 +374,8 @@ class PathGenerator
         void BuildShortcut();
         // The corner search's answer as this path (IsCornerSearch; what it gives is said at CornerSearch)
         // region: CalculateRegionPath's goal, endPos then its centre
-        void BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 const& endPos, PathRegion const* region = nullptr);
+        void BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 const& endPos,
+                             PathRegion const* region = nullptr);
         // The polygon of the filter's floor at a point by the search's two boxes (3 x 5 x 3 yd, then 3 x 50 x 3 yd)
         // and the point on it; false when none lies within CORNER_PATH_PLACE_YARDS
         bool CornerPlace(float const* point, dtQueryFilter const& filter, dtPolyRef& ref, float* onPoly) const;
