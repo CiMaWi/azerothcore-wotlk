@@ -25,6 +25,7 @@
 #include "MoveSplineInitArgs.h"
 #include "SharedDefines.h"
 #include <G3D/Vector3.h>
+#include <vector>
 
 class Map;
 class Unit;
@@ -56,6 +57,29 @@ enum PathType
     PATHFIND_FARFROMPOLY_START = 0x40,   // start position is far from the mmap poligon
     PATHFIND_FARFROMPOLY_END   = 0x80,   // end positions is far from the mmap poligon
     PATHFIND_FARFROMPOLY       = PATHFIND_FARFROMPOLY_START | PATHFIND_FARFROMPOLY_END, // start or end positions are far from the mmap poligon
+    PATHFIND_SHORT_OF_REGION   = 0x100,  // a region search reached no point of its region: the way to the reachable floor point nearest its centre
+};
+
+// A walk's goal as a region round a target (pathing PA.40; Acore::CornerPath::Region, which says which floor points
+// belong to it). World positions (x, y, z); distances on the map, in yards.
+struct PathRegion
+{
+    struct Occupant
+    {
+        G3D::Vector3 at;    // a unit that stands or is headed there, on the target's floor
+        float apart = 0.0f; // no end nearer to it than this
+    };
+
+    G3D::Vector3 centre;  // the target's place; it need not lie on the floor
+    float least = 0.0f;   // the annulus round the centre; least == greatest is a ring
+    float greatest = 0.0f;
+    float below = 0.0f;   // the band: the end's floor height within centre.z - below .. centre.z + above
+    float above = 0.0f;
+    std::vector<Occupant> occupants;
+    bool front = false;   // a target with a front (a creature): an end beside it costs `beside` yards more, one
+    float facing = 0.0f;  // behind it `behind` more; facing is the game's orientation
+    float beside = 0.0f;
+    float behind = 0.0f;
 };
 
 class PathGenerator
@@ -68,6 +92,18 @@ class PathGenerator
         // return: true if new path was calculated, false otherwise (no change needed)
         bool CalculatePath(float destX, float destY, float destZ, bool forceDest = false);
         bool CalculatePath(float x, float y, float z, float destX, float destY, float destZ, bool forceDest);
+        // The way from x, y, z to any floor point of a region (pathing PA.40): one Acore::CornerPath::FindRegion on the
+        // map's whole mesh with its pieces and rims, as CalculatePath's corner search (CornerSearch, below; its hooks
+        // and its told row, with CornerSearch::region set). The way's end lies on the ground: no caller snaps it. It
+        // answers as CalculatePath does, and:
+        // - a point of the region reached: PATHFIND_NORMAL, GetActualEndPosition the end;
+        // - no point of it reachable: PATHFIND_NORMAL | PATHFIND_SHORT_OF_REGION, the way to the reachable floor point
+        //   nearest the centre on the map, whatever its height: the caller decides (a crowd: ask again without the
+        //   occupants; an end outside the band: the target is not reachable from here);
+        // - a start in the region: its own place, PATHFIND_NORMAL, two points;
+        // - no forced end, no vessel's deck (aboard there is no world floor to search), no ray; a map without tables
+        //   gives the line to the region's point nearest the start, as CalculatePath gives its line.
+        bool CalculateRegionPath(float x, float y, float z, PathRegion const& region);
         [[nodiscard]] bool IsInvalidDestinationZ(Unit const* target) const;
         [[nodiscard]] bool IsWalkableClimb(float const* v1, float const* v2) const;
         [[nodiscard]] bool IsWalkableClimb(float x, float y, float z, float destX, float destY, float destZ) const;
@@ -167,6 +203,7 @@ class PathGenerator
             uint32 microseconds = 0;  // the search alone; 0 while CornerSearchHook is unset
             float mapYards = 0.0f;    // the way's length on the map
             float cost = 0.0f;        // mapYards and the water entries' price
+            bool region = false;      // CalculateRegionPath's search (Acore::CornerPath::FindRegion)
         };
         // A unit of the corner search: its world paths are corner searches. And whether the last CalculatePath's
         // answer is the world's: a vessel's deck answers by its own search, and a caller treats that answer as it
@@ -219,6 +256,23 @@ class PathGenerator
         [[nodiscard]] static WalkEnds NearestByWalk(Map const* map, G3D::Vector3 const& from,
                                                     std::vector<G3D::Vector3> const& ends, std::size_t most,
                                                     float reachYards, bool steepStart);
+
+        // A bot's region search from `from` (CalculateRegionPath's, pathing PA.40) with no unit: the bots' floor
+        // (MMAP::CORNER_FLOOR_*), the places by CalculatePath's rule (with steepStart also the steep polygon under
+        // `from`), the map's pieces and rims, a query of its own. For an offline check: any thread while the map
+        // lives; neither hook is called. known false: no map, no tables, no place for `from`, or the search answered
+        // neither a region point nor the nearest one (no way joins them, the node limit). end: the way's end on the
+        // mesh's ground; shortOf: the region's nearest reachable point (PATHFIND_SHORT_OF_REGION).
+        struct RegionWay
+        {
+            bool known = false;
+            bool shortOf = false;
+            G3D::Vector3 end;
+            float mapYards = 0.0f;
+            uint64 nodes = 0;
+        };
+        [[nodiscard]] static RegionWay FindRegionWay(Map const* map, G3D::Vector3 const& from, PathRegion const& region,
+                                                     bool steepStart);
 
         // result getters
         [[nodiscard]] G3D::Vector3 const& GetStartPosition() const { return _startPosition; }
@@ -318,7 +372,8 @@ class PathGenerator
         void BuildRayPath(G3D::Vector3 const& startPos, G3D::Vector3 const& endPos);
         void BuildShortcut();
         // The corner search's answer as this path (IsCornerSearch; what it gives is said at CornerSearch)
-        void BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 const& endPos);
+        // region: CalculateRegionPath's goal, endPos then its centre
+        void BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 const& endPos, PathRegion const* region = nullptr);
         // The polygon of the filter's floor at a point by the search's two boxes (3 x 5 x 3 yd, then 3 x 50 x 3 yd)
         // and the point on it; false when none lies within CORNER_PATH_PLACE_YARDS
         bool CornerPlace(float const* point, dtQueryFilter const& filter, dtPolyRef& ref, float* onPoly) const;

@@ -30,8 +30,10 @@
 #include "Transport.h"
 #include "VesselFrame.h"
 #include "WorldSession.h"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 
 void (*PathGenerator::CalculatePathTimeHook)(uint32 microseconds) = nullptr;
 void (*PathGenerator::CornerSearchHook)(PathGenerator::CornerSearch const& search) = nullptr;
@@ -274,6 +276,99 @@ bool PathGenerator::CalculatePath(float x, float y, float z, float destX, float 
     else
         BuildCornerPath(start, dest);
 
+    return true;
+}
+
+// The corner search's region (Acore::CornerPath::Region) of a PathRegion: Detour's positions
+static Acore::CornerPath::Region CornerRegionOf(PathRegion const& region)
+{
+    Acore::CornerPath::Region out;
+    out.centre[0] = region.centre.y;
+    out.centre[1] = region.centre.z;
+    out.centre[2] = region.centre.x;
+    out.least = region.least;
+    out.greatest = region.greatest;
+    out.below = region.below;
+    out.above = region.above;
+    out.occupants.reserve(region.occupants.size());
+    for (PathRegion::Occupant const& occupant : region.occupants)
+    {
+        Acore::CornerPath::Region::Occupant& added = out.occupants.emplace_back();
+        added.pos[0] = occupant.at.y;
+        added.pos[1] = occupant.at.z;
+        added.pos[2] = occupant.at.x;
+        added.apart = occupant.apart;
+    }
+
+    out.front = region.front;
+    out.facing = region.facing;
+    out.beside = region.beside;
+    out.behind = region.behind;
+    return out;
+}
+
+bool PathGenerator::CalculateRegionPath(float x, float y, float z, PathRegion const& region)
+{
+    G3D::Vector3 const& centre = region.centre;
+    if (!Acore::IsValidMapCoord(centre.x, centre.y, centre.z) || !Acore::IsValidMapCoord(x, y, z))
+        return false;
+
+    CalculatePathTimer const timer(CalculatePathTimeHook);
+    METRIC_DETAILED_EVENT("mmap_events", "CalculateRegionPath", "");
+
+    SetEndPosition(centre);
+    G3D::Vector3 const start(x, y, z);
+    SetStartPosition(start);
+
+    _forceDestination = false;
+    _searchStatus = 0;
+    _cornerSearch = CornerSearch();
+    _vesselAnswer = false;
+
+    // aboard a transport there is no world floor under the unit to search from
+    if (_source->GetTransport())
+    {
+        BuildShortcut();
+        _type = PATHFIND_NOPATH;
+        return true;
+    }
+
+    Unit const* unit = _source->ToUnit();
+    if (!_navMesh || !_navMeshQuery || !_cornerTables || (unit && unit->HasUnitState(UNIT_STATE_IGNORE_PATHFINDING)))
+    {
+        // the line to the region's point nearest the start, as CalculatePath's line to its end
+        float const dx = x - centre.x;
+        float const dy = y - centre.y;
+        float const across = std::sqrt(dx * dx + dy * dy);
+        float const radius = std::clamp(across, region.least, std::max(region.least, region.greatest));
+        G3D::Vector3 end = centre;
+        if (across > 0.01f)
+        {
+            end.x += dx / across * radius;
+            end.y += dy / across * radius;
+        }
+        else
+            end.x += radius;
+
+        SetActualEndPosition(end);
+        BuildShortcut();
+        _type = PathType(PATHFIND_NORMAL | PATHFIND_NOT_USING_PATH);
+        return true;
+    }
+
+    bool const startTile = HaveTile(start);
+    bool const centreTile = HaveTile(centre);
+    if (!startTile || !centreTile)
+    {
+        AnswerNoCornerWay(startTile, centreTile, KeepsLineOffFloor(start, centre));
+        return true;
+    }
+
+    if (_source)
+        ReachCounter::Shared(ReachCounter::SharedPathSearch);
+
+    UpdateFilter();
+    BuildCornerPath(start, centre, &region);
     return true;
 }
 
@@ -894,7 +989,7 @@ PathType PathGenerator::BuildVesselPath(G3D::Vector3 const& start, G3D::Vector3 
     return PATHFIND_NORMAL;
 }
 
-void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 const& endPos)
+void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 const& endPos, PathRegion const* region)
 {
     namespace CP = Acore::CornerPath;
 
@@ -911,7 +1006,7 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
 
     // The start rule (pathing PA107): a polygon of the unit's floor within the bound; else, for a bot, the steep
     // polygon under it within the same bound, which the way leaves for the floor; nothing else is a start. An end is
-    // a place on the floor within the bound.
+    // a place on the floor within the bound; a region's ends are the search's.
     dtQueryFilterExt steepFilter = floor;
     steepFilter.setIncludeFlags(uint16(floor.getIncludeFlags() | NAV_GROUND_STEEP));
     steepFilter.setExcludeFlags(uint16(floor.getExcludeFlags() & ~NAV_GROUND_STEEP));
@@ -922,7 +1017,7 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
     if (!haveStart && _cornerBot)
         haveStart = steepStart = CornerPlace(startPoint, steepFilter, start.ref, start.pos);
 
-    bool haveEnd = CornerPlace(endPoint, floor, goal.ref, goal.pos);
+    bool haveEnd = region || CornerPlace(endPoint, floor, goal.ref, goal.pos);
     if (!haveStart || !haveEnd)
     {
         // Off the floor. A unit the floor does not bind keeps its line (KeepsLineOffFloor; never a bot). Of any other
@@ -967,9 +1062,12 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
         began = std::chrono::steady_clock::now();
 
     CP::Answer const answer =
-        CP::FindPath(*_navMesh, settings, start, goal, &_cornerTables->Floor(kinds), &_cornerTables->rims);
+        region ? CP::FindRegion(*_navMesh, settings, start, CornerRegionOf(*region), &_cornerTables->Floor(kinds),
+                                &_cornerTables->rims)
+               : CP::FindPath(*_navMesh, settings, start, goal, &_cornerTables->Floor(kinds), &_cornerTables->rims);
 
     _cornerSearch.source = _source;
+    _cornerSearch.region = region != nullptr;
     _cornerSearch.bot = _cornerBot;
     _cornerSearch.status = uint8(answer.status);
     _cornerSearch.waterEntries = uint32(answer.waterEntries.size());
@@ -1000,18 +1098,21 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
             LOG_ERROR(
                 "movement",
                 "PathGenerator::BuildCornerPath: {} corner search of {} nodes, status {}, length limit {} yd, "
-                "mover {}, forced end {}, way {} yd, on floor {:#04x} of map {} from ({}, {}, {}) to ({}, {}, {}); "
+                "mover {}, forced end {}, way {} yd, on floor {:#04x} of map {} from ({}, {}, {}) to {} ({}, {}, {}); "
                 "victim {} at ({}, {}, {})",
                 _source->GetGUID().ToString(), answer.counters.nodesMade, uint32(answer.status), _lengthLimit,
                 mover ? uint32(mover->GetMotionMaster()->GetCurrentMovementGeneratorType()) : 0u, _forceDestination,
-                answer.mapLength, kinds, _source->GetMapId(), startPos.x, startPos.y, startPos.z, endPos.x, endPos.y,
-                endPos.z, victim ? victim->GetGUID().ToString() : std::string("none"),
+                answer.mapLength, kinds, _source->GetMapId(), startPos.x, startPos.y, startPos.z,
+                region ? "the region round" : "the point", endPos.x, endPos.y, endPos.z, victim ? victim->GetGUID().ToString() : std::string("none"),
                 victim ? victim->GetPositionX() : 0.0f, victim ? victim->GetPositionY() : 0.0f,
                 victim ? victim->GetPositionZ() : 0.0f);
         }
     }
 
-    if (answer.status != CP::Status::FOUND || answer.points.size() < 2)
+    // A region's way may be the start alone (a start in the region); its SHORT is a way, to the nearest point
+    bool const shortOf = region && answer.status == CP::Status::SHORT;
+    if ((answer.status != CP::Status::FOUND && !shortOf) || answer.points.empty() ||
+        (!region && answer.points.size() < 2))
     {
         // No way is no way: nothing stands in for it but the line of a unit that flies or whose place is stated
         Unit const* unit = _source->ToUnit();
@@ -1038,7 +1139,7 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
                 double startOff = 0.0;
                 double endOff = 0.0;
                 uint32 const startFault = uint32(CP::JudgePlace(*_navMesh, settings, start, true, &startOff));
-                uint32 const endFault = uint32(CP::JudgePlace(*_navMesh, settings, goal, false, &endOff));
+                uint32 const endFault = region ? 0u : uint32(CP::JudgePlace(*_navMesh, settings, goal, false, &endOff));
                 LOG_ERROR("movement",
                           "PathGenerator::BuildCornerPath: {} corner search status {} on floor {:#04x} of map {} "
                           "from ({}, {}, {}) to ({}, {}, {}); start polygon {:#x} fault {} ({} yd outside), end "
@@ -1066,6 +1167,8 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
         _pathPoints.emplace_back(first[2], first[0], first[1] + lift);
 
     AppendCornerPoints(*_navMesh, answer, !_useStraightPath, lift, _pathPoints);
+    if (_pathPoints.size() < 2)
+        _pathPoints.push_back(_pathPoints.back());
 
     NormalizePath();
 
@@ -1097,7 +1200,7 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
     }
 
     SetActualEndPosition(_pathPoints.back());
-    _type = PATHFIND_NORMAL;
+    _type = shortOf ? PathType(PATHFIND_NORMAL | PATHFIND_SHORT_OF_REGION) : PATHFIND_NORMAL;
 
     // force the given destination, if needed: it lies within the bound of the way's end
     if (!cut && _forceDestination && !InRange(GetEndPosition(), GetActualEndPosition(), 1.0f, 1.0f))
@@ -1245,6 +1348,61 @@ PathGenerator::WalkEnds PathGenerator::NearestByWalk(Map const* map, G3D::Vector
     for (CP::ReachedEnd const& end : nearest.ends)
         answer.ends.push_back({indexOf[std::size_t(end.end)], float(end.mapLength), float(end.cost)});
 
+    return answer;
+}
+
+PathGenerator::RegionWay PathGenerator::FindRegionWay(Map const* map, G3D::Vector3 const& from,
+                                                      PathRegion const& region, bool steepStart)
+{
+    namespace CP = Acore::CornerPath;
+
+    RegionWay answer;
+    if (!map)
+        return answer;
+
+    MMapData const& data = map->GetMapCollisionData().GetMMapData();
+    dtNavMesh const* mesh = data.GetNavMesh();
+    MMAP::MeshTables const* tables = data.GetMeshTables();
+    dtQueryFilterExt floor;
+    floor.setIncludeFlags(MMAP::CORNER_FLOOR_INCLUDE);
+    floor.setExcludeFlags(MMAP::CORNER_FLOOR_EXCLUDE);
+    if (!mesh || !tables || !tables->cornerFloor.BuiltFor(floor))
+        return answer;
+
+    MMAP::ManagedNavMeshQuery query(dtAllocNavMeshQuery());
+    if (!query || dtStatusFailed(query->init(mesh, 16)))
+        return answer;
+
+    dtQueryFilterExt steepFilter = floor;
+    steepFilter.setIncludeFlags(uint16(floor.getIncludeFlags() | NAV_GROUND_STEEP));
+    steepFilter.setExcludeFlags(uint16(floor.getExcludeFlags() & ~NAV_GROUND_STEEP));
+    float const startPoint[VERTEX_SIZE] = {from.y, from.z, from.x};
+    CP::Place start;
+    bool steep = false;
+    bool haveStart = CornerPlaceOf(query.get(), startPoint, floor, start.ref, start.pos);
+    if (!haveStart && steepStart)
+        haveStart = steep = CornerPlaceOf(query.get(), startPoint, steepFilter, start.ref, start.pos);
+    if (!haveStart)
+        return answer;
+
+    CP::Settings settings;
+    settings.filter = &floor;
+    settings.startFilter = steep ? &steepFilter : nullptr;
+    settings.waterFlags = NAV_WATER;
+    settings.waterEntryPenalty = CORNER_PATH_WATER_ENTRY_YARDS;
+    settings.waterRule = CP::WaterRule::FLAT;
+    settings.maxNodes = CORNER_PATH_MAX_NODES;
+    CP::Answer const way =
+        CP::FindRegion(*mesh, settings, start, CornerRegionOf(region), &tables->cornerFloor, &tables->rims);
+    answer.nodes = way.counters.nodesMade;
+    if ((way.status != CP::Status::FOUND && way.status != CP::Status::SHORT) || way.points.empty())
+        return answer;
+
+    float const* end = way.points.back().pos;
+    answer.known = true;
+    answer.shortOf = way.status == CP::Status::SHORT;
+    answer.end = G3D::Vector3(end[2], end[0], end[1]);
+    answer.mapYards = float(way.mapLength);
     return answer;
 }
 
