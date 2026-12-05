@@ -215,21 +215,22 @@ Vec Meet(Vec from, Vec to, Vec a, Vec b)
     return Along(a, b, std::clamp(Cross(a - from, d) / den, 0.0, 1.0));
 }
 
-// By how much, at most, a point of the stretch from a to b lies farther from `far` than from `near`.
-double MostFarther(Vec far, Vec near, Vec a, Vec b)
+// By how much, at most, a point of the stretch from a to b lies farther from `away` than from `close`. (Not `far`
+// and `near`: Windows' headers define both as empty macros.)
+double MostFarther(Vec away, Vec close, Vec a, Vec b)
 {
-    auto const farther = [far, near](Vec p) { return Dist(far, p) - Dist(near, p); };
+    auto const farther = [away, close](Vec p) { return Dist(away, p) - Dist(close, p); };
     double most = std::max(farther(a), farther(b));
     // Between its ends the difference turns only where both see the point under one angle to the stretch: on the
     // line through the two, or through one and the other's mirror image.
     Vec const e = b - a;
-    for (Vec const& second : {near, Mirror(near, a, b)})
+    for (Vec const& second : {close, Mirror(close, a, b)})
     {
-        Vec const d = second - far;
+        Vec const d = second - away;
         double const den = Cross(e, d);
         if (std::fabs(den) <= 1e-12 * Length(e) * Length(d))
             continue;
-        double const t = Cross(far - a, d) / den;
+        double const t = Cross(away - a, d) / den;
         if (t > 0.0 && t < 1.0)
             most = std::max(most, farther(Along(a, b, t)));
     }
