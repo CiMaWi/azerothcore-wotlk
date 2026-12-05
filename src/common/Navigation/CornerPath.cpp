@@ -2013,25 +2013,25 @@ private:
         // is the least of all
         if (rootIndex >= _rootNear.size())
             _rootNear.resize(rootIndex + 1);
-        RootNear& near = _rootNear[rootIndex];
-        if (!near.asked)
+        RootNear& nearest = _rootNear[rootIndex];
+        if (!nearest.asked)
         {
-            near.asked = true;
-            near.found = NearestRegion(r, near.at, near.value);
+            nearest.asked = true;
+            nearest.found = NearestRegion(r, nearest.at, nearest.value);
         }
-        if (near.found && !flat && Cross(e, near.at - pa) * side < 0.0)
+        if (nearest.found && !flat && Cross(e, nearest.at - pa) * side < 0.0)
         {
-            double const c1 = Cross(pa - r, near.at - r);
-            double const c2 = Cross(pb - r, near.at - r);
+            double const c1 = Cross(pa - r, nearest.at - r);
+            double const c2 = Cross(pb - r, nearest.at - r);
             if ((c1 <= 0.0 && c2 >= 0.0) || (c1 >= 0.0 && c2 <= 0.0))
-                return near.value;
+                return nearest.value;
         }
         Vec const mirror = sq > 0.0 ? Vec{r.x + 2.0 * side / sq * e.z, r.z - 2.0 * side / sq * e.x} : r;
         double best = toA + RegionNear(pa);
         if (sq > 0.0 && toB + std::max(0.0, Length(pb) - _region->greatest) < best)
             best = std::min(best, toB + RegionNear(pb));
         if (flat)
-            return sq > 0.0 && near.found ? std::min(best, near.value) : best;
+            return sq > 0.0 && nearest.found ? std::min(best, nearest.value) : best;
         for (Face const& face : _faces)
         {
             if (face.price + rim >= best)
