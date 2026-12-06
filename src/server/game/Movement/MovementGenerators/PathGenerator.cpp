@@ -32,9 +32,11 @@
 #include "VesselFrame.h"
 #include "WorldSession.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <vector>
 
 void (*PathGenerator::CalculatePathTimeHook)(uint32 microseconds) = nullptr;
 void (*PathGenerator::CornerSearchHook)(PathGenerator::CornerSearch const& search) = nullptr;
@@ -786,25 +788,88 @@ namespace
     // says how many went untold before it, so the log keeps the count.
     constexpr uint32 CUT_TOLD_PER_MINUTE = 10;
 
-    // True when a search cut at CORNER_PATH_MAX_NODES is told now; untold gets the cut searches not told since the
-    // last line. A minute's count is reset by the first search cut in the next minute; two threads that meet at the
-    // reset may tell one line more or less.
+    // Lines of one kind told per minute of game time at most. Tell is true when a line is told now; untold gets the
+    // lines not told since the last one. A minute's count is reset by the first line in the next minute; two threads
+    // that meet at the reset may tell one line more or less.
+    struct MinuteBudget
+    {
+        std::atomic<int64> minute{-1};
+        std::atomic<uint32> toldThisMinute{0};
+        std::atomic<uint32> notTold{0};
+
+        bool Tell(uint32 perMinute, uint32& untold)
+        {
+            int64 const now = int64(GameTime::GetGameTime().count() / 60);
+            int64 seen = minute.load(std::memory_order_relaxed);
+            if (seen != now && minute.compare_exchange_strong(seen, now, std::memory_order_relaxed))
+                toldThisMinute.store(0, std::memory_order_relaxed);
+            if (toldThisMinute.fetch_add(1, std::memory_order_relaxed) >= perMinute)
+            {
+                notTold.fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
+            untold = notTold.exchange(0, std::memory_order_relaxed);
+            return true;
+        }
+    };
+
+    // True when a search cut at CORNER_PATH_MAX_NODES is told now
     bool TellCutSearch(uint32& untold)
     {
-        static std::atomic<int64> minute{-1};
-        static std::atomic<uint32> toldThisMinute{0};
-        static std::atomic<uint32> notTold{0};
-        int64 const now = int64(GameTime::GetGameTime().count() / 60);
-        int64 seen = minute.load(std::memory_order_relaxed);
-        if (seen != now && minute.compare_exchange_strong(seen, now, std::memory_order_relaxed))
-            toldThisMinute.store(0, std::memory_order_relaxed);
-        if (toldThisMinute.fetch_add(1, std::memory_order_relaxed) >= CUT_TOLD_PER_MINUTE)
-        {
-            notTold.fetch_add(1, std::memory_order_relaxed);
-            return false;
-        }
-        untold = notTold.exchange(0, std::memory_order_relaxed);
-        return true;
+        static MinuteBudget budget;
+        return budget.Tell(CUT_TOLD_PER_MINUTE, untold);
+    }
+
+    // The ground lookup against the mesh on a corner path (pathing PA152). A point's height is the mesh's (the detail
+    // mesh's, MapHeights.h), and the lookup (NormalizePath: the server's collision searched down from 0.5 above the
+    // point) moves it onto the floor. Where a mesh polygon reaches past the collision's floor (a pier's or a tower's
+    // edge: the mesh follows the faces exactly, without erosion), the lookup misses the floor and finds the next one
+    // below, the seabed or the ground 30 yd down. A point whose lookup lies more than this below the mesh keeps the
+    // mesh's height; ordinary corrections (a detail mesh's error, a step down at a polygon's border) stay below it.
+    constexpr float CORNER_GROUND_DROP_YARDS = 2.0f;
+
+    // Points that keep the mesh's height, told per minute at most (logger movement.heights, info)
+    constexpr uint32 KEPT_TOLD_PER_MINUTE = 10;
+
+    bool TellKeptHeight(uint32& untold)
+    {
+        static MinuteBudget budget;
+        return budget.Tell(KEPT_TOLD_PER_MINUTE, untold);
+    }
+
+    // Per corner path, the largest drop of a point's lookup below the mesh (yards), counted between these bounds (the
+    // last count holds the rest) and told with the points kept once per DROP_TOLD_SECONDS of game time (logger
+    // movement.heights, info): the evidence for CORNER_GROUND_DROP_YARDS, and the nights' count of kept points
+    constexpr std::array<float, 8> DROP_BOUNDS = {0.25f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 5.0f, 10.0f};
+    constexpr int64 DROP_TOLD_SECONDS = 300;
+
+    void CountDrop(float largest, uint32 kept)
+    {
+        static std::array<std::atomic<uint32>, DROP_BOUNDS.size() + 1> paths{};
+        static std::atomic<uint32> keptPoints{0};
+        static std::atomic<int64> period{-1};
+
+        std::size_t bucket = 0;
+        while (bucket < DROP_BOUNDS.size() && largest >= DROP_BOUNDS[bucket])
+            ++bucket;
+        paths[bucket].fetch_add(1, std::memory_order_relaxed);
+        if (kept)
+            keptPoints.fetch_add(kept, std::memory_order_relaxed);
+
+        int64 const now = int64(GameTime::GetGameTime().count() / DROP_TOLD_SECONDS);
+        int64 seen = period.load(std::memory_order_relaxed);
+        if (seen == now || !period.compare_exchange_strong(seen, now, std::memory_order_relaxed) || seen < 0)
+            return;
+
+        std::array<uint32, DROP_BOUNDS.size() + 1> counts{};
+        for (std::size_t i = 0; i < counts.size(); ++i)
+            counts[i] = paths[i].exchange(0, std::memory_order_relaxed);
+        LOG_INFO("movement.heights",
+                 "PathGenerator::BuildCornerPath: corner paths by their largest drop of the ground lookup below the "
+                 "mesh since the last line: under 0.25 yd {}, 0.25-0.5 {}, 0.5-1 {}, 1-1.5 {}, 1.5-2 {}, 2-3 {}, "
+                 "3-5 {}, 5-10 {}, 10 and more {}; {} points kept the mesh's height (over {} yd)",
+                 counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], counts[6], counts[7], counts[8],
+                 keptPoints.exchange(0, std::memory_order_relaxed), CORNER_GROUND_DROP_YARDS);
     }
 
     // The ground's height at t (0 .. 1) of a straight piece from its cut points (Acore::NavHeights::Piece), for
@@ -1185,9 +1250,14 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
     _searchStatus = DT_SUCCESS;
 
     // The points: the unit's place, the way's turns and its end, and between two of them a point every
-    // SMOOTH_PATH_STEP_SIZE on the map (callers count on that step). Heights are the mesh's along each straight piece,
-    // 0.5 above it, and NormalizePath then puts every point on the ground; that holds on a mesh with a detail mesh and
-    // on one without.
+    // SMOOTH_PATH_STEP_SIZE on the map (callers count on that step). Heights are the mesh's along each straight piece
+    // (its detail mesh's where it has one), 0.5 above it, and NormalizePath then puts every point on the ground, except
+    // where the ground it finds lies more than CORNER_GROUND_DROP_YARDS below the mesh: such a point keeps the mesh's
+    // height (pathing PA152). The lookup searches the server's collision down from the point, so where the mesh reaches
+    // past the collision's floor (a pier's or a tower's edge) it finds the next floor below, the seabed or the ground
+    // far down, and a path's end there would put the unit in the water under the pier. In water the drop is measured
+    // from the surface: a swimmer's point lies its depth in water below it. The rule holds for every unit on a corner
+    // path, on a mesh with a detail mesh and on one without; the start is the unit's own place and keeps the lookup's.
     float const lift = 0.5f;
     _pathPoints.clear();
     _pathPoints.push_back(startPos);
@@ -1196,10 +1266,42 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
         _pathPoints.emplace_back(first[2], first[0], first[1] + lift);
 
     AppendCornerPoints(*_navMesh, answer, !_useStraightPath, lift, _pathPoints);
+    std::size_t const onMesh = _pathPoints.size();
     if (_pathPoints.size() < 2)
         _pathPoints.push_back(_pathPoints.back());
 
+    std::vector<float> meshHeights;
+    meshHeights.reserve(onMesh);
+    for (std::size_t i = 0; i < onMesh; ++i)
+        meshHeights.push_back(_pathPoints[i].z - lift);
+
     NormalizePath();
+
+    float largestDrop = 0.0f;
+    uint32 kept = 0;
+    for (std::size_t i = 1; i < onMesh; ++i)
+    {
+        G3D::Vector3& point = _pathPoints[i];
+        float drop = meshHeights[i] - point.z;
+        if (drop > CORNER_GROUND_DROP_YARDS && _source->GetMap()->IsInWater(_source->GetPhaseMask(), point.x, point.y,
+                                                                            point.z, _source->GetCollisionHeight()))
+            drop -= _source->GetMinHeightInWater();
+
+        largestDrop = std::max(largestDrop, drop);
+        if (drop <= CORNER_GROUND_DROP_YARDS)
+            continue;
+
+        uint32 untold = 0;
+        if (TellKeptHeight(untold))
+            LOG_INFO("movement.heights",
+                     "PathGenerator::BuildCornerPath: {} keeps the mesh's height {} at ({}, {}) on map {}, point {} of "
+                     "{}: the ground lookup gave {} ({} yd below); {} kept points untold before",
+                     _source->GetGUID().ToString(), meshHeights[i], point.x, point.y, _source->GetMapId(), i, onMesh,
+                     point.z, drop, untold);
+        point.z = meshHeights[i];
+        ++kept;
+    }
+    CountDrop(largestDrop, kept);
 
     // The slope check (a feared player's flee): the way ends before its first step that the unit neither swims nor
     // climbs. The points are on the ground by now, so the step's heights are the ground's and not the mesh's. A first
