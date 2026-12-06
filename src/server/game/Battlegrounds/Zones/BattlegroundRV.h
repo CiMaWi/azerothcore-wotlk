@@ -87,6 +87,7 @@ public:
     void HandleAreaTrigger(Player* player, uint32 trigger) override;
     bool SetupBattleground() override;
     bool HandlePlayerUnderMap(Player* player) override;
+    [[nodiscard]] uint16 GetMovingFloorsAway() const override;
 
     GameObject* GetPillarAtPosition(Position* p);
 

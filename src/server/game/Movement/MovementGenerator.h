@@ -41,6 +41,10 @@ public:
     virtual uint32 GetSplineId() const { return 0; }  // Xinef: Escort system
 
     virtual void unitSpeedChanged() { }
+    // A moving floor has left its rest (Battleground::GetMovingFloorsAway): a way searched before may lead onto or
+    // across it, so the generator searches its way again. By default as on a speed change, which makes chase, follow
+    // and home search anew.
+    virtual void FloorMoved() { unitSpeedChanged(); }
 
     // timer in ms
     virtual void Pause(uint32 /* timer = 0*/) {}

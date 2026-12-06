@@ -572,6 +572,25 @@ double WaterCost(Settings const& settings, std::size_t entries, bool endInWater)
 // the closest point on it.
 dtPolyRef NearestPlace(dtNavMeshQuery const& query, float const* point, float const* extents,
                        dtQueryFilter const& filter, float* onPoly);
+
+// A moving floor (pathing PA.42 item 4): the polygons of some kinds are the top of a thing that moves (a pillar),
+// lying where it rests and joined to the floor round them by ordinary links. While it rests they are floor like any
+// other; while it is away (rising, raised, lowering) each top is an island. FloorAt gives the floor that a search
+// from `point` walks, for a unit whose floor is `kinds` while the kinds `away` are away:
+// - a point over a polygon of a kind in kinds & away stands on that top: on the map inside the polygon or within one
+//   cell (the tile's) of it, at most `reach` above it (the top's travel) and at most the climb below it. It walks that
+//   kind alone, so only goals on its own top can be reached (the kind's other tops are other pieces). top: that
+//   polygon; onTop: the point on it, at the top's resting height;
+// - every other point walks kinds without away: the tops are walls that a way neither enters nor crosses.
+// Asked with kinds == away == one kind, it tells whether a point lies on a top of that kind (top 0: it does not).
+struct MovedFloor
+{
+    unsigned short kinds = 0;
+    dtPolyRef top = 0;
+    float onTop[3] = {0.0f, 0.0f, 0.0f};
+};
+MovedFloor FloorAt(dtNavMeshQuery const& query, float const* point, unsigned short kinds, unsigned short away,
+                   float reach);
 }  // namespace Acore::CornerPath
 
 #endif  // _ACORE_CORNER_PATH_H

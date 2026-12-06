@@ -3511,6 +3511,44 @@ private:
     float _rank = FLT_MAX;
     float _exact = FLT_MAX;
 };
+
+// The polygon a point stands over, for FloorAt: on the map inside it or within one cell (the tile's) of it, from the
+// climb below the point to `reach` above it; the nearest in height wins
+class TopQuery : public dtPolyQuery
+{
+public:
+    TopQuery(dtNavMeshQuery const& query, float const* point, float reach) : _query(query), _point(point), _reach(reach)
+    {
+    }
+
+    void process(dtMeshTile const* tile, dtPoly** /*polys*/, dtPolyRef* refs, int count) override
+    {
+        float const cell = 1.0f / tile->header->bvQuantFactor;
+        for (int i = 0; i < count; ++i)
+        {
+            float closest[3];
+            bool over = false;
+            if (dtStatusFailed(_query.closestPointOnPoly(refs[i], _point, closest, &over)) ||
+                (!over && dtVdist2DSqr(_point, closest) > cell * cell))
+                continue;
+            float const above = _point[1] - closest[1];
+            if (above > _reach || above < -tile->header->walkableClimb || dtAbs(above) >= _rank)
+                continue;
+            _rank = dtAbs(above);
+            ref = refs[i];
+            dtVcopy(onPoly, closest);
+        }
+    }
+
+    dtPolyRef ref = 0;
+    float onPoly[3] = {0.0f, 0.0f, 0.0f};
+
+private:
+    dtNavMeshQuery const& _query;
+    float const* _point;
+    float _reach;
+    float _rank = FLT_MAX;
+};
 }  // namespace
 
 dtPolyRef NearestPlace(dtNavMeshQuery const& query, float const* point, float const* extents,
@@ -3521,5 +3559,37 @@ dtPolyRef NearestPlace(dtNavMeshQuery const& query, float const* point, float co
         return 0;
     dtVcopy(onPoly, nearest.onPoly);
     return nearest.ref;
+}
+
+MovedFloor FloorAt(dtNavMeshQuery const& query, float const* point, unsigned short kinds, unsigned short away,
+                   float reach)
+{
+    MovedFloor floor;
+    floor.kinds = kinds;
+    unsigned short const moved = static_cast<unsigned short>(kinds & away);
+    if (!moved)
+        return floor;
+
+    // a box the reach high both ways and a yard wide, more than any tile's cell: TopQuery keeps what lies under the
+    // point
+    float const extents[3] = {1.0f, reach, 1.0f};
+    for (unsigned short kind = 1; kind && kind <= moved; kind = static_cast<unsigned short>(kind << 1))
+    {
+        if (!(moved & kind))
+            continue;
+        dtQueryFilter filter;
+        filter.setIncludeFlags(kind);
+        filter.setExcludeFlags(static_cast<unsigned short>(~kind));
+        TopQuery top(query, point, reach);
+        if (dtStatusSucceed(query.queryPolygons(point, extents, &filter, &top)) && top.ref)
+        {
+            floor.kinds = kind;
+            floor.top = top.ref;
+            dtVcopy(floor.onTop, top.onPoly);
+            return floor;
+        }
+    }
+    floor.kinds = static_cast<unsigned short>(kinds & ~away);
+    return floor;
 }
 }  // namespace Acore::CornerPath

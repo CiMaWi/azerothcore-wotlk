@@ -69,16 +69,20 @@ namespace MMAP
 
     using ManagedNavMeshQuery = std::unique_ptr<dtNavMeshQuery, NavMeshQueryDeleter>;
 
+    // The moving floors (NAV_MOVING_FLOOR_*) are ground wherever ground is walked. While one is away from its rest,
+    // the path search leaves it out for every unit but one standing on it (PathGenerator, pathing PA.42 item 4).
+    constexpr uint16 NAV_MOVING_FLOORS = NAV_MOVING_FLOOR_1 | NAV_MOVING_FLOOR_2;
     // The floor of the units that walk by the corner search (CornerPath.h; today the bots, whose filter
-    // PathGenerator::CreateFilter makes): ground and water; magma, slime and steep ground are walls.
-    constexpr uint16 CORNER_FLOOR_INCLUDE = NAV_GROUND | NAV_WATER;
+    // PathGenerator::CreateFilter makes): ground, the moving floors and water; magma, slime and steep ground are
+    // walls.
+    constexpr uint16 CORNER_FLOOR_INCLUDE = NAV_GROUND | NAV_WATER | NAV_MOVING_FLOORS;
     constexpr uint16 CORNER_FLOOR_EXCLUDE = NAV_MAGMA | NAV_SLIME | NAV_GROUND_STEEP;
     // The kinds of polygon a mesh holds: each polygon carries one of these bits (its NavTerrain). A unit's floor is
     // the set of kinds its filter lets pass (Acore::CornerPath::Floors; pathing PA115d1).
-    constexpr uint16 NAV_KINDS = NAV_GROUND | NAV_MAGMA | NAV_SLIME | NAV_WATER | NAV_GROUND_STEEP;
+    constexpr uint16 NAV_KINDS = NAV_GROUND | NAV_MAGMA | NAV_SLIME | NAV_WATER | NAV_GROUND_STEEP | NAV_MOVING_FLOORS;
     // The floors every map has at once: a creature that walks, and one that also enters water (a real player's too)
-    constexpr uint16 WALKER_FLOOR = NAV_GROUND | NAV_GROUND_STEEP;
-    constexpr uint16 WALKER_SWIMMER_FLOOR = NAV_GROUND | NAV_GROUND_STEEP | NAV_WATER | NAV_MAGMA;
+    constexpr uint16 WALKER_FLOOR = NAV_GROUND | NAV_GROUND_STEEP | NAV_MOVING_FLOORS;
+    constexpr uint16 WALKER_SWIMMER_FLOOR = NAV_GROUND | NAV_GROUND_STEEP | NAV_MOVING_FLOORS | NAV_WATER | NAV_MAGMA;
     static_assert(CORNER_FLOOR_EXCLUDE == (NAV_KINDS & ~CORNER_FLOOR_INCLUDE),
                   "the bots' filter must be their floor's own (Acore::CornerPath::Floors::SetFlags)");
 

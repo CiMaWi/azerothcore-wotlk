@@ -19,8 +19,11 @@
 #include "Battleground.h"
 #include "GameObject.h"
 #include "Log.h"
+#include "MapDefines.h"
+#include "MoveSpline.h"
 #include "ObjectAccessor.h"
 #include "Player.h"
+#include "Transport.h"
 #include "WorldPacket.h"
 #include "WorldStateDefines.h"
 
@@ -277,6 +280,45 @@ void BattlegroundRV::UpdatePillars()
             if (GameObject* go = GetBgMap()->GetGameObject(BgObjects[i]))
                 go->SetGoState(GO_STATE_ACTIVE);
     }
+
+    // One pair has left its rest (GetMovingFloorsAway): every way under way is searched again, so that none leads
+    // onto or across a rising pillar (pathing PA.42 item 4). An arena's walkers are its players and what they control.
+    auto const searchAgain = [](Unit* unit)
+    {
+        if (!unit->movespline->Finalized())
+            unit->GetMotionMaster()->FloorMoved();
+    };
+    for (auto const& [playerGuid, player] : m_Players)
+    {
+        if (!player)
+            continue;
+
+        searchAgain(player);
+        for (Unit* controlled : player->m_Controlled)
+            searchAgain(controlled);
+    }
+}
+
+// A pair of pillars rests while both of its pillars are lowered (GO_STATE_READY) and have come to their stop: path
+// progress 0, where StaticTransport::Update leaves them. Rising, raised and lowering are away. The tops of a pair carry
+// its kind on the arena's mesh: the gear pillars NAV_MOVING_FLOOR_1, the pulley pillars NAV_MOVING_FLOOR_2.
+uint16 BattlegroundRV::GetMovingFloorsAway() const
+{
+    auto const away = [this](uint32 first, uint32 second)
+    {
+        for (uint32 type : {first, second})
+            if (GameObject const* pillar = GetBgMap()->GetGameObject(BgObjects[type]))
+            {
+                StaticTransport const* moving = pillar->ToStaticTransport();
+                if (pillar->GetGoState() != GO_STATE_READY || (moving && moving->GetPathProgress() != 0))
+                    return true;
+            }
+
+        return false;
+    };
+
+    return uint16((away(BG_RV_OBJECT_PILAR_1, BG_RV_OBJECT_PILAR_3) ? NAV_MOVING_FLOOR_1 : 0) |
+                  (away(BG_RV_OBJECT_PILAR_2, BG_RV_OBJECT_PILAR_4) ? NAV_MOVING_FLOOR_2 : 0));
 }
 
 uint32 BattlegroundRV::GetPillarIdForPos(Position* p)

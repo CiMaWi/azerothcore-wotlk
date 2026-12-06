@@ -364,7 +364,7 @@ class PathGenerator
 
         [[nodiscard]] bool InRange(G3D::Vector3 const& p1, G3D::Vector3 const& p2, float r, float h) const;
 
-        dtPolyRef GetPolyByLocation(float const* Point, float* Distance) const;
+        dtPolyRef GetPolyByLocation(float const* point, dtQueryFilter const& filter, float* distance) const;
         [[nodiscard]] bool HaveTile(G3D::Vector3 const& p) const;
 
         void AnswerNoCornerWay(bool haveStart, bool haveEnd, bool line);

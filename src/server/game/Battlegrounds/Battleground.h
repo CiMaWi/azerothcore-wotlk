@@ -558,6 +558,12 @@ public:
 
     virtual bool HandlePlayerUnderMap(Player* /*player*/) { return false; }
 
+    // The kinds of navmesh floor (NAV_MOVING_FLOOR_*) of this battleground's things that move which are away from
+    // their rest now (pathing PA.42 item 4). Their polygons lie where they rest, so while one is away no way enters or
+    // crosses its tops, and a unit standing on one walks that top alone (PathGenerator). 0: every moving floor rests,
+    // as in a battleground without any. Read on the battleground map's thread.
+    [[nodiscard]] virtual uint16 GetMovingFloorsAway() const { return 0; }
+
     // since arenas can be AvA or Hvh, we have to get the "temporary" team of a player
     static TeamId GetOtherTeamId(TeamId teamId);
     [[nodiscard]] bool IsPlayerInBattleground(ObjectGuid guid) const;

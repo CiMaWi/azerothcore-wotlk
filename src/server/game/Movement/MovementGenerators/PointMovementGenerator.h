@@ -54,6 +54,15 @@ public:
     void Resume(uint32 overrideTimer = 0) override;
 
     void unitSpeedChanged() override { i_recalculateSpeed = true; }
+    // A way of the corner search is searched again from where the unit stands (OrderToPoint); any other relaunches
+    // as on a speed change
+    void FloorMoved() override
+    {
+        if (_cornerPath)
+            m_precomputedPath.clear();
+
+        i_recalculateSpeed = true;
+    }
 
     MovementGeneratorType GetMovementGeneratorType() override { return POINT_MOTION_TYPE; }
 

@@ -5958,6 +5958,117 @@ int Run(Options const& options)
         }
     }
 
+    // ----- moving floors (FloorAt, pathing PA.42 item 4): a floor of 5 x 4 cells far from the map's origin, in which
+    // cells (1, 1) and (1, 3) are the two tops of a pair of kind A and cell (3, 1) a top of kind B, each linked to the
+    // floor round it both ways, as the Ring of Valor's pillars at rest. Row 1 (z 10..14) runs from the west cell
+    // through top A, ground and top B to the east cell. While every kind rests the way along it is straight; with A
+    // away a start on the floor walks round A's tops, and a start on a top of A (8 yd up: raised) walks that top alone.
+    {
+        constexpr unsigned short TOP_A = 0x20;
+        constexpr unsigned short TOP_B = 0x40;
+        constexpr unsigned short KINDS = GROUND | TOP_A | TOP_B;
+        constexpr float REACH = 50.0f;
+        MeshPlan plan("moving floors", 64, 1000.0f, 20.0f, -3000.0f);
+        std::vector<int> const xs = {0, 10, 14, 24, 28, 40};
+        std::vector<int> const zs = {0, 10, 14, 24, 28};
+        std::vector<std::vector<int>> cells(xs.size() - 1, std::vector<int>(zs.size() - 1, -1));
+        for (std::size_t c = 0; c + 1 < xs.size(); ++c)
+            for (std::size_t r = 0; r + 1 < zs.size(); ++r)
+            {
+                unsigned char const area = c == 1 && (r == 1 || r == 3) ? TOP_A : c == 3 && r == 1 ? TOP_B : GROUND;
+                cells[c][r] = plan.Rect(xs[c], zs[r], xs[c + 1], zs[r + 1], 0, area);
+            }
+        std::unique_ptr<BuiltMesh> const built = plan.Build();
+        std::unique_ptr<dtNavMeshQuery, decltype(&dtFreeNavMeshQuery)> query(dtAllocNavMeshQuery(),
+                                                                             dtFreeNavMeshQuery);
+        bool const ready = built && query && dtStatusSucceed(query->init(built->nav, 64));
+        Check(ready, "moving floors: the mesh is built");
+        if (ready)
+        {
+            dtNavMesh const& nav = *built->nav;
+            Floors const floors(nav, GROUND | MAGMA | SLIME | WATER | STEEP | TOP_A | TOP_B);
+            auto const poly = [&built, &cells](std::size_t c, std::size_t r)
+            { return built->polys[static_cast<std::size_t>(cells[c][r])]; };
+            auto const at = [&built](float x, float z, float h)
+            {
+                return std::array<float, 3>{built->origin[0] + x, built->origin[1] + h, built->origin[2] + z};
+            };
+            auto const ask = [&nav, &floors](unsigned short kinds, Place const& from, Place const& to)
+            {
+                dtQueryFilter filter;
+                floors.SetFlags(kinds, filter);
+                Settings settings;
+                settings.filter = &filter;
+                settings.maxNodes = 100000;
+                return FindPath(nav, settings, from, to, &floors.Of(kinds), nullptr);
+            };
+            auto const crosses = [](Answer const& answer, dtPolyRef ref)
+            { return std::find(answer.polys.begin(), answer.polys.end(), ref) != answer.polys.end(); };
+            Place const west = At(*built, cells[0][1], 5, 12);
+            Place const east = At(*built, cells[4][1], 35, 12);
+            std::array<float, 3> const westPoint = at(5, 12, 0);
+
+            // every kind at rest: one piece, and the way runs straight over both tops
+            Answer const rest = ask(KINDS, west, east);
+            Check(floors.Of(KINDS).Same(west.ref, east.ref) && floors.Of(KINDS).Same(poly(1, 1), poly(1, 3)) &&
+                      rest.status == Status::FOUND && std::fabs(rest.mapLength - 30.0) < 1e-3 &&
+                      crosses(rest, poly(1, 1)) && crosses(rest, poly(3, 1)),
+                  "moving floors: every kind at rest, the way runs straight across both tops (" +
+                      Num(rest.mapLength) + " yd)");
+
+            // A away, a start on the floor: A's tops are walls, the way goes round them and still crosses B
+            MovedFloor const off = FloorAt(*query, westPoint.data(), KINDS, TOP_A, REACH);
+            Answer const round = ask(off.kinds, west, east);
+            Check(off.kinds == (GROUND | TOP_B) && !off.top && floors.Of(off.kinds).Same(west.ref, east.ref) &&
+                      !floors.Of(off.kinds).Same(west.ref, poly(1, 1)) && round.status == Status::FOUND &&
+                      round.mapLength > 30.01 && !crosses(round, poly(1, 1)) && crosses(round, poly(3, 1)),
+                  "moving floors: A away, a start on the floor walks round A's tops (" + Num(round.mapLength) +
+                      " yd) and over B");
+
+            // A away, a start on a top of A 8 yd up: it walks that top alone; a goal on the top is reached, the floor
+            // has no place for it, and the pair's other top is apart
+            std::array<float, 3> const raised = at(12, 12, 8);
+            MovedFloor const top = FloorAt(*query, raised.data(), KINDS, TOP_A, REACH);
+            Place onTop;
+            onTop.ref = top.top;
+            std::copy(top.onTop, top.onTop + 3, onTop.pos);
+            std::array<float, 3> const sameTop = at(11, 13, 8);
+            std::array<float, 3> const otherTop = at(12, 26, 8);
+            MovedFloor const goal = FloorAt(*query, sameTop.data(), TOP_A, TOP_A, REACH);
+            MovedFloor const floorGoal = FloorAt(*query, westPoint.data(), TOP_A, TOP_A, REACH);
+            MovedFloor const otherGoal = FloorAt(*query, otherTop.data(), TOP_A, TOP_A, REACH);
+            Place goalPlace;
+            goalPlace.ref = goal.top;
+            std::copy(goal.onTop, goal.onTop + 3, goalPlace.pos);
+            Place otherPlace;
+            otherPlace.ref = otherGoal.top;
+            std::copy(otherGoal.onTop, otherGoal.onTop + 3, otherPlace.pos);
+            Check(top.kinds == TOP_A && top.top == poly(1, 1) && std::fabs(top.onTop[1] - built->origin[1]) < 0.01f,
+                  "moving floors: a start 8 yd over a top of A walks A alone, from the top's resting place");
+            Answer const onIsland = ask(top.kinds, onTop, goalPlace);
+            Answer const across = ask(top.kinds, onTop, otherPlace);
+            Check(goal.top == poly(1, 1) && onIsland.status == Status::FOUND, "moving floors: on the top, a goal on "
+                                                                              "it is reached");
+            Check(!floorGoal.top && otherGoal.top == poly(1, 3) && floors.Of(TOP_A).Apart(poly(1, 1), poly(1, 3)) &&
+                      across.status == Status::NO_CONNECTION,
+                  "moving floors: on the top, the floor is no goal and the pair's other top has no way");
+
+            // where a point stands: within a cell of a top's edge (on it), half a yard off it on the floor (not), the
+            // top at rest height (on it: the pillar has just left), beyond the reach (not); B resting is floor; a kind
+            // away that the unit's floor does not hold changes nothing
+            Check(FloorAt(*query, at(9.8f, 12, 8).data(), KINDS, TOP_A, REACH).top == poly(1, 1) &&
+                      FloorAt(*query, at(9.5f, 12, 0).data(), KINDS, TOP_A, REACH).kinds == (GROUND | TOP_B) &&
+                      FloorAt(*query, at(12, 12, 0).data(), KINDS, TOP_A, REACH).top == poly(1, 1) &&
+                      !FloorAt(*query, at(12, 12, 60).data(), KINDS, TOP_A, REACH).top,
+                  "moving floors: a point within a cell of a top stands on it, half a yard off it or beyond the "
+                  "reach does not");
+            MovedFloor const onB = FloorAt(*query, at(26, 12, 0).data(), KINDS, TOP_A, REACH);
+            MovedFloor const none = FloorAt(*query, at(12, 12, 8).data(), GROUND, TOP_A, REACH);
+            Check(onB.kinds == (GROUND | TOP_B) && !onB.top && none.kinds == GROUND && !none.top,
+                  "moving floors: a resting top is floor, and a kind the unit does not walk changes nothing");
+        }
+    }
+
     // ----- regions (FindRegion, pathing PA.40): a walk ends anywhere in a region round its target, found by the
     // search. A field of 40 x 40 yd in cells of 10 yd, far from the map's origin: cell (2, 2) is a block (a counter:
     // its middle is off the mesh), (1, 1) a pond, and over (0, 3) lies a deck at h = 6, reached by a ramp in place of

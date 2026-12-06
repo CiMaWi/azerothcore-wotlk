@@ -276,6 +276,8 @@ public:
     [[nodiscard]] uint32 GetCurrentSplineId() const; // Xinef: Escort system
 
     void propagateSpeedChange();
+    // Every generator searches its way again (MovementGenerator::FloorMoved)
+    void FloorMoved();
     void ReinitializeMovement();
 
     bool GetDestination(float& x, float& y, float& z);
