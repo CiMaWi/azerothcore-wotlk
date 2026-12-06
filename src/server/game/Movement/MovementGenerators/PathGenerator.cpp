@@ -826,7 +826,9 @@ namespace
     // edge: the mesh follows the faces exactly, without erosion), the lookup misses the floor and finds the next one
     // below, the seabed or the ground 30 yd down. A point whose lookup lies more than this below the mesh keeps the
     // mesh's height; ordinary corrections (a detail mesh's error, a step down at a polygon's border) stay below it.
-    constexpr float CORNER_GROUND_DROP_YARDS = 2.0f;
+    // Measured on lab6 (pathing PA152, v22 world-9, 109,795 corner paths in 5 minutes, by their largest drop): under
+    // 1.5 yd 109,599, 1.5-2 yd 90, 2-3 yd 4, 3-5 yd none, 5-10 yd 79, over 10 yd 23. The bound lies in the empty band.
+    constexpr float CORNER_GROUND_DROP_YARDS = 4.0f;
 
     // Points that keep the mesh's height, told per minute at most (logger movement.heights, info)
     constexpr uint32 KEPT_TOLD_PER_MINUTE = 10;
