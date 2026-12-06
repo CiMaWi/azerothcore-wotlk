@@ -4,9 +4,11 @@
  */
 
 #include "CornerPath.h"
+#include "DetourCommon.h"
 #include "MapHeights.h"
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -1044,7 +1046,8 @@ public:
         bool good = finite(region.least) && finite(region.greatest) && finite(region.below) &&
                     finite(region.above) && region.least >= 0.0 && region.greatest >= region.least &&
                     region.greatest <= REGION_GREATEST_MOST && region.below >= 0.0 && region.above >= 0.0 &&
-                    finite(region.centre[0]) && finite(region.centre[1]) && finite(region.centre[2]);
+                    finite(region.centre[0]) && finite(region.centre[1]) && finite(region.centre[2]) &&
+                    finite(region.heightPrice) && region.heightPrice >= 0.0;
         for (Region::Occupant const& occupant : region.occupants)
             good = good && finite(occupant.apart) && occupant.apart >= 0.0 && finite(occupant.pos[0]) &&
                    finite(occupant.pos[2]);
@@ -2008,8 +2011,8 @@ private:
 
     // The estimate of a region that occupants or sides cut (_tight), from a point in the region's frame: the distance
     // on the map to the nearest point of the annulus outside the occupants' discs, plus its side's price; the least
-    // over the sides. The band is not asked: the estimate stays below every end's cost. A side whose price alone
-    // reaches the best so far is not worked out (the rim's distance is a bound below each side's).
+    // over the sides. The band and the height price are not asked: the estimate stays below every end's cost. A side
+    // whose price alone reaches the best so far is not worked out (the rim's distance is a bound below each side's).
     double RegionNear(Vec p) const
     {
         double const rim = std::max(0.0, Length(p) - _region->greatest);
@@ -2876,6 +2879,9 @@ private:
         double bestPrice = 0.0;
         double bestHeight = 0.0;
         bool bestOnPlane = false;
+        // the height price (FindRegion's contract): on the triangles, each part priced at its end's own height
+        double const heightPrice = _region->heightPrice;
+        double const level = static_cast<double>(_region->centre[1]);
         auto const solve = [&](std::vector<Vec> const& part, bool onPlane, double h0, Vec p0, Vec slope)
         {
             for (Face const& face : _faces)
@@ -2894,19 +2900,21 @@ private:
                 double length = 0.0;
                 if (!NearestIn(_piece, from, _region->least, _region->greatest, _holes, _circles, point, length))
                     continue;
-                double const cost = length + face.price;
+                double const height = h0 + Dot(slope, point - p0);
+                double const price = face.price + (onPlane ? heightPrice * std::fabs(height - level) : 0.0);
+                double const cost = length + price;
                 if (!found || cost < bestCost)
                 {
                     found = true;
                     best = point;
                     bestCost = cost;
-                    bestPrice = face.price;
+                    bestPrice = price;
                     bestOnPlane = onPlane;
-                    bestHeight = h0 + Dot(slope, point - p0);
+                    bestHeight = height;
                 }
             }
         };
-        if (whole)
+        if (whole && heightPrice <= 0.0)
         {
             _part.clear();
             for (int i = 0; i < view.count; ++i)
@@ -2940,6 +2948,16 @@ private:
                     Vec const n = Times(slope, 1.0 / steep);
                     Keep(_part, {Plus(p0, Times(slope, (_low - h0) / (steep * steep))), n}, _scratch);
                     Keep(_part, {Plus(p0, Times(slope, (_high - h0) / (steep * steep))), Back(n)}, _scratch);
+                    if (heightPrice > 0.0 && low < level && high > level && !_part.empty())
+                    {
+                        // the price is linear on each side of the centre's height: each side is solved apart
+                        Vec const on = Plus(p0, Times(slope, (level - h0) / (steep * steep)));
+                        _under = _part;
+                        Keep(_part, {on, n}, _scratch);
+                        Keep(_under, {on, Back(n)}, _scratch);
+                        if (!_under.empty())
+                            solve(_under, true, h0, p0, slope);
+                    }
                 }
                 if (!_part.empty())
                     solve(_part, true, h0, p0, slope);
@@ -3152,6 +3170,7 @@ private:
     std::vector<Half> _cuts;
     std::vector<Vec> _seenPart;
     std::vector<Vec> _part;
+    std::vector<Vec> _under;  // a triangle's part under the centre's height (RegionEnds, a height price)
     std::vector<Vec> _piece;
     std::vector<Vec> _scratch;
     std::vector<std::unique_ptr<Rim>> _rims;  // the tiles that _known does not hold, read by this search
@@ -3440,5 +3459,67 @@ NearestEnds FindNearestEnds(dtNavMesh const& mesh, Settings const& settings, Pla
     nearest.status = nearest.ends.empty() ? answer.status : Status::FOUND;
     nearest.counters = answer.counters;
     return nearest;
+}
+
+namespace
+{
+// NearestPlace's ranking: Detour's dtFindNearestPolyQuery (a polygon under or over the point ranks by how far past the
+// climb it lies, any other by its distance) and, between equal ranks, the nearer polygon. A polygon within one cell of
+// the point on the map and within the climb of it in height counts as under it: a corner path's points lie on its
+// polygons' edges, where Detour's test of "over" goes either way (PA155: a point on the way's edge was over the water
+// only). A ledge beyond the climb whose edge only is that near ranks by its distance (PA155: a bot beside a ledge)
+class NearestPlaceQuery : public dtPolyQuery
+{
+public:
+    NearestPlaceQuery(dtNavMeshQuery const& query, float const* point) : _query(query), _point(point) { }
+
+    void process(dtMeshTile const* tile, dtPoly** /*polys*/, dtPolyRef* refs, int count) override
+    {
+        for (int i = 0; i < count; ++i)
+        {
+            float closest[3];
+            bool over = false;
+            if (dtStatusFailed(_query.closestPointOnPoly(refs[i], _point, closest, &over)))
+                continue;
+            float diff[3];
+            dtVsub(diff, _point, closest);
+            float const exact = dtVlenSqr(diff);
+            float const cell = 1.0f / tile->header->bvQuantFactor;
+            float rank = exact;
+            if (over ||
+                (dtVdist2DSqr(_point, closest) <= cell * cell && dtAbs(diff[1]) <= tile->header->walkableClimb))
+            {
+                float const past = dtAbs(diff[1]) - tile->header->walkableClimb;
+                rank = past > 0.0f ? past * past : 0.0f;
+            }
+            if (rank < _rank || (rank == _rank && exact < _exact))
+            {
+                _rank = rank;
+                _exact = exact;
+                ref = refs[i];
+                dtVcopy(onPoly, closest);
+            }
+        }
+    }
+
+    dtPolyRef ref = 0;
+    float onPoly[3] = {0.0f, 0.0f, 0.0f};
+
+private:
+    dtNavMeshQuery const& _query;
+    float const* _point;
+    float _rank = FLT_MAX;
+    float _exact = FLT_MAX;
+};
+}  // namespace
+
+dtPolyRef NearestPlace(dtNavMeshQuery const& query, float const* point, float const* extents,
+                       dtQueryFilter const& filter, float* onPoly)
+{
+    NearestPlaceQuery nearest(query, point);
+    if (dtStatusFailed(query.queryPolygons(point, extents, &filter, &nearest)) || !nearest.ref)
+        return 0;
+    dtVcopy(onPoly, nearest.onPoly);
+    return nearest.ref;
 }
 }  // namespace Acore::CornerPath

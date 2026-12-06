@@ -274,7 +274,8 @@ struct Answer
     // mapLength + WaterCost(settings, waterEntries.size(), whether the end's polygon is water) (rule 7); under the
     // flat rule mapLength + waterEntryPenalty * waterEntries.size(). FindRegion adds endPrice.
     double cost = 0.0;
-    // FindRegion: what the end's side of the target adds to the cost (Region::front); 0 for every other answer.
+    // FindRegion: what the end adds to the cost, its side's price (Region::front) and its height's
+    // (Region::heightPrice); 0 for every other answer.
     double endPrice = 0.0;
     // Which end was reached: its index in the caller's list (0 for FindPath and FindRegion). -1 unless FOUND or SHORT.
     int end = -1;
@@ -457,6 +458,10 @@ NearestEnds FindNearestEnds(dtNavMesh const& mesh, Settings const& settings, Pla
 //     of the polygon's ground at the point, on its detail mesh's triangles (MapHeights.h), so a floor over or under
 //     the target's is no part of it,
 //   - and that lie no nearer to an occupant on the map than its `apart` (a point at exactly that distance is free).
+// The band says which floors may hold an end; the height price says which of them is meant (pathing PA155): an end
+// costs `heightPrice` yards more per yard its ground lies above or below the centre's height, so a floor a storey off
+// the target's loses to the target's own floor unless that is a much longer walk, while a target over its only floor
+// (an auctioneer behind a raised counter) keeps the end it has without the price.
 // The centre need not lie on the floor: an ore, a chest, an NPC behind a counter stand off the mesh. All distances
 // are on the map, in yards; positions are Detour's.
 // The greatest radius a region may have (yards; more is BAD_INPUT, pathing PA149): one map tile's width (533.33
@@ -491,19 +496,31 @@ struct Region
     float facing = 0.0f;
     double beside = 0.0;
     double behind = 0.0;
+    // Yards an end costs per yard of height between its ground and the centre (pathing PA155); on the end only, as the
+    // side prices. 0: every floor in the band is alike.
+    double heightPrice = 0.0;
 };
 
 // The way of the lowest cost from start to any floor point of the region (pathing PA.40). The cost is FindPath's
-// (rule 7) plus the end's side price (Answer::endPrice), and the way is a way by rules 1 to 8 to that point:
+// (rule 7) plus the end's side and height prices (Answer::endPrice), and the way is a way by rules 1 to 8 to that
+// point:
 //   - Any point, not a sampled set. In each polygon the search reaches, the end is the cheapest point of the region
 //     that the node's root sees there, worked out exactly: the polygon, cut to the root's wedge, to the band (on
 //     each triangle of its ground where the polygon is not wholly in it) and to the side sectors, meets the annulus
 //     and lies outside the occupants' discs; the cheapest point of such a piece lies at the root, on a straight
 //     side, on a circle where it faces the root, or where two of those meet. A polygon whose ground is not wholly in
 //     the band takes its ends on its triangles cut to the band.
+//   - With a height price every polygon takes its ends on its triangles, each cut at the centre's height into the
+//     part over it and the part under it, and a part's end is its cheapest point by way and side as above, priced at
+//     its own height. On a level triangle the price is the same everywhere, so the end is the cheapest point exactly;
+//     on a sloped one another point of the part may cost less by up to the price times the part's rise, never more:
+//     every end's cost is that of a real point of the region. So an end on a floor a storey off the centre's (d
+//     yards off it) wins over one on a floor within e yards of it only where its way is shorter by more than
+//     heightPrice * (d - e).
 //   - The estimate is the straight distance to the centre less `greatest` (never below 0); when occupants or a front
 //     cut the region, the straight distance to its nearest point outside the occupants' discs plus that side's
-//     price (the band is not asked), taken through the node's interval. So a crowd or a front on the start's side
+//     price (the band and the height price are not asked: both only take ends away or add to them, so the estimate
+//     stays below every end's cost), taken through the node's interval. So a crowd or a front on the start's side
 //     does not open every place as near as the rim. The ends leave the list in the order of their cost, side prices
 //     included, and the first taken is the answer. A start inside the region answers the start, at no length,
 //     when no cheaper side lies nearer (with a front, a start behind the target pays `behind`, and a point beside
@@ -518,8 +535,8 @@ struct Region
 //     before the search); without pieces it is searched to the end of its piece like one that is not reachable.
 //     Settings::maxNodes and maxCost bound it as FindPath.
 //   - Limits as FindPath: LIMIT, TOO_LONG. BAD_INPUT for a bad start, a radius or band below 0, greatest below
-//     least, greatest above REGION_GREATEST_MOST, an occupant's apart or a side price below 0, or a value that is
-//     not finite.
+//     least, greatest above REGION_GREATEST_MOST, an occupant's apart, a side price or the height price below 0, or
+//     a value that is not finite.
 // Spread (PA.40 item 3) needs no chance here: the caller draws a radius per walk and passes it as least == greatest
 // or as a narrow annulus, and the occupants keep the ends of several walks apart.
 Answer FindRegion(dtNavMesh const& mesh, Settings const& settings, Place const& start, Region const& region,
@@ -544,6 +561,17 @@ PlaceFault JudgePlace(dtNavMesh const& mesh, Settings const& settings, Place con
 // What the entries into water of one way cost under the settings' rule (rule 6), in yards: `entries` of them, on a way
 // whose end lies in water or not. An answer's cost is its mapLength plus this.
 double WaterCost(Settings const& settings, std::size_t entries, bool endInWater);
+// The polygon a point stands on, in a box of the given half extents (Detour's order), passed by the filter: Detour's
+// findNearestPoly with two changes. Detour ranks every polygon straight under or over the point within its tile's climb
+// alike and keeps the first it meets; here the nearest of them wins, so a point between two floors less than the climb
+// apart takes its own. And a polygon within one cell (the tile's) of the point on the map and within the climb of it
+// in height counts as under it, as a corner path's points lie on its polygons' edges (pathing PA155: a walk's point
+// on its way's edge, on the ground 1 yd under its floor's mesh, took the water 2 yd under it, and its move found no
+// way). A ledge beyond the climb is not the point's floor where only its edge is that near: it ranks by its distance
+// (PA155: a bot on the floor beside a ledge 3 yd over it took the ledge). 0 when no polygon lies in the box; onPoly:
+// the closest point on it.
+dtPolyRef NearestPlace(dtNavMeshQuery const& query, float const* point, float const* extents,
+                       dtQueryFilter const& filter, float* onPoly);
 }  // namespace Acore::CornerPath
 
 #endif  // _ACORE_CORNER_PATH_H

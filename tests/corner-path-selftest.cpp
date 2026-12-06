@@ -3423,6 +3423,12 @@ double SidePrice(BuiltMesh const& mesh, Region const& region, XZ at, bool dearer
     return price;
 }
 
+// The height price of an end whose ground lies at h (Region::heightPrice, pathing PA155).
+double HeightPrice(Region const& region, double h)
+{
+    return region.heightPrice * std::fabs(h - static_cast<double>(region.centre[1]));
+}
+
 // Whether a floor point of the polygon lies in the region: annulus, band, occupants; within `slack` yards.
 bool InRegion(BuiltMesh const& mesh, Region const& region, dtPolyRef ref, XZ at, double slack)
 {
@@ -3509,7 +3515,7 @@ double RegionBest(BuiltMesh const& mesh, Reference& reference, Region const& reg
 {
     std::map<double, std::vector<Place>> byPrice;
     for (Place const& place : places)
-        byPrice[SidePrice(mesh, region, mesh.MapOf(place.pos))].push_back(place);
+        byPrice[SidePrice(mesh, region, mesh.MapOf(place.pos)) + HeightPrice(region, place.pos[1])].push_back(place);
     double best = std::numeric_limits<double>::infinity();
     for (auto const& group : byPrice)
     {
@@ -3608,9 +3614,12 @@ std::string JudgeRegion(RegionQuestion const& q, Reference& reference, Answer co
     {
         if (!InRegion(*q.mesh, q.region, endPoly, end, slack))
             return "the end lies outside the region: " + told;
-        if (got.endPrice < SidePrice(*q.mesh, q.region, end, false, slack) - 1e-6 ||
-            got.endPrice > SidePrice(*q.mesh, q.region, end, true, slack) + 1e-6)
-            return "the end's price is not its side's: " + told;
+        // the height's price at the end's ground, as the search worked its height out (within a thousandth of a yard)
+        double const height = HeightPrice(q.region, GroundAt(*q.mesh, endPoly, end));
+        double const heightSlack = 1e-6 + q.region.heightPrice * 1e-3;
+        if (got.endPrice < SidePrice(*q.mesh, q.region, end, false, slack) + height - heightSlack ||
+            got.endPrice > SidePrice(*q.mesh, q.region, end, true, slack) + height + heightSlack)
+            return "the end's price is not its side's and its height's: " + told;
         if (!(std::fabs(own - got.cost) <= 0.01))
             return "the reference's way to the end costs " + Num(own) + ": " + told;
         if (got.cost > sampled + 0.01)
@@ -5903,6 +5912,52 @@ int Run(Options const& options)
               << " failed (the meshes as Detour built them, the judge on answers written by hand, the reference "
                  "answer)\n";
 
+    // ----- places (NearestPlace, pathing PA155): two floors 1 yd apart, both within the climb of a point between
+    // them. Detour ranks the two alike and takes the one it meets first, the same for both points; the place takes
+    // the floor nearer in height. The upper floor ends at x = 10 over the lower: a point a twentieth of a yard past
+    // its edge (within the cell) is under it as well. A ledge 2 yd over a floor (beyond the climb) begins 2 yd past the
+    // floor's end: a point on the floor's height a twentieth of a yard short of the ledge takes the floor 1.95 yd off,
+    // not the ledge whose edge only is within the cell (a bot beside a ledge, PA155).
+    {
+        MeshPlan plan("places", 64, 2000.0f, 0.0f, 3000.0f);
+        int const low = plan.Rect(0, 0, 20, 10, 0);
+        int const high = plan.Rect(0, 0, 10, 10, 1);
+        int const beside = plan.Rect(0, 20, 10, 30, 0);
+        plan.Rect(12, 20, 20, 30, 2);
+        std::unique_ptr<BuiltMesh> const built = plan.Build();
+        std::unique_ptr<dtNavMeshQuery, decltype(&dtFreeNavMeshQuery)> query(dtAllocNavMeshQuery(),
+                                                                             dtFreeNavMeshQuery);
+        bool const ready = built && query && dtStatusSucceed(query->init(built->nav, 64));
+        Check(ready, "places: the mesh is built");
+        if (ready)
+        {
+            dtQueryFilter const& filter = FilterOf(FilterKind::BOTS);
+            float const extents[3] = {3.0f, 5.0f, 3.0f};
+            dtPolyRef detour[2] = {0, 0};
+            int i = 0;
+            for (auto const& [h, want] : {std::pair{0.3f, low}, std::pair{0.7f, high}})
+            {
+                float const point[3] = {built->origin[0] + 5.0f, built->origin[1] + h, built->origin[2] + 5.0f};
+                float onPoly[3];
+                dtPolyRef const ref = NearestPlace(*query, point, extents, filter, onPoly);
+                Check(ref == built->polys[static_cast<std::size_t>(want)] && std::fabs(onPoly[1] - point[1]) < 0.5f,
+                      "places: a point " + Num(h) + " yd over the lower floor takes the " +
+                          (want == low ? "lower" : "upper") + " one");
+                query->findNearestPoly(point, extents, &filter, &detour[i++], onPoly);
+            }
+            Check(detour[0] == detour[1], "places: Detour takes one floor for both points (the case tells the rules "
+                                          "apart)");
+            float const edge[3] = {built->origin[0] + 10.05f, built->origin[1] + 0.7f, built->origin[2] + 5.0f};
+            float onPoly[3];
+            Check(NearestPlace(*query, edge, extents, filter, onPoly) == built->polys[static_cast<std::size_t>(high)],
+                  "places: a point 0.05 yd past the upper floor's edge, 0.3 yd under it, takes the upper floor");
+            float const ledge[3] = {built->origin[0] + 11.95f, built->origin[1], built->origin[2] + 25.0f};
+            Check(NearestPlace(*query, ledge, extents, filter, onPoly) ==
+                      built->polys[static_cast<std::size_t>(beside)],
+                  "places: a point on the floor's height 0.05 yd short of a ledge 2 yd over it takes the floor");
+        }
+    }
+
     // ----- regions (FindRegion, pathing PA.40): a walk ends anywhere in a region round its target, found by the
     // search. A field of 40 x 40 yd in cells of 10 yd, far from the map's origin: cell (2, 2) is a block (a counter:
     // its middle is off the mesh), (1, 1) a pond, and over (0, 3) lies a deck at h = 6, reached by a ramp in place of
@@ -5984,6 +6039,17 @@ int Run(Options const& options)
             // one occupant fills the whole region: the reachable point nearest the centre is the centre
             Region taken = around(35, 5, 1, 0, 3);
             taken.occupants = {occupant(35, 5, 4.0)};
+            // two floors in the band (pathing PA155): a target on the deck, the floor under it the shorter walk; the
+            // height price takes the deck's end, without it the floor under wins
+            Region stacked = around(5, 35, 6.0f, 0, 2);
+            stacked.below = 7.0;
+            Region stackedPriced = stacked;
+            stackedPriced.heightPrice = 20.0;
+            // a target raised over its only floor (an auctioneer behind a raised counter): the end it has without the
+            // price ("open floor"), dearer by the price times the height
+            Region raised = around(35, 5, 2.5f, 0, 3);
+            raised.below = 3.0;
+            raised.heightPrice = 20.0;
             std::vector<RegionCase> regionCases = {
                 {"open floor", sw, around(35, 5, 1, 0, 3), Status::FOUND, 27.0, 32.0, 5.0},
                 {"a ring", sw, around(35, 14, 1, 4, 4), Status::FOUND, std::sqrt(981.0) - 4.0, nan, nan},
@@ -6002,6 +6068,11 @@ int Run(Options const& options)
                 {"an island", sw, around(62, 2, 0, 0, 1), Status::SHORT, std::hypot(35.0, 3.0), 40.0, 2.0},
                 {"no floor in the band", sw, band, Status::SHORT, 30.0, 35.0, 5.0},
                 {"every point taken", sw, taken, Status::SHORT, 30.0, 35.0, 5.0},
+                {"two floors in the band", sw, stacked, Status::FOUND, 28.0, 5.0, 33.0, WaterRule::FLAT,
+                 mesh.polys[static_cast<std::size_t>(cell[0][3])]},
+                {"two floors in the band, priced by height", sw, stackedPriced, Status::FOUND, -1.0, nan, nan,
+                 WaterRule::FLAT, mesh.polys[static_cast<std::size_t>(deck)]},
+                {"a raised target, priced by height", sw, raised, Status::FOUND, -1.0, 32.0, 5.0},
             };
             for (WaterRule rule : {WaterRule::FLAT, WaterRule::AT_MOST, WaterRule::HALVING, WaterRule::GOAL_FREE})
             {
@@ -6063,6 +6134,11 @@ int Run(Options const& options)
             Check(AskRegion(bad).status == Status::BAD_INPUT, "regions/greatest above the most: BAD_INPUT");
             bad.region = around(35, 5, 0, 0, REGION_GREATEST_MOST);
             Check(AskRegion(bad).status != Status::BAD_INPUT, "regions/greatest at the most: taken");
+            bad.region = around(35, 5, 0, 0, 3);
+            bad.region.heightPrice = -1.0;
+            Check(AskRegion(bad).status == Status::BAD_INPUT, "regions/a height price below 0: BAD_INPUT");
+            bad.region.heightPrice = std::numeric_limits<double>::infinity();
+            Check(AskRegion(bad).status == Status::BAD_INPUT, "regions/a height price not finite: BAD_INPUT");
         }
     }
 

@@ -307,6 +307,7 @@ static Acore::CornerPath::Region CornerRegionOf(PathRegion const& region)
     out.facing = region.facing;
     out.beside = region.beside;
     out.behind = region.behind;
+    out.heightPrice = region.heightPrice;
     return out;
 }
 
@@ -904,12 +905,13 @@ namespace
 static bool CornerPlaceOf(dtNavMeshQuery const* query, float const* point, dtQueryFilter const& filter, dtPolyRef& ref,
                           float* onPoly, float bound = CORNER_PATH_PLACE_YARDS)
 {
-    // GetPolyByLocation's boxes: the low one first, and what it finds is the answer
+    // GetPolyByLocation's boxes: the low one first, and what it finds is the answer. Between two floors within the
+    // climb of the point, the nearer in height (CornerPath::NearestPlace; Detour's own query takes the first it meets)
     float extents[VERTEX_SIZE] = { 3.0f, 5.0f, 3.0f };
     for (int box = 0; box < 2; ++box)
     {
-        ref = INVALID_POLYREF;
-        if (dtStatusSucceed(query->findNearestPoly(point, extents, &filter, &ref, onPoly)) && ref != INVALID_POLYREF)
+        ref = Acore::CornerPath::NearestPlace(*query, point, extents, filter, onPoly);
+        if (ref != INVALID_POLYREF)
             return dtVdist(onPoly, point) <= bound;
 
         extents[1] = 50.0f;
@@ -1175,6 +1177,7 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
     _cornerSearch.nodes = answer.counters.nodesMade;
     _cornerSearch.mapYards = float(answer.mapLength);
     _cornerSearch.cost = float(answer.cost);
+    _cornerSearch.endFloor = answer.points.empty() ? 0.0f : answer.points.back().pos[1];
     if (hook)
     {
         auto const elapsed = std::chrono::steady_clock::now() - began;
