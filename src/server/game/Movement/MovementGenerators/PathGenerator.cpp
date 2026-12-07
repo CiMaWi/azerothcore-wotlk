@@ -288,9 +288,11 @@ static constexpr float MOVED_TOP_REACH_YARDS = 50.0f;
 
 // The moving floors (pathing PA.42 item 4): the kinds of the map's moving floors that are away from their rest now
 // (Battleground::GetMovingFloorsAway), 0 on a map that is no battleground's. On a battleground's map only on its thread.
+// A battleground's base map (MapInstanced, instance id 0: the route check's and the tools' map) is no BattlegroundMap
+// and has no moving floor away.
 static uint16 MovingFloorsAway(Map const* map)
 {
-    BattlegroundMap const* bgMap = map ? map->ToBattlegroundMap() : nullptr;
+    BattlegroundMap const* bgMap = map && map->GetInstanceId() ? map->ToBattlegroundMap() : nullptr;
     Battleground const* bg = bgMap ? bgMap->GetBG() : nullptr;
     return bg ? bg->GetMovingFloorsAway() : 0;
 }
