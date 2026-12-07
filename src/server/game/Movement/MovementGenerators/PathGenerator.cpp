@@ -1237,6 +1237,8 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
         settings.maxCost = _lengthLimit;
         settings.waterEntryPenalty = 0.0;
     }
+    else if (_costLimit > 0.0f)
+        settings.maxCost = _costLimit;
 
     void (*const hook)(CornerSearch const&) = CornerSearchHook;
     std::chrono::steady_clock::time_point began;

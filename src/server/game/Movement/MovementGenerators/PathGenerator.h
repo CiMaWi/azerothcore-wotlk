@@ -125,6 +125,9 @@ class PathGenerator
         // The longest way the caller wants, in yards (flee, charge, a random walk): the corner search's cost bound
         // (CornerSearch, below), on the world's mesh and on a deck's.
         void SetPathLengthLimit(float distance) { _lengthLimit = distance; }
+        // The dearest way the caller wants in the search's cost, the water's entry price kept (an approach's bound,
+        // pathing PA115e); a length limit stands before it
+        void SetPathCostLimit(float cost) { _costLimit = cost; }
         void SetUseRaycast(bool useRaycast) { _useRaycast = useRaycast; }
         // Replace the active filter's exclude bitmask. Caller may pass
         // a single NavTerrain or an OR'd combination (NavTerrain values
@@ -354,6 +357,7 @@ class PathGenerator
         bool _vesselAnswer = false;                       // the last CalculatePath was a vessel's deck's
         CornerSearch _cornerSearch;                       // the last CalculatePath's (GetCornerSearch)
         float _lengthLimit = 0.0f;                        // SetPathLengthLimit's yards; 0: none
+        float _costLimit = 0.0f;                          // SetPathCostLimit's cost; 0: none
 
         dtQueryFilterExt _filter;  // use single filter for all movements, update it when needed
 
