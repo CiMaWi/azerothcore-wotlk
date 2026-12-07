@@ -2497,6 +2497,64 @@ BendMesh MakeBend(std::string name, int steps)
     return m;
 }
 
+// A ramp that winds round one vertex (PA.44: the spiral fans of map 571): five triangles round v (10, 10), each a
+// quarter turn on from the one before and higher at its outer corners, so p5 lies over p1 and the fan spans 450 deg.
+// The way from p1 to p5 goes round v through p2, p3 and p4 and bends there by more than a half turn.
+//
+//   z=20        N        N: (10, 20), at h 1 in p1 and p2, at h 5 in p5
+//             / | \      E: (20, 10), at h 0 in p1, at h 4 in p4 and p5
+//   z=10    W---v---E    p1 (v, E, N) north-east, p2 north-west, p3 south-west, p4 south-east,
+//             \ | /      p5 (v, E, N) over p1
+//   z=0         S
+//      x=0     10   20
+struct SpiralMesh
+{
+    std::unique_ptr<BuiltMesh> mesh;
+    int p1, p2, p3, p4, p5;
+};
+
+SpiralMesh MakeSpiral()
+{
+    MeshPlan plan("spiral", 32, 0.0f, 0.0f, 0.0f);
+    SpiralMesh m;
+    m.p1 = plan.Poly({{10, 10, 0}, {20, 10, 0}, {10, 20, 1}});
+    m.p2 = plan.Poly({{10, 10, 0}, {10, 20, 1}, {0, 10, 2}});
+    m.p3 = plan.Poly({{10, 10, 0}, {0, 10, 2}, {10, 0, 3}});
+    m.p4 = plan.Poly({{10, 10, 0}, {10, 0, 3}, {20, 10, 4}});
+    m.p5 = plan.Poly({{10, 10, 0}, {20, 10, 4}, {10, 20, 5}});
+    m.mesh = plan.Build();
+    return m;
+}
+
+// A doorway seen edge-on from close by (PA.44: a no-way pair of map 571): the sliver s lies between the wall line
+// z = 20 and the doorway (0, 21)-(300, 20), which meets that line at (300, 20) at a slope of 1/300. The way from c
+// turns at r (301, 20), a yard on along the line and 0.0033 yd beside the doorway's line, and goes on through b into s.
+//
+//   z=30   +------------------------------------+------+
+//          |                  b                 |      |
+//   z=21   +  .   .   .   .   .   .   .   .     |  c   |
+//          |        s                       .  .|      |
+//   z=20   +---------------------------------+--r      |
+//                                                |      |
+//   z=10                                         +------+
+//         x=0                               300 301    320
+struct EdgeOnMesh
+{
+    std::unique_ptr<BuiltMesh> mesh;
+    int s, b, c;
+};
+
+EdgeOnMesh MakeEdgeOn()
+{
+    MeshPlan plan("edge-on", 512, 0.0f, 0.0f, 0.0f);
+    EdgeOnMesh m;
+    m.s = plan.Poly({{0, 20, 0}, {300, 20, 0}, {0, 21, 0}});
+    m.b = plan.Poly({{0, 21, 0}, {300, 20, 0}, {301, 20, 0}, {301, 30, 0}, {0, 30, 0}});
+    m.c = plan.Poly({{301, 10, 0}, {301, 20, 0}, {301, 30, 0}, {320, 30, 0}, {320, 10, 0}});
+    m.mesh = plan.Build();
+    return m;
+}
+
 // A field with a block the bots' filter leaves out (magma and steep ground), a strip of slime that parts the field
 // from the land j1/j2, and an island:
 //
@@ -4203,6 +4261,10 @@ int Run(Options const& options)
     for (RingMesh const& ring : ringMeshes)
         meshes.push_back(ring.mesh.get());
     meshes.push_back(flight.mesh.get());
+    SpiralMesh const spiral = MakeSpiral();
+    EdgeOnMesh const edgeOn = MakeEdgeOn();
+    meshes.push_back(spiral.mesh.get());
+    meshes.push_back(edgeOn.mesh.get());
     for (BuiltMesh const* mesh : meshes)
         if (!mesh)
         {
@@ -4696,6 +4758,41 @@ int Run(Options const& options)
         double const cost = 2.0 * std::sqrt(13.0) + 8.0;
         add(Way(m.name + "/round the corner, down the side into e", m, from, into).Costs(cost).Points(4).ByHand());
         add(Way(m.name + "/out of e, up the side round the corner", m, into, from).Costs(cost).Points(4).ByHand());
+    }
+
+    // a spiral fan: the way from p1 round v into p5, over p1, bends at v by more than a half turn (PA.44)
+    {
+        BuiltMesh const& m = *spiral.mesh;
+        Place const low = At(m, spiral.p1, 16, 12, 0.2f);
+        Place const high = At(m, spiral.p5, 12, 16, 3.8f);
+        add(Way("spiral/up round the vertex onto the floor above", m, low, high)
+                .Costs(2.0 * std::sqrt(40.0))
+                .Turns({{10, 10}}));
+        add(Way("spiral/down round the vertex onto the floor below", m, high, low)
+                .Costs(2.0 * std::sqrt(40.0))
+                .Turns({{10, 10}}));
+    }
+
+    // a doorway edge-on: from c round r through b into the sliver s, to a place on the wall line and one off it;
+    // and back (PA.44)
+    {
+        BuiltMesh const& m = *edgeOn.mesh;
+        Place const from = At(m, edgeOn.c, 310, 15);
+        Place const onLine = At(m, edgeOn.s, 200, 20);
+        Place const offLine = At(m, edgeOn.s, 100, 20.2f);
+        double const toCorner = std::sqrt(106.0);
+        add(Way("edge-on/round the corner into the sliver, along the wall", m, from, onLine)
+                .Costs(toCorner + 101.0)
+                .Turns({{301, 20}}));
+        add(Way("edge-on/round the corner into the sliver, beside the wall", m, from, offLine)
+                .Costs(toCorner + std::sqrt(40401.04))
+                .Turns({{301, 20}}));
+        add(Way("edge-on/out of the sliver round the corner, from the wall", m, onLine, from)
+                .Costs(toCorner + 101.0)
+                .Turns({{301, 20}}));
+        add(Way("edge-on/out of the sliver round the corner, from beside the wall", m, offLine, from)
+                .Costs(toCorner + std::sqrt(40401.04))
+                .Turns({{301, 20}}));
     }
 
     // tiles: doorways that cover part of an edge, and corners that only one tile has
