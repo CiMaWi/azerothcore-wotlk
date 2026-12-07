@@ -13,7 +13,8 @@
  */
 
 // The stage `classes` after PA.31 (MeshClasses.h): built faces cut into face files, judged, and compared with what the
-// rules mean. A step is a join, never a class: a riser keeps its class by slope and is checked by its kept joins.
+// rules mean. An accepted riser is floor by rule 5 (the step face) and the file exports no joins: the test reads
+// Step's kept rows from the stage's stats (Stats::pairs) as the joins and checks each riser by them.
 //   1. stairs between two real floors: 100 steps with shared corners and with risers standing on the treads 0.01 yd
 //      apart (every riser a join, every tread held by the steps down from the landing), risers of 1.2 yd (no join:
 //      the treads under the landing are no way up), nosings with the first riser sunk into the ground, a spiral
@@ -68,6 +69,7 @@ using MeshFaces::Source;
 
 int passed = 0;
 int failed = 0;
+std::size_t exportedJoins = 0; // joins the stage itself put into a Classes: none since rule 5
 
 void check(bool ok, std::string const& what)
 {
@@ -107,7 +109,7 @@ struct World
 enum Tag
 {
     T_ANY,   // not checked (random boxes, terrain between the cases)
-    T_RISER, // steep or none by slope, unchanged, with a kept join
+    T_RISER, // steep or none by slope, floor by rule 5, with a kept join
     T_HILL,  // floor by rule hillside
     T_NONE,  // none by slope, unchanged, without a kept join
     T_STEEP, // steep by slope, unchanged, without a kept join
@@ -833,6 +835,12 @@ Judged Classify(FaceFile const& own, std::vector<FaceFile const*> const& around,
     in.marks = marks;
     Judged j;
     MeshClasses::classify(in, j.classes, j.stats);
+    // the stage exports no joins; the kept rows of Step's pairing, in the order the file's joins had, stand in
+    exportedJoins += j.classes.joins.size();
+    j.classes.joins.clear();
+    for (MeshClasses::Paired const& p : j.stats.pairs)
+        if (p.kept)
+            j.classes.joins.push_back(p.join);
     return j;
 }
 
@@ -901,6 +909,10 @@ void CheckKept(Scene const& scene, FaceFile const& file, Judged const& j, Kept& 
         at[KeyOf(file, i)] = i;
     std::multimap<std::uint32_t, MeshClasses::Paired const*> of;
     std::size_t keptRows = 0;
+    std::set<std::uint32_t> keptRisers;
+    for (MeshClasses::Paired const& pair : st.pairs)
+        if (pair.kept)
+            keptRisers.insert(pair.join.riser);
     for (std::size_t k = 0; k < st.pairs.size(); ++k)
     {
         MeshClasses::Paired const& pair = st.pairs[k];
@@ -908,8 +920,12 @@ void CheckKept(Scene const& scene, FaceFile const& file, Judged const& j, Kept& 
         ++kept.joins;
         float const rise0 = join.upperZ0 - join.lowerZ0;
         float const rise1 = join.upperZ1 - join.lowerZ1;
-        bool ok = join.riser < file.Faces() && j.classes.rule[join.riser] == MeshClasses::RULE_UNCHANGED &&
-                  j.classes.rcls[join.riser] == file.cls[join.riser] && std::max(rise0, rise1) >= 0.0199f &&
+        // a riser with a kept row is floor by rule 5; one whose rows are all refused keeps its class by slope
+        bool const step = keptRisers.count(join.riser) != 0;
+        bool ok = join.riser < file.Faces() &&
+                  j.classes.rule[join.riser] == (step ? MeshClasses::RULE_STEP : MeshClasses::RULE_UNCHANGED) &&
+                  j.classes.rcls[join.riser] == (step ? MeshFaces::CLASS_FLOOR : file.cls[join.riser]) &&
+                  std::max(rise0, rise1) >= 0.0199f &&
                   std::min(rise0, rise1) <= 1.0701f && pair.lowerPatch < st.floorPatches.size() &&
                   pair.upperPatch < st.floorPatches.size() && (k == 0 || st.pairs[k - 1].join.riser <= join.riser);
         if (ok)
@@ -1062,9 +1078,9 @@ void TestCases(std::string const& writeDir)
         switch (t.tag)
         {
             case T_RISER:
-                // a step is a join, not a class: the riser keeps its class by slope
+                // steep or none by slope; with its kept join the step face is floor by rule 5
                 asBuilt = by == MeshFaces::CLASS_NONE || by == MeshFaces::CLASS_STEEP;
-                ok = got == std::pair<int, int> { by, MeshClasses::RULE_UNCHANGED } && joined;
+                ok = got == std::pair<int, int> { MeshFaces::CLASS_FLOOR, MeshClasses::RULE_STEP } && joined;
                 break;
             case T_HILL:
                 asBuilt = by == MeshFaces::CLASS_STEEP;
@@ -1108,10 +1124,14 @@ void TestCases(std::string const& writeDir)
     check(st.stepUnjudged == 0 && st.hillsideUnjudged == 0 && st.rimFaces == 0 && st.patchesRim == 0 &&
               st.joinsRim == 0,
           "cases: nothing is unjudged when all is given");
-    check(st.stepPair > 0 && st.ruleFaces[5] == 0 && st.ruleFaces[MeshClasses::RULE_NO_WAY_UP] > 0 &&
-              st.joinsKept == whole.classes.joins.size() && st.joinsKept + st.joinsRefused == st.pairs.size() &&
-              st.joinsRefused > 0,
-          "cases: rule 5 sets no face, rule 6 does, and the pairing's rows are kept or refused (" +
+    std::set<std::uint32_t> stepFaces;
+    for (MeshClasses::Join const& j : whole.classes.joins)
+        stepFaces.insert(j.riser);
+    check(st.stepPair > 0 && !stepFaces.empty() && st.ruleFaces[MeshClasses::RULE_STEP] == stepFaces.size() &&
+              st.ruleFaces[MeshClasses::RULE_NO_WAY_UP] > 0 && st.joinsKept == whole.classes.joins.size() &&
+              st.joinsKept + st.joinsRefused == st.pairs.size() && st.joinsRefused > 0,
+          "cases: rule 5 sets the risers with a kept row, rule 6 sets faces, and the pairing's rows are kept or "
+          "refused (" +
               std::to_string(st.ruleFaces[5]) + " faces by rule 5, " +
               std::to_string(st.ruleFaces[MeshClasses::RULE_NO_WAY_UP]) + " by rule 6, " +
               std::to_string(st.joinsKept) + " rows kept, " + std::to_string(st.joinsRefused) + " refused of " +
@@ -1391,7 +1411,8 @@ void TestRim()
                  group[KeyOf(west, j.lowerFace)] == G_TREAD && j.upperOwner == OwnerOf(east) &&
                  j.upperFace < east.Faces() && group[KeyOf(east, j.upperFace)] == G_UPPER &&
                  std::fabs(j.lowerZ0 - 0.6f) < 1e-3f && std::fabs(j.upperZ1 - 1.0f) < 1e-3f;
-        check(ok && rows(east, eastWith, G_RISER, { NONE, 0, 0, -1 }) &&
+        // with the tread loaded the riser is the step face (rule 5); alone it keeps its class by slope
+        check(ok && rows(east, eastWith, G_RISER, { FLOOR, MeshClasses::RULE_STEP, 0, -1 }) &&
                   rows(east, eastAlone, G_RISER, { NONE, 0, 1, -1 }) &&
                   rows(east, eastWith, G_UPPER, { FLOOR, 0, 0, MeshClasses::HELD }),
               "rim: the riser's tile keeps the join to the tread in the other tile's file, and none without it (" +
@@ -1563,11 +1584,11 @@ void TestMarks()
         std::uint32_t const p = j.stats.floorPatch[face];
         return p < j.stats.floorPatches.size() ? j.stats.floorPatches[p] : MeshClasses::FloorPatch();
     };
-    check(c.cls[riser] == floor && c.rcls[riser] == all.cls[riser] && c.rcls[riser] != floor &&
-              c.rule[riser] == MeshClasses::RULE_UNCHANGED && c.mark[riser] == 0 && !joinsAt(c, riser).empty() &&
+    check(c.cls[riser] == floor && all.cls[riser] != floor && c.rcls[riser] == floor &&
+              c.rule[riser] == MeshClasses::RULE_STEP && c.mark[riser] == 0 && !joinsAt(c, riser).empty() &&
               joinsAt(c, riser) == joinsAt(plain.classes, riser) && c.joins.size() == plain.classes.joins.size(),
-          "marks: a floor mark on a riser sets its final class; the rules' class stays its slope's and its joins "
-          "stay (" + std::to_string(joinsAt(c, riser).size()) + ")");
+          "marks: a floor mark on a riser leaves it the floor rule 5 makes it, and its joins stay (" +
+              std::to_string(joinsAt(c, riser).size()) + ")");
     check(c.cls[ground] == none && c.rcls[ground] == floor && c.rule[ground] == MeshClasses::RULE_UNCHANGED &&
               c.mark[ground] == 1 && patchOf(marked, ground).held == MeshClasses::HELD &&
               patchOf(marked, ground).real,
@@ -1802,8 +1823,8 @@ void TestFile()
     wrong.rule[0] = 5;
     wrong.rcls[0] = MeshFaces::CLASS_FLOOR;
     wrong.cls[0] = MeshFaces::CLASS_FLOOR;
-    check(!MeshClasses::serialize(wrong, bytes2, error) && error.compare(0, 9, "bad-class") == 0,
-          "file: rule 5, the step as a class, is no longer written (" + error + ")");
+    check(MeshClasses::serialize(wrong, bytes2, error),
+          "file: rule 5, the step face, is written as floor (" + error + ")");
     // the joins section: a row dropped from the bytes, rows out of order, a riser that is no face
     b = bytes;
     if (b.size() > 56)
@@ -1881,6 +1902,8 @@ int main(int argc, char** argv)
     for (int k = 0; k < 20; ++k)
         TestSeed(seed + std::uint64_t(k), k % 5 == 0 ? 0 : k % 5 == 1 ? 1 : 2);
     TestFile();
+    check(exportedJoins == 0, "the stage exports no joins: a kept riser is the step face (" +
+                                  std::to_string(exportedJoins) + ")");
     std::cout << "mesh-classes: " << passed << " passed, " << failed << " failed\n";
     return failed ? 1 : 0;
 }
