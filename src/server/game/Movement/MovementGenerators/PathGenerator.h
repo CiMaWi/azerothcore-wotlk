@@ -133,6 +133,10 @@ class PathGenerator
         // a single NavTerrain or an OR'd combination (NavTerrain values
         // implicitly convert through uint16).
         void SetExcludeFlags(uint16 flags) { _filter.setExcludeFlags(flags); }
+        // The Detour query this generator's world searches use instead of its map's own, which serves the map's thread
+        // alone (Detour gives a query no thread promise): a caller that searches the same mesh on threads of its own
+        // gives each thread its own query on that mesh (mod-playerbots' route check pairs threads=N, pathing PA.44).
+        void SetNavMeshQuery(dtNavMeshQuery const* navMeshQuery) { _navMeshQuery = navMeshQuery; }
 
         // The search on a vessel's mesh (MMapMgr::GetVesselNavMesh), the only one: vessel mode wraps it with the turn
         // from the world into the vessel's coordinates and back, a probe calls it with a query of its own. start,
