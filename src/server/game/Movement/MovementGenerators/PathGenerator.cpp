@@ -1569,10 +1569,23 @@ PathGenerator::WalkEnds PathGenerator::NearestByWalk(Map const* map, G3D::Vector
     answer.nodes = nearest.counters.nodesMade;
     uint32 untold = 0;
     if (nearest.status == CP::Status::LIMIT && TellCutSearch(untold))
+    {
+        // the end places too, the first NAMED_ENDS of them, in BuildCornerPath's "(x, y, z)" style, so that a parser
+        // reads both lines alike (pathing PA115e: where searches hit the node limit, with both ends)
+        std::size_t constexpr NAMED_ENDS = 8;
+        std::string endPlaces;
+        for (std::size_t i = 0; i < places.size() && i < NAMED_ENDS; ++i)
+        {
+            G3D::Vector3 const& end = ends[indexOf[i]];
+            endPlaces += Acore::StringFormat("{}({}, {}, {})", i ? ", " : "", end.x, end.y, end.z);
+        }
+        if (places.size() > NAMED_ENDS)
+            endPlaces += Acore::StringFormat(" +{} more", places.size() - NAMED_ENDS);
         LOG_ERROR("movement",
                   "PathGenerator::NearestByWalk: corner search for {} ends cut at {} nodes on map {} from ({}, {}, {}) "
-                  "(the caller's unit is not known here); {} cut searches untold before",
-                  places.size(), nearest.counters.nodesMade, map->GetId(), from.x, from.y, from.z, untold);
+                  "to {} (the caller's unit is not known here); {} cut searches untold before",
+                  places.size(), nearest.counters.nodesMade, map->GetId(), from.x, from.y, from.z, endPlaces, untold);
+    }
     if (nearest.status != CP::Status::FOUND && nearest.status != CP::Status::NO_CONNECTION)
     {
         answer.known = false;  // the node limit before any end: nothing is known
