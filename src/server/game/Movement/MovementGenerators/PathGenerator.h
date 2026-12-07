@@ -25,27 +25,25 @@
 #include "MoveSplineInitArgs.h"
 #include "SharedDefines.h"
 #include <G3D/Vector3.h>
+#include <vector>
 
+class Map;
 class Unit;
 class WorldObject;
 
-// 74*4.0f=296y number_of_points*interval = max_path_len
-// this is way more than actual evade range
-// I think we can safely cut those down even more
-#ifdef MOD_PLAYERBOTS
-// Bots travel long-distance to quests; the default 74-poly cap forces
-// repeated re-pathfinding mid-route and produces partial paths short of
-// the destination. 148 covers most quest movements end-to-end.
-#define MAX_PATH_LENGTH         148
-#define MAX_POINT_PATH_LENGTH   148
-#else
-#define MAX_PATH_LENGTH         74
-#define MAX_POINT_PATH_LENGTH   74
-#endif
+// The most nodes one corner search makes before it answers with its limit's word (CornerPath.h, Settings::maxNodes):
+// the same bound for bots, creatures, pets and players, and every search it cuts is told with its unit and place
+// (pathing PA.42 item 1, the user 2026-12-06; PathGenerator.cpp, TellCutSearch). A search of 405,536 nodes held a
+// map thread for 1.17 s (PA146, Kharanos), so the bound keeps one search near a third of a second at worst.
+inline constexpr std::size_t CORNER_PATH_MAX_NODES = 100000;
+// Yards that every entry into water adds to the cost of a corner search's way (pathing PA.23, item 3)
+inline constexpr double CORNER_PATH_WATER_ENTRY_YARDS = 40.0;
+// How far from its polygon a corner search's start or end may lie (pathing PA107: today's bound)
+inline constexpr float CORNER_PATH_PLACE_YARDS = 7.0f;
 
+// The most yards between two points of a world path between its turns (PathGenerator::CornerSearch); callers count
+// on that step (chase's ShortenPathUntilDist, the flee's slope check)
 #define SMOOTH_PATH_STEP_SIZE   4.0f
-#define SMOOTH_PATH_SLOP        0.3f
-#define DISALLOW_TIME_AFTER_FAIL    3 // secs
 #define VERTEX_SIZE       3
 #define INVALID_POLYREF   0
 
@@ -61,6 +59,31 @@ enum PathType
     PATHFIND_FARFROMPOLY_START = 0x40,   // start position is far from the mmap poligon
     PATHFIND_FARFROMPOLY_END   = 0x80,   // end positions is far from the mmap poligon
     PATHFIND_FARFROMPOLY       = PATHFIND_FARFROMPOLY_START | PATHFIND_FARFROMPOLY_END, // start or end positions are far from the mmap poligon
+    // a region search reached no point of its region: the way to the reachable floor point nearest its centre
+    PATHFIND_SHORT_OF_REGION   = 0x100,
+};
+
+// A walk's goal as a region round a target (pathing PA.40; Acore::CornerPath::Region, which says which floor points
+// belong to it). World positions (x, y, z); distances on the map, in yards.
+struct PathRegion
+{
+    struct Occupant
+    {
+        G3D::Vector3 at;    // a unit that stands or is headed there, on the target's floor
+        float apart = 0.0f; // no end nearer to it than this
+    };
+
+    G3D::Vector3 centre;  // the target's place; it need not lie on the floor
+    float least = 0.0f;   // the annulus round the centre; least == greatest is a ring
+    float greatest = 0.0f;
+    float below = 0.0f;   // the band: the end's floor height within centre.z - below .. centre.z + above
+    float above = 0.0f;
+    std::vector<Occupant> occupants;
+    bool front = false;   // a target with a front (a creature): an end beside it costs `beside` yards more, one
+    float facing = 0.0f;  // behind it `behind` more; facing is the game's orientation
+    float beside = 0.0f;
+    float behind = 0.0f;
+    float heightPrice = 0.0f;  // yards an end costs per yard of height off the centre: the target's floor (PA155)
 };
 
 class PathGenerator
@@ -73,6 +96,18 @@ class PathGenerator
         // return: true if new path was calculated, false otherwise (no change needed)
         bool CalculatePath(float destX, float destY, float destZ, bool forceDest = false);
         bool CalculatePath(float x, float y, float z, float destX, float destY, float destZ, bool forceDest);
+        // The way from x, y, z to any floor point of a region (pathing PA.40): one Acore::CornerPath::FindRegion on the
+        // map's whole mesh with its pieces and rims, as CalculatePath's corner search (CornerSearch, below; its hooks
+        // and its told row, with CornerSearch::region set). The way's end lies on the ground: no caller snaps it. It
+        // answers as CalculatePath does, and:
+        // - a point of the region reached: PATHFIND_NORMAL, GetActualEndPosition the end;
+        // - no point of it reachable: PATHFIND_NORMAL | PATHFIND_SHORT_OF_REGION, the way to the reachable floor point
+        //   nearest the centre on the map, whatever its height: the caller decides (a crowd: ask again without the
+        //   occupants; an end outside the band: the target is not reachable from here);
+        // - a start in the region: its own place, PATHFIND_NORMAL, two points;
+        // - no forced end, no vessel's deck (aboard there is no world floor to search), no ray; a map without tables
+        //   gives the line to the region's point nearest the start, as CalculatePath gives its line.
+        bool CalculateRegionPath(float x, float y, float z, PathRegion const& region);
         [[nodiscard]] bool IsInvalidDestinationZ(Unit const* target) const;
         [[nodiscard]] bool IsWalkableClimb(float const* v1, float const* v2) const;
         [[nodiscard]] bool IsWalkableClimb(float x, float y, float z, float destX, float destY, float destZ) const;
@@ -87,37 +122,40 @@ class PathGenerator
         // when set, it skips paths with too high slopes (doesn't work with StraightPath enabled)
         void SetSlopeCheck(bool checkSlope) { _slopeCheck = checkSlope; }
         void SetUseStraightPath(bool useStraightPath) { _useStraightPath = useStraightPath; }
-        void SetPathLengthLimit(float distance) { _pointPathLimit = std::min<uint32>(uint32(distance/SMOOTH_PATH_STEP_SIZE), MAX_POINT_PATH_LENGTH); }
+        // The longest way the caller wants, in yards (flee, charge, a random walk): the corner search's cost bound
+        // (CornerSearch, below), on the world's mesh and on a deck's.
+        void SetPathLengthLimit(float distance) { _lengthLimit = distance; }
+        // The dearest way the caller wants in the search's cost, the water's entry price kept (an approach's bound,
+        // pathing PA115e); a length limit stands before it
+        void SetPathCostLimit(float cost) { _costLimit = cost; }
         void SetUseRaycast(bool useRaycast) { _useRaycast = useRaycast; }
-        // Adjust per-terrain Detour traversal cost on the active query
-        // filter. Persists across CalculatePath calls until overwritten.
-        void SetNavTerrainCost(NavTerrain terrain, float cost)
-        {
-            _filter.setAreaCost(static_cast<uint8>(terrain), cost);
-        }
         // Replace the active filter's exclude bitmask. Caller may pass
         // a single NavTerrain or an OR'd combination (NavTerrain values
         // implicitly convert through uint16).
         void SetExcludeFlags(uint16 flags) { _filter.setExcludeFlags(flags); }
-        // On, the world's search uses the map's wide query (MMapData::GetWideNavMeshQuery: a node pool that spans a
-        // long walk); off, the map's query of 1,024 nodes, every caller's default. Set before CalculatePath; no effect
-        // on a vessel's search, which has its own query.
-        void SetWideSearch(bool wide);
+        // The Detour query this generator's world searches use instead of its map's own, which serves the map's thread
+        // alone (Detour gives a query no thread promise): a caller that searches the same mesh on threads of its own
+        // gives each thread its own query on that mesh (mod-playerbots' route check pairs threads=N, pathing PA.44).
+        void SetNavMeshQuery(dtNavMeshQuery const* navMeshQuery) { _navMeshQuery = navMeshQuery; }
 
         // The search on a vessel's mesh (MMapMgr::GetVesselNavMesh), the only one: vessel mode wraps it with the turn
         // from the world into the vessel's coordinates and back, a probe calls it with a query of its own. start,
-        // end and points are passenger offsets. What it answers where the world's search would look at the world
-        // or leave the mesh is said at BuildVesselPath. No path leaves points empty. The query is not thread
-        // safe: one per caller's thread.
+        // end and points are passenger offsets. It is the corner search on the deck's mesh (pathing PA115d2), which
+        // has no tables and needs none; what it answers where the world's search would look at the world or leave
+        // the mesh is said at BuildVesselPath. lengthLimit is the longest way wanted in yards (SetPathLengthLimit),
+        // 0 for none. No path leaves points empty. The query is not thread safe: one per caller's thread.
         static PathType FindVesselPath(dtNavMesh const* navMesh, dtNavMeshQuery const* navMeshQuery, dtQueryFilterExt const& filter,
                                        G3D::Vector3 const& start, G3D::Vector3 const& end, Movement::PointsArray& points,
-                                       uint32 pointPathLimit = MAX_POINT_PATH_LENGTH, bool useStraightPath = false, bool useRaycast = false);
+                                       float lengthLimit = 0.0f, bool useStraightPath = false, bool useRaycast = false);
 
         // Deck places on a vessel's mesh, in offsets, with the caller's query: the nearest deck point to an offset,
         // found by the search's two boxes (3 x 5 x 3 yd, then 3 x 50 x 3 yd); and a random deck point within a
         // radius of an offset and connected to it (Detour's findRandomPointAroundCircle from the offset's nearest
-        // polygon; random returns numbers in [0, 1), rand_norm when none is given). False when no deck polygon is
-        // near the offset.
+        // polygon; random returns numbers in [0, 1), rand_norm when none is given). Detour draws the point anywhere
+        // in a polygon its flood enters inside the circle, so on a polygon larger than the circle it can lie beyond
+        // the radius: such a point is pulled back along the straight line from the offset's deck point, to the
+        // radius or to where that line leaves the deck (pathing PA115d2). False when no deck polygon is near the
+        // offset.
         static bool FindVesselNearestPoint(dtNavMeshQuery const* navMeshQuery, dtQueryFilterExt const& filter, G3D::Vector3 const& offset, G3D::Vector3& point);
         static bool FindVesselRandomPoint(dtNavMeshQuery const* navMeshQuery, dtQueryFilterExt const& filter, G3D::Vector3 const& offset, float radius,
                                           G3D::Vector3& point, float (*random)() = nullptr);
@@ -125,6 +163,129 @@ class PathGenerator
         // Called, when set, with the time of each CalculatePath in microseconds, on the caller's thread. A module's
         // performance monitor sets it once at load, before the map threads run; unset, the cost is a null test.
         static void (*CalculatePathTimeHook)(uint32 microseconds);
+
+        // The corner search (pathing PA115a, PA115d1, PA.23). Every unit on a map whose mesh has its tables (a unit
+        // of the corner search: creature, pet, player, bot) gets its world path from one Acore::CornerPath::FindPath
+        // on the map's whole mesh: turns only at corners, water at CORNER_PATH_WATER_ENTRY_YARDS per entry, what the
+        // unit's filter leaves out is a wall. The filter's floor, the kinds of polygon it lets pass, has its pieces
+        // (MMAP::MeshTables::Floor), so two places that no way joins cost no search, whatever the filter. A vessel's
+        // deck has its own corner search (FindVesselPath); SetUseRaycast asks Detour's ray, which searches no way. A
+        // map without tables (path finding off) gives the straight line, as a map without a mesh. Detour's search is
+        // gone (pathing PA115d3): no corridor, no smoothing, no node pool of its own. What CalculatePath answers:
+        // - a way: PATHFIND_NORMAL, GetSearchStatus DT_SUCCESS. The points are the unit's place, the way's turns and
+        //   its end, with a point every SMOOTH_PATH_STEP_SIZE between two of them (SetUseStraightPath: none between)
+        //   at the mesh's height (Acore::NavHeights), then put on the ground by NormalizePath. Any length. With
+        //   forceDest the asked point replaces the last one (PATHFIND_NORMAL | PATHFIND_NOT_USING_PATH, as before).
+        // - a length limit (SetPathLengthLimit; pathing PA115d2) is the search's cost bound: the caller wants a way
+        //   of so many yards at most, so the search looks no further than that (Acore::CornerPath, rule 10) and
+        //   prices water at nothing, the bound being the way's length on the map. A way within it is answered as
+        //   any way. When none is: PATHFIND_NOPATH | PATHFIND_SHORT, GetSearchStatus DT_BUFFER_TOO_SMALL, and the two
+        //   points nobody may walk (before: a way of more points than the limit was a straight line and
+        //   PATHFIND_SHORT, which flee walked). The search's cost is then what lies within the limit, wherever the
+        //   end's floor leads: a random walk's point under a city's floor cost a search of the whole piece.
+        // - the slope check (SetSlopeCheck: a feared player's flee) reads the way's points once they are on the ground
+        //   (before: the smoothing read the mesh's heights, which may err by its tolerance at both ends of a step).
+        //   The way ends before its first step that is neither swum nor climbed (IsWalkableClimb); a first step too
+        //   steep is PATHFIND_NOPATH, GetSearchStatus DT_SLOPE_TOO_STEEP.
+        // - no way: PATHFIND_NOPATH and the two points of a shortcut, as a caller that reads points expects them;
+        //   nobody may walk them. Why: no polygon of the floor within CORNER_PATH_PLACE_YARDS of the start (nor, for
+        //   a bot, the steep polygon under it, pathing PA107) adds PATHFIND_FARFROMPOLY_START, none at the end
+        //   PATHFIND_FARFROMPOLY_END, and no search runs; the search's "no way joins the two" is GetSearchStatus
+        //   DT_PARTIAL_RESULT, its node limit DT_OUT_OF_NODES ("nothing is known"), bad input DT_INVALID_PARAM.
+        //   An end outside every tile of the map's mesh has no floor either: its FARFROMPOLY bit, no search (pathing
+        //   PA115b; before, a straight line). There is no partial way, for no unit.
+        // - the line instead of "no way" (pathing PA115d1): PATHFIND_NORMAL | PATHFIND_NOT_USING_PATH, two points, with
+        //   the FARFROMPOLY bits. A unit that is no bot gets it where the floor does not bind it: it can fly; or an
+        //   end has no place and it swims with both ends in liquid, or falls to a lower end; or the caller states the
+        //   place with forceDest (a script's point, a waypoint, an escort's path, home), and then the line ends at
+        //   the stated point itself. What picks its own point (chase, follow, flee, confused, random) gets "no way"
+        //   and orders nothing. A bot never gets the line: the module owns its swimming and flying (pathing PA115b).
+        // - water deeper than the bound: for a unit that is no bot, an end in liquid without a place stands on the
+        //   liquid polygon of its floor under it. The way then leads along the bed to under the point, and from the
+        //   water the line above goes on (before: the partial way to that polygon).
+        // One search per CalculatePath, on the caller's thread, with no lock: the mesh and its tables never change.
+        struct CornerSearch
+        {
+            WorldObject const* source = nullptr;  // the unit asked for (valid during the hook's call)
+            bool bot = false;                     // the unit is a bot (a headless player)
+            uint8 status = 0;                     // Acore::CornerPath::Status as a number; 0: no search ran
+            uint32 waterEntries = 0;
+            uint64 nodes = 0;         // search nodes made
+            uint32 microseconds = 0;  // the search alone; 0 while CornerSearchHook is unset
+            float mapYards = 0.0f;    // the way's length on the map
+            float cost = 0.0f;        // mapYards and the water entries' price
+            bool region = false;      // CalculateRegionPath's search (Acore::CornerPath::FindRegion)
+            float endFloor = 0.0f;    // a found way's end: the mesh's height there (the floor the search chose), before
+                                      // the ground lookup puts the end on the ground (pathing PA155)
+        };
+        // A unit of the corner search: its world paths are corner searches. And whether the last CalculatePath's
+        // answer is the world's: a vessel's deck answers by its own search, and a caller treats that answer as it
+        // always did (before any CalculatePath: as IsCornerUnit).
+        [[nodiscard]] bool IsCornerUnit() const { return _cornerTables != nullptr; }
+        [[nodiscard]] bool IsCornerSearch() const { return _cornerTables != nullptr && !_vesselAnswer; }
+        // What the last CalculatePath's corner search answered; status 0 when it ran none
+        [[nodiscard]] CornerSearch const& GetCornerSearch() const { return _cornerSearch; }
+        // Called, when set, after each corner search on the caller's thread (a module's performance monitor sets it
+        // once at load, before the map threads run). Unset, no clock is read.
+        static void (*CornerSearchHook)(CornerSearch const& search);
+
+        // Whether two points on the unit's map lie on one piece of its floor, by the search's own places (the
+        // polygon within CORNER_PATH_PLACE_YARDS, the unit's filter) and the map's pieces table: SAME, a chain of
+        // links joins them; APART, no way joins them; UNKNOWN for a unit that is not of the corner search, a point
+        // without a place on the floor (also one on a steep polygon) or a filter the table was not built for. Only on
+        // the unit's map thread: the places are found with the map's query, which is not shared across threads.
+        enum class Piece : uint8
+        {
+            UNKNOWN,
+            SAME,
+            APART
+        };
+        [[nodiscard]] static Piece SamePiece(WorldObject const* unit, G3D::Vector3 const& first,
+                                             G3D::Vector3 const& second);
+
+        // The ends a bot's walk from one point reaches first (pathing PA115b; PA.23 item 4: a route's end node is
+        // picked by walked distance): one Acore::CornerPath::FindNearestEnds outward from `from` over the bots' floor
+        // (MMAP::CORNER_FLOOR_*) of the map's whole mesh, to at most `most` of `ends`, the nearest first by the
+        // search's cost: the nearest at any cost, the others only within `reachYards` of `from`. The places are
+        // CalculatePath's (a polygon of the floor within CORNER_PATH_PLACE_YARDS; with steepStart also the steep
+        // polygon under `from`); an end without one is left out. The search leaves `from`: of the walk from an end
+        // back to `from` it reads a one-way link the wrong way round, and that walk's own search judges it.
+        // known false: nothing is known (no map, no tables, no place for `from`, the node limit before any end).
+        // known true without ends: none of them can be walked to. It asks no unit and finds the places with a query
+        // of its own, so any thread may call it while the map lives (the mesh and its tables never change); neither
+        // hook is called.
+        struct WalkEnd
+        {
+            uint32 index = 0;       // into the caller's ends
+            float mapYards = 0.0f;  // walked on the map
+            float cost = 0.0f;      // mapYards and the water entries' price
+        };
+        struct WalkEnds
+        {
+            bool known = false;
+            std::vector<WalkEnd> ends;
+            uint64 nodes = 0;  // search nodes made
+        };
+        [[nodiscard]] static WalkEnds NearestByWalk(Map const* map, G3D::Vector3 const& from,
+                                                    std::vector<G3D::Vector3> const& ends, std::size_t most,
+                                                    float reachYards, bool steepStart);
+
+        // A bot's region search from `from` (CalculateRegionPath's, pathing PA.40) with no unit: the bots' floor
+        // (MMAP::CORNER_FLOOR_*), the places by CalculatePath's rule (with steepStart also the steep polygon under
+        // `from`), the map's pieces and rims, a query of its own. For an offline check: any thread while the map
+        // lives; neither hook is called. known false: no map, no tables, no place for `from`, or the search answered
+        // neither a region point nor the nearest one (no way joins them, the node limit). end: the way's end on the
+        // mesh's ground; shortOf: the region's nearest reachable point (PATHFIND_SHORT_OF_REGION).
+        struct RegionWay
+        {
+            bool known = false;
+            bool shortOf = false;
+            G3D::Vector3 end;
+            float mapYards = 0.0f;
+            uint64 nodes = 0;
+        };
+        [[nodiscard]] static RegionWay FindRegionWay(Map const* map, G3D::Vector3 const& from, PathRegion const& region,
+                                                     bool steepStart);
 
         // result getters
         [[nodiscard]] G3D::Vector3 const& GetStartPosition() const { return _startPosition; }
@@ -134,8 +295,9 @@ class PathGenerator
         [[nodiscard]] Movement::PointsArray const& GetPath() const { return _pathPoints; }
 
         [[nodiscard]] PathType GetPathType() const { return _type; }
-        // The Detour status of the last CalculatePath's polygon search (findPath on the world's mesh), 0 when it ran
-        // none: DT_OUT_OF_NODES or DT_PARTIAL_RESULT say why a path fell short of its end.
+        // The status of the last CalculatePath's corner search in Detour's words (CornerSearch, above), 0 when it ran
+        // none: DT_PARTIAL_RESULT no way joins the two, DT_OUT_OF_NODES the node limit, DT_BUFFER_TOO_SMALL no way
+        // within the length limit, DT_SLOPE_TOO_STEEP the slope check, DT_INVALID_PARAM bad input.
         [[nodiscard]] dtStatus GetSearchStatus() const { return _searchStatus; }
 
         // shortens the path until the destination is the specified distance from the target point
@@ -170,7 +332,6 @@ class PathGenerator
 
         void Clear()
         {
-            _polyLength = 0;
             _pathPoints.clear();
         }
 
@@ -179,16 +340,12 @@ class PathGenerator
         PathGenerator(dtNavMesh const* navMesh, dtNavMeshQuery const* navMeshQuery, dtQueryFilterExt const& filter);
         [[nodiscard]] bool IsVesselSearch() const { return !_source; }
 
-        dtPolyRef _pathPolyRefs[MAX_PATH_LENGTH];   // array of detour polygon references
-        uint32 _polyLength;                         // number of polygons in the path
-
         Movement::PointsArray _pathPoints;  // our actual (x,y,z) path to the target
         PathType _type;                     // tells what kind of path this is
 
         bool _useStraightPath;  // type of path will be generated (do not use it for movement paths)
         bool _forceDestination; // when set, we will always arrive at given point
         bool _slopeCheck;       // when set, it skips paths with too high slopes (doesn't work with _useStraightPath)
-        uint32 _pointPathLimit; // limit point path size; min(this, MAX_POINT_PATH_LENGTH)
         bool _useRaycast;       // use raycast if true for a straight line path
 
         G3D::Vector3 _startPosition;        // {x, y, z} of current location
@@ -199,6 +356,12 @@ class PathGenerator
         dtNavMesh const* _navMesh;              // the nav mesh
         dtNavMeshQuery const* _navMeshQuery;    // the nav mesh query used to find the path
         dtStatus _searchStatus = 0;             // the last world search's status (GetSearchStatus)
+        MMAP::MeshTables const* _cornerTables = nullptr;  // set for a unit of the corner search (IsCornerUnit)
+        bool _cornerBot = false;                          // the unit is a bot: the steep start, never the line
+        bool _vesselAnswer = false;                       // the last CalculatePath was a vessel's deck's
+        CornerSearch _cornerSearch;                       // the last CalculatePath's (GetCornerSearch)
+        float _lengthLimit = 0.0f;                        // SetPathLengthLimit's yards; 0: none
+        float _costLimit = 0.0f;                          // SetPathCostLimit's cost; 0: none
 
         dtQueryFilterExt _filter;  // use single filter for all movements, update it when needed
 
@@ -208,34 +371,31 @@ class PathGenerator
         void NormalizePath();
 
         [[nodiscard]] bool InRange(G3D::Vector3 const& p1, G3D::Vector3 const& p2, float r, float h) const;
-        [[nodiscard]] float Dist3DSqr(G3D::Vector3 const& p1, G3D::Vector3 const& p2) const;
-        bool InRangeYZX(float const* v1, float const* v2, float r, float h) const;
 
-        dtPolyRef GetPathPolyByPosition(dtPolyRef const* polyPath, uint32 polyPathSize, float const* Point, float* Distance = nullptr) const;
-        dtPolyRef GetPolyByLocation(float const* Point, float* Distance) const;
+        dtPolyRef GetPolyByLocation(float const* point, dtQueryFilter const& filter, float* distance) const;
         [[nodiscard]] bool HaveTile(G3D::Vector3 const& p) const;
+
+        void AnswerNoCornerWay(bool haveStart, bool haveEnd, bool line);
+        [[nodiscard]] bool KeepsLineOffFloor(G3D::Vector3 const& startPos, G3D::Vector3 const& endPos) const;
+        [[nodiscard]] bool InLiquid(G3D::Vector3 const& point) const;
 
         bool CalculateVesselPath(G3D::Vector3 const& start, G3D::Vector3 const& dest);
         PathType BuildVesselPath(G3D::Vector3 const& start, G3D::Vector3 const& end, Movement::PointsArray& points);
 
-        void BuildPolyPath(G3D::Vector3 const& startPos, G3D::Vector3 const& endPos);
-        void BuildPointPath(float const* startPoint, float const* endPoint);
+        // Detour's ray (SetUseRaycast) as this path
+        void BuildRayPath(G3D::Vector3 const& startPos, G3D::Vector3 const& endPos);
         void BuildShortcut();
+        // The corner search's answer as this path (IsCornerSearch; what it gives is said at CornerSearch)
+        // region: CalculateRegionPath's goal, endPos then its centre
+        void BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 const& endPos,
+                             PathRegion const* region = nullptr);
+        // The polygon of the filter's floor at a point by the search's two boxes (3 x 5 x 3 yd, then 3 x 50 x 3 yd)
+        // and the point on it; false when none lies within CORNER_PATH_PLACE_YARDS
+        bool CornerPlace(float const* point, dtQueryFilter const& filter, dtPolyRef& ref, float* onPoly) const;
 
         [[nodiscard]] NavTerrain GetNavTerrain(float x, float y, float z) const;
         void CreateFilter();
         void UpdateFilter();
-
-        // smooth path aux functions
-        uint32 FixupCorridor(dtPolyRef* path, uint32 npath, uint32 maxPath, dtPolyRef const* visited, uint32 nvisited);
-        bool GetSteerTarget(float const* startPos, float const* endPos, float minTargetDist, dtPolyRef const* path, uint32 pathSize, float* steerPos,
-                            unsigned char& steerPosFlag, dtPolyRef& steerPosRef);
-        dtStatus FindSmoothPath(float const* startPos, float const* endPos,
-                              dtPolyRef const* polyPath, uint32 polyPathSize,
-                              float* smoothPath, int* smoothPathSize, uint32 smoothPathMaxSize);
-        dtStatus RepairSmoothPath(float const* startPos, float const* endPos, float* smoothPath, uint32& smoothPathSize,
-                                  dtStatus smoothResult);
-        dtStatus FindCornerPath(float const* startPos, float const* endPos, float* path, uint32& pathSize);
 
         void AddFarFromPolyFlags(bool startFarFromPoly, bool endFarFromPoly);
 };

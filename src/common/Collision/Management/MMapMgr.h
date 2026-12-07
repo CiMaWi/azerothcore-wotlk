@@ -19,9 +19,12 @@
 #define _MMAP_MANAGER_H
 
 #include "Common.h"
+#include "CornerPath.h"
 #include "DetourAlloc.h"
 #include "DetourExtended.h"
 #include "DetourNavMesh.h"
+#include "MapDefines.h"
+#include <bitset>
 #include <memory>
 
 //  memory management
@@ -49,10 +52,10 @@ namespace MMAP
     static char const* const TILE_FILE_NAME_FORMAT = "{}/mmaps/{:03}{:02}{:02}.mmtile";
     // a vessel's tile: one navmesh per collision model (display id), written by mmaps_generator --vessels
     static char const* const VESSEL_TILE_FILE_NAME_FORMAT = "{}/mmaps/vessels/{:05}.mmtile";
-    // The node pool of the wide query (PathGenerator::SetWideSearch), Detour's largest: a search of 1,024 nodes
-    // runs out on a long walk the mesh joins, and no smaller pool carried more of them (pathing PA4's
-    // sweep, 911 legs: 4,096 70 %, 16,384 92 %, 32,768 97 %, 65,535 98.7 %). About 2.8 MB a query.
-    constexpr uint16 WIDE_SEARCH_NODES = 65535;
+    // The node pool of a query (MMapMgr::CreateNavMeshQuery). No search runs on Detour's pools since the corner
+    // search took every unit (pathing PA115d3); of the surface calls only Detour's floods take nodes from it
+    // (findRandomPointAroundCircle for a random deck point), one per polygon they enter.
+    constexpr uint16 SURFACE_QUERY_NODES = 1024;
 
     struct NavMeshDeleter
     {
@@ -66,6 +69,52 @@ namespace MMAP
 
     using ManagedNavMeshQuery = std::unique_ptr<dtNavMeshQuery, NavMeshQueryDeleter>;
 
+    // The moving floors (NAV_MOVING_FLOOR_*) are ground wherever ground is walked. While one is away from its rest,
+    // the path search leaves it out for every unit but one standing on it (PathGenerator, pathing PA.42 item 4).
+    constexpr uint16 NAV_MOVING_FLOORS = NAV_MOVING_FLOOR_1 | NAV_MOVING_FLOOR_2;
+    // The floor of the units that walk by the corner search (CornerPath.h; today the bots, whose filter
+    // PathGenerator::CreateFilter makes): ground, the moving floors and water; magma, slime and steep ground are
+    // walls.
+    constexpr uint16 CORNER_FLOOR_INCLUDE = NAV_GROUND | NAV_WATER | NAV_MOVING_FLOORS;
+    constexpr uint16 CORNER_FLOOR_EXCLUDE = NAV_MAGMA | NAV_SLIME | NAV_GROUND_STEEP;
+    // The kinds of polygon a mesh holds: each polygon carries one of these bits (its NavTerrain). A unit's floor is
+    // the set of kinds its filter lets pass (Acore::CornerPath::Floors; pathing PA115d1).
+    constexpr uint16 NAV_KINDS = NAV_GROUND | NAV_MAGMA | NAV_SLIME | NAV_WATER | NAV_GROUND_STEEP | NAV_MOVING_FLOORS;
+    // The floors every map has at once: a creature that walks, and one that also enters water (a real player's too)
+    constexpr uint16 WALKER_FLOOR = NAV_GROUND | NAV_GROUND_STEEP | NAV_MOVING_FLOORS;
+    constexpr uint16 WALKER_SWIMMER_FLOOR = NAV_GROUND | NAV_GROUND_STEEP | NAV_MOVING_FLOORS | NAV_WATER | NAV_MAGMA;
+    static_assert(CORNER_FLOOR_EXCLUDE == (NAV_KINDS & ~CORNER_FLOOR_INCLUDE),
+                  "the bots' filter must be their floor's own (Acore::CornerPath::Floors::SetFlags)");
+
+    // What a map's mesh has besides its tiles once all of them are loaded (MMapMgr::LoadWholeMesh, pathing PA115a),
+    // for the corner search: which tile files it took, the tiles' border vertices (the same for every filter) and
+    // the pieces of its floors. Made once the mesh holds its tiles, before any reader sees it; the mesh never changes
+    // afterwards, and of the tables only the floors grow: the bots' floor and the two above are built at once, any
+    // other when a unit first searches on it (one flood of the mesh on that unit's thread, logged). Any thread may
+    // read it. It refers to the mesh, so its owner keeps the two together.
+    struct MeshTables
+    {
+        MeshTables(dtNavMesh const& mesh, uint32 mapId);
+
+        uint32 const mapId;
+        std::bitset<64 * 64> tiles;  // by file name MMMXXYY.mmtile: bit XX * 64 + YY
+        uint32 tileCount = 0;
+        Acore::CornerPath::Rims const rims;
+        Acore::CornerPath::Floors const floors;
+        Acore::CornerPath::Pieces const& cornerFloor;  // the bots' floor: floors' CORNER_FLOOR_INCLUDE
+
+        [[nodiscard]] bool HasTile(uint32 x, uint32 y) const { return x < 64 && y < 64 && tiles.test(x * 64 + y); }
+        // The pieces of the floor of these kinds (Acore::CornerPath::Floors::KindsOf)
+        [[nodiscard]] Acore::CornerPath::Pieces const& Floor(uint16 kinds) const
+        {
+            Acore::CornerPath::Pieces const* built = floors.Built(kinds);
+            return built ? *built : BuildFloor(kinds);
+        }
+
+    private:
+        Acore::CornerPath::Pieces const& BuildFloor(uint16 kinds) const;
+    };
+
     class MMapMgr
     {
     public:
@@ -74,9 +123,14 @@ namespace MMAP
 
         static std::shared_ptr<dtNavMesh> LoadNavMesh(uint32 mapId);
         static bool LoadTile(dtNavMesh* navMesh, uint32 mapId, int32 x, int32 y);
-        // A query on navMesh with a node pool of maxNodes (Detour's limit, at most 65,535): the map's query keeps
-        // 1,024, the wide one (MMapData::GetWideNavMeshQuery) WIDE_SEARCH_NODES.
-        static ManagedNavMeshQuery CreateNavMeshQuery(dtNavMesh const* navMesh, uint16 maxNodes = 1024);
+        // Every tile file of the map loaded into its mesh, then the tables over them. For a map's creation only: it
+        // reads the disk (map 0: 515 tiles, 0.9 GB) and walks every polygon twice. The mesh must hold no tile yet
+        // and have no reader; afterwards nothing changes it, so a search on it needs no lock and "no way" is true
+        // for the whole map, not for the tiles some grid happened to load.
+        static std::shared_ptr<MeshTables const> LoadWholeMesh(dtNavMesh* navMesh, uint32 mapId);
+        // A query on navMesh for the surface (nearest polygon, heights, ray, a random point), with a node pool of
+        // SURFACE_QUERY_NODES
+        static ManagedNavMeshQuery CreateNavMeshQuery(dtNavMesh const* navMesh);
 
         // The deck's navmesh of a vessel (a transport's collision model), in the model's own coordinates: for a
         // transport of size 1 a mesh point is a passenger offset. One mesh per display id for the whole server,

@@ -56,9 +56,11 @@ inline bool overlapSlabs(const float* amin, const float* amax,
 	if (dmin*dmax < 0)
 		return true;
 		
-	// Check for overlap at endpoints.
-	const float thr = dtSqr(py*2);
-	if (dmin*dmin <= thr || dmax*dmax <= thr)
+	// Check for overlap at endpoints: both ends within the climb (pathing PA124b; upstream takes either end within
+	// twice the climb, which links stacked floors up to two climbs apart: a move the mesh does not carry. Our tiles
+	// meet at shared points, so a real join has the same heights on both sides.)
+	const float thr = dtSqr(py);
+	if (dmin*dmin <= thr && dmax*dmax <= thr)
 		return true;
 		
 	return false;
@@ -309,7 +311,7 @@ int dtNavMesh::findConnectingPolys(const float* va, const float* vb,
 
 	// Remove links pointing to 'side' and compact the links array. 
 	float bmin[2], bmax[2];
-	unsigned short m = DT_EXT_LINK | (unsigned short)side;
+	unsigned int m = DT_EXT_LINK | (unsigned int)side;
 	int n = 0;
 	
 	dtPolyRef base = getPolyRefBase(tile);
@@ -394,7 +396,7 @@ void dtNavMesh::connectExtLinks(dtMeshTile* tile, dtMeshTile* target, int side)
 		dtPoly* poly = &tile->polys[i];
 
 		// Create new links.
-//		unsigned short m = DT_EXT_LINK | (unsigned short)side;
+//		unsigned int m = DT_EXT_LINK | (unsigned int)side;
 		
 		const int nv = poly->vertCount;
 		for (int j = 0; j < nv; ++j)
@@ -410,9 +412,14 @@ void dtNavMesh::connectExtLinks(dtMeshTile* tile, dtMeshTile* target, int side)
 			// Create new links
 			const float* va = &tile->verts[poly->verts[j]*3];
 			const float* vb = &tile->verts[poly->verts[(j+1) % nv]*3];
-			dtPolyRef nei[4];
-			float neia[4*2];
-			int nnei = findConnectingPolys(va,vb, target, dtOppositeTile(dir), nei,neia,4);
+			// Every polygon the edge faces across the border gets a link (pathing PA.42 item 1: each link two-way).
+			// Upstream's 4 left the rest one-way where the two tiles cut their border at different corners: the
+			// neighbour's polygons all link to this edge, this edge back to only 4 of them. 32 is above the most
+			// any tile of ours has (11, 2026-12-06); the hub's border-links scan checks it per dataset.
+			static const int MAX_EXT_LINKS = 32;
+			dtPolyRef nei[MAX_EXT_LINKS];
+			float neia[MAX_EXT_LINKS*2];
+			int nnei = findConnectingPolys(va,vb, target, dtOppositeTile(dir), nei,neia,MAX_EXT_LINKS);
 			for (int k = 0; k < nnei; ++k)
 			{
 				unsigned int idx = allocLink(tile);
@@ -505,7 +512,7 @@ void dtNavMesh::connectExtOffMeshLinks(dtMeshTile* tile, dtMeshTile* target, int
 			unsigned int tidx = allocLink(tile);
 			if (tidx != DT_NULL_LINK)
 			{
-				const unsigned short landPolyIdx = (unsigned short)decodePolyIdPoly(ref);
+				const unsigned int landPolyIdx = (unsigned int)decodePolyIdPoly(ref);
 				dtPoly* landPoly = &tile->polys[landPolyIdx];
 				dtLink* link = &tile->links[tidx];
 				link->ref = getPolyRefBase(target) | (dtPolyRef)(targetCon->poly);
@@ -602,7 +609,7 @@ void dtNavMesh::baseOffMeshLinks(dtMeshTile* tile)
 		unsigned int tidx = allocLink(tile);
 		if (tidx != DT_NULL_LINK)
 		{
-			const unsigned short landPolyIdx = (unsigned short)decodePolyIdPoly(ref);
+			const unsigned int landPolyIdx = (unsigned int)decodePolyIdPoly(ref);
 			dtPoly* landPoly = &tile->polys[landPolyIdx];
 			dtLink* link = &tile->links[tidx];
 			link->ref = base | (dtPolyRef)(con->poly);

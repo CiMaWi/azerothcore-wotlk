@@ -4,11 +4,15 @@
  */
 
 #include "CornerPath.h"
+#include "DetourCommon.h"
+#include "MapHeights.h"
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstring>
 #include <memory>
+#include <mutex>
 
 // The search of CornerPath.h (pathing PA104). How it holds the header's rules:
 //
@@ -45,13 +49,46 @@
 //     from the mirror image of its root across the edge, that way is a straight line through the second doorway: so
 //     a node that has come into a polygon through an edge leaves it through another doorway of the same edge with
 //     its root mirrored (Fold), and the answer lists the point where it touched.
+//   - A straight piece crosses a polygon once (Crossed). The polygon is convex, so from where the line was in it to
+//     where it would come back, the piece inside the polygon is no longer and makes no entry. On a mesh that lies
+//     flat on the map no line comes back; where polygons overlap on the map (polygons without area that go round a
+//     vertex, as a riser cut into tile polygons holds them, or a polygon wound the other way) a line could go round
+//     them for ever at no cost.
+//   - A window is opened only where it brings something new to its doorway (Reached). The windows opened through a
+//     doorway are kept with it, both ways. A window of which every point was reached before, in the same polygon and
+//     layer and at no higher cost, lies on no way that is cheaper than every other: it is dropped, and the way may
+//     still turn at the doorway's ends. So the roots that see one stretch of floor do not each cross it. Where
+//     polygons without area go round a vertex (a riser's pieces) every polygon is a run of its own and the vertex a
+//     root in each; the search once crossed a flight of stairs from every one of them.
+//   - The open list's order never goes back (_floor, Floored). A node stands in the list no lower than the node it was
+//     made from, and a root costs no less than that order allows. On a mesh that lies flat on the map this changes
+//     nothing: along a way the cost and its estimate only grow. Where floor lies over itself on the map (a polygon
+//     wound the other way) a straight piece may come out nearer to its root than it went in, and its estimate
+//     falls; a root made there costs what the order says. So no root is reached cheaper after its state was opened,
+//     and no state is opened twice, on any mesh.
 //   - Opening a node cuts each doorway of its polygon to the wedge. Where the cut keeps a doorway's own end, the way
-//     may turn there: a new root behind the doorway, which sees the half plane on that end's side.
+//     may turn there: a new root behind the doorway, which sees the half plane on that end's side. A way that
+//     turns at a vertex bends by at most the angle its fan spans less a half turn; on a fan that lies flat on the
+//     map (a full turn at most) that is a half turn, all the half plane holds. Where floors lie over each other
+//     round the vertex (a ramp that comes down past the floor it ends on), the fan spans more than a full turn
+//     and the way may bend by more: the floor it reaches then lies behind the half plane, and a dearer root at the
+//     vertex that would see it is dropped for the cheaper one (MakeRoot). So a root at such a vertex sees all round
+//     (Turn), as a root at a twin does.
 //   - The open list is ordered by the cost so far plus the straight distance through the node's interval to the goal.
-//     An end is a node of its own with its full cost, and the search stops when one is taken from the list.
+//     An end is a node of its own with its full cost, and the search stops when one is taken from the list. With the
+//     goal in water a node in a dry polygon adds the price of the entry that every way on from it makes (Toll): the
+//     estimate stays below what the rest costs, and a step into water lowers it by what the step costs. Without it
+//     every dry place nearer than one entry's price to the way's ellipse would be opened in vain.
+//   - A start that is floor by Settings::startFilter only (rule 1) is opened like floor, and nothing leads back into
+//     it: every doorway into it fails the filter. A way that left a convex polygon never gains by coming back into it,
+//     so the answer is the one over a mesh where that polygon were floor.
 //   - The outward form has no goal to aim at. Its list is ordered by the cost so far plus the distance from the root
 //     to the node's interval: no way through the node costs less, and no node behind it lies below it. So the nodes
 //     leave the list in the order of their cost, and the first end taken from it is the cheapest of all ends.
+//   - To several ends at once (FindNearestEnds) the estimate is the straight distance through the node's interval to
+//     the nearest end that is still to come and that no table holds apart from the start. It stays below what the
+//     way to any such end costs, so the ends still leave the list in the order of their cost, and the search opens
+//     what lies towards its ends instead of all that lies as near as they do. An end taken leaves the estimate.
 //   - Entries that do not cost the same (every water rule but the flat one). What an entry costs then hangs on how
 //     many the way has made, so a cheap arrival at a root does not stand for a dearer one that has made more
 //     entries, or fewer: the dearer one may go on cheaper. A root is therefore also known by its layer: the entries
@@ -67,6 +104,16 @@
 //     made an entry pays the penalty at a dry end. The outward form may hold ends of both kinds.
 //   - The pieces are flooded over every link between two floor polygons, both ways, also over a link the search does
 //     not walk. So two polygons of different pieces are joined by no way, whichever way the links lead.
+//   - A region (FindRegion) is a goal of many points. Opening a node, the search takes the cheapest point of the region
+//     its root sees in the polygon (RegionEnds) and puts it in the list as an end with its full cost, the side price
+//     included; the estimate aims at the region's rim (the distance to the centre less the greatest radius), or, when
+//     occupants or sides cut the region, at the region itself (RegionNear, RegionThrough: the exact least over its
+//     points, so it holds along a way as the rim's does). Every
+//     floor point a way reaches is seen from the root of a node that is opened before the way's end leaves the list,
+//     as for a single end, so the first region end taken is the cheapest of all. The cheapest point of a piece (a
+//     convex polygon met with an annulus and cut by discs) is the root itself, a point of a straight side nearest the
+//     root, the point of a circle that faces the root, or a point where two of those meet (NearestIn): along a side or
+//     an arc the distance from the root has no other low point. The region's work is done in a frame at its centre.
 //
 // Everything is measured in doubles on the map (Detour x and z). A float holds a vertex exactly as a double, so no
 // frame is needed.
@@ -80,13 +127,42 @@ constexpr double AT = 1e-7;
 constexpr double SAME_COST = 1e-9;
 // A wedge narrower than this (the sine of its angle) is a ray.
 constexpr double RAY = 1e-9;
+// How near to an edge of its polygon, in yards, a window's two ends lie when it has come in by that edge.
+constexpr double ON_EDGE = 1e-6;
+// How far beside the line of a polygon's edge, in yards, a root still lies on it. A vertex is a float: on the map
+// (|x|, |z| < 17,067 yd) a float holds a place to 2^-9 yd (0.00195 yd) at worst, so a vertex the mesher meant on the
+// line of an edge, or a corner where a seam goes on along a border in a straight line, may lie a float step or two
+// beside it. A root that near sees the edge along its length (a ray, which may turn at the edge's ends); counted as
+// outside, it would fold over the edge or see nothing through it (Kharanos: PA149). In the same way a place that near
+// a wedge's side lies in the wedge (Holds, Clip): a ray drawn through a rounded vertex tilts by the vertex's step, and
+// a corner further down a straight wall, or the way back along the line a turn came in by, lies beside it by as much
+// (PA149's rounded random meshes). And a root that near a doorway's line, beside its ends, sees the doorway edge-on:
+// entered at the nearer end, a ray along the line, or from the side the doorway faces the thin wedge between its
+// ends (Clip); as a thin wedge entered at the root it would hold every place in front of the root, also those of
+// another floor before the doorway. One rule so: a place within ON_LINE of a line (an edge's, a
+// wedge side's, a doorway's) is on it, unless it lies within ON_LINE of the point the line is drawn from (the root,
+// a doorway's end); and the way so drawn may pass a wall by ON_LINE at most. What stays exact (AT) is identity, not
+// lines: a place within ON_LINE of the root beside a side (Beside), a root at a vertex, at a doorway's end or in a
+// doorway (a root just off it sees the doorway as a near half turn, the same answer), a cut down to a point, the
+// entry along a ray, the side in front of the root. A vertex comes from the mesh as it is, so one place is one
+// double, and two corners a float apart are two corners (a hairpin round two doorway ends 0.004 yd apart on two
+// floors: PA149). WELD takes a border vertex on its line from further off. Four tests near lines keep their
+// tolerances from before PA149, not proven at ON_LINE: a spoke is plain only if no other edge of its polygon passes
+// within AT of its vertex (Look); a root within AT of an interval's line sees it flat (RegionThrough); a window came
+// in by an edge whose line holds both its ends within ON_EDGE (the entry in Expand), and two windows lie on one
+// doorway line when both ends of one lie within ON_EDGE of the other's (Leave).
+constexpr double ON_LINE = 0.004;
 constexpr double FULL_TURN = 6.283185307179586;
 constexpr double HALF_TURN = 3.141592653589793;
+// A fan whose polygons' angles at the vertex sum to a full turn within this goes once round it.
+constexpr double TURN_SLACK = 1e-6;
 // A border vertex nearer than this to its border's line of the grid is taken on the line (Detour's own slack for
 // the edges of two tiles that it links).
 constexpr double WELD = 0.01;
 // More polygons round one vertex than this are not followed.
 constexpr std::size_t FAN_MOST = 32;
+// So often the windows of a doorway are gone through for one that asks whether they cover it (Reached).
+constexpr int REACHED_PASSES = 4;
 constexpr std::uint32_t NONE = 0xffffffffu;
 
 // What the one table keeps apart: the first part of a key.
@@ -97,6 +173,8 @@ constexpr std::uint64_t KEY_RAY = 4ull << 56;
 constexpr std::uint64_t KEY_FAN = 5ull << 56;
 constexpr std::uint64_t KEY_RING = 6ull << 56;
 constexpr std::uint64_t KEY_MIRROR = 7ull << 56;
+constexpr std::uint64_t KEY_CROSSED = 8ull << 56;
+constexpr std::uint64_t KEY_DOOR = 9ull << 56;
 
 struct Vec
 {
@@ -146,6 +224,15 @@ std::uint64_t Bits(double value)
     return bits;
 }
 
+// Two values in one key part, each as a float.
+std::uint64_t Pair(double high, double low)
+{
+    float const parts[2] = {static_cast<float>(high) + 0.0f, static_cast<float>(low) + 0.0f};
+    std::uint32_t bits[2] = {0, 0};
+    std::memcpy(bits, parts, sizeof(bits));
+    return (static_cast<std::uint64_t>(bits[0]) << 32) | bits[1];
+}
+
 // The shortest way from the root through the interval to the goal, as if nothing stood behind the interval: a
 // lower bound for every way that passes it.
 double Through(Vec root, Vec a, Vec b, Vec goal)
@@ -181,8 +268,65 @@ Vec Meet(Vec from, Vec to, Vec a, Vec b)
     return Along(a, b, std::clamp(Cross(a - from, d) / den, 0.0, 1.0));
 }
 
+// Through, with the point of the interval that way passes (a region's estimate, Search::RegionThrough).
+double ThroughAt(Vec root, Vec a, Vec b, Vec goal, Vec& at)
+{
+    Vec const e = b - a;
+    double const sq = Dot(e, e);
+    double const viaA = Dist(root, a) + Dist(a, goal);
+    at = a;
+    if (sq <= 0.0)
+        return viaA;
+    double const viaB = Dist(root, b) + Dist(b, goal);
+    double const sideGoal = Cross(e, goal - a);
+    Vec mirrored = goal;
+    if (Cross(e, root - a) * sideGoal > 0.0)
+    {
+        double const k = 2.0 * sideGoal / sq;
+        mirrored = {goal.x + k * e.z, goal.z - k * e.x};
+    }
+    double const c1 = Cross(a - root, mirrored - root);
+    double const c2 = Cross(b - root, mirrored - root);
+    double best = viaA;
+    if (viaB < best)
+    {
+        best = viaB;
+        at = b;
+    }
+    double const straight = Dist(root, mirrored);
+    if (((c1 <= 0.0 && c2 >= 0.0) || (c1 >= 0.0 && c2 <= 0.0)) && straight < best)
+    {
+        best = straight;
+        at = Meet(root, mirrored, a, b);
+    }
+    return best;
+}
+
+// By how much, at most, a point of the stretch from a to b lies farther from `away` than from `close`. (Not `far`
+// and `near`: Windows' headers define both as empty macros.)
+double MostFarther(Vec away, Vec close, Vec a, Vec b)
+{
+    auto const farther = [away, close](Vec p) { return Dist(away, p) - Dist(close, p); };
+    double most = std::max(farther(a), farther(b));
+    // Between its ends the difference turns only where both see the point under one angle to the stretch: on the
+    // line through the two, or through one and the other's mirror image.
+    Vec const e = b - a;
+    for (Vec const& second : {close, Mirror(close, a, b)})
+    {
+        Vec const d = second - away;
+        double const den = Cross(e, d);
+        if (std::fabs(den) <= 1e-12 * Length(e) * Length(d))
+            continue;
+        double const t = Cross(away - a, d) / den;
+        if (t > 0.0 && t < 1.0)
+            most = std::max(most, farther(Along(a, b, t)));
+    }
+    return most;
+}
+
 // The directions in which a root sees a polygon: from `right` counter-clockwise to `left` (unit vectors, at most a
-// half turn apart), every direction, or one ray. A ray also says how far along it the polygon is entered.
+// half turn apart), every direction, or one ray. A ray also says how far along it the polygon is entered, and so does
+// a thin wedge through a doorway seen edge-on (Clip); every other wedge is entered at the root (`from` 0).
 struct Wedge
 {
     Vec left;
@@ -192,16 +336,26 @@ struct Wedge
     bool ray = false;
 };
 
+// How far beside a wedge's sides a place at d from the root may lie and still be on them: ON_LINE once it lies ahead
+// of the root along either side by more than that (a U-turned root's wedge is a half-plane, whose two sides are one
+// line: ahead along one is behind along the other), AT nearer the root or behind it (a place a float beside the root
+// is another place: identity is exact).
+double Beside(Vec d, Wedge const& wedge)
+{
+    return Dot(d, wedge.left) > ON_LINE || Dot(d, wedge.right) > ON_LINE ? ON_LINE : AT;
+}
+
 bool Holds(Wedge const& wedge, Vec root, Vec p)
 {
     if (wedge.full)
         return true;
     Vec const d = p - root;
-    if (Cross(d, wedge.left) < -AT || Cross(wedge.right, d) < -AT)
+    double const slack = Beside(d, wedge);
+    if (Cross(d, wedge.left) < -slack || Cross(wedge.right, d) < -slack)
         return false;
     if (wedge.ray)
         return Dot(d, wedge.right) >= wedge.from - AT;
-    return Dot(wedge.left, wedge.right) <= 0.0 || Dot(d, wedge.right) >= -AT;
+    return Dot(wedge.left, wedge.right) <= 0.0 || Dot(d, wedge.right) >= wedge.from - AT;
 }
 
 // A doorway cut to a wedge: what is left of it, the wedge behind it, and whether each end is the doorway's own.
@@ -214,7 +368,8 @@ struct Cut
     bool ownB = false;
 };
 
-// pa is the doorway's end on the left as the root sees it, pb the one on the right. False when the wedge misses it.
+// pa is the doorway's end on the left as the root sees it, pb the one on the right. False when the wedge misses it,
+// or when all that is left of it is the root's own place: a ray needs a direction.
 bool Clip(Vec pa, Vec pb, Vec root, Wedge const& wedge, Cut& cut)
 {
     double t0 = 0.0;
@@ -228,14 +383,20 @@ bool Clip(Vec pa, Vec pb, Vec root, Wedge const& wedge, Cut& cut)
         double const sides[3][2] = {{Cross(da, wedge.left), Cross(db, wedge.left)},
                                     {Cross(wedge.right, da), Cross(wedge.right, db)},
                                     {Dot(da, wedge.right) - wedge.from, Dot(db, wedge.right) - wedge.from}};
+        // beside a side by ON_LINE is on it, ahead of the root (Beside); in front of the root, or of the ray's
+        // entry, is exact
+        double const slack[3][2] = {
+            {Beside(da, wedge), Beside(db, wedge)}, {Beside(da, wedge), Beside(db, wedge)}, {AT, AT}};
         int const rules = wedge.ray || Dot(wedge.left, wedge.right) > 0.0 ? 3 : 2;
         for (int i = 0; i < rules; ++i)
         {
             double const s0 = sides[i][0];
             double const s1 = sides[i][1];
-            if (s0 < -AT && s1 < -AT)
+            bool const out0 = s0 < -slack[i][0];
+            bool const out1 = s1 < -slack[i][1];
+            if (out0 && out1)
                 return false;
-            if (s0 < -AT)
+            if (out0)
             {
                 double const t = std::min(1.0, s0 / (s0 - s1));
                 if (t > t0)
@@ -244,7 +405,7 @@ bool Clip(Vec pa, Vec pb, Vec root, Wedge const& wedge, Cut& cut)
                     by0 = i + 1;
                 }
             }
-            else if (s1 < -AT)
+            else if (out1)
             {
                 double const t = std::max(0.0, s0 / (s0 - s1));
                 if (t < t1)
@@ -277,11 +438,41 @@ bool Clip(Vec pa, Vec pb, Vec root, Wedge const& wedge, Cut& cut)
         return true;
     }
     cut.wedge = Wedge();
+    Vec const e = pb - pa;
+    double const sq = Dot(e, e);
+    double const along = sq > 0.0 ? Dot(root - pa, e) / sq : 0.5;
+    if (!point && (along < 0.0 || along > 1.0) && std::fabs(Cross(e, root - pa)) <= ON_LINE * std::sqrt(sq) &&
+        DistToSegment(root, pa, pb) > ON_LINE)
+    {
+        // the root lies on the doorway's line (within ON_LINE), beyond its ends by more than that: it sees the
+        // doorway edge-on (a root at an end sees it whole), entered at the nearer end. From the side the doorway
+        // faces it sees the thin wedge between the ends, which may hold places some way beside the line far on
+        // (a doorway that meets a wall at a slant, the root on the wall a hair past the meeting); from the other
+        // side a ray along the line.
+        Vec const toNear = Dot(toA, toA) <= Dot(toB, toB) ? toA : toB;
+        if (Length(toNear) <= AT)
+            return false;
+        Vec const left = by0 == 1 ? wedge.left : Unit(toA);
+        Vec const right = by1 == 2 ? wedge.right : Unit(toB);
+        if (Cross(right, left) > RAY)
+        {
+            cut.wedge.left = left;
+            cut.wedge.right = right;
+            cut.wedge.from = Dot(toNear, right);
+            return true;
+        }
+        cut.wedge.left = cut.wedge.right = Unit(along < 0.0 ? e : pa - pb);
+        cut.wedge.from = Dot(toNear, cut.wedge.right);
+        cut.wedge.ray = true;
+        return true;
+    }
     cut.wedge.left = by0 == 1 ? wedge.left : Unit(toA);
     cut.wedge.right = by1 == 2 ? wedge.right : Unit(toB);
     if (point || Cross(cut.wedge.right, cut.wedge.left) <= RAY)
     {
         Vec const first = Dot(toA, toA) <= Dot(toB, toB) ? toA : toB;
+        if (Length(first) <= AT)
+            return false;
         cut.wedge.left = cut.wedge.right = Unit(first);
         cut.wedge.from = Length(first);
         cut.wedge.ray = true;
@@ -438,6 +629,7 @@ struct Sector
 {
     dtPolyRef first = 0;  // the polygon that stands for the run
     bool corner = false;  // a way may turn at the vertex (the same for every run of the fan)
+    bool spiral = false;  // the fan spans more than a full turn on the map (the same for every run of the fan)
 };
 
 // A polygon's place in a ring: a fan that goes once round its vertex, with floor all round, and holds a shore at which
@@ -458,6 +650,33 @@ struct Rim
     dtMeshTile const* tile = nullptr;
     std::vector<std::uint8_t> sides;  // per vertex of the tile: the borders it ends an edge on, a bit each
 };
+
+// Per vertex of the tile (sides holds one byte for each, all 0): the borders of the tile it ends an edge on.
+void ReadRim(dtMeshTile const* tile, std::uint8_t* sides)
+{
+    for (int p = 0; p < tile->header->polyCount; ++p)
+    {
+        dtPoly const& poly = tile->polys[p];
+        if (poly.getType() == DT_POLYTYPE_OFFMESH_CONNECTION)
+            continue;
+        for (int j = 0; j < poly.vertCount; ++j)
+        {
+            if (!(poly.neis[j] & DT_EXT_LINK))
+                continue;
+            for (unsigned int vertex : {poly.verts[j], poly.verts[(j + 1) % poly.vertCount]})
+                sides[vertex] |= static_cast<std::uint8_t>(1u << ((poly.neis[j] & 7) / 2));
+        }
+    }
+}
+
+// The slot of a tile in its mesh, or -1 when the mesh does not hold it there.
+int SlotOf(dtNavMesh const& mesh, dtMeshTile const* tile)
+{
+    if (!tile || !tile->header || mesh.getMaxTiles() <= 0)
+        return -1;
+    std::ptrdiff_t const slot = tile - mesh.getTile(0);
+    return slot >= 0 && slot < mesh.getMaxTiles() ? static_cast<int>(slot) : -1;
+}
 
 enum class Side : std::uint8_t
 {
@@ -525,6 +744,35 @@ struct Open
     std::uint32_t node = 0;
 };
 
+// The key of a step at its root into a polygon (KEY_AT_ROOT, KEY_NARROW): the root (in `kind`), the polygon, and the
+// wedge the way leaves the root by. The ways of one root leave it by one wedge, but a way that came along a doorway's
+// line through a polygon of no area stands at its root with a narrower one: its step does not close the polygon to
+// the root's own. The whole round is (0, 0); a ray is its direction and where it begins.
+Key StepKey(std::uint64_t kind, dtPolyRef poly, Wedge const& wedge)
+{
+    if (wedge.full)
+        return Key{{kind, poly, 0, 0}};
+    std::uint64_t const ray = 0x7fc00001ull;  // a NaN: no direction's part
+    return Key{{kind, poly, Pair(wedge.left.x, wedge.left.z),
+                wedge.ray ? (Pair(wedge.from, 0.0) & ~0xffffffffull) | ray : Pair(wedge.right.x, wedge.right.z)}};
+}
+
+// A window that has been opened, in the row of those that came through the same doorway (Reached).
+struct Seen
+{
+    std::uint32_t node = 0;
+    std::uint32_t next = NONE;
+};
+
+// What a window's way has cost up to its root's side of the doorway and behind it, and its layer on either side.
+struct Spent
+{
+    double before = 0.0;
+    double after = 0.0;
+    std::uint32_t hadBefore = 0;
+    std::uint32_t hadAfter = 0;
+};
+
 bool Later(Open const& l, Open const& r) { return l.key > r.key || (l.key == r.key && l.node > r.node); }
 
 struct Target
@@ -533,6 +781,7 @@ struct Target
     Vec at;
     std::uint32_t index = 0;
     bool wet = false;
+    double reach = 0.0;  // a region's greatest radius: the estimate aims at its rim
 };
 
 // A point of the answer while it is written.
@@ -559,19 +808,347 @@ struct Soak
     Vec at;
 };
 
+// How far a clip keeps a point outside its line, and how far a region's point may lie outside the region's parts and
+// still count as in them (yards).
+constexpr double CLIP_SLACK = 1e-9;
+constexpr double REGION_SLACK = 1e-6;
+
+Vec Plus(Vec l, Vec r) { return {l.x + r.x, l.z + r.z}; }
+Vec Times(Vec v, double k) { return {v.x * k, v.z * k}; }
+Vec Turned(Vec v, double angle)
+{
+    return {v.x * std::cos(angle) - v.z * std::sin(angle), v.x * std::sin(angle) + v.z * std::cos(angle)};
+}
+
+// A half plane: the points p with Dot(normal, p - at) >= 0.
+struct Half
+{
+    Vec at;
+    Vec normal;
+};
+
+// Cuts a convex polygon (either winding; also a stretch or a point) to the half plane.
+void Keep(std::vector<Vec>& poly, Half const& half, std::vector<Vec>& scratch)
+{
+    scratch.clear();
+    std::size_t const count = poly.size();
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        Vec const p = poly[i];
+        Vec const q = poly[(i + 1) % count];
+        double const fp = Dot(half.normal, p - half.at);
+        double const fq = Dot(half.normal, q - half.at);
+        bool const inP = fp >= -CLIP_SLACK;
+        if (inP)
+            scratch.push_back(p);
+        if (count > 1 && inP != (fq >= -CLIP_SLACK))
+            scratch.push_back(Along(p, q, std::clamp(fp / (fp - fq), 0.0, 1.0)));
+    }
+    poly.clear();
+    for (Vec const& p : scratch)
+        if (poly.empty() || Dist(poly.back(), p) > CLIP_SLACK)
+            poly.push_back(p);
+    while (poly.size() > 1 && Dist(poly.front(), poly.back()) <= CLIP_SLACK)
+        poly.pop_back();
+}
+
+// Whether the point lies in the convex polygon (either winding; also a stretch or a point), within `slack`.
+bool InConvex(std::vector<Vec> const& poly, Vec p, double slack)
+{
+    std::size_t const count = poly.size();
+    if (!count)
+        return false;
+    if (count == 1)
+        return Dist(poly[0], p) <= slack;
+    double area = 0.0;
+    for (std::size_t i = 0; i < count; ++i)
+        area += Cross(poly[i], poly[(i + 1) % count]);
+    double const sign = area < 0.0 ? -1.0 : 1.0;
+    Vec low = poly[0];
+    Vec high = poly[0];
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        Vec const a = poly[i];
+        Vec const b = poly[(i + 1) % count];
+        low = {std::min(low.x, a.x), std::min(low.z, a.z)};
+        high = {std::max(high.x, a.x), std::max(high.z, a.z)};
+        double const length = Dist(a, b);
+        if (length > 0.0 && sign * Cross(b - a, p - a) < -slack * length)
+            return false;
+    }
+    return p.x >= low.x - slack && p.x <= high.x + slack && p.z >= low.z - slack && p.z <= high.z + slack;
+}
+
+// The point of a stretch nearest p.
+Vec OnSegment(Vec p, Vec a, Vec b)
+{
+    Vec const e = b - a;
+    double const sq = Dot(e, e);
+    return sq > 0.0 ? Along(a, b, std::clamp(Dot(p - a, e) / sq, 0.0, 1.0)) : a;
+}
+
+// The point of the convex polygon nearest p.
+Vec NearestOf(std::vector<Vec> const& poly, Vec p)
+{
+    if (poly.size() > 2 && InConvex(poly, p, 0.0))
+        return p;
+    Vec best = poly[0];
+    for (std::size_t i = 0; i < poly.size(); ++i)
+    {
+        Vec const q = OnSegment(p, poly[i], poly[(i + 1) % poly.size()]);
+        if (Dist(p, q) < Dist(p, best))
+            best = q;
+    }
+    return best;
+}
+
+struct Circle
+{
+    Vec at;
+    double radius = 0.0;
+};
+
+// The point nearest `from` of the convex piece that lies in the annulus round the origin (least .. greatest) and in
+// no hole (an open disc). The distance from `from` turns low only at `from` itself, at the point of a straight side
+// nearest it, at the point of a circle that faces it, or where two sides or circles meet: those are all tried.
+// `circles` holds the annulus's circles and the holes' (Search::Aim).
+bool NearestIn(std::vector<Vec> const& piece, Vec from, double least, double greatest, std::vector<Circle> const& holes,
+               std::vector<Circle> const& circles, Vec& best, double& bestDist)
+{
+    std::size_t const count = piece.size();
+    // InConvex's test within REGION_SLACK, with the piece's sides as half planes worked out once: it is asked for
+    // many points (an estimate asks this for most nodes it makes)
+    constexpr std::size_t MOST_SIDES = 32;
+    Half sides[MOST_SIDES];
+    std::size_t walls = 0;
+    bool const listed = count > 1 && count <= MOST_SIDES;
+    Vec low = count ? piece[0] : Vec();
+    Vec high = low;
+    if (listed)
+    {
+        double area = 0.0;
+        for (std::size_t i = 0; i < count; ++i)
+            area += Cross(piece[i], piece[(i + 1) % count]);
+        double const sign = area < 0.0 ? -1.0 : 1.0;
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            Vec const a = piece[i];
+            Vec const e = piece[(i + 1) % count] - a;
+            low = {std::min(low.x, a.x), std::min(low.z, a.z)};
+            high = {std::max(high.x, a.x), std::max(high.z, a.z)};
+            double const length = Length(e);
+            if (length > 0.0)
+                sides[walls++] = {a, Times(Vec{-e.z, e.x}, sign / length)};
+        }
+    }
+    auto const inside = [&](Vec p)
+    {
+        if (!listed)
+            return InConvex(piece, p, REGION_SLACK);
+        for (std::size_t k = 0; k < walls; ++k)
+            if (Dot(sides[k].normal, p - sides[k].at) < -REGION_SLACK)
+                return false;
+        return p.x >= low.x - REGION_SLACK && p.x <= high.x + REGION_SLACK && p.z >= low.z - REGION_SLACK &&
+               p.z <= high.z + REGION_SLACK;
+    };
+    double const most = (greatest + REGION_SLACK) * (greatest + REGION_SLACK);
+    double const fewest = least > REGION_SLACK ? (least - REGION_SLACK) * (least - REGION_SLACK) : 0.0;
+    auto const free = [&](Vec p)
+    {
+        double const sq = Dot(p, p);
+        if (sq > most || sq < fewest)
+            return false;
+        for (Circle const& hole : holes)
+        {
+            double const clear = hole.radius - REGION_SLACK;
+            Vec const d = p - hole.at;
+            if (clear > 0.0 && Dot(d, d) < clear * clear)
+                return false;
+        }
+        return inside(p);
+    };
+    // squared distances: the order is the same
+    bool found = false;
+    double bestSq = 0.0;
+    auto const offer = [&](Vec p)
+    {
+        Vec const d = p - from;
+        double const sq = Dot(d, d);
+        if ((!found || sq < bestSq) && free(p))
+        {
+            found = true;
+            best = p;
+            bestSq = sq;
+        }
+    };
+    // no point of a circle lies nearer to `from` than this
+    auto const beyond = [&](Circle const& circle)
+    {
+        double const gap = std::fabs(Dist(from, circle.at) - circle.radius);
+        return found && gap * gap >= bestSq;
+    };
+    offer(from);
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        offer(piece[i]);
+        offer(OnSegment(from, piece[i], piece[(i + 1) % count]));
+    }
+    std::size_t const made = circles.size();
+    for (std::size_t c = 0; c < made; ++c)
+    {
+        Circle const& circle = circles[c];
+        if (beyond(circle))
+            continue;
+        Vec const d = from - circle.at;
+        double const length = Length(d);
+        offer(Plus(circle.at, length > 0.0 ? Times(d, circle.radius / length) : Vec{circle.radius, 0.0}));
+        // where the circle crosses a side
+        for (std::size_t i = 0; i < count && count > 1; ++i)
+        {
+            Vec const a = piece[i];
+            Vec const e = piece[(i + 1) % count] - a;
+            double const sq = Dot(e, e);
+            if (sq <= 0.0)
+                continue;
+            Vec const f = a - circle.at;
+            double const half = Dot(f, e);
+            double const off = std::fabs(Cross(e, f)) / std::sqrt(sq);
+            if (off > circle.radius + REGION_SLACK)
+                continue;
+            double const rr = circle.radius * circle.radius;
+            double const root = std::sqrt(std::max(0.0, half * half - sq * (Dot(f, f) - rr)));
+            for (double const t : {(-half - root) / sq, (-half + root) / sq})
+                if (t >= -REGION_SLACK && t <= 1.0 + REGION_SLACK)
+                    offer(Plus(a, Times(e, std::clamp(t, 0.0, 1.0))));
+        }
+        // where it crosses another circle
+        for (std::size_t o = c + 1; o < made; ++o)
+        {
+            Circle const& other = circles[o];
+            Vec const g = other.at - circle.at;
+            double const apart = Length(g);
+            if (apart <= 0.0 || apart > circle.radius + other.radius + REGION_SLACK ||
+                apart < std::fabs(circle.radius - other.radius) - REGION_SLACK || beyond(other))
+                continue;
+            double const along =
+                (circle.radius * circle.radius - other.radius * other.radius + apart * apart) / (2.0 * apart);
+            double const side = std::sqrt(std::max(0.0, circle.radius * circle.radius - along * along));
+            Vec const u = Times(g, 1.0 / apart);
+            Vec const mid = Plus(circle.at, Times(u, along));
+            offer(Plus(mid, Vec{-u.z * side, u.x * side}));
+            offer(Plus(mid, Vec{u.z * side, -u.x * side}));
+        }
+    }
+    if (found)
+        bestDist = std::sqrt(bestSq);
+    return found;
+}
+
+// A sector of the directions from a region's centre, with its price (Region::front): from `right` counter-clockwise
+// to `left`, a quarter turn.
+struct Face
+{
+    Vec right;
+    Vec left;
+    double price = 0.0;
+    std::vector<Vec> area;  // the sector met with a square round the region's rim: convex, it holds the sector's part
+};
+
 class Search
 {
 public:
-    Search(dtNavMesh const& mesh, Settings const& settings) : _mesh(mesh), _settings(settings) {}
+    Search(dtNavMesh const& mesh, Settings const& settings, Rims const* rims)
+        : _mesh(mesh), _settings(settings), _known(rims)
+    {
+    }
 
-    // To the cheapest of the ends. With `estimate` and one end the open list is ordered towards it; else outward.
-    Answer Run(Place const& start, Place const* ends, std::size_t count, bool estimate, Pieces const* pieces)
+    // Makes the next Run a region search (FindRegion); false when the region is no good one (BAD_INPUT).
+    bool Aim(Region const& region)
+    {
+        auto const finite = [](double value) { return std::isfinite(value); };
+        bool good = finite(region.least) && finite(region.greatest) && finite(region.below) &&
+                    finite(region.above) && region.least >= 0.0 && region.greatest >= region.least &&
+                    region.greatest <= REGION_GREATEST_MOST && region.below >= 0.0 && region.above >= 0.0 &&
+                    finite(region.centre[0]) && finite(region.centre[1]) && finite(region.centre[2]) &&
+                    finite(region.heightPrice) && region.heightPrice >= 0.0;
+        for (Region::Occupant const& occupant : region.occupants)
+            good = good && finite(occupant.apart) && occupant.apart >= 0.0 && finite(occupant.pos[0]) &&
+                   finite(occupant.pos[2]);
+        if (region.front)
+            good = good && finite(region.facing) && finite(region.beside) && finite(region.behind) &&
+                   region.beside >= 0.0 && region.behind >= 0.0;
+        if (!good)
+            return false;
+        _region = &region;
+        _centre = MapOf(region.centre);
+        _low = static_cast<double>(region.centre[1]) - region.below;
+        _high = static_cast<double>(region.centre[1]) + region.above;
+        _holes.clear();
+        for (Region::Occupant const& occupant : region.occupants)
+            _holes.push_back({MapOf(occupant.pos) - _centre, occupant.apart});
+        _faces.clear();
+        if (region.front && (region.beside > 0.0 || region.behind > 0.0))
+        {
+            // the facing on the map: the world's x is Detour's z, its y Detour's x
+            double const turn = static_cast<double>(region.facing);
+            Vec const facing = {std::sin(turn), std::cos(turn)};
+            double const prices[4] = {0.0, region.beside, region.behind, region.beside};
+            for (int i = 0; i < 4; ++i)
+                _faces.push_back({Turned(facing, (2 * i - 1) * HALF_TURN / 4.0),
+                                  Turned(facing, (2 * i + 1) * HALF_TURN / 4.0), prices[i], {}});
+        }
+        else
+            _faces.push_back({Vec(), Vec(), 0.0, {}});
+        _circles.clear();
+        _circles.push_back({Vec(), region.greatest});
+        if (region.least > 0.0)
+            _circles.push_back({Vec(), region.least});
+        for (Circle const& hole : _holes)
+            if (hole.radius > 0.0)
+                _circles.push_back(hole);
+        double const square = region.greatest + 1.0;
+        for (Face& face : _faces)
+        {
+            face.area = {{-square, -square}, {square, -square}, {square, square}, {-square, square}};
+            if (_faces.size() > 1)
+            {
+                Keep(face.area, {Vec(), {-face.right.z, face.right.x}}, _scratch);
+                Keep(face.area, {Vec(), {face.left.z, -face.left.x}}, _scratch);
+            }
+        }
+        // Occupants and sides cut the region: the estimate aims at what is left of it (RegionNear), when anything is.
+        // Where nothing is, the search runs dry on the rim's estimate and answers short.
+        _tight = false;
+        if (!_holes.empty() || _faces.size() > 1)
+            for (Face const& face : _faces)
+            {
+                Vec point;
+                double length = 0.0;
+                _tight = _tight || NearestIn(face.area, Vec(), region.least, region.greatest, _holes, _circles, point,
+                                             length);
+            }
+        return true;
+    }
+
+    // After a region search with pieces that did not search, because the region's floor lies apart from the start:
+    // true, and the floor point of the start's piece nearest the centre (ref 0 when there is none).
+    bool Apart(Place& nearest) const
+    {
+        nearest = _apartEnd;
+        return _apart;
+    }
+
+    // To the cheapest of the ends. With `estimate` the open list is ordered towards the nearest of them; else outward.
+    // With `several` (FindNearestEnds): on past the first end to the `most` cheapest, each written there as it leaves
+    // the list: the first at any cost, the others while the cost stays within `reach`.
+    Answer Run(Place const& start, Place const* ends, std::size_t count, bool estimate, Pieces const* pieces,
+               NearestEnds* several = nullptr, std::size_t most = 1, double reach = 0.0)
     {
         Answer answer;
         View view;
         bool const counted =
             _settings.waterRule != WaterRule::AT_MOST || _settings.waterEntriesCounted <= MOST_ENTRIES_COUNTED;
-        if (!_settings.filter || !counted || !Good(start, view))
+        if (!_settings.filter || !counted || !Good(start, view, true))
         {
             answer.status = Status::BAD_INPUT;
             return answer;
@@ -580,28 +1157,77 @@ public:
         for (std::size_t i = 0; i < count; ++i)
         {
             View there;
-            if (Good(ends[i], there))
+            if (Good(ends[i], there, false))
                 _ends.push_back(
                     {ends[i].ref, Into(there, MapOf(ends[i].pos)), static_cast<std::uint32_t>(i), there.wet});
         }
-        if (_ends.empty())
+        if (_ends.empty() && !_region)
         {
             answer.status = Status::BAD_INPUT;
             return answer;
         }
-        if (pieces)
+        // The ends no table holds apart from the start: the search waits for these alone and its estimate aims at them
+        _goals = _ends;
+        if (_region)
         {
-            bool apart = true;
+            Target rim;
+            rim.at = _centre;
+            rim.reach = _region->greatest;
+            _goals.assign(1, rim);
+        }
+        if (pieces && pieces->BuiltFor(*_settings.filter))
+        {
+            // the pieces the way starts in: the start's own, or for a start that is no floor (rule 1) those of the
+            // floor it links to, which the way leaves into
+            std::vector<dtPolyRef> starts;
+            if (_settings.filter->passFilter(start.ref, view.tile, view.poly))
+                starts.push_back(start.ref);
+            else
+                for (unsigned int l = view.poly->firstLink; l != DT_NULL_LINK; l = view.tile->links[l].next)
+                {
+                    dtMeshTile const* tile = nullptr;
+                    dtPoly const* poly = nullptr;
+                    dtPolyRef const ref = view.tile->links[l].ref;
+                    _mesh.getTileAndPolyByRefUnsafe(ref, &tile, &poly);
+                    if (_settings.filter->passFilter(ref, tile, poly))
+                        starts.push_back(ref);
+                }
+            // A region whose floor all lies apart is not searched: the caller goes to the nearest point of the piece
+            if (_region)
+            {
+                bool wet = false;
+                if (RegionApart(*pieces, starts, wet))
+                {
+                    _apart = true;
+                    _apartEnd = NearestOfPiece(*pieces, starts, from);
+                    answer.status = Status::NO_CONNECTION;
+                    return answer;
+                }
+                // every end lies in water: the estimate counts the entry as a point search to a wet end does
+                _goals.front().wet = wet;
+            }
+            // An end that lies apart from every piece the way starts in is never reached: with all of them so there
+            // is no way, and FindNearestEnds does not wait for such an end
+            if (!_region)
+                _goals.clear();
             for (Target const& end : _ends)
-                apart = apart && pieces->Apart(start.ref, end.ref);
-            if (apart)
+            {
+                bool apart = true;
+                for (dtPolyRef const ref : starts)
+                    apart = apart && pieces->Apart(ref, end.ref);
+                if (!apart)
+                    _goals.push_back(end);
+            }
+            if (_goals.empty())
             {
                 answer.status = Status::NO_CONNECTION;
                 return answer;
             }
         }
-        _estimate = estimate && _ends.size() == 1;
-        _goal = _ends.front().at;
+        std::size_t const joined = _goals.size();
+        _estimate = estimate;
+        // every way on from a dry place makes an entry only when every end lies in water (Toll)
+        _goalWet = std::all_of(_goals.begin(), _goals.end(), [](Target const& goal) { return goal.wet; });
         _penalty = std::max(0.0, _settings.waterEntryPenalty);
         Prices();
 
@@ -618,17 +1244,49 @@ public:
         seed.a = seed.b = from;
         seed.atRoot = true;
         _table.At(Key{{KEY_AT_ROOT, start.ref, 0, 0}}, 0, fresh);
-        Push(seed, Ahead(from));
+        Push(seed, Ahead(from, view.wet, 0));
 
+        std::vector<char> taken(several ? count : 0, 0);
+        double bound = 0.0;  // several, once the first end is in: no end beyond this cost
         while (!_open.empty())
         {
             std::pop_heap(_open.begin(), _open.end(), Later);
             std::uint32_t const index = _open.back().node;
+            double const key = _open.back().key;
+            _floor = key;
             _open.pop_back();
+            if (several && !several->ends.empty() && key > bound)
+                break;  // the list is left in the order of cost and estimate: every end still to come is dearer
+            if (_settings.maxCost > 0.0 && key > _settings.maxCost)
+            {
+                // rule 10: in the same order, every way still to come costs more than the bound
+                answer.status = Status::TOO_LONG;
+                break;
+            }
             if (_nodes[index].step == Step::END)
             {
-                Trace(index, start, ends, answer);
-                break;
+                if (!several)
+                {
+                    Trace(index, start, _region ? _regionEnds.data() : ends, answer);
+                    break;
+                }
+                // An end leaves the list first by its cheapest way: what comes later for the same end is not read
+                std::uint32_t const which = _nodes[index].pens;
+                if (taken[which])
+                    continue;
+                taken[which] = 1;
+                // the estimate aims at the ends still to come
+                _goals.erase(std::remove_if(_goals.begin(), _goals.end(),
+                                            [which](Target const& goal) { return goal.index == which; }),
+                             _goals.end());
+                Answer way;
+                Trace(index, start, ends, way);
+                several->ends.push_back({way.end, way.mapLength, way.cost});
+                if (several->ends.size() == 1)
+                    bound = std::max(key, reach);
+                if (several->ends.size() >= std::min(most, joined))
+                    break;
+                continue;
             }
             Root const& root = _roots[_nodes[index].root];
             if (root.cost > _states[root.state].best + SAME_COST)
@@ -640,15 +1298,38 @@ public:
             }
             Expand(index);
         }
+        if (answer.status == Status::NOT_ANSWERED && _region && _nearNode != NONE)
+        {
+            // no point of the region was reached: the way to the reachable point nearest its centre
+            _regionEnds.push_back(_nearPlace);
+            _endPrice.push_back(0.0);
+            Node last;
+            last.poly = _nearPlace.ref;
+            last.parent = _nearNode;
+            last.root = _nodes[_nearNode].root;
+            last.pens = static_cast<std::uint32_t>(_regionEnds.size() - 1);
+            last.step = Step::END;
+            _nodes.push_back(last);
+            Trace(static_cast<std::uint32_t>(_nodes.size() - 1), start, _regionEnds.data(), answer);
+            answer.status = Status::SHORT;
+        }
         if (answer.status == Status::NOT_ANSWERED)
             answer.status = Status::NO_CONNECTION;
         answer.counters.nodesMade = _nodes.size();
         answer.counters.bytes = _nodes.capacity() * sizeof(Node) + _open.capacity() * sizeof(Open) +
                                 _roots.capacity() * sizeof(Root) + _states.capacity() * sizeof(State) +
                                 _sectors.capacity() * sizeof(Sector) + _seats.capacity() * sizeof(Seat) +
-                                _table.Bytes();
+                                _seen.capacity() * sizeof(Seen) + _table.Bytes();
         answer.counters.polysTouched = _touched;
         return answer;
+    }
+
+    // JudgePlace's answer.
+    PlaceFault Judge(Place const& place, bool start, double& off)
+    {
+        View view;
+        off = 0.0;
+        return _settings.filter ? Fault(place, view, start, off) : PlaceFault::NO_FILTER;
     }
 
 private:
@@ -676,7 +1357,7 @@ private:
         {
             // Told from the way's start: its first entry is the free one. A way to a dry end has none free and pays
             // for that one where it ends. With no end in water the rule is the flat one.
-            bool wet = false;
+            bool wet = _region != nullptr;  // a region's ends may lie in water or not
             for (Target const& end : _ends)
                 wet = wet || end.wet;
             if (wet)
@@ -737,33 +1418,62 @@ private:
         Fill(view, ref, tile, poly);
     }
 
-    // A good place (the header's Place): its polygon is floor, no connection, and holds it within PLACE_SLACK.
-    bool Good(Place const& place, View& view)
+    // A good place (the header's Place): its polygon is floor (a start's may pass Settings::startFilter instead), no
+    // connection, and holds it within PLACE_SLACK.
+    bool Good(Place const& place, View& view, bool start)
     {
+        double off = 0.0;
+        return Fault(place, view, start, off) == PlaceFault::NONE;
+    }
+
+    // Why a place is not good, or NONE. off: how far outside its polygon the position lies on the map (0 inside).
+    PlaceFault Fault(Place const& place, View& view, bool start, double& off)
+    {
+        off = 0.0;
         dtMeshTile const* tile = nullptr;
         dtPoly const* poly = nullptr;
         if (!place.ref || dtStatusFailed(_mesh.getTileAndPolyByRef(place.ref, &tile, &poly)) || !tile || !poly)
-            return false;
-        if (poly->getType() == DT_POLYTYPE_OFFMESH_CONNECTION || !_settings.filter->passFilter(place.ref, tile, poly))
-            return false;
+            return PlaceFault::NO_POLYGON;
+        if (poly->getType() == DT_POLYTYPE_OFFMESH_CONNECTION)
+            return PlaceFault::CONNECTION;
+        if (!_settings.filter->passFilter(place.ref, tile, poly) &&
+            !(start && _settings.startFilter && _settings.startFilter->passFilter(place.ref, tile, poly)))
+            return PlaceFault::NOT_FLOOR;
         Fill(view, place.ref, tile, poly);
         if (view.count < 3)
-            return false;
+            return PlaceFault::FEW_VERTICES;
         Vec const at = MapOf(place.pos);
         Vec low = view.v[0];
         Vec high = view.v[0];
         for (int i = 0; i < view.count; ++i)
         {
             Vec const a = view.v[i];
-            Vec const b = view.v[(i + 1) % view.count];
             low = {std::min(low.x, a.x), std::min(low.z, a.z)};
             high = {std::max(high.x, a.x), std::max(high.z, a.z)};
-            double const length = Dist(a, b);
-            if (length > 0.0 && Cross(b - a, at - a) / length > PLACE_SLACK)
-                return false;
+            off = std::max(off, OutBy(view, i, at));
         }
-        return at.x >= low.x - PLACE_SLACK && at.x <= high.x + PLACE_SLACK && at.z >= low.z - PLACE_SLACK &&
-               at.z <= high.z + PLACE_SLACK;
+        off = std::max({off, low.x - at.x, at.x - high.x, low.z - at.z, at.z - high.z});
+        return off > PLACE_SLACK ? PlaceFault::OUTSIDE : PlaceFault::NONE;
+    }
+
+    // How far the place lies outside the polygon's edge `edge` on the map (negative inside): beside the edge's line,
+    // less the furthest any of the polygon's own vertices lies out there. A polygon is convex as the mesher makes it,
+    // and none of its vertices lies outside an edge; but a vertex meant on a straight side may lie a float or two
+    // beside the side's line, and a long side carries the bend a long way: a corner 8 yd up a side that bends by
+    // 0.004 yd over a 2 yd doorway lies 0.016 yd beside the doorway's line (PA149's rounded random meshes). A place at
+    // that corner, or anywhere in the polygon, lies no further out than the polygon's vertices do: a root there sees
+    // the doorway's end along the side and turns there (Expand), a place there is on its polygon (Fault).
+    static double OutBy(View const& view, int edge, Vec at)
+    {
+        Vec const a = view.v[edge];
+        Vec const b = view.v[(edge + 1) % view.count];
+        double const length = Dist(a, b);
+        if (length <= 0.0)
+            return 0.0;
+        double bend = 0.0;
+        for (int i = 0; i < view.count; ++i)
+            bend = std::max(bend, Cross(b - a, view.v[i] - a));
+        return (Cross(b - a, at - a) - bend) / length;
     }
 
     // The place itself when the polygon holds it, else the polygon's nearest point: the search walks from there.
@@ -806,35 +1516,28 @@ private:
         return {Spot(tile, poly->verts[index]), &tile->verts[poly->verts[index] * 3], ref, index};
     }
 
-    Rim const& RimOf(dtMeshTile const* tile)
+    // Per vertex of the tile, the borders it ends an edge on: from the caller's Rims when they hold the tile, else read
+    // here once per search.
+    std::uint8_t const* SidesOf(dtMeshTile const* tile)
     {
-        if (_rim && _rim->tile == tile)
-            return *_rim;
-        for (std::unique_ptr<Rim> const& known : _rims)
-            if (known->tile == tile)
-            {
-                _rim = known.get();
-                return *_rim;
-            }
-        _rims.push_back(std::make_unique<Rim>());
-        Rim& rim = *_rims.back();
-        rim.tile = tile;
-        rim.sides.assign(static_cast<std::size_t>(tile->header->vertCount), 0);
-        for (int p = 0; p < tile->header->polyCount; ++p)
+        if (_rimTile == tile)
+            return _rimSides;
+        std::uint8_t const* sides = _known ? _known->Of(tile) : nullptr;
+        for (std::size_t i = 0; !sides && i < _rims.size(); ++i)
+            if (_rims[i]->tile == tile)
+                sides = _rims[i]->sides.data();
+        if (!sides)
         {
-            dtPoly const& poly = tile->polys[p];
-            if (poly.getType() == DT_POLYTYPE_OFFMESH_CONNECTION)
-                continue;
-            for (int j = 0; j < poly.vertCount; ++j)
-            {
-                if (!(poly.neis[j] & DT_EXT_LINK))
-                    continue;
-                for (unsigned short vertex : {poly.verts[j], poly.verts[(j + 1) % poly.vertCount]})
-                    rim.sides[vertex] |= static_cast<std::uint8_t>(1u << ((poly.neis[j] & 7) / 2));
-            }
+            _rims.push_back(std::make_unique<Rim>());
+            Rim& rim = *_rims.back();
+            rim.tile = tile;
+            rim.sides.assign(static_cast<std::size_t>(tile->header->vertCount), 0);
+            ReadRim(tile, rim.sides.data());
+            sides = rim.sides.data();
         }
-        _rim = &rim;
-        return rim;
+        _rimTile = tile;
+        _rimSides = sides;
+        return sides;
     }
 
     // Where the search takes a vertex to be: where its tile holds it, and a vertex that ends an edge on the tile's
@@ -842,10 +1545,10 @@ private:
     // meet there one number for it. Each tile holds its border vertices a rounding step beside that line, and not
     // the same step: taken as they are, the two tiles would overlap in a strip or leave one open between them.
     // Along the border nothing is moved: every polygon keeps its shape but for that step across the border.
-    Vec Spot(dtMeshTile const* tile, unsigned short vertex)
+    Vec Spot(dtMeshTile const* tile, unsigned int vertex)
     {
         Vec at = MapOf(&tile->verts[vertex * 3]);
-        std::uint8_t const sides = RimOf(tile).sides[vertex];
+        std::uint8_t const sides = SidesOf(tile)[vertex];
         if (!sides)
             return at;
         dtNavMeshParams const* grid = _mesh.getParams();
@@ -876,7 +1579,7 @@ private:
         if (!forward)
             std::swap(lo, hi);
         double const line = upright ? lo.at.x : lo.at.z;
-        unsigned short const facing = static_cast<unsigned short>(DT_EXT_LINK | ((link.side + 4) & 7));
+        unsigned int const facing = DT_EXT_LINK | static_cast<unsigned int>((link.side + 4) & 7);
         bool any = false;
         End low;
         End high;
@@ -1007,7 +1710,7 @@ private:
     {
         int const count = from.poly->vertCount;
         int const edge = left ? from.index : (from.index + count - 1) % count;
-        unsigned short const nei = from.poly->neis[edge];
+        unsigned int const nei = from.poly->neis[edge];
         if (!nei)
             return Round::WALL;
         if (!(nei & DT_EXT_LINK))
@@ -1164,7 +1867,7 @@ private:
                         shore[shores] = _spokes[i].before;
                     ++shores;
                 }
-            bool const once = std::fabs(turned - FULL_TURN) <= 1e-6;
+            bool const once = std::fabs(turned - FULL_TURN) <= TURN_SLACK;
             if (once && !shores)
                 corner = false;
             else if (once && shores == 2)
@@ -1189,6 +1892,7 @@ private:
         }
 
         // the runs; in a fan that is not plain every polygon is a run of its own
+        bool const spiral = turned > FULL_TURN + TURN_SLACK;
         for (std::size_t j = 0; j < count;)
         {
             Spoke const& head = _spokes[(shift + j) % count];
@@ -1197,7 +1901,7 @@ private:
             for (; !unsure && end < count && _spokes[(shift + end) % count].wet == head.wet; ++end)
                 stands = std::min(stands, _spokes[(shift + end) % count].ref);
             std::uint32_t const sector = static_cast<std::uint32_t>(_sectors.size());
-            _sectors.push_back({stands, corner});
+            _sectors.push_back({stands, corner, spiral});
             for (; j < end; ++j)
             {
                 Spoke const& spoke = _spokes[(shift + j) % count];
@@ -1223,9 +1927,9 @@ private:
         return end.poly != view.ref || _sectors[Fan(view.ref, view.tile, view.poly, end.index)].corner;
     }
 
-    // The polygon that stands for a root at this vertex behind the doorway: every polygon of its run round the
-    // vertex names the same one, so the vertex seen through another doorway is the same root.
-    dtPolyRef Stands(Door const& door, End const& at)
+    // The run round this vertex behind the doorway (_sectors) of the polygon behind it; NONE when that polygon does
+    // not have the vertex.
+    std::uint32_t SectorOf(Door const& door, End const& at)
     {
         dtMeshTile const* tile = nullptr;
         dtPoly const* poly = nullptr;
@@ -1234,7 +1938,15 @@ private:
         for (int i = 0; index < 0 && !door.border && i < poly->vertCount; ++i)
             if (&tile->verts[poly->verts[i] * 3] == at.vert)
                 index = i;
-        return index < 0 ? door.to : _sectors[Fan(door.to, tile, poly, index)].first;
+        return index < 0 ? NONE : Fan(door.to, tile, poly, index);
+    }
+
+    // The polygon that stands for a root at this vertex behind the doorway: every polygon of its run round the
+    // vertex names the same one, so the vertex seen through another doorway is the same root.
+    dtPolyRef Stands(Door const& door, End const& at)
+    {
+        std::uint32_t const sector = SectorOf(door, at);
+        return sector == NONE ? door.to : _sectors[sector].first;
     }
 
     // How far a root that turns at this vertex of the polygon, behind the doorway, goes on round the vertex: `last`
@@ -1301,13 +2013,193 @@ private:
         return last != 0;
     }
 
-    double Ahead(Vec at) const { return _estimate ? Dist(at, _goal) : 0.0; }
+    // What the entry costs that every way on from a place in a polygon of this kind makes, for a way of this layer:
+    // with every end in water, one from a dry polygon; else nothing. Never more than the rest of the way costs.
+    double Toll(bool wet, std::uint32_t layer) const
+    {
+        return _estimate && _goalWet && !wet ? _price[std::min(layer, _most)] : 0.0;
+    }
 
+    // The least of to(end) over the ends the estimate aims at (_goals); 0 with none.
+    template <class To>
+    double Least(To const& to) const
+    {
+        double least = 0.0;
+        bool first = true;
+        for (Target const& goal : _goals)
+        {
+            double const one = std::max(0.0, to(goal.at) - goal.reach);
+            least = first ? one : std::min(least, one);
+            first = false;
+        }
+        return least;
+    }
+
+    // The estimate from a place in a polygon of this kind, for a way of this layer: to the nearest end.
+    double Ahead(Vec at, bool wet, std::uint32_t layer) const
+    {
+        if (!_estimate)
+            return 0.0;
+        return (_tight ? RegionNear(at - _centre) : Least([at](Vec goal) { return Dist(at, goal); })) +
+               Toll(wet, layer);
+    }
+
+    // The estimate of a region that occupants or sides cut (_tight), from a point in the region's frame: the distance
+    // on the map to the nearest point of the annulus outside the occupants' discs, plus its side's price; the least
+    // over the sides. The band and the height price are not asked: the estimate stays below every end's cost. A side
+    // whose price alone reaches the best so far is not worked out (the rim's distance is a bound below each side's).
+    double RegionNear(Vec p) const
+    {
+        double const rim = std::max(0.0, Length(p) - _region->greatest);
+        if (RimFree(p))
+            return rim;
+        Vec point;
+        double value = 0.0;
+        return NearestRegion(p, point, value) ? value : rim;
+    }
+
+    // The point of the region whose distance from p plus its side's price is least, and that value; false when the
+    // region has no point outside the occupants' discs.
+    bool NearestRegion(Vec p, Vec& point, double& value) const
+    {
+        double const rim = std::max(0.0, Length(p) - _region->greatest);
+        bool found = false;
+        for (Face const& face : _faces)
+        {
+            Vec at;
+            double length = 0.0;
+            if ((!found || face.price + rim < value) &&
+                NearestIn(face.area, p, _region->least, _region->greatest, _holes, _circles, at, length) &&
+                (!found || length + face.price < value))
+            {
+                found = true;
+                value = length + face.price;
+                point = at;
+            }
+        }
+        return found;
+    }
+
+    // Whether the rim's estimate from p (in the region's frame) is the region's: the point it aims at (the rim's point
+    // that faces p, or p itself inside the rim) lies in the annulus, outside every occupant's disc, and in front.
+    bool RimFree(Vec p) const
+    {
+        double const out = Length(p);
+        Vec const aim = out > _region->greatest ? Times(p, _region->greatest / out) : p;
+        if (Length(aim) < _region->least)
+            return false;
+        for (Circle const& hole : _holes)
+            if (Dist(aim, hole.at) < hole.radius)
+                return false;
+        return _faces.size() == 1 || InConvex(_faces.front().area, aim, 0.0);
+    }
+
+    // The same estimate through a node's interval (a .. b, on the map) from its root: the least over the region's
+    // points g of the shortest way root -> interval -> g, as Through gives it for one goal. A point beyond the
+    // interval's line and in the wedge the root sees through it is reached straight; one on the root's side is
+    // reached as straight from the root mirrored in that line; every other way passes an end of the interval. So the
+    // least is the least of an end's distance plus the region's from that end, and of the nearest region point in
+    // each of the two wedges (cut to the side's square). With the root on the interval's line no wedge has room: the
+    // region's distance from the root itself stands in for them (it is below every way).
+    double RegionThrough(std::uint32_t rootIndex, Vec root, Vec a, Vec b)
+    {
+        Vec const r = root - _centre;
+        Vec const pa = a - _centre;
+        Vec const pb = b - _centre;
+        Vec passed;
+        double const rim = std::max(0.0, ThroughAt(r, pa, pb, Vec(), passed) - _region->greatest);
+        // the rim's way passes the interval at `passed` and goes straight on to the centre: where it meets the rim
+        // beyond the interval, at a free point in front, the region's estimate is the rim's
+        if (Length(passed) >= _region->greatest && RimFree(passed))
+            return rim;
+        Vec const e = pb - pa;
+        double const sq = Dot(e, e);
+        double const side = Cross(e, r - pa);
+        double const toA = Dist(r, pa);
+        double const toB = Dist(r, pb);
+        bool const flat = sq <= 0.0 || std::fabs(side) <= AT * std::sqrt(sq);
+        // the region's nearest point from the root, asked once per root: reached straight through the interval, it
+        // is the least of all
+        if (rootIndex >= _rootNear.size())
+            _rootNear.resize(rootIndex + 1);
+        RootNear& nearest = _rootNear[rootIndex];
+        if (!nearest.asked)
+        {
+            nearest.asked = true;
+            nearest.found = NearestRegion(r, nearest.at, nearest.value);
+        }
+        if (nearest.found && !flat && Cross(e, nearest.at - pa) * side < 0.0)
+        {
+            double const c1 = Cross(pa - r, nearest.at - r);
+            double const c2 = Cross(pb - r, nearest.at - r);
+            if ((c1 <= 0.0 && c2 >= 0.0) || (c1 >= 0.0 && c2 <= 0.0))
+                return nearest.value;
+        }
+        Vec const mirror = sq > 0.0 ? Vec{r.x + 2.0 * side / sq * e.z, r.z - 2.0 * side / sq * e.x} : r;
+        double best = toA + RegionNear(pa);
+        if (sq > 0.0 && toB + std::max(0.0, Length(pb) - _region->greatest) < best)
+            best = std::min(best, toB + RegionNear(pb));
+        if (flat)
+            return sq > 0.0 && nearest.found ? std::min(best, nearest.value) : best;
+        for (Face const& face : _faces)
+        {
+            if (face.price + rim >= best)
+                continue;
+            for (Vec const apex : {r, mirror})
+            {
+                if (std::max(0.0, Length(apex) - _region->greatest) + face.price >= best)
+                    continue;
+                // beyond the line for the root, on its own side for the mirror: the far side from the apex
+                Vec const u = pa - apex;
+                Vec const w = pb - apex;
+                double const turn = Cross(u, w) < 0.0 ? -1.0 : 1.0;
+                double const away = Cross(e, apex - pa) < 0.0 ? 1.0 : -1.0;
+                _cone = face.area;
+                Keep(_cone, {pa, Times(Vec{-e.z, e.x}, away)}, _scratch);
+                Keep(_cone, {apex, Times(Vec{-u.z, u.x}, turn)}, _scratch);
+                Keep(_cone, {apex, Times(Vec{w.z, -w.x}, turn)}, _scratch);
+                Vec point;
+                double length = 0.0;
+                if (!_cone.empty() &&
+                    NearestIn(_cone, apex, _region->least, _region->greatest, _holes, _circles, point, length))
+                    best = std::min(best, length + face.price);
+            }
+        }
+        return best;
+    }
+
+    // What a root at this place costs at least, when the way to it has cost so much: no less than the list's order
+    // has come to. On a mesh that lies flat on the map a way's cost and its estimate never fall behind that order,
+    // and this changes nothing. Where polygons lie over each other on the map (a riser that leans back, a fold) a
+    // straight piece may come out nearer to its root than it went in, by the width of such a polygon. The root then
+    // costs what the order says, a little more than its way: so no root is ever reached cheaper after it was
+    // opened, and none is opened twice. `wet` and `layer` are those of the node the root is pushed with (Ahead).
+    double Floored(double cost, Vec at, bool wet, std::uint32_t layer) const
+    {
+        return std::max(cost, _floor - Ahead(at, wet, layer));
+    }
+
+    // Whether the straight piece from the root, up to the node `from`, has been in the polygon (a piece crosses a
+    // polygon once). The table answers at once for a polygon the root has never stepped into.
+    bool Crossed(std::uint32_t from, std::uint32_t root, dtPolyRef poly)
+    {
+        bool fresh = false;
+        _table.At(Key{{KEY_CROSSED | root, poly, 0, 0}}, 0, fresh);
+        if (fresh)
+            return false;
+        for (std::uint32_t at = from; at != NONE && _nodes[at].root == root; at = _nodes[at].parent)
+            if (_nodes[at].poly == poly)
+                return true;
+        return false;
+    }
+
+    // The list's order never goes back: a node stands in it no lower than the node it was made from (_floor), and a
+    // root costs no less than that order allows (Floored).
     std::uint32_t Push(Node const& node, double key)
     {
         std::uint32_t const index = static_cast<std::uint32_t>(_nodes.size());
         _nodes.push_back(node);
-        _open.push_back({key, index});
+        _open.push_back({std::max(key, _floor), index});
         std::push_heap(_open.begin(), _open.end(), Later);
         return index;
     }
@@ -1356,9 +2248,13 @@ private:
         return _states[state].first;
     }
 
-    // The way turns at a doorway's own end, behind the doorway: it sees the half plane on that end's side.
-    void Turn(std::uint32_t through, View const& view, Door const& door, End const& end, bool left, Root const& from,
-              double cost, std::uint32_t had)
+    // The way turns at a doorway's own end, behind the doorway: it sees the half plane on that end's side. Where the
+    // fan round that vertex spans more than a full turn on the map (floors over each other: a ramp that comes down
+    // past the floor it ends on), the row round the vertex may bend the way by more than a half turn, so such a
+    // root sees all round. `through` is the window that came to the doorway, NONE when it was not opened: `step` is
+    // then put down as a link of this way's chain.
+    void Turn(std::uint32_t& through, Node const& step, View const& view, Door const& door, End const& end, bool left,
+              Root const& from, double cost, std::uint32_t had)
     {
         Vec const d = end.at - from.at;
         double const length = Length(d);
@@ -1374,23 +2270,31 @@ private:
         // the step from the vertex to its twin runs along the border, a turn of its own: from the twin the way may
         // go on to either hand
         bool const stepped = Dist(end.at, at.at) > AT;
+        std::uint32_t const sector = SectorOf(door, at);
+        bool const all = stepped || (sector != NONE && _sectors[sector].spiral);
         // round a ring only as far as the turn saves entries
         dtPolyRef last = 0;
-        if (!stepped && !from.mirror && end.poly == view.ref && !Reach(view, end, door, left, last))
+        if (!all && !from.mirror && end.poly == view.ref && !Reach(view, end, door, left, last))
             return;
-        std::uint32_t const made = MakeRoot(Stands(door, at), at.at, cost + reach,
-                                            stepped ? Side::ALL
-                                            : left  ? Side::LEFT
-                                                    : Side::RIGHT,
-                                            stepped ? Vec() : dir, had);
+        double const price = Floored(cost + reach, at.at, door.wet, had);
+        std::uint32_t const made = MakeRoot(sector == NONE ? door.to : _sectors[sector].first, at.at, price,
+                                            all    ? Side::ALL
+                                            : left ? Side::LEFT
+                                                   : Side::RIGHT,
+                                            all ? Vec() : dir, had);
         if (made == NONE)
             return;
         _roots[made].vert = at.vert;
         _roots[made].vertexPoly = at.poly;
         _roots[made].vertexIndex = at.index;
         _roots[made].last = last;
+        if (through == NONE)
+        {
+            through = static_cast<std::uint32_t>(_nodes.size());
+            _nodes.push_back(step);
+        }
         Node node;
-        node.wedge.full = stepped;
+        node.wedge.full = all;
         node.wedge.left = left ? Back(dir) : dir;
         node.wedge.right = left ? dir : Back(dir);
         node.a = node.b = at.at;
@@ -1400,8 +2304,8 @@ private:
         node.step = Step::TURN;
         node.atRoot = true;
         bool fresh = false;
-        _table.At(Key{{KEY_AT_ROOT | made, door.to, 0, 0}}, 0, fresh);
-        Push(node, cost + reach + Ahead(at.at));
+        _table.At(StepKey(KEY_AT_ROOT | made, door.to, node.wedge), 0, fresh);
+        Push(node, price + Ahead(at.at, door.wet, had));
     }
 
     // The row round a corner (rule 4) steps over a tile border in place, and the two tiles may hold the corner at two
@@ -1410,9 +2314,9 @@ private:
     // behind the doorway. The step runs along the border, a turn of its own: the twin sees all round.
     void Across(Root const& from, Door const& door, End const& twin, Node const& step, double cost)
     {
-        double const reach = Dist(from.at, twin.at);
-        std::uint32_t const made =
-            MakeRoot(Stands(door, twin), twin.at, cost + reach, Side::ALL, Vec(), Layer(from.had, step.pens));
+        std::uint32_t const layer = Layer(from.had, step.pens);
+        double const price = Floored(cost + Dist(from.at, twin.at), twin.at, door.wet, layer);
+        std::uint32_t const made = MakeRoot(Stands(door, twin), twin.at, price, Side::ALL, Vec(), layer);
         if (made == NONE)
             return;
         _roots[made].vert = twin.vert;
@@ -1430,8 +2334,8 @@ private:
         node.step = Step::TURN;
         node.atRoot = true;
         bool fresh = false;
-        _table.At(Key{{KEY_AT_ROOT | made, door.to, 0, 0}}, 0, fresh);
-        Push(node, cost + reach + Ahead(twin.at));
+        _table.At(StepKey(KEY_AT_ROOT | made, door.to, node.wedge), 0, fresh);
+        Push(node, price + Ahead(twin.at, door.wet, layer));
     }
 
     // Rule 5: to the connection's end, onto it, along it and off: a root at its far end, which sees all round.
@@ -1446,6 +2350,7 @@ private:
         View land;
         Fill(land, hop.land);
         Vec const at = Into(land, hop.off.at);
+        cost = Floored(cost, at, hop.landWet, Layer(had, more));
         std::uint32_t const made = MakeRoot(hop.land, at, cost, Side::ALL, Vec(), Layer(had, more));
         if (made == NONE)
             return;
@@ -1470,8 +2375,8 @@ private:
         next.entry = entry;
         next.entryOff = entryOff;
         bool fresh = false;
-        _table.At(Key{{KEY_AT_ROOT | made, hop.land, 0, 0}}, 0, fresh);
-        Push(next, cost + Ahead(at));
+        _table.At(StepKey(KEY_AT_ROOT | made, hop.land, next.wedge), 0, fresh);
+        Push(next, cost + Ahead(at, hop.landWet, Layer(had, more)));
     }
 
     // Opens a node: the ends and the connections its root sees in the polygon, and the doorways that lead on.
@@ -1481,6 +2386,28 @@ private:
         Root const root = _roots[node.root];
         View view;
         Fill(view, node.poly);
+        // the edge a window has come in by
+        int entered = -1;
+        for (int i = 0; i < view.count && !node.atRoot && entered < 0; ++i)
+        {
+            Vec const va = view.v[i];
+            Vec const vb = view.v[(i + 1) % view.count];
+            if (Dist(va, vb) > AT && DistToSegment(node.a, va, vb) <= ON_EDGE &&
+                DistToSegment(node.b, va, vb) <= ON_EDGE)
+                entered = i;
+        }
+        if (entered >= 0 && node.parent != NONE)
+        {
+            // a window is opened only where it brings something new to its doorway
+            dtPolyRef const from = _nodes[node.parent].poly;
+            if (Reached(from, node, view.v[entered], view.v[(entered + 1) % view.count]))
+                return;
+            bool fresh = false;
+            std::uint32_t& row =
+                _table.At(Key{{KEY_DOOR, std::min(from, node.poly), std::max(from, node.poly), 0}}, NONE, fresh);
+            _seen.push_back({index, row});
+            row = static_cast<std::uint32_t>(_seen.size() - 1);
+        }
         ReadDoors(view);
         ++_touched;
         double const base = root.cost + Paid(root.had, node.pens);
@@ -1497,6 +2424,8 @@ private:
                 last.step = Step::END;
                 Push(last, base + Dist(root.at, end.at) + (had && !end.wet ? _dryEnd : 0.0));
             }
+        if (_region)
+            RegionEnds(index, node, root, view, base, had);
         for (std::size_t h = 0; h < _hops.size(); ++h)
             if (Holds(node.wedge, root.at, _hops[h].on.at))
                 Walk(index, root, view, _hops[h], base, had);
@@ -1548,20 +2477,26 @@ private:
                 // the root lies in the doorway: a step of the row at that point, and the wedge stays (rule 4)
                 if (!onward)
                     continue;
-                std::uint32_t& best =
-                    _table.At(Key{{(node.atRoot ? KEY_AT_ROOT : KEY_NARROW) | node.root, door.to, 0, 0}}, pens, fresh);
+                std::uint64_t const kind = (node.atRoot ? KEY_AT_ROOT : KEY_NARROW) | node.root;
+                // a step of the root's whole round into the polygon holds every narrower one
+                std::uint32_t const* whole =
+                    node.wedge.full || !node.atRoot ? nullptr
+                                                    : _table.Find(Key{{KEY_AT_ROOT | node.root, door.to, 0, 0}});
+                if (whole && *whole <= pens)
+                    continue;
+                std::uint32_t& best = _table.At(StepKey(kind, door.to, node.wedge), pens, fresh);
                 if (!fresh && best <= pens)
                     continue;
                 best = pens;
                 next.wedge = node.wedge;
                 next.a = next.b = root.at;
                 next.atRoot = true;
-                Push(next, cost + Ahead(root.at));
+                Push(next, cost + Ahead(root.at, door.wet, Layer(root.had, pens)));
                 continue;
             }
             Vec const va = view.v[door.edge];
             Vec const vb = view.v[(door.edge + 1) % view.count];
-            if (Cross(vb - va, root.at - va) > AT * Dist(va, vb))
+            if (Cross(vb - va, root.at - va) > ON_LINE * Dist(va, vb) && OutBy(view, door.edge, root.at) > ON_LINE)
                 Fold(node, next, view, door, cost);  // the root lies outside this edge: no straight line leaves here
             else
                 Leave(next, view, door, root, node.wedge, cost);
@@ -1571,6 +2506,8 @@ private:
     // Cuts the doorway to the wedge and steps through what is left of it; the way may turn at the doorway's own ends.
     void Leave(Node next, View const& view, Door const& door, Root const& root, Wedge const& wedge, double cost)
     {
+        if (Crossed(next.parent, next.root, next.poly))
+            return;
         Cut cut;
         if (!Clip(door.a.at, door.b.at, root.at, wedge, cut))
             return;
@@ -1587,12 +2524,122 @@ private:
         next.wedge = cut.wedge;
         next.a = cut.a;
         next.b = cut.b;
-        double const ahead = _estimate ? Through(root.at, cut.a, cut.b, _goal) : DistToSegment(root.at, cut.a, cut.b);
-        std::uint32_t const made = Push(next, cost + ahead);
+        double const ahead =
+            _estimate ? (_tight ? RegionThrough(next.root, root.at, cut.a, cut.b)
+                                : Least([&](Vec goal) { return Through(root.at, cut.a, cut.b, goal); })) +
+                            Toll(door.wet, Layer(root.had, next.pens))
+                      : DistToSegment(root.at, cut.a, cut.b);
+        // A window that brings nothing new to its doorway is not opened. A way may still turn at its ends: whether
+        // such a turn is worth a root is the root's own question (MakeRoot).
+        std::uint32_t made = NONE;
+        if (!Reached(view.ref, next, door.a.at, door.b.at))
+            made = Push(next, cost + ahead);
         if (cut.ownA && Turns(view, door.a))
-            Turn(made, view, door, door.a, true, root, cost, Layer(root.had, next.pens));
+            Turn(made, next, view, door, door.a, true, root, cost, Layer(root.had, next.pens));
         if (cut.ownB && Turns(view, door.b))
-            Turn(made, view, door, door.b, false, root, cost, Layer(root.had, next.pens));
+            Turn(made, next, view, door, door.b, false, root, cost, Layer(root.had, next.pens));
+    }
+
+    Spent SpentOf(Node const& node) const
+    {
+        Root const& root = _roots[node.root];
+        std::uint32_t const pens = node.pens - (node.entry ? 1u : 0u);
+        return {root.cost + Paid(root.had, pens), root.cost + Paid(root.had, node.pens), Layer(root.had, pens),
+                Layer(root.had, node.pens)};
+    }
+
+    // Whether the window brings nothing new to its doorway: every point of it has been reached, on the same side of
+    // the doorway and in the same layer, at no higher cost by windows that were opened before it. `from` is the
+    // polygon it leaves, la and lb the doorway's edge.
+    //
+    // Such a window lies on no way that is cheaper than every other. Let a way pass it in the point p, and let an
+    // opened window reach p as cheaply, in the polygon the way is in there. The other window's way to p and this
+    // way from p on are a way too, and no dearer. It bends in p unless both roots and p lie on one line. Where it
+    // bends, p is a point inside the doorway and the bend can be cut short, so a cheaper way exists; or p is the
+    // doorway's own end, where the other window has turned (Leave). Where it does not bend, it is the other
+    // window's own straight piece. The windows through a doorway in the other direction are held against it too:
+    // a point of the doorway lies in both polygons.
+    //
+    // The same holds for a whole stretch that several windows cover between them. Only stretches that reach one of
+    // the window's ends are taken off it, so what is left is one stretch.
+    bool Reached(dtPolyRef from, Node const& node, Vec la, Vec lb) const
+    {
+        std::uint32_t const* row =
+            _table.Find(Key{{KEY_DOOR, std::min(from, node.poly), std::max(from, node.poly), 0}});
+        double const length = Dist(la, lb);
+        if (!row || *row == NONE || length <= AT)
+            return false;
+        Vec const along = {(lb.x - la.x) / length, (lb.z - la.z) / length};
+        Vec const at = _roots[node.root].at;
+        Spent const toll = SpentOf(node);
+        double lo = Dot(node.a - la, along);
+        double hi = Dot(node.b - la, along);
+        if (lo > hi)
+            std::swap(lo, hi);
+        bool const point = hi - lo <= AT;
+        for (int pass = 0; pass < REACHED_PASSES; ++pass)
+        {
+            bool cut = false;
+            for (std::uint32_t i = *row; i != NONE; i = _seen[i].next)
+            {
+                Node const& other = _nodes[_seen[i].node];
+                if (std::fabs(Cross(along, other.a - la)) > ON_EDGE || std::fabs(Cross(along, other.b - la)) > ON_EDGE)
+                    continue;  // another doorway between the same two polygons
+                double low = Dot(other.a - la, along);
+                double high = Dot(other.b - la, along);
+                if (low > high)
+                    std::swap(low, high);
+                bool const atLow = low <= lo + AT && high >= lo - AT;
+                bool const atHigh = high >= hi - AT && low <= hi + AT;
+                if (!atLow && !atHigh)
+                    continue;
+                // by how much the other's way is cheaper at its root, where both stand in one polygon
+                Spent const paid = SpentOf(other);
+                double margin = -1.0;
+                bool held = false;
+                auto const hold = [&margin, &held](double mine, std::uint32_t had, double its, std::uint32_t hadIts)
+                {
+                    if (had == hadIts && (!held || mine - its > margin))
+                    {
+                        margin = mine - its;
+                        held = true;
+                    }
+                };
+                if (_nodes[other.parent].poly == from && other.poly == node.poly)
+                {
+                    hold(toll.before, toll.hadBefore, paid.before, paid.hadBefore);
+                    hold(toll.after, toll.hadAfter, paid.after, paid.hadAfter);
+                }
+                else
+                {
+                    hold(toll.before, toll.hadBefore, paid.after, paid.hadAfter);
+                    hold(toll.after, toll.hadAfter, paid.before, paid.hadBefore);
+                }
+                if (!held)
+                    continue;
+                Vec const its = _roots[other.root].at;
+                double const apart = Dist(its, at);
+                if (margin + SAME_COST < -apart)
+                    continue;
+                double const start = std::max(lo, low);
+                double const end = std::max(start, std::min(hi, high));
+                if (apart > margin + SAME_COST && MostFarther(its, at, Along(la, lb, start / length),
+                                                              Along(la, lb, end / length)) > margin + SAME_COST)
+                    continue;
+                if (point)
+                    return true;
+                if (atLow)
+                    lo = std::max(lo, high);
+                else
+                    hi = std::min(hi, low);
+                if (hi - lo <= AT)
+                    return true;
+                cut = true;
+            }
+            if (!cut || point)
+                break;
+        }
+        return false;
     }
 
     // A fold: the node has come into the polygon through this edge, and the edge has another doorway, to a floor that
@@ -1602,8 +2649,9 @@ private:
     // Two doorways that share one point only are no fold: the row round that vertex is walked in place.
     void Fold(Node const& node, Node next, View const& view, Door const& door, double cost)
     {
-        // The caller has found the root outside the edge. A root on the edge's line (every border vertex, by Spot)
-        // never comes here: its ways along the edge are walked in place and as rays.
+        // The caller has found the root outside the edge. A root on the edge's line (every border vertex, by Spot, and
+        // every root within ON_LINE of it, or no further out than the polygon's own vertices: OutBy) never comes
+        // here: its ways along the edge are walked in place and as rays.
         if (node.atRoot || node.wedge.ray || node.wedge.full || node.parent == NONE)
             return;
         dtPolyRef const before = _nodes[node.parent].poly;
@@ -1785,31 +2833,404 @@ private:
         answer.cost = answer.mapLength + WaterCost(_settings, soaks.size(), Wet(endPoly));
         answer.end = static_cast<int>(_nodes[last].pens);
         answer.status = Status::FOUND;
+        if (_region)
+        {
+            answer.endPrice = _endPrice[_nodes[last].pens];
+            answer.cost += answer.endPrice;
+            answer.end = 0;
+        }
+    }
+
+    // The cheapest point of the region that the node's root sees in its polygon, put in the list as an end; and the
+    // point of the polygon nearest the centre, kept for a region that no way reaches.
+    void RegionEnds(std::uint32_t index, Node const& node, Root const& root, View const& view, double base,
+                    std::uint32_t had)
+    {
+        if (view.poly->getType() == DT_POLYTYPE_OFFMESH_CONNECTION ||
+            !_settings.filter->passFilter(view.ref, view.tile, view.poly))
+            return;  // a start's polygon that is no floor holds no end (rule 1)
+
+        // everything in the region's frame: the centre at the origin
+        Vec const from = root.at - _centre;
+        _cuts.clear();
+        if (node.wedge.ray)
+        {
+            Vec const n = {-node.wedge.right.z, node.wedge.right.x};
+            _cuts.push_back({from, n});
+            _cuts.push_back({from, Back(n)});
+            _cuts.push_back({Plus(from, Times(node.wedge.right, node.wedge.from)), node.wedge.right});
+        }
+        else if (!node.wedge.full)
+        {
+            _cuts.push_back({from, {node.wedge.left.z, -node.wedge.left.x}});
+            _cuts.push_back({from, {-node.wedge.right.z, node.wedge.right.x}});
+            if (node.wedge.from > 0.0)
+                _cuts.push_back({Plus(from, Times(node.wedge.right, node.wedge.from)), node.wedge.right});
+        }
+        _seenPart.clear();
+        for (int i = 0; i < view.count; ++i)
+            _seenPart.push_back(view.v[i] - _centre);
+        for (Half const& cut : _cuts)
+            Keep(_seenPart, cut, _scratch);
+        if (_seenPart.empty())
+            return;
+        double const dryEnd = had && !view.wet ? _dryEnd : 0.0;
+        Vec const nearest = NearestOf(_seenPart, Vec());
+        double const nearDist = Length(nearest);
+        if (!_regionPushed)
+        {
+            double const cost = base + Dist(from, nearest) + dryEnd;
+            if (_nearNode == NONE || nearDist < _nearDist - SAME_COST ||
+                (nearDist <= _nearDist + SAME_COST && cost < _nearCost))
+            {
+                _nearDist = nearDist;
+                _nearCost = cost;
+                _nearNode = index;
+                _nearPlace.ref = view.ref;
+                _nearPlace.pos[0] = static_cast<float>(nearest.x + _centre.x);
+                _nearPlace.pos[1] = static_cast<float>(
+                    NavHeights::GroundHeight(view.tile, view.poly, _centre.x, _centre.z, nearest.x, nearest.z));
+                _nearPlace.pos[2] = static_cast<float>(nearest.z + _centre.z);
+            }
+        }
+        double farthest = 0.0;
+        for (Vec const& p : _seenPart)
+            farthest = std::max(farthest, Length(p));
+        if (nearDist > _region->greatest + REGION_SLACK || farthest < _region->least - REGION_SLACK)
+            return;
+
+        RegionSpot spot;
+        if (!RegionSpotOf(view, from, spot))
+            return;
+        _regionPushed = true;
+        Place end;
+        end.ref = view.ref;
+        end.pos[0] = static_cast<float>(spot.at.x + _centre.x);
+        end.pos[1] = static_cast<float>(
+            spot.onPlane ? spot.height
+                         : NavHeights::GroundHeight(view.tile, view.poly, _centre.x, _centre.z, spot.at.x, spot.at.z));
+        end.pos[2] = static_cast<float>(spot.at.z + _centre.z);
+        _regionEnds.push_back(end);
+        _endPrice.push_back(spot.price);
+        Node last;
+        last.poly = view.ref;
+        last.parent = index;
+        last.root = node.root;
+        last.pens = static_cast<std::uint32_t>(_regionEnds.size() - 1);
+        last.step = Step::END;
+        Push(last, base + spot.cost + dryEnd);
+    }
+
+    struct RegionSpot
+    {
+        Vec at;              // in the region's frame
+        double cost = 0.0;   // the way from `from` and the price
+        double price = 0.0;  // the face's and the height's
+        double height = 0.0;
+        bool onPlane = false;  // `height` holds the end's height on its triangle
+    };
+
+    // The point of the region on the polygon's floor cheapest from `from` (the region's frame): on the band's part of
+    // each of its triangles (the whole polygon when every one lies in the band and no height is priced), cut by _cuts
+    // and the faces, out of the occupants' discs (NearestIn); priced by its face and, on a triangle, by its height.
+    // False when the polygon holds no point of the region. This is the one rule for a region's ends: RegionEnds puts
+    // the point in the list, RegionApart asks it with no cuts of the polygons round the centre.
+    bool RegionSpotOf(View const& view, Vec from, RegionSpot& spot)
+    {
+        // the ground's triangles against the band: the whole polygon when every one lies in it
+        int const triangles = NavHeights::TriangleCount(view.tile, view.poly);
+        bool whole = triangles > 0;
+        bool some = false;
+        for (int k = 0; k < triangles; ++k)
+        {
+            float const* corner[3];
+            NavHeights::Triangle(view.tile, view.poly, k, corner);
+            double const low = std::min({corner[0][1], corner[1][1], corner[2][1]});
+            double const high = std::max({corner[0][1], corner[1][1], corner[2][1]});
+            whole = whole && low >= _low && high <= _high;
+            some = some || (high >= _low && low <= _high);
+        }
+        if (!some)
+            return false;
+        bool found = false;
+        // the height price (FindRegion's contract): on the triangles, each part priced at its end's own height
+        double const heightPrice = _region->heightPrice;
+        double const level = static_cast<double>(_region->centre[1]);
+        auto const solve = [&](std::vector<Vec> const& part, bool onPlane, double h0, Vec p0, Vec slope)
+        {
+            for (Face const& face : _faces)
+            {
+                _piece = part;
+                for (Half const& cut : _cuts)
+                    Keep(_piece, cut, _scratch);
+                if (_faces.size() > 1)
+                {
+                    Keep(_piece, {Vec(), {-face.right.z, face.right.x}}, _scratch);
+                    Keep(_piece, {Vec(), {face.left.z, -face.left.x}}, _scratch);
+                }
+                if (_piece.empty())
+                    continue;
+                Vec point;
+                double length = 0.0;
+                if (!NearestIn(_piece, from, _region->least, _region->greatest, _holes, _circles, point, length))
+                    continue;
+                double const height = h0 + Dot(slope, point - p0);
+                double const price = face.price + (onPlane ? heightPrice * std::fabs(height - level) : 0.0);
+                double const cost = length + price;
+                if (!found || cost < spot.cost)
+                {
+                    found = true;
+                    spot.at = point;
+                    spot.cost = cost;
+                    spot.price = price;
+                    spot.onPlane = onPlane;
+                    spot.height = height;
+                }
+            }
+        };
+        if (whole && heightPrice <= 0.0)
+        {
+            _part.clear();
+            for (int i = 0; i < view.count; ++i)
+                _part.push_back(view.v[i] - _centre);
+            solve(_part, false, 0.0, Vec(), Vec());
+        }
+        else
+            for (int k = 0; k < triangles; ++k)
+            {
+                float const* corner[3];
+                NavHeights::Triangle(view.tile, view.poly, k, corner);
+                double const low = std::min({corner[0][1], corner[1][1], corner[2][1]});
+                double const high = std::max({corner[0][1], corner[1][1], corner[2][1]});
+                if (high < _low || low > _high)
+                    continue;
+                Vec const p0 = MapOf(corner[0]) - _centre;
+                Vec const e1 = MapOf(corner[1]) - MapOf(corner[0]);
+                Vec const e2 = MapOf(corner[2]) - MapOf(corner[0]);
+                double const det = Cross(e1, e2);
+                if (std::fabs(det) <= 1e-12)
+                    continue;  // a triangle with no area on the map holds no floor of its own
+                double const h0 = corner[0][1];
+                double const dh1 = static_cast<double>(corner[1][1]) - h0;
+                double const dh2 = static_cast<double>(corner[2][1]) - h0;
+                Vec const slope = {(dh1 * e2.z - dh2 * e1.z) / det, (dh2 * e1.x - dh1 * e2.x) / det};
+                _part = {p0, Plus(p0, e1), Plus(p0, e2)};
+                double const steep = Length(slope);
+                if (steep > 1e-12)
+                {
+                    // the ground at h: h0 + slope . (p - p0); the band keeps _low <= h <= _high
+                    Vec const n = Times(slope, 1.0 / steep);
+                    Keep(_part, {Plus(p0, Times(slope, (_low - h0) / (steep * steep))), n}, _scratch);
+                    Keep(_part, {Plus(p0, Times(slope, (_high - h0) / (steep * steep))), Back(n)}, _scratch);
+                    if (heightPrice > 0.0 && low < level && high > level && !_part.empty())
+                    {
+                        // the price is linear on each side of the centre's height: each side is solved apart
+                        Vec const on = Plus(p0, Times(slope, (level - h0) / (steep * steep)));
+                        _under = _part;
+                        Keep(_part, {on, n}, _scratch);
+                        Keep(_under, {on, Back(n)}, _scratch);
+                        if (!_under.empty())
+                            solve(_under, true, h0, p0, slope);
+                    }
+                }
+                if (!_part.empty())
+                    solve(_part, true, h0, p0, slope);
+            }
+        return found;
+    }
+
+    // Calls fn(ref, tile, poly) for every floor polygon of the tiles that cover the square round `at` out to `reach`.
+    template <class Fn>
+    void FloorAround(Vec at, double reach, Fn const& fn) const
+    {
+        float low[3] = {static_cast<float>(at.x - reach), 0.0f, static_cast<float>(at.z - reach)};
+        float high[3] = {static_cast<float>(at.x + reach), 0.0f, static_cast<float>(at.z + reach)};
+        int x0 = 0;
+        int y0 = 0;
+        int x1 = 0;
+        int y1 = 0;
+        _mesh.calcTileLoc(low, &x0, &y0);
+        _mesh.calcTileLoc(high, &x1, &y1);
+        for (int x = x0; x <= x1; ++x)
+            for (int y = y0; y <= y1; ++y)
+                FloorOfTile(x, y, fn);
+    }
+
+    template <class Fn>
+    void FloorOfTile(int x, int y, Fn const& fn) const
+    {
+        dtMeshTile const* tiles[32];
+        int const count = _mesh.getTilesAt(x, y, tiles, 32);
+        for (int t = 0; t < count; ++t)
+        {
+            dtPolyRef const base = _mesh.getPolyRefBase(tiles[t]);
+            for (int p = 0; p < tiles[t]->header->polyCount; ++p)
+            {
+                dtPoly const* poly = &tiles[t]->polys[p];
+                dtPolyRef const ref = base | static_cast<dtPolyRef>(p);
+                if (poly->getType() != DT_POLYTYPE_OFFMESH_CONNECTION && poly->vertCount >= 3 &&
+                    _settings.filter->passFilter(ref, tiles[t], poly))
+                    fn(ref, tiles[t], poly);
+            }
+        }
+    }
+
+    // Whether every floor polygon that holds a point of the region (RegionSpotOf, the search's own end test) lies apart
+    // from every polygon the way starts in. A polygon whose every point in the annulus an occupant's disc takes holds
+    // none: a region the occupants fill is not searched either. `wet`: not apart, and every such polygon on a piece
+    // the way starts in lies in water.
+    bool RegionApart(Pieces const& pieces, std::vector<dtPolyRef> const& starts, bool& wet)
+    {
+        bool apart = true;
+        bool dry = false;  // a dry polygon holds an end: both answers are known
+        _cuts.clear();
+        FloorAround(_centre, _region->greatest + NavHeights::SLACK,
+                    [&](dtPolyRef ref, dtMeshTile const* tile, dtPoly const* poly)
+                    {
+                        if (dry)
+                            return;
+                        bool joined = false;
+                        for (dtPolyRef const from : starts)
+                            joined = joined || !pieces.Apart(from, ref);
+                        if (!joined)
+                            return;
+                        View view;
+                        Fill(view, ref, tile, poly);
+                        _seenPart.clear();
+                        double farthest = 0.0;
+                        for (int i = 0; i < view.count; ++i)
+                        {
+                            _seenPart.push_back(view.v[i] - _centre);
+                            farthest = std::max(farthest, Length(_seenPart.back()));
+                        }
+                        if (Length(NearestOf(_seenPart, Vec())) > _region->greatest + REGION_SLACK ||
+                            farthest < _region->least - REGION_SLACK)
+                            return;
+                        RegionSpot spot;
+                        if (!RegionSpotOf(view, Vec(), spot))
+                            return;
+                        apart = false;
+                        dry = !view.wet;
+                    });
+        wet = !apart && !dry;
+        return apart;
+    }
+
+    // The floor point nearest the region's centre on the map of the polygons the pieces hold on one piece with a
+    // polygon the way starts in: tile by tile in rings round the centre's tile, until no nearer one can come.
+    Place NearestOfPiece(Pieces const& pieces, std::vector<dtPolyRef> const& starts, Vec start)
+    {
+        Place place;
+        double best = 0.0;
+        float centre[3] = {static_cast<float>(_centre.x), 0.0f, static_cast<float>(_centre.z)};
+        int cx = 0;
+        int cy = 0;
+        _mesh.calcTileLoc(centre, &cx, &cy);
+        dtNavMeshParams const* params = _mesh.getParams();
+        double const size = std::min(params->tileWidth, params->tileHeight);
+        auto const look = [&](dtPolyRef ref, dtMeshTile const* tile, dtPoly const* poly)
+        {
+            bool same = false;
+            for (dtPolyRef const from : starts)
+                same = same || pieces.Same(from, ref);
+            if (!same)
+                return;
+            View view;
+            Fill(view, ref, tile, poly);
+            _part.clear();
+            for (int i = 0; i < view.count; ++i)
+                _part.push_back(view.v[i] - _centre);
+            Vec const nearest = NearestOf(_part, Vec());
+            double const d = Length(nearest);
+            if (place.ref && d >= best)
+                return;
+            best = d;
+            place.ref = ref;
+            place.pos[0] = static_cast<float>(nearest.x + _centre.x);
+            place.pos[1] =
+                static_cast<float>(NavHeights::GroundHeight(tile, poly, _centre.x, _centre.z, nearest.x, nearest.z));
+            place.pos[2] = static_cast<float>(nearest.z + _centre.z);
+        };
+        if (!(size > 0.0))
+            return place;
+        // the start's own polygon lies on its piece: no ring beyond it is needed
+        double const last = Dist(start, _centre) / size + 2.0;
+        for (int ring = 0; ring <= last; ++ring)
+        {
+            if (place.ref && ring >= 1 && (ring - 1) * size > best)
+                break;
+            for (int x = cx - ring; x <= cx + ring; ++x)
+                for (int y = cy - ring; y <= cy + ring; y += (x == cx - ring || x == cx + ring) ? 1 : 2 * ring)
+                {
+                    FloorOfTile(x, y, look);
+                    if (!ring)
+                        break;
+                }
+        }
+        return place;
     }
 
     dtNavMesh const& _mesh;
     Settings const& _settings;
+    Rims const* _known = nullptr;  // the caller's
     bool _estimate = false;
-    Vec _goal;
+    std::vector<Target> _goals;  // the ends the estimate aims at: not apart from the start, not yet taken (Run)
+    bool _goalWet = false;       // every one of them lies in water
     double _penalty = 0.0;
     std::vector<double> _price;  // per layer: what the next entry costs (Prices)
     std::vector<double> _sum;    // per layer: what the entries before it have cost
     std::vector<double> _worse;  // per pair of layers (Prices)
     std::uint32_t _most = 0;     // the last layer
     double _dryEnd = 0.0;        // what a way that has made an entry pays at a dry end (GOAL_FREE)
+    double _floor = 0.0;         // where the open list's order stands: the key of the node that is being opened
     std::uint64_t _touched = 0;
     std::vector<Target> _ends;
     std::vector<Root> _roots;
     std::vector<State> _states;
     std::vector<Node> _nodes;
     std::vector<Open> _open;
+    std::vector<Seen> _seen;
     std::vector<Door> _doors;
     std::vector<Hop> _hops;
     std::vector<Spoke> _spokes;
     std::vector<Sector> _sectors;
     std::vector<Seat> _seats;
-    std::vector<std::unique_ptr<Rim>> _rims;
-    Rim const* _rim = nullptr;
+    // a region search (FindRegion): the region, its centre on the map, its band, holes and sides
+    Region const* _region = nullptr;
+    Vec _centre;
+    double _low = 0.0;
+    double _high = 0.0;
+    std::vector<Circle> _holes;  // the occupants, in the region's frame
+    std::vector<Face> _faces;
+    std::vector<Circle> _circles;  // the annulus's and the holes' (NearestIn)
+    bool _tight = false;           // the estimate aims at the region itself, not its rim (RegionNear)
+    std::vector<Vec> _cone;
+    struct RootNear
+    {
+        bool asked = false;
+        bool found = false;
+        Vec at;
+        double value = 0.0;
+    };
+    std::vector<RootNear> _rootNear;  // by root: the region's nearest point from it (RegionThrough)
+    std::vector<Place> _regionEnds;  // the ends put in the list (RegionEnds), by Node::pens
+    std::vector<double> _endPrice;
+    bool _regionPushed = false;  // an end of the region is in the list: the search does not run dry
+    double _nearDist = 0.0;      // the polygon point nearest the centre among those the search has opened
+    double _nearCost = 0.0;
+    std::uint32_t _nearNode = NONE;
+    Place _nearPlace;
+    bool _apart = false;  // with pieces: the region's floor lies apart from the start, and was not searched
+    Place _apartEnd;
+    std::vector<Half> _cuts;
+    std::vector<Vec> _seenPart;
+    std::vector<Vec> _part;
+    std::vector<Vec> _under;  // a triangle's part under the centre's height (RegionEnds, a height price)
+    std::vector<Vec> _piece;
+    std::vector<Vec> _scratch;
+    std::vector<std::unique_ptr<Rim>> _rims;  // the tiles that _known does not hold, read by this search
+    dtMeshTile const* _rimTile = nullptr;     // the tile asked for last, and its sides
+    std::uint8_t const* _rimSides = nullptr;
     Table _table;
 };
 }  // namespace
@@ -1832,37 +3253,92 @@ double WaterCost(Settings const& settings, std::size_t entries, bool endInWater)
     }
 }
 
+namespace
+{
+constexpr std::size_t NO_SLOT = ~static_cast<std::size_t>(0);
+constexpr std::uint32_t NO_PIECE = NONE;
+
+// Per tile slot of the mesh: the salt of the tile it holds, and where the slot's items (so many per tile) start in one
+// table; first holds one more, the table's size.
+template <typename Count>
+void SlotTable(dtNavMesh const& mesh, Count count, std::vector<unsigned int>& salt, std::vector<std::uint32_t>& first)
+{
+    std::size_t const slots = static_cast<std::size_t>(std::max(0, mesh.getMaxTiles()));
+    salt.assign(slots, 0);
+    first.assign(slots + 1, 0);
+    for (std::size_t t = 0; t < slots; ++t)
+    {
+        dtMeshTile const* tile = mesh.getTile(static_cast<int>(t));
+        bool const loaded = tile && tile->header;
+        salt[t] = loaded ? tile->salt : 0;
+        first[t + 1] = first[t] + (loaded ? static_cast<std::uint32_t>(count(tile)) : 0);
+    }
+}
+}  // namespace
+
+std::size_t Pieces::Slot(dtPolyRef ref) const
+{
+    if (!_mesh || !ref)
+        return NO_SLOT;
+    unsigned int salt = 0;
+    unsigned int slot = 0;
+    unsigned int index = 0;
+    _mesh->decodePolyId(ref, salt, slot, index);
+    if (slot >= _salt.size() || _salt[slot] != salt || index >= _first[slot + 1] - _first[slot])
+        return NO_SLOT;
+    return _first[slot] + index;
+}
+
 bool Pieces::Apart(dtPolyRef from, dtPolyRef to) const
 {
-    auto const first = _piece.find(from);
-    auto const second = _piece.find(to);
-    return first != _piece.end() && second != _piece.end() && first->second != second->second;
+    std::size_t const first = Slot(from);
+    std::size_t const second = Slot(to);
+    if (first == NO_SLOT || second == NO_SLOT)
+        return false;
+    std::uint32_t const one = _piece[first];
+    std::uint32_t const other = _piece[second];
+    return one != NO_PIECE && other != NO_PIECE && one != other;
+}
+
+bool Pieces::Same(dtPolyRef from, dtPolyRef to) const
+{
+    std::size_t const first = Slot(from);
+    std::size_t const second = Slot(to);
+    if (first == NO_SLOT || second == NO_SLOT)
+        return false;
+    return _piece[first] != NO_PIECE && _piece[first] == _piece[second];
+}
+
+bool Pieces::BuiltFor(dtQueryFilter const& filter) const
+{
+    return _mesh && filter.getIncludeFlags() == _include && filter.getExcludeFlags() == _exclude;
 }
 
 Pieces BuildPieces(dtNavMesh const& mesh, dtQueryFilter const& filter)
 {
     Pieces pieces;
-    std::vector<dtPolyRef> floor;
-    for (int t = 0; t < mesh.getMaxTiles(); ++t)
+    pieces._mesh = &mesh;
+    pieces._include = filter.getIncludeFlags();
+    pieces._exclude = filter.getExcludeFlags();
+    SlotTable(mesh, [](dtMeshTile const* tile) { return tile->header->polyCount; }, pieces._salt, pieces._first);
+
+    // every floor polygon starts as a piece of its own; a link between two of them makes their pieces one
+    std::vector<std::uint32_t>& head = pieces._piece;
+    head.assign(pieces._first.back(), NO_PIECE);
+    for (std::size_t t = 0; t + 1 < pieces._first.size(); ++t)
     {
-        dtMeshTile const* tile = mesh.getTile(t);
-        if (!tile || !tile->header)
+        if (pieces._first[t + 1] == pieces._first[t])
             continue;
+        dtMeshTile const* tile = mesh.getTile(static_cast<int>(t));
         dtPolyRef const base = mesh.getPolyRefBase(tile);
         for (int p = 0; p < tile->header->polyCount; ++p)
-        {
-            dtPolyRef const ref = base | static_cast<dtPolyRef>(p);
-            if (!filter.passFilter(ref, tile, &tile->polys[p]))
-                continue;
-            pieces._piece.emplace(ref, static_cast<std::uint32_t>(floor.size()));
-            floor.push_back(ref);
-        }
+            if (filter.passFilter(base | static_cast<dtPolyRef>(p), tile, &tile->polys[p]))
+            {
+                std::uint32_t const at = pieces._first[t] + static_cast<std::uint32_t>(p);
+                head[at] = at;
+                ++pieces._floor;
+            }
     }
-
-    // every polygon starts as a piece of its own; a link between two of them makes their pieces one
-    std::vector<std::uint32_t> head(floor.size(), 0);
-    for (std::size_t i = 0; i < head.size(); ++i)
-        head[i] = static_cast<std::uint32_t>(i);
     auto const headOf = [&head](std::uint32_t i)
     {
         while (head[i] != i)
@@ -1872,34 +3348,303 @@ Pieces BuildPieces(dtNavMesh const& mesh, dtQueryFilter const& filter)
         }
         return i;
     };
-    for (std::size_t i = 0; i < floor.size(); ++i)
+    for (std::size_t t = 0; t + 1 < pieces._first.size(); ++t)
     {
-        dtMeshTile const* tile = nullptr;
-        dtPoly const* poly = nullptr;
-        mesh.getTileAndPolyByRefUnsafe(floor[i], &tile, &poly);
-        for (unsigned int l = poly->firstLink; l != DT_NULL_LINK; l = tile->links[l].next)
+        dtMeshTile const* tile = mesh.getTile(static_cast<int>(t));
+        for (std::uint32_t at = pieces._first[t]; at < pieces._first[t + 1]; ++at)
         {
-            auto const other = pieces._piece.find(tile->links[l].ref);
-            if (other != pieces._piece.end())
-                head[headOf(static_cast<std::uint32_t>(i))] = headOf(other->second);
+            if (head[at] == NO_PIECE)
+                continue;
+            dtPoly const& poly = tile->polys[at - pieces._first[t]];
+            for (unsigned int l = poly.firstLink; l != DT_NULL_LINK; l = tile->links[l].next)
+            {
+                std::size_t const other = pieces.Slot(tile->links[l].ref);
+                if (other != NO_SLOT && head[other] != NO_PIECE)
+                    head[headOf(at)] = headOf(static_cast<std::uint32_t>(other));
+            }
         }
     }
-    for (std::size_t i = 0; i < floor.size(); ++i)
-        pieces._piece[floor[i]] = headOf(static_cast<std::uint32_t>(i));
+    for (std::uint32_t at = 0; at < head.size(); ++at)
+        if (head[at] != NO_PIECE)
+            head[at] = headOf(at);
     return pieces;
 }
 
-Answer FindPath(dtNavMesh const& mesh, Settings const& settings, Place const& start, Place const& goal,
-                Pieces const* pieces)
+std::size_t Pieces::Bytes() const
 {
-    Search search(mesh, settings);
+    return _salt.capacity() * sizeof(unsigned int) + (_first.capacity() + _piece.capacity()) * sizeof(std::uint32_t);
+}
+
+Floors::Floors(dtNavMesh const& mesh, unsigned short mask)
+    : _mesh(&mesh), _mask(static_cast<unsigned short>(mask & 0xff)), _slots(new Slot[std::size_t(mask & 0xff) + 1])
+{
+}
+
+void Floors::SetFlags(unsigned short kinds, dtQueryFilter& filter) const
+{
+    filter.setIncludeFlags(static_cast<unsigned short>(kinds & _mask));
+    filter.setExcludeFlags(static_cast<unsigned short>(_mask & ~kinds));
+}
+
+Pieces const& Floors::Of(unsigned short kinds) const
+{
+    Slot& slot = _slots[kinds & _mask];
+    std::call_once(slot.once,
+                   [this, kinds, &slot]()
+                   {
+                       dtQueryFilter filter;
+                       SetFlags(kinds, filter);
+                       slot.pieces = BuildPieces(*_mesh, filter);
+                       slot.built.store(true, std::memory_order_release);
+                   });
+    return slot.pieces;
+}
+
+Pieces const* Floors::Built(unsigned short kinds) const
+{
+    Slot const& slot = _slots[kinds & _mask];
+    return slot.built.load(std::memory_order_acquire) ? &slot.pieces : nullptr;
+}
+
+std::size_t Floors::MixedPolygons() const
+{
+    std::size_t mixed = 0;
+    for (int t = 0; t < _mesh->getMaxTiles(); ++t)
+    {
+        dtMeshTile const* tile = _mesh->getTile(t);
+        if (!tile || !tile->header)
+            continue;
+        for (int p = 0; p < tile->header->polyCount; ++p)
+        {
+            unsigned int const kinds = tile->polys[p].flags & _mask;
+            if ((tile->polys[p].flags & ~_mask) || (kinds & (kinds - 1)))
+                ++mixed;
+        }
+    }
+    return mixed;
+}
+
+std::uint8_t const* Rims::Of(dtMeshTile const* tile) const
+{
+    if (!_mesh)
+        return nullptr;
+    int const slot = SlotOf(*_mesh, tile);
+    if (slot < 0 || static_cast<std::size_t>(slot) >= _salt.size() || _salt[slot] != tile->salt ||
+        _first[slot + 1] - _first[slot] != static_cast<std::uint32_t>(tile->header->vertCount))
+        return nullptr;
+    return _sides.data() + _first[slot];
+}
+
+Rims BuildRims(dtNavMesh const& mesh)
+{
+    Rims rims;
+    rims._mesh = &mesh;
+    SlotTable(mesh, [](dtMeshTile const* tile) { return tile->header->vertCount; }, rims._salt, rims._first);
+    rims._sides.assign(rims._first.back(), 0);
+    for (std::size_t t = 0; t < rims._salt.size(); ++t)
+    {
+        dtMeshTile const* tile = mesh.getTile(static_cast<int>(t));
+        if (!tile || !tile->header)
+            continue;
+        ReadRim(tile, rims._sides.data() + rims._first[t]);
+        ++rims._tiles;
+    }
+    return rims;
+}
+
+Answer FindPath(dtNavMesh const& mesh, Settings const& settings, Place const& start, Place const& goal,
+                Pieces const* pieces, Rims const* rims)
+{
+    Search search(mesh, settings, rims);
     return search.Run(start, &goal, 1, true, pieces);
 }
 
-Answer FindNearest(dtNavMesh const& mesh, Settings const& settings, Place const& start, std::vector<Place> const& ends,
-                   Pieces const* pieces)
+Answer FindRegion(dtNavMesh const& mesh, Settings const& settings, Place const& start, Region const& region,
+                  Pieces const* pieces, Rims const* rims)
 {
-    Search search(mesh, settings);
+    Search search(mesh, settings, rims);
+    if (!search.Aim(region))
+    {
+        Answer bad;
+        bad.status = Status::BAD_INPUT;
+        return bad;
+    }
+    Answer answer = search.Run(start, nullptr, 0, true, pieces);
+    Place nearest;
+    if (!search.Apart(nearest) || !nearest.ref)
+        return answer;
+    // the region's floor lies apart from the start: the way to the nearest point of the start's piece
+    Search to(mesh, settings, rims);
+    Answer way = to.Run(start, &nearest, 1, true, pieces);
+    if (way.status == Status::FOUND)
+        way.status = Status::SHORT;
+    return way;
+}
+
+PlaceFault JudgePlace(dtNavMesh const& mesh, Settings const& settings, Place const& place, bool start, double* off)
+{
+    Search search(mesh, settings, nullptr);
+    double outside = 0.0;
+    PlaceFault const fault = search.Judge(place, start, outside);
+    if (off)
+        *off = outside;
+    return fault;
+}
+
+Answer FindNearest(dtNavMesh const& mesh, Settings const& settings, Place const& start, std::vector<Place> const& ends,
+                   Pieces const* pieces, Rims const* rims)
+{
+    Search search(mesh, settings, rims);
     return search.Run(start, ends.data(), ends.size(), false, pieces);
+}
+
+NearestEnds FindNearestEnds(dtNavMesh const& mesh, Settings const& settings, Place const& start,
+                            std::vector<Place> const& ends, std::size_t most, double reach, Pieces const* pieces,
+                            Rims const* rims)
+{
+    NearestEnds nearest;
+    if (!most)
+    {
+        nearest.status = Status::BAD_INPUT;
+        return nearest;
+    }
+    Search search(mesh, settings, rims);
+    Answer const answer =
+        search.Run(start, ends.data(), ends.size(), true, pieces, &nearest, most, std::max(0.0, reach));
+    nearest.status = nearest.ends.empty() ? answer.status : Status::FOUND;
+    nearest.counters = answer.counters;
+    return nearest;
+}
+
+namespace
+{
+// NearestPlace's ranking: Detour's dtFindNearestPolyQuery (a polygon under or over the point ranks by how far past the
+// climb it lies, any other by its distance) and, between equal ranks, the nearer polygon. A polygon within one cell of
+// the point on the map and within the climb of it in height counts as under it: a corner path's points lie on its
+// polygons' edges, where Detour's test of "over" goes either way (PA155: a point on the way's edge was over the water
+// only). A ledge beyond the climb whose edge only is that near ranks by its distance (PA155: a bot beside a ledge)
+class NearestPlaceQuery : public dtPolyQuery
+{
+public:
+    NearestPlaceQuery(dtNavMeshQuery const& query, float const* point) : _query(query), _point(point) { }
+
+    void process(dtMeshTile const* tile, dtPoly** /*polys*/, dtPolyRef* refs, int count) override
+    {
+        for (int i = 0; i < count; ++i)
+        {
+            float closest[3];
+            bool over = false;
+            if (dtStatusFailed(_query.closestPointOnPoly(refs[i], _point, closest, &over)))
+                continue;
+            float diff[3];
+            dtVsub(diff, _point, closest);
+            float const exact = dtVlenSqr(diff);
+            float const cell = 1.0f / tile->header->bvQuantFactor;
+            float rank = exact;
+            if (over ||
+                (dtVdist2DSqr(_point, closest) <= cell * cell && dtAbs(diff[1]) <= tile->header->walkableClimb))
+            {
+                float const past = dtAbs(diff[1]) - tile->header->walkableClimb;
+                rank = past > 0.0f ? past * past : 0.0f;
+            }
+            if (rank < _rank || (rank == _rank && exact < _exact))
+            {
+                _rank = rank;
+                _exact = exact;
+                ref = refs[i];
+                dtVcopy(onPoly, closest);
+            }
+        }
+    }
+
+    dtPolyRef ref = 0;
+    float onPoly[3] = {0.0f, 0.0f, 0.0f};
+
+private:
+    dtNavMeshQuery const& _query;
+    float const* _point;
+    float _rank = FLT_MAX;
+    float _exact = FLT_MAX;
+};
+
+// The polygon a point stands over, for FloorAt: on the map inside it or within one cell (the tile's) of it, from the
+// climb below the point to `reach` above it; the nearest in height wins
+class TopQuery : public dtPolyQuery
+{
+public:
+    TopQuery(dtNavMeshQuery const& query, float const* point, float reach) : _query(query), _point(point), _reach(reach)
+    {
+    }
+
+    void process(dtMeshTile const* tile, dtPoly** /*polys*/, dtPolyRef* refs, int count) override
+    {
+        float const cell = 1.0f / tile->header->bvQuantFactor;
+        for (int i = 0; i < count; ++i)
+        {
+            float closest[3];
+            bool over = false;
+            if (dtStatusFailed(_query.closestPointOnPoly(refs[i], _point, closest, &over)) ||
+                (!over && dtVdist2DSqr(_point, closest) > cell * cell))
+                continue;
+            float const above = _point[1] - closest[1];
+            if (above > _reach || above < -tile->header->walkableClimb || dtAbs(above) >= _rank)
+                continue;
+            _rank = dtAbs(above);
+            ref = refs[i];
+            dtVcopy(onPoly, closest);
+        }
+    }
+
+    dtPolyRef ref = 0;
+    float onPoly[3] = {0.0f, 0.0f, 0.0f};
+
+private:
+    dtNavMeshQuery const& _query;
+    float const* _point;
+    float _reach;
+    float _rank = FLT_MAX;
+};
+}  // namespace
+
+dtPolyRef NearestPlace(dtNavMeshQuery const& query, float const* point, float const* extents,
+                       dtQueryFilter const& filter, float* onPoly)
+{
+    NearestPlaceQuery nearest(query, point);
+    if (dtStatusFailed(query.queryPolygons(point, extents, &filter, &nearest)) || !nearest.ref)
+        return 0;
+    dtVcopy(onPoly, nearest.onPoly);
+    return nearest.ref;
+}
+
+MovedFloor FloorAt(dtNavMeshQuery const& query, float const* point, unsigned short kinds, unsigned short away,
+                   float reach)
+{
+    MovedFloor floor;
+    floor.kinds = kinds;
+    unsigned short const moved = static_cast<unsigned short>(kinds & away);
+    if (!moved)
+        return floor;
+
+    // a box the reach high both ways and a yard wide, more than any tile's cell: TopQuery keeps what lies under the
+    // point
+    float const extents[3] = {1.0f, reach, 1.0f};
+    for (unsigned short kind = 1; kind && kind <= moved; kind = static_cast<unsigned short>(kind << 1))
+    {
+        if (!(moved & kind))
+            continue;
+        dtQueryFilter filter;
+        filter.setIncludeFlags(kind);
+        filter.setExcludeFlags(static_cast<unsigned short>(~kind));
+        TopQuery top(query, point, reach);
+        if (dtStatusSucceed(query.queryPolygons(point, extents, &filter, &top)) && top.ref)
+        {
+            floor.kinds = kind;
+            floor.top = top.ref;
+            dtVcopy(floor.onTop, top.onPoly);
+            return floor;
+        }
+    }
+    floor.kinds = static_cast<unsigned short>(kinds & ~away);
+    return floor;
 }
 }  // namespace Acore::CornerPath

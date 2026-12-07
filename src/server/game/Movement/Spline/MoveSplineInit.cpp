@@ -17,6 +17,7 @@
 
 #include "MoveSplineInit.h"
 #include "MoveSpline.h"
+#include "MovePieces.h"
 #include "MovementPacketBuilder.h"
 #include "Opcodes.h"
 #include "Transport.h"
@@ -66,6 +67,19 @@ namespace Movement
         args.initialOrientation = real_position.orientation;
         move_spline.onTransport = transport;
 
+        // A searched way to a place that one move packet does not carry (MoveTo) goes out by pieces: this order takes
+        // the first, and the spline keeps the rest, which Unit::UpdateSplineMovement launches where the piece ends. A
+        // piece's end is no arrival: the final facing and animation belong to the last piece (pathing G505).
+        std::unique_ptr<MoveSplineInitArgs> rest;
+        PointsArray restPath;
+        if (byPieces && CutFirstPiece(args.path, restPath))
+        {
+            rest = std::make_unique<MoveSplineInitArgs>(args);
+            rest->path = std::move(restPath);
+            args.flags.raw() &= ~uint32(MoveSplineFlag::Mask_Final_Facing | MoveSplineFlag::Animation |
+                                        MoveSplineFlag::Mask_Animations);
+        }
+
         uint32 moveFlags = unit->m_movementInfo.GetMovementFlags();
         moveFlags |= MOVEMENTFLAG_SPLINE_ENABLED;
 
@@ -110,6 +124,7 @@ namespace Movement
 
         unit->m_movementInfo.SetMovementFlags(moveFlags);
         move_spline.Initialize(args);
+        move_spline.SetRest(std::move(rest));
 
         WorldPacket data(SMSG_MONSTER_MOVE, 64);
         data << unit->GetPackGUID();
@@ -199,12 +214,48 @@ namespace Movement
         args.flags.EnableFacingAngle();
     }
 
+    std::size_t MoveSplineInit::PacketReach(PointsArray const& path, std::size_t first)
+    {
+        return PacketReachOf(path, first);
+    }
+
+    void MoveSplineInit::LaunchRest(Unit* unit, MoveSplineInitArgs&& rest)
+    {
+        MoveSplineInit init(unit);
+        init.args = std::move(rest);
+        init.byPieces = true;
+        init.Launch();
+    }
+
+    // A unit of the corner search (PathGenerator::IsCornerSearch, pathing PA115a): its way is ordered whole, and
+    // Launch orders it by the pieces one move packet carries, each where the last one ended, so that a mover that
+    // waits for its spline's end waits for the way's end (G505). Without a way nothing is ordered, no straight line
+    // stands in for it (Launch returns at an empty path). False for every other unit: its order follows as before.
+    bool MoveSplineInit::OrderCornerPath(PathGenerator const& path, bool result)
+    {
+        if (!result || !path.IsCornerSearch())
+            return false;
+
+        if (path.GetPathType() & PATHFIND_NOPATH)
+            MovebyPath(PointsArray());
+        else
+        {
+            MovebyPath(path.GetPath());
+            byPieces = true;
+        }
+
+        return true;
+    }
+
     void MoveSplineInit::MoveTo(Vector3 const& start, Vector3 const& dest, bool generatePath, bool forceDestination)
     {
         if (generatePath)
         {
             PathGenerator path(unit);
             bool result = path.CalculatePath(start.x, start.y, start.z, dest.x, dest.y, dest.z, forceDestination);
+            if (OrderCornerPath(path, result))
+                return;
+
             if (result && !(path.GetPathType() & PATHFIND_NOPATH))
             {
                 MovebyPath(path.GetPath());
@@ -224,6 +275,9 @@ namespace Movement
         {
             PathGenerator path(unit);
             bool result = path.CalculatePath(dest.x, dest.y, dest.z, forceDestination);
+            if (OrderCornerPath(path, result))
+                return;
+
             if (result && !(path.GetPathType() & PATHFIND_NOPATH))
             {
                 MovebyPath(path.GetPath());

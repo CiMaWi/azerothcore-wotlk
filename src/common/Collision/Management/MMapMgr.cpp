@@ -20,8 +20,13 @@
 #include "Errors.h"
 #include "Log.h"
 #include "MapDefines.h"
+#include "Timer.h"
 #include <algorithm>
+#include <bitset>
+#include <cctype>
+#include <filesystem>
 #include <mutex>
+#include <system_error>
 #include <unordered_map>
 
 namespace
@@ -187,6 +192,21 @@ namespace MMAP
 
         dtTileRef tileRef = 0;
 
+        // Detour reads a polygon's detail mesh without asking whether the tile has one (findNearestPoly,
+        // getPolyHeight). A tile that dtCreateNavMeshData wrote has one per polygon that is no off-mesh connection, a
+        // fan where the generator gave none; a tile written any other way without them is not loaded (pathing
+        // PA115d2).
+        dtMeshHeader const* written = (dtMeshHeader const*)data;
+        if (written->detailMeshCount + written->offMeshConCount != written->polyCount)
+        {
+            LOG_ERROR("maps",
+                      "MMAP:loadMap: {:03}{:02}{:02}.mmtile has {} detail meshes for {} polygons, {} of them off-mesh "
+                      "connections: not loaded",
+                      mapId, x, y, written->detailMeshCount, written->polyCount, written->offMeshConCount);
+            dtFree(data);
+            return false;
+        }
+
         // memory allocated for data is now managed by detour, and will be deallocated when the tile is removed
         if (dtStatusSucceed(navMesh->addTile(data, fileHeader.size, DT_TILE_FREE_DATA, 0, &tileRef)))
         {
@@ -200,13 +220,83 @@ namespace MMAP
         return false;
     }
 
-    ManagedNavMeshQuery MMapMgr::CreateNavMeshQuery(dtNavMesh const* navMesh, uint16 maxNodes)
+    MeshTables::MeshTables(dtNavMesh const& mesh, uint32 mapId)
+        : mapId(mapId),
+          rims(Acore::CornerPath::BuildRims(mesh)),
+          floors(mesh, NAV_KINDS),
+          cornerFloor(floors.Of(CORNER_FLOOR_INCLUDE))
+    {
+    }
+
+    Acore::CornerPath::Pieces const& MeshTables::BuildFloor(uint16 kinds) const
+    {
+        // Two threads that ask for a new floor together both come here: one floods the mesh, the other waits for it
+        uint32 const startMs = getMSTime();
+        Acore::CornerPath::Pieces const& pieces = floors.Of(kinds);
+        LOG_INFO("maps", "MMAP: map {:03} floor {:#04x}: pieces over {} polygons, {} KiB ({} ms)", mapId, kinds,
+                 pieces.PolygonCount(), pieces.Bytes() / 1024, GetMSTimeDiffToNow(startMs));
+        return pieces;
+    }
+
+    std::shared_ptr<MeshTables const> MMapMgr::LoadWholeMesh(dtNavMesh* navMesh, uint32 mapId)
+    {
+        uint32 const startMs = getMSTime();
+        std::bitset<64 * 64> tiles;
+        uint32 tileCount = 0;
+
+        // the folder is listed once: a map's tiles are the files MMMXXYY.mmtile of its id
+        std::string const folder = Acore::StringFormat("{}/mmaps", sConfigMgr->GetOption<std::string>("DataDir", "."));
+        std::string const prefix = Acore::StringFormat("{:03}", mapId);
+        std::error_code error;
+        for (std::filesystem::directory_iterator it(folder, error), end; !error && it != end; it.increment(error))
+        {
+            std::string const name = it->path().filename().string();
+            if (name.size() != 14 || prefix.size() != 3 || name.compare(0, 3, prefix) != 0 ||
+                name.compare(7, 7, ".mmtile") != 0 ||
+                !std::all_of(name.begin() + 3, name.begin() + 7, [](unsigned char c) { return std::isdigit(c) != 0; }))
+                continue;
+
+            uint32 const x = uint32(name[3] - '0') * 10 + uint32(name[4] - '0');
+            uint32 const y = uint32(name[5] - '0') * 10 + uint32(name[6] - '0');
+            if (x >= 64 || y >= 64 || !LoadTile(navMesh, mapId, int32(x), int32(y)))
+                continue;
+
+            tiles.set(x * 64 + y);
+            ++tileCount;
+        }
+
+        // the tables after the tiles: they describe the mesh as it stays
+        uint32 const loadMs = GetMSTimeDiffToNow(startMs);
+        std::shared_ptr<MeshTables> tables = std::make_shared<MeshTables>(*navMesh, mapId);
+        tables->tiles = tiles;
+        tables->tileCount = tileCount;
+        if (!tileCount)
+            return tables;
+
+        LOG_INFO("maps",
+                 "MMAP: map {:03} holds all its {} tiles ({} ms); corner tables over {} floor polygons, {} KiB "
+                 "({} ms)",
+                 mapId, tileCount, loadMs, tables->cornerFloor.PolygonCount(), tables->cornerFloor.Bytes() / 1024,
+                 GetMSTimeDiffToNow(startMs) - loadMs);
+        // built here, where the map's creation waits anyway: the first search on them finds them made
+        (void)tables->Floor(WALKER_FLOOR);
+        (void)tables->Floor(WALKER_SWIMMER_FLOOR);
+        if (std::size_t const mixed = tables->floors.MixedPolygons())
+            LOG_ERROR("maps",
+                      "MMAP: map {:03} has {} polygons of several kinds or of a kind that is not NavTerrain's: on "
+                      "them a unit's floor is not its filter's",
+                      mapId, mixed);
+
+        return tables;
+    }
+
+    ManagedNavMeshQuery MMapMgr::CreateNavMeshQuery(dtNavMesh const* navMesh)
     {
         // allocate mesh query
         dtNavMeshQuery* query = dtAllocNavMeshQuery();
         ASSERT(query);
 
-        if (dtStatusFailed(query->init(navMesh, maxNodes)))
+        if (dtStatusFailed(query->init(navMesh, SURFACE_QUERY_NODES)))
         {
             dtFreeNavMeshQuery(query);
             return nullptr;

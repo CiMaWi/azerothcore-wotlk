@@ -56,13 +56,25 @@ void PointMovementGenerator<T>::DoInitialize(T* unit)
     if (_reverseOrientation)
         init.SetOrientationInversed();
 
-    if (m_precomputedPath.size() > 2) // pussywizard: for charge
+    if (m_precomputedPath.size() > 2 && !_cornerPath) // pussywizard: for charge
         init.MovebyPath(m_precomputedPath);
-    else if (_generatePath)
+    else if (_generatePath || _cornerPath)
     {
         PathGenerator path(unit);
         bool result = path.CalculatePath(i_x, i_y, i_z, _forceDestination);
-        if (result && !(path.GetPathType() & PATHFIND_NOPATH) && path.GetPath().size() > 2)
+        if (result && path.IsCornerSearch())
+        {
+            // this search is the order's only one: its way is walked, and no way orders nothing
+            _cornerPath = true;
+            _orderedPoints = 0;
+            m_precomputedPath.clear();
+            if (!(path.GetPathType() & PATHFIND_NOPATH))
+            {
+                m_precomputedPath = path.GetPath();
+                OrderPrecomputedPath(init);
+            }
+        }
+        else if (result && !(path.GetPathType() & PATHFIND_NOPATH) && path.GetPath().size() > 2)
         {
             m_precomputedPath = path.GetPath();
             init.MovebyPath(m_precomputedPath);
@@ -109,6 +121,60 @@ void PointMovementGenerator<T>::DoInitialize(T* unit)
     init.Launch();
 }
 
+// m_precomputedPath to the spline: all of it, or for a unit of the corner search the piece one move packet carries
+template<class T>
+void PointMovementGenerator<T>::OrderPrecomputedPath(Movement::MoveSplineInit& init)
+{
+    _orderedPoints = 0;
+    std::size_t const reach =
+        _cornerPath ? Movement::MoveSplineInit::PacketReach(m_precomputedPath) : m_precomputedPath.size();
+    if (reach >= m_precomputedPath.size())
+    {
+        init.MovebyPath(m_precomputedPath);
+        return;
+    }
+
+    _orderedPoints = reach;
+    init.MovebyPath(Movement::PointsArray(m_precomputedPath.begin(), m_precomputedPath.begin() + reach));
+}
+
+// The order to the generator's point from where the unit stands: for a unit of the corner search one search, its way
+// kept and ordered by pieces (no way: nothing); for every other unit as before. An order with a path of its own that
+// has not searched yet (DoInitialize found the unit unable to move) learns here whether its unit is of the corner
+// search: left to MoveTo, its way would end with the first piece.
+template<class T>
+void PointMovementGenerator<T>::OrderToPoint(T* unit, Movement::MoveSplineInit& init)
+{
+    if (!_cornerPath && !_generatePath)
+    {
+        init.MoveTo(i_x, i_y, i_z, true);
+        return;
+    }
+
+    PathGenerator path(unit);
+    bool const result = path.IsCornerUnit() && path.CalculatePath(i_x, i_y, i_z, _forceDestination);
+    if (!path.IsCornerSearch())
+    {
+        // No unit of the corner search: as before. A vessel's deck answered: as before too, by the answer at hand
+        // and not by a second search (MoveTo orders a deck's way whole, and the line when there is none).
+        if (result && !(path.GetPathType() & PATHFIND_NOPATH))
+            init.MovebyPath(path.GetPath());
+        else
+            init.MoveTo(i_x, i_y, i_z, !result);
+
+        return;
+    }
+
+    _cornerPath = true;
+    _orderedPoints = 0;
+    m_precomputedPath.clear();
+    if (result && !(path.GetPathType() & PATHFIND_NOPATH))
+    {
+        m_precomputedPath = path.GetPath();
+        OrderPrecomputedPath(init);
+    }
+}
+
 template<class T>
 bool PointMovementGenerator<T>::DoUpdate(T* unit, uint32 diff)
 {
@@ -145,11 +211,24 @@ bool PointMovementGenerator<T>::DoUpdate(T* unit, uint32 diff)
         i_recalculateSpeed = true;
     }
 
+    // A way longer than one move packet carries (OrderPrecomputedPath) goes on with its next piece where the last one
+    // ended. A spline that ended elsewhere was stopped: that ends the generator below, as before.
+    bool nextPiece = false;
+    if (_orderedPoints > 1 && _orderedPoints < m_precomputedPath.size() && !_stalled && !_hasBeenStalled &&
+        unit->movespline->Finalized() &&
+        (unit->movespline->FinalDestination() - m_precomputedPath[_orderedPoints - 1]).squaredLength() < 0.25f)
+    {
+        m_precomputedPath.erase(m_precomputedPath.begin(), m_precomputedPath.begin() + (_orderedPoints - 1));
+        i_recalculateSpeed = true;
+        nextPiece = true;
+    }
+
     // Relaunch path when speed changed or when resuming from a stall.
     // Keep an indefinitely paused movement stalled until Resume() clears _stalled.
     if (id != EVENT_CHARGE_PREPATH && !_stalled && (i_recalculateSpeed || _hasBeenStalled))
     {
         i_recalculateSpeed = false;
+        _orderedPoints = 0;
         Movement::MoveSplineInit init(unit);
 
         if (_reverseOrientation)
@@ -203,26 +282,29 @@ bool PointMovementGenerator<T>::DoUpdate(T* unit, uint32 diff)
                 uint32 offset = std::min(uint32(unit->movespline->_currentSplineIdx()), uint32(m_precomputedPath.size()));
                 m_precomputedPath = rebasePrecomputedPath(offset);
 
-                if (m_precomputedPath.size() > 2)
-                    init.MovebyPath(m_precomputedPath);
+                // a kept way of the corner search is ordered down to its last two points: MoveTo would search again
+                if (m_precomputedPath.size() > 2 || (_cornerPath && m_precomputedPath.size() == 2))
+                    OrderPrecomputedPath(init);
                 else if (m_precomputedPath.size() == 2)
                     init.MoveTo(m_precomputedPath[1].x, m_precomputedPath[1].y, m_precomputedPath[1].z, true);
             }
             else
             {
-                // Unit was stopped (finalized) due to Pause/StopMoving; trim path from current position.
-                m_precomputedPath = rebasePrecomputedPath();
+                // Unit was stopped (finalized) due to Pause/StopMoving; trim path from current position. A way's next
+                // piece starts at the point the unit stands on, so the rest goes on from its second point: the nearest
+                // point of the rest may lie behind a turn of the way.
+                m_precomputedPath = nextPiece ? rebasePrecomputedPath(uint32(1)) : rebasePrecomputedPath();
 
-                if (m_precomputedPath.size() > 2)
-                    init.MovebyPath(m_precomputedPath);
+                if (m_precomputedPath.size() > 2 || (_cornerPath && m_precomputedPath.size() == 2))
+                    OrderPrecomputedPath(init);
                 else if (m_precomputedPath.size() == 2)
                     init.MoveTo(m_precomputedPath[1].x, m_precomputedPath[1].y, m_precomputedPath[1].z, true);
                 else
-                    init.MoveTo(i_x, i_y, i_z, true);
+                    OrderToPoint(unit, init);
             }
         }
         else
-            init.MoveTo(i_x, i_y, i_z, true);
+            OrderToPoint(unit, init);
 
         if (speed > 0.0f) // Default value for point motion type is 0.0, if 0.0 spline will use GetSpeed on unit
             init.SetVelocity(speed);

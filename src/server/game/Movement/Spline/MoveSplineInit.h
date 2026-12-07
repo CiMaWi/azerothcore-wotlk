@@ -97,6 +97,16 @@ namespace Movement
          */
         void MovebyPath(PointsArray const& path, int32 pointId = 0);
 
+        /* How much of a path one linear move packet carries (MovePieces.h): the index past the last point of the
+         * piece that starts at first.
+         */
+        static std::size_t PacketReach(PointsArray const& path, std::size_t first = 0);
+
+        /* Launches the rest of a way ordered by pieces where its last piece ended (Unit::UpdateSplineMovement):
+         * the same order with the same spline id, cut again when one packet does not carry it either.
+         */
+        static void LaunchRest(Unit* unit, MoveSplineInitArgs&& rest);
+
         /* Initializes simple A to B motion, A is current unit's position, B is destination
          */
         void MoveTo(Vector3 const& start, Vector3 const& destination, bool generatePath = true, bool forceDestination = false);
@@ -152,6 +162,11 @@ namespace Movement
     protected:
         MoveSplineInitArgs args;
         Unit*  unit;
+        // a searched way to a place (MoveTo): Launch orders it by the pieces one move packet carries, to its end
+        bool byPieces{false};
+
+    private:
+        bool OrderCornerPath(PathGenerator const& path, bool result);
     };
 
     inline void MoveSplineInit::SetFly() { args.flags.EnableFlying(); }

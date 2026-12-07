@@ -70,7 +70,7 @@ typedef unsigned int dtTileRef;
 
 /// The maximum number of vertices per navigation polygon.
 /// @ingroup detour
-static const int DT_VERTS_PER_POLYGON = 6;
+static const int DT_VERTS_PER_POLYGON = 8;
 
 /// @{
 /// @name Tile Serialization Constants
@@ -82,7 +82,7 @@ static const int DT_VERTS_PER_POLYGON = 6;
 static const int DT_NAVMESH_MAGIC = 'D'<<24 | 'N'<<16 | 'A'<<8 | 'V';
 
 /// A version number used to detect compatibility of navigation tile data.
-static const int DT_NAVMESH_VERSION = 7;
+static const int DT_NAVMESH_VERSION = 8;
 
 /// A magic number used to detect the compatibility of navigation tile states.
 static const int DT_NAVMESH_STATE_MAGIC = 'D'<<24 | 'N'<<16 | 'M'<<8 | 'S';
@@ -94,7 +94,7 @@ static const int DT_NAVMESH_STATE_VERSION = 1;
 
 /// A flag that indicates that an entity links to an external entity.
 /// (E.g. A polygon edge is a portal that links to another polygon.)
-static const unsigned short DT_EXT_LINK = 0x8000;
+static const unsigned int DT_EXT_LINK = 0x80000000;
 
 /// A value that indicates the entity does not link to anything.
 static const unsigned int DT_NULL_LINK = 0xffffffff;
@@ -171,10 +171,10 @@ struct dtPoly
 
 	/// The indices of the polygon's vertices.
 	/// The actual vertices are located in dtMeshTile::verts.
-	unsigned short verts[DT_VERTS_PER_POLYGON];
+	unsigned int verts[DT_VERTS_PER_POLYGON];
 
 	/// Packed data representing neighbor polygons references and flags for each edge.
-	unsigned short neis[DT_VERTS_PER_POLYGON];
+	unsigned int neis[DT_VERTS_PER_POLYGON];
 
 	/// The user defined polygon flags.
 	unsigned short flags;
@@ -242,7 +242,7 @@ struct dtOffMeshConnection
 	float rad;		
 
 	/// The polygon reference of the connection within the tile.
-	unsigned short poly;
+	unsigned int poly;
 
 	/// Link flags. 
 	/// @note These are not the connection's user defined flags. Those are assigned via the 
@@ -735,7 +735,7 @@ Basically, if the storage structure of a tile changes, its associated
 tile reference changes.
 
 
-@var unsigned short dtPoly::neis[DT_VERTS_PER_POLYGON]
+@var unsigned int dtPoly::neis[DT_VERTS_PER_POLYGON]
 @par
 
 Each entry represents data for the edge starting at the vertex of the same index. 

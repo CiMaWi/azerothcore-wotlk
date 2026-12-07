@@ -1076,6 +1076,15 @@ void MotionMaster::propagateSpeedChange()
     }
 }
 
+void MotionMaster::FloorMoved()
+{
+    for (int i = 0; i <= _top; ++i)
+    {
+        if (Impl[i])
+            Impl[i]->FloorMoved();
+    }
+}
+
 void MotionMaster::ReinitializeMovement()
 {
     for (int i = 0; i <= _top; ++i)

@@ -66,6 +66,12 @@ mmapsConfig:
     # To convert a value from cell units to world units (e.g., walkableClimb),
     # multiply by cellSize. For example, a walkableClimb of 6 corresponds to:
     #     6 * 0.2667 ≈ 1.6 world units
+    #
+    # walkableHeight, walkableClimb and walkableRadius (also in map and tile overrides) are cells of the
+    # reference resolution, verticesPerMapEdge 2000 (0.2667 world units). At another verticesPerMapEdge the
+    # generator scales them, and its own cell constants, so each keeps its size in world units (a map that
+    # sets cellSizeHorizontal or cellSizeVertical keeps its counts in that direction). maxSimplificationError
+    # is never scaled: it counts cells of the actual grid.
 
     # Minimum ceiling height (in cell units) NPCs need to pass under an obstacle.
     # Controls how much vertical clearance is required.

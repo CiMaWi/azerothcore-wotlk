@@ -23,6 +23,11 @@
 #include "MoveSplineInit.h"
 #include <optional>
 
+namespace Movement
+{
+    class MoveSplineInit;
+}
+
 template<class T>
 class PointMovementGenerator : public MovementGeneratorMedium< T, PointMovementGenerator<T> >
 {
@@ -49,6 +54,15 @@ public:
     void Resume(uint32 overrideTimer = 0) override;
 
     void unitSpeedChanged() override { i_recalculateSpeed = true; }
+    // A way of the corner search is searched again from where the unit stands (OrderToPoint); any other relaunches
+    // as on a speed change
+    void FloorMoved() override
+    {
+        if (_cornerPath)
+            m_precomputedPath.clear();
+
+        i_recalculateSpeed = true;
+    }
 
     MovementGeneratorType GetMovementGeneratorType() override { return POINT_MOTION_TYPE; }
 
@@ -69,6 +83,15 @@ private:
     bool _stalled{};
     bool _hasBeenStalled{};
     std::optional<int32> _pauseTime;
+
+    // A unit of the corner search (PathGenerator::IsCornerSearch, pathing PA115a): one search answers its order, the
+    // way is walked whatever its point count, in pieces that one move packet carries, and without a way nothing is
+    // ordered. _orderedPoints: so many of m_precomputedPath's first points are the piece on the unit's spline (0:
+    // the spline is not a piece of a longer way).
+    bool _cornerPath{};
+    std::size_t _orderedPoints{};
+    void OrderPrecomputedPath(Movement::MoveSplineInit& init);
+    void OrderToPoint(T* unit, Movement::MoveSplineInit& init);
 };
 
 class AssistanceMovementGenerator : public PointMovementGenerator<Creature>

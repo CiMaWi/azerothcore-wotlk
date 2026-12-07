@@ -778,6 +778,7 @@ public:
 
     void InitVisibilityDistance() override;
     Battleground* GetBG() { return m_bg; }
+    [[nodiscard]] Battleground const* GetBG() const { return m_bg; }
     void SetBG(Battleground* bg) { m_bg = bg; }
 private:
     Battleground* m_bg;
