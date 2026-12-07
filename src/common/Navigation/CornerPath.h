@@ -528,9 +528,12 @@ struct Region
 //   - A region no point of which is reachable answers Status::SHORT: the way to the reachable floor point nearest
 //     the centre on the map (whatever its height), with no side price. Without pieces the search finds it on its
 //     way: it keeps the point of each polygon it opens that lies nearest the centre, and answers the nearest once it
-//     has run dry. With pieces, a region whose floor polygons all lie apart from the start (or that holds none) is
-//     not searched: the polygon of the start's piece nearest the centre is looked up tile by tile, and the answer is
-//     FindPath's way to its nearest point. A region whose every point an occupant takes is
+//     has run dry. With pieces, a region whose polygons that hold a point of it all lie apart from the start (or
+//     that holds none) is not searched: the polygon of the start's piece nearest the centre is looked up tile by tile,
+//     and the answer is FindPath's way to its nearest point. Which polygons hold a point is the search's own end test
+//     (the band's part of the triangles, the annulus, the occupants: one rule, so a region the search cannot end in
+//     is never flooded, pathing PA115e). When every such polygon on the start's piece lies in water, the estimate
+//     counts the entry as FindPath's does for a wet end. A region whose every point an occupant takes is
 //     not searched either with pieces (the occupants' discs are held against each floor polygon of the region
 //     before the search); without pieces it is searched to the end of its piece like one that is not reachable.
 //     Settings::maxNodes and maxCost bound it as FindPath.

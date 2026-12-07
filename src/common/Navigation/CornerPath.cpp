@@ -1195,13 +1195,16 @@ public:
             // A region whose floor all lies apart is not searched: the caller goes to the nearest point of the piece
             if (_region)
             {
-                if (RegionApart(*pieces, starts))
+                bool wet = false;
+                if (RegionApart(*pieces, starts, wet))
                 {
                     _apart = true;
                     _apartEnd = NearestOfPiece(*pieces, starts, from);
                     answer.status = Status::NO_CONNECTION;
                     return answer;
                 }
+                // every end lies in water: the estimate counts the entry as a point search to a wet end does
+                _goals.front().wet = wet;
             }
             // An end that lies apart from every piece the way starts in is never reached: with all of them so there
             // is no way, and FindNearestEnds does not wait for such an end
@@ -2896,6 +2899,44 @@ private:
         if (nearDist > _region->greatest + REGION_SLACK || farthest < _region->least - REGION_SLACK)
             return;
 
+        RegionSpot spot;
+        if (!RegionSpotOf(view, from, spot))
+            return;
+        _regionPushed = true;
+        Place end;
+        end.ref = view.ref;
+        end.pos[0] = static_cast<float>(spot.at.x + _centre.x);
+        end.pos[1] = static_cast<float>(
+            spot.onPlane ? spot.height
+                         : NavHeights::GroundHeight(view.tile, view.poly, _centre.x, _centre.z, spot.at.x, spot.at.z));
+        end.pos[2] = static_cast<float>(spot.at.z + _centre.z);
+        _regionEnds.push_back(end);
+        _endPrice.push_back(spot.price);
+        Node last;
+        last.poly = view.ref;
+        last.parent = index;
+        last.root = node.root;
+        last.pens = static_cast<std::uint32_t>(_regionEnds.size() - 1);
+        last.step = Step::END;
+        Push(last, base + spot.cost + dryEnd);
+    }
+
+    struct RegionSpot
+    {
+        Vec at;              // in the region's frame
+        double cost = 0.0;   // the way from `from` and the price
+        double price = 0.0;  // the face's and the height's
+        double height = 0.0;
+        bool onPlane = false;  // `height` holds the end's height on its triangle
+    };
+
+    // The point of the region on the polygon's floor cheapest from `from` (the region's frame): on the band's part of
+    // each of its triangles (the whole polygon when every one lies in the band and no height is priced), cut by _cuts
+    // and the faces, out of the occupants' discs (NearestIn); priced by its face and, on a triangle, by its height.
+    // False when the polygon holds no point of the region. This is the one rule for a region's ends: RegionEnds puts
+    // the point in the list, RegionApart asks it with no cuts of the polygons round the centre.
+    bool RegionSpotOf(View const& view, Vec from, RegionSpot& spot)
+    {
         // the ground's triangles against the band: the whole polygon when every one lies in it
         int const triangles = NavHeights::TriangleCount(view.tile, view.poly);
         bool whole = triangles > 0;
@@ -2910,13 +2951,8 @@ private:
             some = some || (high >= _low && low <= _high);
         }
         if (!some)
-            return;
+            return false;
         bool found = false;
-        Vec best;
-        double bestCost = 0.0;
-        double bestPrice = 0.0;
-        double bestHeight = 0.0;
-        bool bestOnPlane = false;
         // the height price (FindRegion's contract): on the triangles, each part priced at its end's own height
         double const heightPrice = _region->heightPrice;
         double const level = static_cast<double>(_region->centre[1]);
@@ -2941,14 +2977,14 @@ private:
                 double const height = h0 + Dot(slope, point - p0);
                 double const price = face.price + (onPlane ? heightPrice * std::fabs(height - level) : 0.0);
                 double const cost = length + price;
-                if (!found || cost < bestCost)
+                if (!found || cost < spot.cost)
                 {
                     found = true;
-                    best = point;
-                    bestCost = cost;
-                    bestPrice = price;
-                    bestOnPlane = onPlane;
-                    bestHeight = height;
+                    spot.at = point;
+                    spot.cost = cost;
+                    spot.price = price;
+                    spot.onPlane = onPlane;
+                    spot.height = height;
                 }
             }
         };
@@ -3000,25 +3036,7 @@ private:
                 if (!_part.empty())
                     solve(_part, true, h0, p0, slope);
             }
-        if (!found)
-            return;
-        _regionPushed = true;
-        Place end;
-        end.ref = view.ref;
-        end.pos[0] = static_cast<float>(best.x + _centre.x);
-        end.pos[1] = static_cast<float>(
-            bestOnPlane ? bestHeight
-                        : NavHeights::GroundHeight(view.tile, view.poly, _centre.x, _centre.z, best.x, best.z));
-        end.pos[2] = static_cast<float>(best.z + _centre.z);
-        _regionEnds.push_back(end);
-        _endPrice.push_back(bestPrice);
-        Node last;
-        last.poly = view.ref;
-        last.parent = index;
-        last.root = node.root;
-        last.pens = static_cast<std::uint32_t>(_regionEnds.size() - 1);
-        last.step = Step::END;
-        Push(last, base + bestCost + dryEnd);
+        return found;
     }
 
     // Calls fn(ref, tile, poly) for every floor polygon of the tiles that cover the square round `at` out to `reach`.
@@ -3057,45 +3075,44 @@ private:
         }
     }
 
-    // Whether every floor polygon that may hold a point of the region lies apart from every polygon the way starts in.
-    // A polygon whose every point in the annulus an occupant's disc takes holds none: a region the occupants fill is
-    // not searched either.
-    bool RegionApart(Pieces const& pieces, std::vector<dtPolyRef> const& starts)
+    // Whether every floor polygon that holds a point of the region (RegionSpotOf, the search's own end test) lies apart
+    // from every polygon the way starts in. A polygon whose every point in the annulus an occupant's disc takes holds
+    // none: a region the occupants fill is not searched either. `wet`: not apart, and every such polygon on a piece
+    // the way starts in lies in water.
+    bool RegionApart(Pieces const& pieces, std::vector<dtPolyRef> const& starts, bool& wet)
     {
         bool apart = true;
-        double const slack = NavHeights::SLACK;
-        FloorAround(_centre, _region->greatest + slack,
+        bool dry = false;  // a dry polygon holds an end: both answers are known
+        _cuts.clear();
+        FloorAround(_centre, _region->greatest + NavHeights::SLACK,
                     [&](dtPolyRef ref, dtMeshTile const* tile, dtPoly const* poly)
                     {
-                        if (!apart)
+                        if (dry)
+                            return;
+                        bool joined = false;
+                        for (dtPolyRef const from : starts)
+                            joined = joined || !pieces.Apart(from, ref);
+                        if (!joined)
                             return;
                         View view;
                         Fill(view, ref, tile, poly);
-                        _part.clear();
+                        _seenPart.clear();
                         double farthest = 0.0;
                         for (int i = 0; i < view.count; ++i)
                         {
-                            _part.push_back(view.v[i] - _centre);
-                            farthest = std::max(farthest, Length(_part.back()));
+                            _seenPart.push_back(view.v[i] - _centre);
+                            farthest = std::max(farthest, Length(_seenPart.back()));
                         }
-                        if (Length(NearestOf(_part, Vec())) > _region->greatest + slack ||
-                            farthest < _region->least - slack)
+                        if (Length(NearestOf(_seenPart, Vec())) > _region->greatest + REGION_SLACK ||
+                            farthest < _region->least - REGION_SLACK)
                             return;
-                        bool band = false;
-                        for (int k = 0; k < NavHeights::TriangleCount(tile, poly) && !band; ++k)
-                        {
-                            float const* corner[3];
-                            NavHeights::Triangle(tile, poly, k, corner);
-                            band = std::max({corner[0][1], corner[1][1], corner[2][1]}) >= _low - slack &&
-                                   std::min({corner[0][1], corner[1][1], corner[2][1]}) <= _high + slack;
-                        }
-                        Vec at;
-                        double length = 0.0;
-                        bool const free = band && NearestIn(_part, Vec(), _region->least, _region->greatest, _holes,
-                                                            _circles, at, length);
-                        for (dtPolyRef const from : starts)
-                            apart = apart && (!free || pieces.Apart(from, ref));
+                        RegionSpot spot;
+                        if (!RegionSpotOf(view, Vec(), spot))
+                            return;
+                        apart = false;
+                        dry = !view.wet;
                     });
+        wet = !apart && !dry;
         return apart;
     }
 
