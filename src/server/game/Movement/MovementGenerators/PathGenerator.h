@@ -83,6 +83,7 @@ struct PathRegion
     float facing = 0.0f;  // behind it `behind` more; facing is the game's orientation
     float beside = 0.0f;
     float behind = 0.0f;
+    float heightPrice = 0.0f;  // yards an end costs per yard of height off the centre: the target's floor (PA155)
 };
 
 class PathGenerator
@@ -211,6 +212,8 @@ class PathGenerator
             float mapYards = 0.0f;    // the way's length on the map
             float cost = 0.0f;        // mapYards and the water entries' price
             bool region = false;      // CalculateRegionPath's search (Acore::CornerPath::FindRegion)
+            float endFloor = 0.0f;    // a found way's end: the mesh's height there (the floor the search chose), before
+                                      // the ground lookup puts the end on the ground (pathing PA155)
         };
         // A unit of the corner search: its world paths are corner searches. And whether the last CalculatePath's
         // answer is the world's: a vessel's deck answers by its own search, and a caller treats that answer as it
@@ -365,7 +368,7 @@ class PathGenerator
 
         [[nodiscard]] bool InRange(G3D::Vector3 const& p1, G3D::Vector3 const& p2, float r, float h) const;
 
-        dtPolyRef GetPolyByLocation(float const* Point, float* Distance) const;
+        dtPolyRef GetPolyByLocation(float const* point, dtQueryFilter const& filter, float* distance) const;
         [[nodiscard]] bool HaveTile(G3D::Vector3 const& p) const;
 
         void AnswerNoCornerWay(bool haveStart, bool haveEnd, bool line);

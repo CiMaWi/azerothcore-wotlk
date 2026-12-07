@@ -2497,6 +2497,64 @@ BendMesh MakeBend(std::string name, int steps)
     return m;
 }
 
+// A ramp that winds round one vertex (PA.44: the spiral fans of map 571): five triangles round v (10, 10), each a
+// quarter turn on from the one before and higher at its outer corners, so p5 lies over p1 and the fan spans 450 deg.
+// The way from p1 to p5 goes round v through p2, p3 and p4 and bends there by more than a half turn.
+//
+//   z=20        N        N: (10, 20), at h 1 in p1 and p2, at h 5 in p5
+//             / | \      E: (20, 10), at h 0 in p1, at h 4 in p4 and p5
+//   z=10    W---v---E    p1 (v, E, N) north-east, p2 north-west, p3 south-west, p4 south-east,
+//             \ | /      p5 (v, E, N) over p1
+//   z=0         S
+//      x=0     10   20
+struct SpiralMesh
+{
+    std::unique_ptr<BuiltMesh> mesh;
+    int p1, p2, p3, p4, p5;
+};
+
+SpiralMesh MakeSpiral()
+{
+    MeshPlan plan("spiral", 32, 0.0f, 0.0f, 0.0f);
+    SpiralMesh m;
+    m.p1 = plan.Poly({{10, 10, 0}, {20, 10, 0}, {10, 20, 1}});
+    m.p2 = plan.Poly({{10, 10, 0}, {10, 20, 1}, {0, 10, 2}});
+    m.p3 = plan.Poly({{10, 10, 0}, {0, 10, 2}, {10, 0, 3}});
+    m.p4 = plan.Poly({{10, 10, 0}, {10, 0, 3}, {20, 10, 4}});
+    m.p5 = plan.Poly({{10, 10, 0}, {20, 10, 4}, {10, 20, 5}});
+    m.mesh = plan.Build();
+    return m;
+}
+
+// A doorway seen edge-on from close by (PA.44: a no-way pair of map 571): the sliver s lies between the wall line
+// z = 20 and the doorway (0, 21)-(300, 20), which meets that line at (300, 20) at a slope of 1/300. The way from c
+// turns at r (301, 20), a yard on along the line and 0.0033 yd beside the doorway's line, and goes on through b into s.
+//
+//   z=30   +------------------------------------+------+
+//          |                  b                 |      |
+//   z=21   +  .   .   .   .   .   .   .   .     |  c   |
+//          |        s                       .  .|      |
+//   z=20   +---------------------------------+--r      |
+//                                                |      |
+//   z=10                                         +------+
+//         x=0                               300 301    320
+struct EdgeOnMesh
+{
+    std::unique_ptr<BuiltMesh> mesh;
+    int s, b, c;
+};
+
+EdgeOnMesh MakeEdgeOn()
+{
+    MeshPlan plan("edge-on", 512, 0.0f, 0.0f, 0.0f);
+    EdgeOnMesh m;
+    m.s = plan.Poly({{0, 20, 0}, {300, 20, 0}, {0, 21, 0}});
+    m.b = plan.Poly({{0, 21, 0}, {300, 20, 0}, {301, 20, 0}, {301, 30, 0}, {0, 30, 0}});
+    m.c = plan.Poly({{301, 10, 0}, {301, 20, 0}, {301, 30, 0}, {320, 30, 0}, {320, 10, 0}});
+    m.mesh = plan.Build();
+    return m;
+}
+
 // A field with a block the bots' filter leaves out (magma and steep ground), a strip of slime that parts the field
 // from the land j1/j2, and an island:
 //
@@ -3423,6 +3481,12 @@ double SidePrice(BuiltMesh const& mesh, Region const& region, XZ at, bool dearer
     return price;
 }
 
+// The height price of an end whose ground lies at h (Region::heightPrice, pathing PA155).
+double HeightPrice(Region const& region, double h)
+{
+    return region.heightPrice * std::fabs(h - static_cast<double>(region.centre[1]));
+}
+
 // Whether a floor point of the polygon lies in the region: annulus, band, occupants; within `slack` yards.
 bool InRegion(BuiltMesh const& mesh, Region const& region, dtPolyRef ref, XZ at, double slack)
 {
@@ -3509,7 +3573,7 @@ double RegionBest(BuiltMesh const& mesh, Reference& reference, Region const& reg
 {
     std::map<double, std::vector<Place>> byPrice;
     for (Place const& place : places)
-        byPrice[SidePrice(mesh, region, mesh.MapOf(place.pos))].push_back(place);
+        byPrice[SidePrice(mesh, region, mesh.MapOf(place.pos)) + HeightPrice(region, place.pos[1])].push_back(place);
     double best = std::numeric_limits<double>::infinity();
     for (auto const& group : byPrice)
     {
@@ -3608,9 +3672,12 @@ std::string JudgeRegion(RegionQuestion const& q, Reference& reference, Answer co
     {
         if (!InRegion(*q.mesh, q.region, endPoly, end, slack))
             return "the end lies outside the region: " + told;
-        if (got.endPrice < SidePrice(*q.mesh, q.region, end, false, slack) - 1e-6 ||
-            got.endPrice > SidePrice(*q.mesh, q.region, end, true, slack) + 1e-6)
-            return "the end's price is not its side's: " + told;
+        // the height's price at the end's ground, as the search worked its height out (within a thousandth of a yard)
+        double const height = HeightPrice(q.region, GroundAt(*q.mesh, endPoly, end));
+        double const heightSlack = 1e-6 + q.region.heightPrice * 1e-3;
+        if (got.endPrice < SidePrice(*q.mesh, q.region, end, false, slack) + height - heightSlack ||
+            got.endPrice > SidePrice(*q.mesh, q.region, end, true, slack) + height + heightSlack)
+            return "the end's price is not its side's and its height's: " + told;
         if (!(std::fabs(own - got.cost) <= 0.01))
             return "the reference's way to the end costs " + Num(own) + ": " + told;
         if (got.cost > sampled + 0.01)
@@ -4194,6 +4261,10 @@ int Run(Options const& options)
     for (RingMesh const& ring : ringMeshes)
         meshes.push_back(ring.mesh.get());
     meshes.push_back(flight.mesh.get());
+    SpiralMesh const spiral = MakeSpiral();
+    EdgeOnMesh const edgeOn = MakeEdgeOn();
+    meshes.push_back(spiral.mesh.get());
+    meshes.push_back(edgeOn.mesh.get());
     for (BuiltMesh const* mesh : meshes)
         if (!mesh)
         {
@@ -4687,6 +4758,41 @@ int Run(Options const& options)
         double const cost = 2.0 * std::sqrt(13.0) + 8.0;
         add(Way(m.name + "/round the corner, down the side into e", m, from, into).Costs(cost).Points(4).ByHand());
         add(Way(m.name + "/out of e, up the side round the corner", m, into, from).Costs(cost).Points(4).ByHand());
+    }
+
+    // a spiral fan: the way from p1 round v into p5, over p1, bends at v by more than a half turn (PA.44)
+    {
+        BuiltMesh const& m = *spiral.mesh;
+        Place const low = At(m, spiral.p1, 16, 12, 0.2f);
+        Place const high = At(m, spiral.p5, 12, 16, 3.8f);
+        add(Way("spiral/up round the vertex onto the floor above", m, low, high)
+                .Costs(2.0 * std::sqrt(40.0))
+                .Turns({{10, 10}}));
+        add(Way("spiral/down round the vertex onto the floor below", m, high, low)
+                .Costs(2.0 * std::sqrt(40.0))
+                .Turns({{10, 10}}));
+    }
+
+    // a doorway edge-on: from c round r through b into the sliver s, to a place on the wall line and one off it;
+    // and back (PA.44)
+    {
+        BuiltMesh const& m = *edgeOn.mesh;
+        Place const from = At(m, edgeOn.c, 310, 15);
+        Place const onLine = At(m, edgeOn.s, 200, 20);
+        Place const offLine = At(m, edgeOn.s, 100, 20.2f);
+        double const toCorner = std::sqrt(106.0);
+        add(Way("edge-on/round the corner into the sliver, along the wall", m, from, onLine)
+                .Costs(toCorner + 101.0)
+                .Turns({{301, 20}}));
+        add(Way("edge-on/round the corner into the sliver, beside the wall", m, from, offLine)
+                .Costs(toCorner + std::sqrt(40401.04))
+                .Turns({{301, 20}}));
+        add(Way("edge-on/out of the sliver round the corner, from the wall", m, onLine, from)
+                .Costs(toCorner + 101.0)
+                .Turns({{301, 20}}));
+        add(Way("edge-on/out of the sliver round the corner, from beside the wall", m, offLine, from)
+                .Costs(toCorner + std::sqrt(40401.04))
+                .Turns({{301, 20}}));
     }
 
     // tiles: doorways that cover part of an edge, and corners that only one tile has
@@ -5903,6 +6009,163 @@ int Run(Options const& options)
               << " failed (the meshes as Detour built them, the judge on answers written by hand, the reference "
                  "answer)\n";
 
+    // ----- places (NearestPlace, pathing PA155): two floors 1 yd apart, both within the climb of a point between
+    // them. Detour ranks the two alike and takes the one it meets first, the same for both points; the place takes
+    // the floor nearer in height. The upper floor ends at x = 10 over the lower: a point a twentieth of a yard past
+    // its edge (within the cell) is under it as well. A ledge 2 yd over a floor (beyond the climb) begins 2 yd past the
+    // floor's end: a point on the floor's height a twentieth of a yard short of the ledge takes the floor 1.95 yd off,
+    // not the ledge whose edge only is within the cell (a bot beside a ledge, PA155).
+    {
+        MeshPlan plan("places", 64, 2000.0f, 0.0f, 3000.0f);
+        int const low = plan.Rect(0, 0, 20, 10, 0);
+        int const high = plan.Rect(0, 0, 10, 10, 1);
+        int const beside = plan.Rect(0, 20, 10, 30, 0);
+        plan.Rect(12, 20, 20, 30, 2);
+        std::unique_ptr<BuiltMesh> const built = plan.Build();
+        std::unique_ptr<dtNavMeshQuery, decltype(&dtFreeNavMeshQuery)> query(dtAllocNavMeshQuery(),
+                                                                             dtFreeNavMeshQuery);
+        bool const ready = built && query && dtStatusSucceed(query->init(built->nav, 64));
+        Check(ready, "places: the mesh is built");
+        if (ready)
+        {
+            dtQueryFilter const& filter = FilterOf(FilterKind::BOTS);
+            float const extents[3] = {3.0f, 5.0f, 3.0f};
+            dtPolyRef detour[2] = {0, 0};
+            int i = 0;
+            for (auto const& [h, want] : {std::pair{0.3f, low}, std::pair{0.7f, high}})
+            {
+                float const point[3] = {built->origin[0] + 5.0f, built->origin[1] + h, built->origin[2] + 5.0f};
+                float onPoly[3];
+                dtPolyRef const ref = NearestPlace(*query, point, extents, filter, onPoly);
+                Check(ref == built->polys[static_cast<std::size_t>(want)] && std::fabs(onPoly[1] - point[1]) < 0.5f,
+                      "places: a point " + Num(h) + " yd over the lower floor takes the " +
+                          (want == low ? "lower" : "upper") + " one");
+                query->findNearestPoly(point, extents, &filter, &detour[i++], onPoly);
+            }
+            Check(detour[0] == detour[1], "places: Detour takes one floor for both points (the case tells the rules "
+                                          "apart)");
+            float const edge[3] = {built->origin[0] + 10.05f, built->origin[1] + 0.7f, built->origin[2] + 5.0f};
+            float onPoly[3];
+            Check(NearestPlace(*query, edge, extents, filter, onPoly) == built->polys[static_cast<std::size_t>(high)],
+                  "places: a point 0.05 yd past the upper floor's edge, 0.3 yd under it, takes the upper floor");
+            float const ledge[3] = {built->origin[0] + 11.95f, built->origin[1], built->origin[2] + 25.0f};
+            Check(NearestPlace(*query, ledge, extents, filter, onPoly) ==
+                      built->polys[static_cast<std::size_t>(beside)],
+                  "places: a point on the floor's height 0.05 yd short of a ledge 2 yd over it takes the floor");
+        }
+    }
+
+    // ----- moving floors (FloorAt, pathing PA.42 item 4): a floor of 5 x 4 cells far from the map's origin, in which
+    // cells (1, 1) and (1, 3) are the two tops of a pair of kind A and cell (3, 1) a top of kind B, each linked to the
+    // floor round it both ways, as the Ring of Valor's pillars at rest. Row 1 (z 10..14) runs from the west cell
+    // through top A, ground and top B to the east cell. While every kind rests the way along it is straight; with A
+    // away a start on the floor walks round A's tops, and a start on a top of A (8 yd up: raised) walks that top alone.
+    {
+        constexpr unsigned short TOP_A = 0x20;
+        constexpr unsigned short TOP_B = 0x40;
+        constexpr unsigned short KINDS = GROUND | TOP_A | TOP_B;
+        constexpr float REACH = 50.0f;
+        MeshPlan plan("moving floors", 64, 1000.0f, 20.0f, -3000.0f);
+        std::vector<int> const xs = {0, 10, 14, 24, 28, 40};
+        std::vector<int> const zs = {0, 10, 14, 24, 28};
+        std::vector<std::vector<int>> cells(xs.size() - 1, std::vector<int>(zs.size() - 1, -1));
+        for (std::size_t c = 0; c + 1 < xs.size(); ++c)
+            for (std::size_t r = 0; r + 1 < zs.size(); ++r)
+            {
+                unsigned char const area = c == 1 && (r == 1 || r == 3) ? TOP_A : c == 3 && r == 1 ? TOP_B : GROUND;
+                cells[c][r] = plan.Rect(xs[c], zs[r], xs[c + 1], zs[r + 1], 0, area);
+            }
+        std::unique_ptr<BuiltMesh> const built = plan.Build();
+        std::unique_ptr<dtNavMeshQuery, decltype(&dtFreeNavMeshQuery)> query(dtAllocNavMeshQuery(),
+                                                                             dtFreeNavMeshQuery);
+        bool const ready = built && query && dtStatusSucceed(query->init(built->nav, 64));
+        Check(ready, "moving floors: the mesh is built");
+        if (ready)
+        {
+            dtNavMesh const& nav = *built->nav;
+            Floors const floors(nav, GROUND | MAGMA | SLIME | WATER | STEEP | TOP_A | TOP_B);
+            auto const poly = [&built, &cells](std::size_t c, std::size_t r)
+            { return built->polys[static_cast<std::size_t>(cells[c][r])]; };
+            auto const at = [&built](float x, float z, float h)
+            {
+                return std::array<float, 3>{built->origin[0] + x, built->origin[1] + h, built->origin[2] + z};
+            };
+            auto const ask = [&nav, &floors](unsigned short kinds, Place const& from, Place const& to)
+            {
+                dtQueryFilter filter;
+                floors.SetFlags(kinds, filter);
+                Settings settings;
+                settings.filter = &filter;
+                settings.maxNodes = 100000;
+                return FindPath(nav, settings, from, to, &floors.Of(kinds), nullptr);
+            };
+            auto const crosses = [](Answer const& answer, dtPolyRef ref)
+            { return std::find(answer.polys.begin(), answer.polys.end(), ref) != answer.polys.end(); };
+            Place const west = At(*built, cells[0][1], 5, 12);
+            Place const east = At(*built, cells[4][1], 35, 12);
+            std::array<float, 3> const westPoint = at(5, 12, 0);
+
+            // every kind at rest: one piece, and the way runs straight over both tops
+            Answer const rest = ask(KINDS, west, east);
+            Check(floors.Of(KINDS).Same(west.ref, east.ref) && floors.Of(KINDS).Same(poly(1, 1), poly(1, 3)) &&
+                      rest.status == Status::FOUND && std::fabs(rest.mapLength - 30.0) < 1e-3 &&
+                      crosses(rest, poly(1, 1)) && crosses(rest, poly(3, 1)),
+                  "moving floors: every kind at rest, the way runs straight across both tops (" +
+                      Num(rest.mapLength) + " yd)");
+
+            // A away, a start on the floor: A's tops are walls, the way goes round them and still crosses B
+            MovedFloor const off = FloorAt(*query, westPoint.data(), KINDS, TOP_A, REACH);
+            Answer const round = ask(off.kinds, west, east);
+            Check(off.kinds == (GROUND | TOP_B) && !off.top && floors.Of(off.kinds).Same(west.ref, east.ref) &&
+                      !floors.Of(off.kinds).Same(west.ref, poly(1, 1)) && round.status == Status::FOUND &&
+                      round.mapLength > 30.01 && !crosses(round, poly(1, 1)) && crosses(round, poly(3, 1)),
+                  "moving floors: A away, a start on the floor walks round A's tops (" + Num(round.mapLength) +
+                      " yd) and over B");
+
+            // A away, a start on a top of A 8 yd up: it walks that top alone; a goal on the top is reached, the floor
+            // has no place for it, and the pair's other top is apart
+            std::array<float, 3> const raised = at(12, 12, 8);
+            MovedFloor const top = FloorAt(*query, raised.data(), KINDS, TOP_A, REACH);
+            Place onTop;
+            onTop.ref = top.top;
+            std::copy(top.onTop, top.onTop + 3, onTop.pos);
+            std::array<float, 3> const sameTop = at(11, 13, 8);
+            std::array<float, 3> const otherTop = at(12, 26, 8);
+            MovedFloor const goal = FloorAt(*query, sameTop.data(), TOP_A, TOP_A, REACH);
+            MovedFloor const floorGoal = FloorAt(*query, westPoint.data(), TOP_A, TOP_A, REACH);
+            MovedFloor const otherGoal = FloorAt(*query, otherTop.data(), TOP_A, TOP_A, REACH);
+            Place goalPlace;
+            goalPlace.ref = goal.top;
+            std::copy(goal.onTop, goal.onTop + 3, goalPlace.pos);
+            Place otherPlace;
+            otherPlace.ref = otherGoal.top;
+            std::copy(otherGoal.onTop, otherGoal.onTop + 3, otherPlace.pos);
+            Check(top.kinds == TOP_A && top.top == poly(1, 1) && std::fabs(top.onTop[1] - built->origin[1]) < 0.01f,
+                  "moving floors: a start 8 yd over a top of A walks A alone, from the top's resting place");
+            Answer const onIsland = ask(top.kinds, onTop, goalPlace);
+            Answer const across = ask(top.kinds, onTop, otherPlace);
+            Check(goal.top == poly(1, 1) && onIsland.status == Status::FOUND, "moving floors: on the top, a goal on "
+                                                                              "it is reached");
+            Check(!floorGoal.top && otherGoal.top == poly(1, 3) && floors.Of(TOP_A).Apart(poly(1, 1), poly(1, 3)) &&
+                      across.status == Status::NO_CONNECTION,
+                  "moving floors: on the top, the floor is no goal and the pair's other top has no way");
+
+            // where a point stands: within a cell of a top's edge (on it), half a yard off it on the floor (not), the
+            // top at rest height (on it: the pillar has just left), beyond the reach (not); B resting is floor; a kind
+            // away that the unit's floor does not hold changes nothing
+            Check(FloorAt(*query, at(9.8f, 12, 8).data(), KINDS, TOP_A, REACH).top == poly(1, 1) &&
+                      FloorAt(*query, at(9.5f, 12, 0).data(), KINDS, TOP_A, REACH).kinds == (GROUND | TOP_B) &&
+                      FloorAt(*query, at(12, 12, 0).data(), KINDS, TOP_A, REACH).top == poly(1, 1) &&
+                      !FloorAt(*query, at(12, 12, 60).data(), KINDS, TOP_A, REACH).top,
+                  "moving floors: a point within a cell of a top stands on it, half a yard off it or beyond the "
+                  "reach does not");
+            MovedFloor const onB = FloorAt(*query, at(26, 12, 0).data(), KINDS, TOP_A, REACH);
+            MovedFloor const none = FloorAt(*query, at(12, 12, 8).data(), GROUND, TOP_A, REACH);
+            Check(onB.kinds == (GROUND | TOP_B) && !onB.top && none.kinds == GROUND && !none.top,
+                  "moving floors: a resting top is floor, and a kind the unit does not walk changes nothing");
+        }
+    }
+
     // ----- regions (FindRegion, pathing PA.40): a walk ends anywhere in a region round its target, found by the
     // search. A field of 40 x 40 yd in cells of 10 yd, far from the map's origin: cell (2, 2) is a block (a counter:
     // its middle is off the mesh), (1, 1) a pond, and over (0, 3) lies a deck at h = 6, reached by a ramp in place of
@@ -5984,6 +6247,17 @@ int Run(Options const& options)
             // one occupant fills the whole region: the reachable point nearest the centre is the centre
             Region taken = around(35, 5, 1, 0, 3);
             taken.occupants = {occupant(35, 5, 4.0)};
+            // two floors in the band (pathing PA155): a target on the deck, the floor under it the shorter walk; the
+            // height price takes the deck's end, without it the floor under wins
+            Region stacked = around(5, 35, 6.0f, 0, 2);
+            stacked.below = 7.0;
+            Region stackedPriced = stacked;
+            stackedPriced.heightPrice = 20.0;
+            // a target raised over its only floor (an auctioneer behind a raised counter): the end it has without the
+            // price ("open floor"), dearer by the price times the height
+            Region raised = around(35, 5, 2.5f, 0, 3);
+            raised.below = 3.0;
+            raised.heightPrice = 20.0;
             std::vector<RegionCase> regionCases = {
                 {"open floor", sw, around(35, 5, 1, 0, 3), Status::FOUND, 27.0, 32.0, 5.0},
                 {"a ring", sw, around(35, 14, 1, 4, 4), Status::FOUND, std::sqrt(981.0) - 4.0, nan, nan},
@@ -6002,6 +6276,11 @@ int Run(Options const& options)
                 {"an island", sw, around(62, 2, 0, 0, 1), Status::SHORT, std::hypot(35.0, 3.0), 40.0, 2.0},
                 {"no floor in the band", sw, band, Status::SHORT, 30.0, 35.0, 5.0},
                 {"every point taken", sw, taken, Status::SHORT, 30.0, 35.0, 5.0},
+                {"two floors in the band", sw, stacked, Status::FOUND, 28.0, 5.0, 33.0, WaterRule::FLAT,
+                 mesh.polys[static_cast<std::size_t>(cell[0][3])]},
+                {"two floors in the band, priced by height", sw, stackedPriced, Status::FOUND, -1.0, nan, nan,
+                 WaterRule::FLAT, mesh.polys[static_cast<std::size_t>(deck)]},
+                {"a raised target, priced by height", sw, raised, Status::FOUND, -1.0, 32.0, 5.0},
             };
             for (WaterRule rule : {WaterRule::FLAT, WaterRule::AT_MOST, WaterRule::HALVING, WaterRule::GOAL_FREE})
             {
@@ -6063,6 +6342,11 @@ int Run(Options const& options)
             Check(AskRegion(bad).status == Status::BAD_INPUT, "regions/greatest above the most: BAD_INPUT");
             bad.region = around(35, 5, 0, 0, REGION_GREATEST_MOST);
             Check(AskRegion(bad).status != Status::BAD_INPUT, "regions/greatest at the most: taken");
+            bad.region = around(35, 5, 0, 0, 3);
+            bad.region.heightPrice = -1.0;
+            Check(AskRegion(bad).status == Status::BAD_INPUT, "regions/a height price below 0: BAD_INPUT");
+            bad.region.heightPrice = std::numeric_limits<double>::infinity();
+            Check(AskRegion(bad).status == Status::BAD_INPUT, "regions/a height price not finite: BAD_INPUT");
         }
     }
 

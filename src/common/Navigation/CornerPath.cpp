@@ -4,9 +4,11 @@
  */
 
 #include "CornerPath.h"
+#include "DetourCommon.h"
 #include "MapHeights.h"
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -65,7 +67,13 @@
 //     falls; a root made there costs what the order says. So no root is reached cheaper after its state was opened,
 //     and no state is opened twice, on any mesh.
 //   - Opening a node cuts each doorway of its polygon to the wedge. Where the cut keeps a doorway's own end, the way
-//     may turn there: a new root behind the doorway, which sees the half plane on that end's side.
+//     may turn there: a new root behind the doorway, which sees the half plane on that end's side. A way that
+//     turns at a vertex bends by at most the angle its fan spans less a half turn; on a fan that lies flat on the
+//     map (a full turn at most) that is a half turn, all the half plane holds. Where floors lie over each other
+//     round the vertex (a ramp that comes down past the floor it ends on), the fan spans more than a full turn
+//     and the way may bend by more: the floor it reaches then lies behind the half plane, and a dearer root at the
+//     vertex that would see it is dropped for the cheaper one (MakeRoot). So a root at such a vertex sees all round
+//     (Turn), as a root at a twin does.
 //   - The open list is ordered by the cost so far plus the straight distance through the node's interval to the goal.
 //     An end is a node of its own with its full cost, and the search stops when one is taken from the list. With the
 //     goal in water a node in a dry polygon adds the price of the entry that every way on from it makes (Toll): the
@@ -129,8 +137,9 @@ constexpr double ON_EDGE = 1e-6;
 // a wedge's side lies in the wedge (Holds, Clip): a ray drawn through a rounded vertex tilts by the vertex's step, and
 // a corner further down a straight wall, or the way back along the line a turn came in by, lies beside it by as much
 // (PA149's rounded random meshes). And a root that near a doorway's line, beside its ends, sees the doorway edge-on:
-// a ray along the line, entered at the nearer end (Clip); as a thin wedge it would hold every place in front of the
-// root, also those of another floor before the doorway. One rule so: a place within ON_LINE of a line (an edge's, a
+// entered at the nearer end, a ray along the line, or from the side the doorway faces the thin wedge between its
+// ends (Clip); as a thin wedge entered at the root it would hold every place in front of the root, also those of
+// another floor before the doorway. One rule so: a place within ON_LINE of a line (an edge's, a
 // wedge side's, a doorway's) is on it, unless it lies within ON_LINE of the point the line is drawn from (the root,
 // a doorway's end); and the way so drawn may pass a wall by ON_LINE at most. What stays exact (AT) is identity, not
 // lines: a place within ON_LINE of the root beside a side (Beside), a root at a vertex, at a doorway's end or in a
@@ -145,6 +154,8 @@ constexpr double ON_EDGE = 1e-6;
 constexpr double ON_LINE = 0.004;
 constexpr double FULL_TURN = 6.283185307179586;
 constexpr double HALF_TURN = 3.141592653589793;
+// A fan whose polygons' angles at the vertex sum to a full turn within this goes once round it.
+constexpr double TURN_SLACK = 1e-6;
 // A border vertex nearer than this to its border's line of the grid is taken on the line (Detour's own slack for
 // the edges of two tiles that it links).
 constexpr double WELD = 0.01;
@@ -314,7 +325,8 @@ double MostFarther(Vec away, Vec close, Vec a, Vec b)
 }
 
 // The directions in which a root sees a polygon: from `right` counter-clockwise to `left` (unit vectors, at most a
-// half turn apart), every direction, or one ray. A ray also says how far along it the polygon is entered.
+// half turn apart), every direction, or one ray. A ray also says how far along it the polygon is entered, and so does
+// a thin wedge through a doorway seen edge-on (Clip); every other wedge is entered at the root (`from` 0).
 struct Wedge
 {
     Vec left;
@@ -343,7 +355,7 @@ bool Holds(Wedge const& wedge, Vec root, Vec p)
         return false;
     if (wedge.ray)
         return Dot(d, wedge.right) >= wedge.from - AT;
-    return Dot(wedge.left, wedge.right) <= 0.0 || Dot(d, wedge.right) >= -AT;
+    return Dot(wedge.left, wedge.right) <= 0.0 || Dot(d, wedge.right) >= wedge.from - AT;
 }
 
 // A doorway cut to a wedge: what is left of it, the wedge behind it, and whether each end is the doorway's own.
@@ -433,10 +445,22 @@ bool Clip(Vec pa, Vec pb, Vec root, Wedge const& wedge, Cut& cut)
         DistToSegment(root, pa, pb) > ON_LINE)
     {
         // the root lies on the doorway's line (within ON_LINE), beyond its ends by more than that: it sees the
-        // doorway edge-on (a root at an end sees it whole)
+        // doorway edge-on (a root at an end sees it whole), entered at the nearer end. From the side the doorway
+        // faces it sees the thin wedge between the ends, which may hold places some way beside the line far on
+        // (a doorway that meets a wall at a slant, the root on the wall a hair past the meeting); from the other
+        // side a ray along the line.
         Vec const toNear = Dot(toA, toA) <= Dot(toB, toB) ? toA : toB;
         if (Length(toNear) <= AT)
             return false;
+        Vec const left = by0 == 1 ? wedge.left : Unit(toA);
+        Vec const right = by1 == 2 ? wedge.right : Unit(toB);
+        if (Cross(right, left) > RAY)
+        {
+            cut.wedge.left = left;
+            cut.wedge.right = right;
+            cut.wedge.from = Dot(toNear, right);
+            return true;
+        }
         cut.wedge.left = cut.wedge.right = Unit(along < 0.0 ? e : pa - pb);
         cut.wedge.from = Dot(toNear, cut.wedge.right);
         cut.wedge.ray = true;
@@ -605,6 +629,7 @@ struct Sector
 {
     dtPolyRef first = 0;  // the polygon that stands for the run
     bool corner = false;  // a way may turn at the vertex (the same for every run of the fan)
+    bool spiral = false;  // the fan spans more than a full turn on the map (the same for every run of the fan)
 };
 
 // A polygon's place in a ring: a fan that goes once round its vertex, with floor all round, and holds a shore at which
@@ -1044,7 +1069,8 @@ public:
         bool good = finite(region.least) && finite(region.greatest) && finite(region.below) &&
                     finite(region.above) && region.least >= 0.0 && region.greatest >= region.least &&
                     region.greatest <= REGION_GREATEST_MOST && region.below >= 0.0 && region.above >= 0.0 &&
-                    finite(region.centre[0]) && finite(region.centre[1]) && finite(region.centre[2]);
+                    finite(region.centre[0]) && finite(region.centre[1]) && finite(region.centre[2]) &&
+                    finite(region.heightPrice) && region.heightPrice >= 0.0;
         for (Region::Occupant const& occupant : region.occupants)
             good = good && finite(occupant.apart) && occupant.apart >= 0.0 && finite(occupant.pos[0]) &&
                    finite(occupant.pos[2]);
@@ -1838,7 +1864,7 @@ private:
                         shore[shores] = _spokes[i].before;
                     ++shores;
                 }
-            bool const once = std::fabs(turned - FULL_TURN) <= 1e-6;
+            bool const once = std::fabs(turned - FULL_TURN) <= TURN_SLACK;
             if (once && !shores)
                 corner = false;
             else if (once && shores == 2)
@@ -1863,6 +1889,7 @@ private:
         }
 
         // the runs; in a fan that is not plain every polygon is a run of its own
+        bool const spiral = turned > FULL_TURN + TURN_SLACK;
         for (std::size_t j = 0; j < count;)
         {
             Spoke const& head = _spokes[(shift + j) % count];
@@ -1871,7 +1898,7 @@ private:
             for (; !unsure && end < count && _spokes[(shift + end) % count].wet == head.wet; ++end)
                 stands = std::min(stands, _spokes[(shift + end) % count].ref);
             std::uint32_t const sector = static_cast<std::uint32_t>(_sectors.size());
-            _sectors.push_back({stands, corner});
+            _sectors.push_back({stands, corner, spiral});
             for (; j < end; ++j)
             {
                 Spoke const& spoke = _spokes[(shift + j) % count];
@@ -1897,9 +1924,9 @@ private:
         return end.poly != view.ref || _sectors[Fan(view.ref, view.tile, view.poly, end.index)].corner;
     }
 
-    // The polygon that stands for a root at this vertex behind the doorway: every polygon of its run round the
-    // vertex names the same one, so the vertex seen through another doorway is the same root.
-    dtPolyRef Stands(Door const& door, End const& at)
+    // The run round this vertex behind the doorway (_sectors) of the polygon behind it; NONE when that polygon does
+    // not have the vertex.
+    std::uint32_t SectorOf(Door const& door, End const& at)
     {
         dtMeshTile const* tile = nullptr;
         dtPoly const* poly = nullptr;
@@ -1908,7 +1935,15 @@ private:
         for (int i = 0; index < 0 && !door.border && i < poly->vertCount; ++i)
             if (&tile->verts[poly->verts[i] * 3] == at.vert)
                 index = i;
-        return index < 0 ? door.to : _sectors[Fan(door.to, tile, poly, index)].first;
+        return index < 0 ? NONE : Fan(door.to, tile, poly, index);
+    }
+
+    // The polygon that stands for a root at this vertex behind the doorway: every polygon of its run round the
+    // vertex names the same one, so the vertex seen through another doorway is the same root.
+    dtPolyRef Stands(Door const& door, End const& at)
+    {
+        std::uint32_t const sector = SectorOf(door, at);
+        return sector == NONE ? door.to : _sectors[sector].first;
     }
 
     // How far a root that turns at this vertex of the polygon, behind the doorway, goes on round the vertex: `last`
@@ -2008,8 +2043,8 @@ private:
 
     // The estimate of a region that occupants or sides cut (_tight), from a point in the region's frame: the distance
     // on the map to the nearest point of the annulus outside the occupants' discs, plus its side's price; the least
-    // over the sides. The band is not asked: the estimate stays below every end's cost. A side whose price alone
-    // reaches the best so far is not worked out (the rim's distance is a bound below each side's).
+    // over the sides. The band and the height price are not asked: the estimate stays below every end's cost. A side
+    // whose price alone reaches the best so far is not worked out (the rim's distance is a bound below each side's).
     double RegionNear(Vec p) const
     {
         double const rim = std::max(0.0, Length(p) - _region->greatest);
@@ -2210,9 +2245,11 @@ private:
         return _states[state].first;
     }
 
-    // The way turns at a doorway's own end, behind the doorway: it sees the half plane on that end's side.
-    // `through` is the window that came to the doorway, NONE when it was not opened: `step` is then put down as a
-    // link of this way's chain.
+    // The way turns at a doorway's own end, behind the doorway: it sees the half plane on that end's side. Where the
+    // fan round that vertex spans more than a full turn on the map (floors over each other: a ramp that comes down
+    // past the floor it ends on), the row round the vertex may bend the way by more than a half turn, so such a
+    // root sees all round. `through` is the window that came to the doorway, NONE when it was not opened: `step` is
+    // then put down as a link of this way's chain.
     void Turn(std::uint32_t& through, Node const& step, View const& view, Door const& door, End const& end, bool left,
               Root const& from, double cost, std::uint32_t had)
     {
@@ -2230,16 +2267,18 @@ private:
         // the step from the vertex to its twin runs along the border, a turn of its own: from the twin the way may
         // go on to either hand
         bool const stepped = Dist(end.at, at.at) > AT;
+        std::uint32_t const sector = SectorOf(door, at);
+        bool const all = stepped || (sector != NONE && _sectors[sector].spiral);
         // round a ring only as far as the turn saves entries
         dtPolyRef last = 0;
-        if (!stepped && !from.mirror && end.poly == view.ref && !Reach(view, end, door, left, last))
+        if (!all && !from.mirror && end.poly == view.ref && !Reach(view, end, door, left, last))
             return;
         double const price = Floored(cost + reach, at.at, door.wet, had);
-        std::uint32_t const made = MakeRoot(Stands(door, at), at.at, price,
-                                            stepped ? Side::ALL
-                                            : left  ? Side::LEFT
-                                                    : Side::RIGHT,
-                                            stepped ? Vec() : dir, had);
+        std::uint32_t const made = MakeRoot(sector == NONE ? door.to : _sectors[sector].first, at.at, price,
+                                            all    ? Side::ALL
+                                            : left ? Side::LEFT
+                                                   : Side::RIGHT,
+                                            all ? Vec() : dir, had);
         if (made == NONE)
             return;
         _roots[made].vert = at.vert;
@@ -2252,7 +2291,7 @@ private:
             _nodes.push_back(step);
         }
         Node node;
-        node.wedge.full = stepped;
+        node.wedge.full = all;
         node.wedge.left = left ? Back(dir) : dir;
         node.wedge.right = left ? dir : Back(dir);
         node.a = node.b = at.at;
@@ -2822,6 +2861,8 @@ private:
         {
             _cuts.push_back({from, {node.wedge.left.z, -node.wedge.left.x}});
             _cuts.push_back({from, {-node.wedge.right.z, node.wedge.right.x}});
+            if (node.wedge.from > 0.0)
+                _cuts.push_back({Plus(from, Times(node.wedge.right, node.wedge.from)), node.wedge.right});
         }
         _seenPart.clear();
         for (int i = 0; i < view.count; ++i)
@@ -2876,6 +2917,9 @@ private:
         double bestPrice = 0.0;
         double bestHeight = 0.0;
         bool bestOnPlane = false;
+        // the height price (FindRegion's contract): on the triangles, each part priced at its end's own height
+        double const heightPrice = _region->heightPrice;
+        double const level = static_cast<double>(_region->centre[1]);
         auto const solve = [&](std::vector<Vec> const& part, bool onPlane, double h0, Vec p0, Vec slope)
         {
             for (Face const& face : _faces)
@@ -2894,19 +2938,21 @@ private:
                 double length = 0.0;
                 if (!NearestIn(_piece, from, _region->least, _region->greatest, _holes, _circles, point, length))
                     continue;
-                double const cost = length + face.price;
+                double const height = h0 + Dot(slope, point - p0);
+                double const price = face.price + (onPlane ? heightPrice * std::fabs(height - level) : 0.0);
+                double const cost = length + price;
                 if (!found || cost < bestCost)
                 {
                     found = true;
                     best = point;
                     bestCost = cost;
-                    bestPrice = face.price;
+                    bestPrice = price;
                     bestOnPlane = onPlane;
-                    bestHeight = h0 + Dot(slope, point - p0);
+                    bestHeight = height;
                 }
             }
         };
-        if (whole)
+        if (whole && heightPrice <= 0.0)
         {
             _part.clear();
             for (int i = 0; i < view.count; ++i)
@@ -2940,6 +2986,16 @@ private:
                     Vec const n = Times(slope, 1.0 / steep);
                     Keep(_part, {Plus(p0, Times(slope, (_low - h0) / (steep * steep))), n}, _scratch);
                     Keep(_part, {Plus(p0, Times(slope, (_high - h0) / (steep * steep))), Back(n)}, _scratch);
+                    if (heightPrice > 0.0 && low < level && high > level && !_part.empty())
+                    {
+                        // the price is linear on each side of the centre's height: each side is solved apart
+                        Vec const on = Plus(p0, Times(slope, (level - h0) / (steep * steep)));
+                        _under = _part;
+                        Keep(_part, {on, n}, _scratch);
+                        Keep(_under, {on, Back(n)}, _scratch);
+                        if (!_under.empty())
+                            solve(_under, true, h0, p0, slope);
+                    }
                 }
                 if (!_part.empty())
                     solve(_part, true, h0, p0, slope);
@@ -3152,6 +3208,7 @@ private:
     std::vector<Half> _cuts;
     std::vector<Vec> _seenPart;
     std::vector<Vec> _part;
+    std::vector<Vec> _under;  // a triangle's part under the centre's height (RegionEnds, a height price)
     std::vector<Vec> _piece;
     std::vector<Vec> _scratch;
     std::vector<std::unique_ptr<Rim>> _rims;  // the tiles that _known does not hold, read by this search
@@ -3440,5 +3497,137 @@ NearestEnds FindNearestEnds(dtNavMesh const& mesh, Settings const& settings, Pla
     nearest.status = nearest.ends.empty() ? answer.status : Status::FOUND;
     nearest.counters = answer.counters;
     return nearest;
+}
+
+namespace
+{
+// NearestPlace's ranking: Detour's dtFindNearestPolyQuery (a polygon under or over the point ranks by how far past the
+// climb it lies, any other by its distance) and, between equal ranks, the nearer polygon. A polygon within one cell of
+// the point on the map and within the climb of it in height counts as under it: a corner path's points lie on its
+// polygons' edges, where Detour's test of "over" goes either way (PA155: a point on the way's edge was over the water
+// only). A ledge beyond the climb whose edge only is that near ranks by its distance (PA155: a bot beside a ledge)
+class NearestPlaceQuery : public dtPolyQuery
+{
+public:
+    NearestPlaceQuery(dtNavMeshQuery const& query, float const* point) : _query(query), _point(point) { }
+
+    void process(dtMeshTile const* tile, dtPoly** /*polys*/, dtPolyRef* refs, int count) override
+    {
+        for (int i = 0; i < count; ++i)
+        {
+            float closest[3];
+            bool over = false;
+            if (dtStatusFailed(_query.closestPointOnPoly(refs[i], _point, closest, &over)))
+                continue;
+            float diff[3];
+            dtVsub(diff, _point, closest);
+            float const exact = dtVlenSqr(diff);
+            float const cell = 1.0f / tile->header->bvQuantFactor;
+            float rank = exact;
+            if (over ||
+                (dtVdist2DSqr(_point, closest) <= cell * cell && dtAbs(diff[1]) <= tile->header->walkableClimb))
+            {
+                float const past = dtAbs(diff[1]) - tile->header->walkableClimb;
+                rank = past > 0.0f ? past * past : 0.0f;
+            }
+            if (rank < _rank || (rank == _rank && exact < _exact))
+            {
+                _rank = rank;
+                _exact = exact;
+                ref = refs[i];
+                dtVcopy(onPoly, closest);
+            }
+        }
+    }
+
+    dtPolyRef ref = 0;
+    float onPoly[3] = {0.0f, 0.0f, 0.0f};
+
+private:
+    dtNavMeshQuery const& _query;
+    float const* _point;
+    float _rank = FLT_MAX;
+    float _exact = FLT_MAX;
+};
+
+// The polygon a point stands over, for FloorAt: on the map inside it or within one cell (the tile's) of it, from the
+// climb below the point to `reach` above it; the nearest in height wins
+class TopQuery : public dtPolyQuery
+{
+public:
+    TopQuery(dtNavMeshQuery const& query, float const* point, float reach) : _query(query), _point(point), _reach(reach)
+    {
+    }
+
+    void process(dtMeshTile const* tile, dtPoly** /*polys*/, dtPolyRef* refs, int count) override
+    {
+        float const cell = 1.0f / tile->header->bvQuantFactor;
+        for (int i = 0; i < count; ++i)
+        {
+            float closest[3];
+            bool over = false;
+            if (dtStatusFailed(_query.closestPointOnPoly(refs[i], _point, closest, &over)) ||
+                (!over && dtVdist2DSqr(_point, closest) > cell * cell))
+                continue;
+            float const above = _point[1] - closest[1];
+            if (above > _reach || above < -tile->header->walkableClimb || dtAbs(above) >= _rank)
+                continue;
+            _rank = dtAbs(above);
+            ref = refs[i];
+            dtVcopy(onPoly, closest);
+        }
+    }
+
+    dtPolyRef ref = 0;
+    float onPoly[3] = {0.0f, 0.0f, 0.0f};
+
+private:
+    dtNavMeshQuery const& _query;
+    float const* _point;
+    float _reach;
+    float _rank = FLT_MAX;
+};
+}  // namespace
+
+dtPolyRef NearestPlace(dtNavMeshQuery const& query, float const* point, float const* extents,
+                       dtQueryFilter const& filter, float* onPoly)
+{
+    NearestPlaceQuery nearest(query, point);
+    if (dtStatusFailed(query.queryPolygons(point, extents, &filter, &nearest)) || !nearest.ref)
+        return 0;
+    dtVcopy(onPoly, nearest.onPoly);
+    return nearest.ref;
+}
+
+MovedFloor FloorAt(dtNavMeshQuery const& query, float const* point, unsigned short kinds, unsigned short away,
+                   float reach)
+{
+    MovedFloor floor;
+    floor.kinds = kinds;
+    unsigned short const moved = static_cast<unsigned short>(kinds & away);
+    if (!moved)
+        return floor;
+
+    // a box the reach high both ways and a yard wide, more than any tile's cell: TopQuery keeps what lies under the
+    // point
+    float const extents[3] = {1.0f, reach, 1.0f};
+    for (unsigned short kind = 1; kind && kind <= moved; kind = static_cast<unsigned short>(kind << 1))
+    {
+        if (!(moved & kind))
+            continue;
+        dtQueryFilter filter;
+        filter.setIncludeFlags(kind);
+        filter.setExcludeFlags(static_cast<unsigned short>(~kind));
+        TopQuery top(query, point, reach);
+        if (dtStatusSucceed(query.queryPolygons(point, extents, &filter, &top)) && top.ref)
+        {
+            floor.kinds = kind;
+            floor.top = top.ref;
+            dtVcopy(floor.onTop, top.onPoly);
+            return floor;
+        }
+    }
+    floor.kinds = static_cast<unsigned short>(kinds & ~away);
+    return floor;
 }
 }  // namespace Acore::CornerPath

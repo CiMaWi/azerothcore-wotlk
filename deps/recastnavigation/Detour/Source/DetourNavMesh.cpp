@@ -412,9 +412,14 @@ void dtNavMesh::connectExtLinks(dtMeshTile* tile, dtMeshTile* target, int side)
 			// Create new links
 			const float* va = &tile->verts[poly->verts[j]*3];
 			const float* vb = &tile->verts[poly->verts[(j+1) % nv]*3];
-			dtPolyRef nei[4];
-			float neia[4*2];
-			int nnei = findConnectingPolys(va,vb, target, dtOppositeTile(dir), nei,neia,4);
+			// Every polygon the edge faces across the border gets a link (pathing PA.42 item 1: each link two-way).
+			// Upstream's 4 left the rest one-way where the two tiles cut their border at different corners: the
+			// neighbour's polygons all link to this edge, this edge back to only 4 of them. 32 is above the most
+			// any tile of ours has (11, 2026-12-06); the hub's border-links scan checks it per dataset.
+			static const int MAX_EXT_LINKS = 32;
+			dtPolyRef nei[MAX_EXT_LINKS];
+			float neia[MAX_EXT_LINKS*2];
+			int nnei = findConnectingPolys(va,vb, target, dtOppositeTile(dir), nei,neia,MAX_EXT_LINKS);
 			for (int k = 0; k < nnei; ++k)
 			{
 				unsigned int idx = allocLink(tile);
