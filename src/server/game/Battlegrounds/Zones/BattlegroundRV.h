@@ -90,6 +90,10 @@ public:
     [[nodiscard]] uint16 GetMovingFloorsAway() const override;
 
     GameObject* GetPillarAtPosition(Position* p);
+    // A test's switch (mod-playerbots' `pvptest pillars`): the gear pair (gearPair) or the pulley pair raised now, the
+    // other lowered, as the clock's switch does; the clock's next switch then comes a full interval later. False when
+    // that pair is raised already or the pillars are not there
+    bool RaisePillars(bool gearPair);
 
 private:
     Milliseconds _timer;
@@ -102,6 +106,7 @@ protected:
     void TeleportUnitToNewZ(Unit* unit, float newZ, bool casting);
     void CheckPositionForUnit(Unit* unit);
     void UpdatePillars();
+    void SetPillars(bool gearRaised);
     uint32 GetPillarIdForPos(Position* p);
 };
 

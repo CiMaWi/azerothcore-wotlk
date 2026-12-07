@@ -262,7 +262,26 @@ void BattlegroundRV::UpdatePillars()
     if (!test)
         return;
 
-    if (test->GetGoState() == GO_STATE_READY)
+    SetPillars(test->GetGoState() == GO_STATE_READY);
+}
+
+bool BattlegroundRV::RaisePillars(bool gearPair)
+{
+    GameObject* pillar = GetBgMap()->GetGameObject(BgObjects[gearPair ? BG_RV_OBJECT_PILAR_1 : BG_RV_OBJECT_PILAR_2]);
+    if (!pillar || pillar->GetGoState() == GO_STATE_ACTIVE)
+        return false;
+
+    SetPillars(gearPair);
+    if (_state == BG_RV_STATE_SWITCH_PILLARS)
+        _timer = BG_RV_PILLAR_SWITCH_TIMER;
+
+    return true;
+}
+
+// The gear pair raised (gearRaised) and the pulley pair lowered, or the other way round
+void BattlegroundRV::SetPillars(bool gearRaised)
+{
+    if (gearRaised)
     {
         for (uint8 i = BG_RV_OBJECT_PILAR_1; i <= BG_RV_OBJECT_GEAR_2; ++i)
             if (GameObject* go = GetBgMap()->GetGameObject(BgObjects[i]))
