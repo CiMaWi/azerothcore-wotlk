@@ -48,7 +48,9 @@ enum WorldPhase : std::size_t
     WorldPhaseCount
 };
 
-constexpr std::size_t MapSectionCount = 11;
+// MapUpdateSection (MapSectionStats.h): the laps, then a chunked pass's two wall times over them
+constexpr std::size_t MapLapSectionCount = 11;
+constexpr std::size_t MapSectionCount = 13;
 // ReachCounter::SiteCount, checked there
 constexpr std::size_t ReachSiteCount = 11;
 // ReachCounter::LinkFamilyMax (core and registered families), checked there
@@ -131,6 +133,8 @@ enum MapRow : std::size_t
     // Pair counters (calls = all, total = hits): updates with a non-zero work mask, AI checks with live
     WorkMaskUpdates,
     LiveAiChecks,
+    // One call per chunked pass (map-chunks MC9d), total = the passes whose subjects did not add up
+    ChunkMismatch,
     // Pair counters per ReachCounter::Site (calls = lookups made while a subject updates, total = far ones)
     ReachRows,
     // Census per ReachCounter link family (calls = links seen, total = far ones, maximum = farthest far one in yd)
@@ -146,7 +150,8 @@ bool Enabled();
 void Configure(bool enabled);
 std::uint64_t QueuedAt();
 void SetMapQueuedAt(std::uint64_t queuedAt);
-void RecordMapSections(std::uint64_t const* sections, std::uint32_t players, std::uint32_t playerUpdates);
+// chunked: the pass ran in chunk order, so its two wall-time sections are recorded too
+void RecordMapSections(std::uint64_t const* sections, std::uint32_t players, std::uint32_t playerUpdates, bool chunked);
 // True while a timed map task runs on this thread
 bool MapTimed();
 // Nanoseconds since this thread's timed map task began; none: 0

@@ -443,25 +443,28 @@ void Map::UpdatePlayerZoneStats(uint32 oldZone, uint32 newZone)
 static constexpr char const* MapSectionNames[] =
 {
     "sessions", "player_update", "events", "respawns", "mark_cells", "non_player_objects", "send_object_updates",
-    "scripts", "moves", "delayed_visibility", "rest"
+    "scripts", "moves", "delayed_visibility", "rest", "chunk_assign", "chunk_phases"
 };
 static_assert(sizeof(MapSectionNames) / sizeof(MapSectionNames[0]) == MAX_MAP_SECTIONS,
     "MapSectionNames must name every MapUpdateSection");
-static_assert(MAP_SECTION_DELAYED_VISIBILITY == 9 && MAP_SECTION_REST == 10,
+static_assert(MAP_SECTION_DELAYED_VISIBILITY == 9 && MAP_SECTION_REST == 10 && MAP_SECTION_CHUNK_PHASES == 12,
     "MapSectionNames follows the MapUpdateSection order");
 
 // Sends this map update's section times (us) and counters, one value each; only when Map::Update armed the stats.
-static void SendMapSectionStats(uint32 mapId, uint32 players)
+// The two chunk sections only for a pass in chunk order (chunked).
+void SendMapSectionStats(uint32 mapId, uint32 players, bool chunked)
 {
     MapSectionStats& stats = mapSectionStats;
     static_assert(MAX_MAP_SECTIONS == LightweightPerf::MapSectionCount);
-    LightweightPerf::RecordMapSections(stats.sectionNs, players, stats.playerUpdates);
+    static_assert(MAP_SECTION_CHUNK_ASSIGN == LightweightPerf::MapLapSectionCount);
+    LightweightPerf::RecordMapSections(stats.sectionNs, players, stats.playerUpdates, chunked);
     if (!stats.on)
         return;
 
     stats.on = false;
     std::string const id = std::to_string(mapId);
-    for (uint8 i = 0; i < MAX_MAP_SECTIONS; ++i)
+    uint8 const sections = chunked ? MAX_MAP_SECTIONS : MAP_SECTION_CHUNK_ASSIGN;
+    for (uint8 i = 0; i < sections; ++i)
     {
         // Every map update is a full one; the tag stays for the reports that read it.
         METRIC_VALUE("map_section_us", uint64((stats.sectionNs[i] + 500) / 1000), METRIC_TAG("map_id", id),
@@ -482,7 +485,7 @@ static void SendMapSectionStats(uint32 mapId, uint32 players)
 }
 
 // The sample's delayed relocations, timed by mover type with the objects their notifiers visit
-static void SampleDelayedVisibility(std::unordered_set<Unit*>& movers)
+void SampleDelayedVisibility(std::unordered_set<Unit*>& movers)
 {
     for (Unit* mover : movers)
     {
@@ -636,7 +639,7 @@ void Map::UpdateWhole(uint32 const t_diff, uint32 const s_diff)
         METRIC_TAG("map_id", std::to_string(GetId())),
         METRIC_TAG("map_instanceid", std::to_string(GetInstanceId())));
 
-    SendMapSectionStats(GetId(), players);
+    SendMapSectionStats(GetId(), players, false);
 }
 
 void Map::UpdatePlayerSubject(Player* player, uint32 const s_diff, bool const sample, ReachCounter::LinkTally* census,

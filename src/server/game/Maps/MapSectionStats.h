@@ -38,6 +38,9 @@ enum MapUpdateSection : uint8
     MAP_SECTION_MOVES,              // creature, gameobject and dynamic object move lists
     MAP_SECTION_DELAYED_VISIBILITY,
     MAP_SECTION_REST,               // dynamic tree, kick events, weather, corpses, the map update hook
+    // A chunked pass's wall times (map-chunks MC9d): they overlap the laps above and are not added to them
+    MAP_SECTION_CHUNK_ASSIGN,       // the pending adds' merge and the assign to chunks
+    MAP_SECTION_CHUNK_PHASES,       // the first chunk task's start to the last one's end
     MAX_MAP_SECTIONS
 };
 

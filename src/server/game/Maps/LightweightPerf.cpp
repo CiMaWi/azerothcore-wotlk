@@ -137,6 +137,8 @@ constexpr char const* MapNames[] = {"sessions",
                                     "moves",
                                     "delayed_visibility",
                                     "rest",
+                                    "chunk_assign",
+                                    "chunk_phases",
                                     "task",
                                     "queue",
                                     "cpu",
@@ -204,7 +206,8 @@ constexpr char const* MapNames[] = {"sessions",
                                     "count_cpu_invalid",
                                     "count_overflow_tasks",
                                     "count_work_mask_updates",
-                                    "count_live_ai_checks"};
+                                    "count_live_ai_checks",
+                                    "count_chunk_mismatch"};
 static_assert(std::size(WorldNames) == WorldPhaseCount);
 static_assert(std::size(MapNames) == ReachRows);
 
@@ -332,12 +335,14 @@ void MergeMapRows(std::uint32_t mapId, std::size_t first, Row const* rows, std::
         target[first + i].Merge(rows[i]);
 }
 
-void RecordMapSections(std::uint64_t const* sections, std::uint32_t players, std::uint32_t playerUpdates)
+void RecordMapSections(std::uint64_t const* sections, std::uint32_t players, std::uint32_t playerUpdates, bool chunked)
 {
     if (!activeMap)
         return;
 
-    for (std::size_t i = 0; i < MapSectionCount; ++i)
+    // The chunk sections only beside the passes that have them: their rows show where the chunk order ran
+    std::size_t const count = chunked ? MapSectionCount : MapLapSectionCount;
+    for (std::size_t i = 0; i < count; ++i)
         activeMap->Add(i, sections[i]);
     activeMap->Add(Players, players);
     activeMap->Add(PlayerUpdates, playerUpdates);
@@ -551,7 +556,7 @@ std::string Snapshot(bool reset, bool metricsEnabled)
                 continue;
 
             WriteRow(out, first, "map/" + id + "/full/" + name, rows[i], i >= Players,
-                     i >= WorkMaskUpdates && i < ReachRows && rows[Ai].calls);
+                     i >= WorkMaskUpdates && i <= LiveAiChecks && rows[Ai].calls);
         }
     }
     out << ']';
