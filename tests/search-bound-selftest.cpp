@@ -102,9 +102,12 @@ void Rule()
 
     // a chase within the range: the cost bound; over it: refused, no search
     CP::BoundRule const near = CP::RuleFor(CP::Caller::Chase, 50.0f, false);
-    Check(!near.refused && Near(near.costBound, 200.0f), "a chase at 50 yd searches within 200 yd");
+    Check(!near.refused && Near(near.costBound, 400.0f), "a chase at 50 yd searches within 400 yd");
+    CP::BoundRule const close = CP::RuleFor(CP::Caller::Chase, 18.5f, false);
+    Check(!close.refused && Near(close.costBound, 400.0f), "a chase at 18.5 yd searches within 400 yd (a 152 yd way)");
     CP::BoundRule const edge = CP::RuleFor(CP::Caller::Chase, 200.0f, false);
-    Check(!edge.refused && Near(edge.costBound, 800.0f), "a chase at 200 yd searches within 800 yd");
+    Check(!edge.refused && Near(edge.costBound, 400.0f), "a chase at 200 yd searches within 400 yd");
+    Check(CP::FIGHT_COST_BOUND_YARDS == 400.0f, "the fight's bound is 400 yd, twice the range");
     for (CP::Caller caller :
          {CP::Caller::Chase, CP::Caller::Follow, CP::Caller::FightApproach, CP::Caller::LineOfSight})
     {

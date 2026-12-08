@@ -11,9 +11,10 @@
 #include <cstdint>
 
 // The search bound (pathing PA158, PA.46 item 3): the searches that close on a unit nearby (a chase, a follow, a bot's
-// approach to its fight and its line of sight) take no way dearer than APPROACH_STRETCH times the straight distance,
-// or APPROACH_FLOOR_YARDS where that is more, and none starts beyond SEARCH_RANGE_YARDS straight: such a way is a
-// trip's, and one search over it would hold a map thread. A follow meets the bound in ordinary play (a follower far
+// approach to its fight and its line of sight) take no way dearer than FIGHT_COST_BOUND_YARDS (twice the range: the
+// fight is local by its range, so its bound needs no stretch), and none starts beyond SEARCH_RANGE_YARDS straight:
+// such a way is a trip's, and one search over it would hold a map thread. The travel code's walk has its own bound,
+// CostBound (APPROACH_STRETCH times the straight distance, at least APPROACH_FLOOR_YARDS). A follow meets the bound in ordinary play (a follower far
 // behind); a chase or a fight that meets it is a fault, told and counted. Every other caller has no bound here (a
 // script's far walk; its own limits stand). Standard library only: the core's and the module's selftests compile it.
 namespace Acore::CornerPath
@@ -22,6 +23,7 @@ namespace Acore::CornerPath
 inline constexpr float APPROACH_STRETCH = 4.0f;
 inline constexpr float APPROACH_FLOOR_YARDS = 100.0f;
 inline constexpr float SEARCH_RANGE_YARDS = 200.0f;
+inline constexpr float FIGHT_COST_BOUND_YARDS = 2.0f * SEARCH_RANGE_YARDS;
 
 // Who asks for a search (PathGenerator::SetCaller); an unmarked caller is Other
 enum class Caller : std::uint8_t
@@ -39,7 +41,8 @@ enum class Caller : std::uint8_t
 };
 inline constexpr std::size_t CALLER_COUNT = std::size_t(Caller::RandomWalk) + 1;
 
-// The dearest way a bounded search takes, in yards of cost, for a straight distance in yards
+// The dearest way a travel walk's search takes, in yards of cost, for a straight distance in yards (not the fight's:
+// that is FIGHT_COST_BOUND_YARDS, flat)
 constexpr float CostBound(float straightYards)
 {
     return std::max(APPROACH_FLOOR_YARDS, APPROACH_STRETCH * straightYards);
@@ -102,7 +105,8 @@ struct BoundRule
     float costBound = 0.0f;
 };
 
-// The rule for one search of a caller at a straight distance in yards; ownLimit: the caller states its own length or
+// The rule for one search of a caller at a straight distance in yards (refused over the range, else a flat cost
+// bound of FIGHT_COST_BOUND_YARDS); ownLimit: the caller states its own length or
 // cost limit, which stands before the cost bound (the range holds still)
 constexpr BoundRule RuleFor(Caller caller, float straightYards, bool ownLimit)
 {
@@ -112,7 +116,7 @@ constexpr BoundRule RuleFor(Caller caller, float straightYards, bool ownLimit)
     if (OverRange(straightYards))
         return {true, 0.0f};
 
-    return {false, ownLimit ? 0.0f : CostBound(straightYards)};
+    return {false, ownLimit ? 0.0f : FIGHT_COST_BOUND_YARDS};
 }
 }  // namespace Acore::CornerPath
 
