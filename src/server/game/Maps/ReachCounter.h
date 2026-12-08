@@ -31,12 +31,16 @@ class Unit;
 class WorldObject;
 
 // Lookups by id that reach far. While an entity updates on a continent (maps 0, 1, 530, 571), a lookup that finds
-// an object on the same map farther than Cutoff (measured flat) is a far hit, filed under the lookup (the site) and
-// the code that asked. Map::Update opens the task buffer, its update loops name the subject, the lookups check.
+// an object on the same map out of reach (Far) is a far hit, filed under the lookup (the site) and the code that
+// asked. Map::Update opens the task buffer, its update loops name the subject, the lookups check.
 // Option MapUpdate.ReachCounter; off, a lookup tests one flag.
 namespace ReachCounter
 {
-constexpr float Cutoff = 400.0f;
+// The reach around the subject's search cell, in cells (8 x 66.67 = 533.33 yd)
+constexpr int ReachCells = 8;
+
+// Out of reach: the two positions' search cells (GridDefines.h) are more than ReachCells apart in x or in y
+bool Far(WorldObject const& subject, WorldObject const& other);
 
 // The leaf lookups: a wrapper that delegates to one of them is counted there only
 enum Site : std::size_t
@@ -50,8 +54,8 @@ enum Site : std::size_t
     SiteFindPlayer,          // ObjectAccessor::FindPlayer, also through FindPlayerByLowGUID
     SiteFindConnectedPlayer, // ObjectAccessor::FindConnectedPlayer
     SiteFindPlayerByName,    // ObjectAccessor::FindPlayerByName
-    SiteSpawnedCreature,     // ObjectAccessor::GetSpawnedCreatureByDBGUID
-    SiteSpawnedGameObject,   // ObjectAccessor::GetSpawnedGameObjectByDBGUID
+    SiteSpawnedCreature,     // ObjectAccessor::GetSpawnedCreatureByDBGUID, SmartScript::FindCreatureNear
+    SiteSpawnedGameObject,   // ObjectAccessor::GetSpawnedGameObjectByDBGUID, SmartScript::FindGameObjectNear
     SiteCount
 };
 
@@ -160,8 +164,8 @@ inline void Shared(SharedMember member)
 }
 
 // A packet sent to a player's session while a subject updates (WorldSession::SendPacket). Row count_packet_far:
-// calls = packets to a player other than the subject, total = those to one on the task's map farther than Cutoff
-// (flat); far ones are filed with their caller and opcode like far hits
+// calls = packets to a player other than the subject, total = those to one on the task's map out of reach (Far);
+// far ones are filed with their caller and opcode like far hits
 void RecordPacket(Player const* target, std::uint32_t opcode);
 
 inline void CheckPacket(Player const* target, std::uint32_t opcode)
@@ -175,8 +179,9 @@ std::uint64_t TaskShared(SharedMember member, bool inScope);
 // farOnly: only the far ones
 std::uint64_t TaskPackets(bool farOnly);
 
-// The sampled pass (Map::Update): from here until the task ends, the outermost subject scopes are timed per search
-// cell and the pass is appended to chunk-times.csv in the logs folder; without an open task buffer it does nothing
+// The sampled pass (Map::Update): while the cell sample is on (SetCells), from here until the task ends, the
+// outermost subject scopes are timed per search cell and the pass is appended to chunk-times.csv in the logs folder.
+// Sample off or no open task buffer: it does nothing (no clock, no file)
 void SampleCells();
 
 // The census of stored links: what a unit keeps of other objects (pointers and ids), by family. It walks the
@@ -229,7 +234,7 @@ struct LinkTally
 };
 
 // Walks every stored link of the unit once. A link counts when its other end exists and is on the unit's map (one
-// to another map is no reach); it is far when farther than Cutoff (flat). Reads only; its lookups are never counted
+// to another map is no reach); it is far when out of reach (Far). Reads only; its lookups are never counted
 // as such. Works on any map: from a map task, or from the world thread for the console.
 void Census(Unit& unit, LinkAction action, LinkTally& tally);
 // One link of a walker outside Census's own list (a module)
@@ -246,6 +251,10 @@ void RegisterLinkWalker(LinkWalker walker);
 // The console switch: while on, every pass on a continent takes the census, not only the sampled one
 extern std::atomic<bool> censusOn;
 void SetCensus(bool on);
+
+// The console switch of the time per cell (SampleCells): off at start
+extern std::atomic<bool> cellsOn;
+void SetCells(bool on);
 
 inline bool CensusDue(bool sampledPass)
 {

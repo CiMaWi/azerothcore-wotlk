@@ -81,6 +81,11 @@ public:
             { "setphaseshift",  HandleDebugSendSetPhaseShiftCommand,   rbac::RBAC_PERM_COMMAND_DEBUG,          Console::No },
             { "spellfail",      HandleDebugSendSpellFailCommand,       rbac::RBAC_PERM_COMMAND_DEBUG_COSMETIC, Console::No }
         };
+        static ChatCommandTable debugReachCellsCommandTable =
+        {
+            { "on",             HandleDebugReachCellsOnCommand,        rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "off",            HandleDebugReachCellsOffCommand,       rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes}
+        };
         static ChatCommandTable debugReachCensusCommandTable =
         {
             { "on",             HandleDebugReachCensusOnCommand,       rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
@@ -90,6 +95,7 @@ public:
         static ChatCommandTable debugReachCommandTable =
         {
             { "callers",        HandleDebugReachCallersCommand,        rbac::RBAC_PERM_COMMAND_DEBUG_INFO,     Console::Yes},
+            { "cells",          debugReachCellsCommandTable },
             { "census",         debugReachCensusCommandTable },
             { "reset",          HandleDebugReachResetCommand,          rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "shared",         HandleDebugReachSharedCommand,         rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
@@ -1241,7 +1247,8 @@ public:
     }
 
     // One lookup of the target by the subject as its update would make it: on a continent the counter files it as
-    // a far hit when both are on the same map farther apart than the cutoff (flat) and MapUpdate.ReachCounter is on
+    // a far hit when both are on the same map, their search cells more than ReachCells apart in x or in y, and
+    // MapUpdate.ReachCounter is on
     static bool HandleDebugReachTestCommand(ChatHandler* handler, PlayerIdentifier subjectId, PlayerIdentifier targetId)
     {
         Player* subject = subjectId.GetConnectedPlayer();
@@ -1256,8 +1263,10 @@ public:
         bool const sameMap = target->FindMap() == map;
         float const distance = std::hypot(target->GetPositionX() - subject->GetPositionX(),
                                           target->GetPositionY() - subject->GetPositionY());
+        CellCoord const from = Acore::ComputeCellCoord(subject->GetPositionX(), subject->GetPositionY());
+        CellCoord const to = Acore::ComputeCellCoord(target->GetPositionX(), target->GetPositionY());
         bool const expected = ReachCounter::Enabled() && ReachCounter::CountsMap(map) && sameMap &&
-                              distance > ReachCounter::Cutoff;
+                              ReachCounter::Far(*subject, *target);
         std::uint64_t counted = 0;
         {
             ReachCounter::TaskScope task(map);
@@ -1265,15 +1274,17 @@ public:
             ObjectAccessor::GetPlayer(*subject, target->GetGUID());
             counted = ReachCounter::TaskFarHits();
         }
-        handler->PSendSysMessage("reach test: {} -> {} map {} same map {} flat {:.1f} yd counter {} expected +{} "
-                                 "counted +{}", subject->GetName(), target->GetName(), map->GetId(), sameMap,
-                                 distance, ReachCounter::Enabled() ? "on" : "off", expected ? 1 : 0, counted);
+        handler->PSendSysMessage("reach test: {} -> {} map {} same map {} flat {:.1f} yd cells {},{} -> {},{} "
+                                 "counter {} expected +{} counted +{}", subject->GetName(), target->GetName(),
+                                 map->GetId(), sameMap, distance, from.x_coord, from.y_coord, to.x_coord, to.y_coord,
+                                 ReachCounter::Enabled() ? "on" : "off", expected ? 1 : 0, counted);
         return true;
     }
 
     // One low guid taken from the subject's map and one packet sent to the target, as the subject's update would:
-    // on a continent shared_guid counts +1 (in scope too) and packet_far +1, far when both are on the same map
-    // farther apart than the cutoff (flat); with MapUpdate.ReachCounter off nothing counts. Burns one guid.
+    // on a continent shared_guid counts +1 (in scope too) and packet_far +1, far when both are on the same map with
+    // their search cells more than ReachCells apart in x or in y; with MapUpdate.ReachCounter off nothing counts.
+    // Burns one guid.
     static bool HandleDebugReachSharedCommand(ChatHandler* handler, PlayerIdentifier subjectId,
                                               PlayerIdentifier targetId)
     {
@@ -1289,8 +1300,10 @@ public:
         bool const sameMap = target->FindMap() == map;
         float const distance = std::hypot(target->GetPositionX() - subject->GetPositionX(),
                                           target->GetPositionY() - subject->GetPositionY());
+        CellCoord const from = Acore::ComputeCellCoord(subject->GetPositionX(), subject->GetPositionY());
+        CellCoord const to = Acore::ComputeCellCoord(target->GetPositionX(), target->GetPositionY());
         bool const counts = ReachCounter::Enabled() && ReachCounter::CountsMap(map);
-        bool const distant = counts && sameMap && distance > ReachCounter::Cutoff;
+        bool const distant = counts && sameMap && ReachCounter::Far(*subject, *target);
         std::uint64_t guids = 0;
         std::uint64_t guidsInScope = 0;
         std::uint64_t packets = 0;
@@ -1310,10 +1323,29 @@ public:
             packetsFar = ReachCounter::TaskPackets(true);
         }
         handler->PSendSysMessage("reach shared: {} -> {} map {} same map {} flat {:.1f} yd counter {} expected guid "
-                                 "+{} in scope +{} packet +{} far +{} counted guid +{} in scope +{} packet +{} far +{}",
+                                 "+{} in scope +{} packet +{} far +{} counted guid +{} in scope +{} packet +{} far +{} "
+                                 "cells {},{} -> {},{}",
                                  subject->GetName(), target->GetName(), map->GetId(), sameMap, distance,
                                  ReachCounter::Enabled() ? "on" : "off", counts ? 1 : 0, counts ? 1 : 0, counts ? 1 : 0,
-                                 distant ? 1 : 0, guids, guidsInScope, packets, packetsFar);
+                                 distant ? 1 : 0, guids, guidsInScope, packets, packetsFar, from.x_coord, from.y_coord,
+                                 to.x_coord, to.y_coord);
+        return true;
+    }
+
+    // While on, each continent's sampled pass is timed per search cell and appended to chunk-times.csv in the logs
+    // folder (it also needs MapUpdate.ReachCounter and the lightweight perf sample); off, the start, no time per
+    // cell is taken and the file is not opened
+    static bool HandleDebugReachCellsOnCommand(ChatHandler* handler)
+    {
+        ReachCounter::SetCells(true);
+        handler->PSendSysMessage("reach cells: sample on (counter {})", ReachCounter::Enabled() ? "on" : "off");
+        return true;
+    }
+
+    static bool HandleDebugReachCellsOffCommand(ChatHandler* handler)
+    {
+        ReachCounter::SetCells(false);
+        handler->SendSysMessage("reach cells: sample off");
         return true;
     }
 

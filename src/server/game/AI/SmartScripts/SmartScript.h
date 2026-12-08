@@ -20,6 +20,7 @@
 
 #include "Creature.h"
 #include "GridNotifiers.h"
+#include "ReachCounter.h"
 #include "SmartScriptMgr.h"
 #include "Spell.h"
 #include "Unit.h"
@@ -142,24 +143,28 @@ public:
     GameObject* FindGameObjectNear(WorldObject* searchObject, ObjectGuid::LowType guid) const
     {
         auto bounds = searchObject->GetMap()->GetGameObjectBySpawnIdStore().equal_range(guid);
-        if (bounds.first == bounds.second)
-            return nullptr;
-
-        return bounds.first->second;
+        GameObject* const found = bounds.first == bounds.second ? nullptr : bounds.first->second;
+        ReachCounter::Check(ReachCounter::SiteSpawnedGameObject, found);
+        return found;
     }
 
     Creature* FindCreatureNear(WorldObject* searchObject, ObjectGuid::LowType guid) const
     {
         auto bounds = searchObject->GetMap()->GetCreatureBySpawnIdStore().equal_range(guid);
         if (bounds.first == bounds.second)
+        {
+            ReachCounter::Check(ReachCounter::SiteSpawnedCreature, nullptr);
             return nullptr;
+        }
 
         auto creatureItr = std::find_if(bounds.first, bounds.second, [](Map::CreatureBySpawnIdContainer::value_type const& pair)
         {
             return pair.second->IsAlive();
         });
 
-        return creatureItr != bounds.second ? creatureItr->second : bounds.first->second;
+        Creature* const found = creatureItr != bounds.second ? creatureItr->second : bounds.first->second;
+        ReachCounter::Check(ReachCounter::SiteSpawnedCreature, found);
+        return found;
     }
 
     void OnReset();
