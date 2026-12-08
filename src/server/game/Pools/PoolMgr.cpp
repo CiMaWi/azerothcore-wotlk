@@ -16,12 +16,38 @@
  */
 
 #include "PoolMgr.h"
+#include "ChunkPass.h"
 #include "Containers.h"
 #include "Log.h"
 #include "MapMgr.h"
 #include "ObjectMgr.h"
 #include "QueryResult.h"
 #include "Transport.h"
+#include <type_traits>
+
+namespace
+{
+// A pool step's kind in the chunk order's queue (map-chunks MC10b)
+template <typename T>
+constexpr ChunkPass::PoolKind PoolKindOf()
+{
+    if constexpr (std::is_same_v<T, Creature>)
+        return ChunkPass::PoolKind::Creature;
+    else if constexpr (std::is_same_v<T, GameObject>)
+        return ChunkPass::PoolKind::GameObject;
+    else if constexpr (std::is_same_v<T, Pool>)
+        return ChunkPass::PoolKind::Pool;
+    else
+        return ChunkPass::PoolKind::Quest;
+}
+
+// A pool step is a write of its map's pool state (map-chunks MC10b); PoolMgr's own quest pools have no map
+void NotePoolStep(SpawnedPoolData const& spawnedPoolData)
+{
+    if (Map const* map = spawnedPoolData.GetMap())
+        ChunkPass::NoteSerialWrite(*map, ChunkPass::SerialWrite::PoolStep);
+}
+}  // namespace
 
 ////////////////////////////////////////////////////////////
 // template class SpawnedPoolData
@@ -1166,6 +1192,7 @@ void PoolMgr::SpawnPool<Quest>(SpawnedPoolData& spawnedPoolData, uint32 pool_id,
 
 void PoolMgr::SpawnPool(SpawnedPoolData& spawnedPoolData, uint32 pool_id)
 {
+    NotePoolStep(spawnedPoolData);
     SpawnPool<Pool>(spawnedPoolData, pool_id, 0);
     SpawnPool<GameObject>(spawnedPoolData, pool_id, 0);
     SpawnPool<Creature>(spawnedPoolData, pool_id, 0);
@@ -1174,6 +1201,7 @@ void PoolMgr::SpawnPool(SpawnedPoolData& spawnedPoolData, uint32 pool_id)
 // Call to despawn a pool, all gameobjects/creatures in this pool are removed
 void PoolMgr::DespawnPool(SpawnedPoolData& spawnedPoolData, uint32 pool_id)
 {
+    NotePoolStep(spawnedPoolData);
     {
         auto it = mPoolCreatureGroups.find(pool_id);
         if (it != mPoolCreatureGroups.end() && !it->second.IsEmpty())
@@ -1248,6 +1276,14 @@ bool PoolMgr::CheckPool(uint32 pool_id) const
 template<typename T>
 void PoolMgr::UpdatePool(SpawnedPoolData& spawnedPoolData, uint32 pool_id, uint32 db_guid_or_pool_id)
 {
+    // A pool can span a zone: asked inside a chunk task (a respawn, a despawn, a game object's delete), the step
+    // waits for the tail, at most one per object and pass (map-chunks MC10b)
+    if (Map* map = spawnedPoolData.GetMap())
+        if (ChunkPass::QueuePoolStep(*map, PoolKindOf<T>(), db_guid_or_pool_id, [map, pool_id, db_guid_or_pool_id]()
+                                     { sPoolMgr->UpdatePool<T>(map->GetPoolData(), pool_id, db_guid_or_pool_id); }))
+            return;
+
+    NotePoolStep(spawnedPoolData);
     if (uint32 motherpoolid = IsPartOfAPool<Pool>(pool_id))
         SpawnPool<Pool>(spawnedPoolData, motherpoolid, pool_id);
     else

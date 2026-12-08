@@ -20,6 +20,7 @@
 
 #include "ChunkGrid.h"
 #include "Define.h"
+#include "ObjectGuid.h"
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -43,11 +44,11 @@ struct LinkTally;
 
 // A continent's pass in chunk order (map-chunks batch C; MapUpdate.Chunks not 0 on maps 0, 1, 530, 571): Map holds
 // one per continent from its first chunked pass and Map::UpdateChunked (ChunkPass.cpp) runs it. Included by Map.cpp,
-// ChunkPass.cpp, MapGridManager.cpp, MapScripts.cpp and cs_debug.cpp only. Every pass the assign puts each subject in
-// the world in one place: a bot player and a listed object in the slice of its position's chunk, a listed transport in
-// the serial slice (MC.8); a real client's player is only counted, it updates in the head. A task relinks and refreshes
-// what lies near its chunk (P-d, P-e) and hands the rest to the tail (L5). Of a pass only its counts, its task times
-// and the offset are kept.
+// ChunkPass.cpp, MapGridManager.cpp, MapScripts.cpp, PoolMgr.cpp and cs_debug.cpp only. Every pass the assign puts
+// each subject in the world in one place: a bot player and a listed object in the slice of its position's chunk, a
+// listed transport in the serial slice (MC.8); a real client's player is only counted, it updates in the head. A task
+// relinks and refreshes what lies near its chunk (P-d, P-e) and hands the rest to the tail (L5). Of a pass only its
+// counts, its task times and the offset are kept.
 class ChunkPass
 {
 public:
@@ -137,10 +138,47 @@ public:
     // L2, after the transports: the queued grid loads (each with the collision tree's balance), then the queued work
     void ApplySerial(Map& map);
 
-    // ".debug chunks seed", test only. ArmSeed (console): "gridload" with a grid as Cell::GridX/GridY or "script" on a
-    // map; false for a wrong kind or grid. The map's next chunk-order pass takes it (TakeSeed, at the assign), its
-    // first task performs it (PlantSeed; the script, a gossip close, needs a task with a bot player as its source),
-    // and after L4 ReportSeed stores and logs in which phase it was queued and whether the tail applied it
+    // MC10b, Map::AddToMap inside one of this map's tasks: DefersSpawn tells whether a spawn's search cell lies
+    // outside the task's widened area (under ".debug chunks handover all" every spawn is deferred); QueueSpawn then
+    // queues its cell link for L2, in arrival order with the other work (count_chunk_deferred_spawn). Until the link
+    // runs the object is in the world in no cell: SpawnPending tells such an object apart, and CancelSpawn, at its
+    // removal from the map, drops the link, so the queue keeps no pointer to an object that may be deleted
+    static bool DefersSpawn(Map const& map, int cellX, int cellY);
+    static void QueueSpawn(Map const& map, WorldObject const* object, std::function<void()> link);
+    static bool SpawnPending(Map const& map, WorldObject const* object);
+    static bool CancelSpawn(Map const& map, WorldObject const* object);
+
+    enum class PoolKind : uint8
+    {
+        Creature,
+        GameObject,
+        Pool,
+        Quest
+    };
+
+    // MC10b, PoolMgr::UpdatePool inside one of this map's tasks: the pool step waits for L2 (true). A second step for
+    // the same object in the pass is dropped: the first re-rolls the object and despawns it, a second would spawn one
+    // more. Outside a task false: the caller steps at once
+    static bool QueuePoolStep(Map const& map, PoolKind kind, uint32 id, std::function<void()> step);
+
+    // MC10b: the writes a task hands to the tail besides grid loads and scripts, counted where they happen: by the
+    // reach counter (count_shared_pool_step, _spawn_group, _zone_wide_list) and, inside one of this map's tasks, in
+    // the chunk rows (count_chunk_phase_pool_step, _spawn_group, _zone_wide; expected 0)
+    enum class SerialWrite : uint8
+    {
+        PoolStep,    // PoolMgr::UpdatePool, SpawnPool, DespawnPool
+        SpawnGroup,  // Map::SpawnGroupSpawn, SpawnGroupDespawn
+        ZoneWide     // Map::Add/RemoveWorldObjectToZoneWideVisibleMap
+    };
+
+    static void NoteSerialWrite(Map const& map, SerialWrite write);
+
+    // ".debug chunks seed", test only. ArmSeed (console): "gridload" with a grid as Cell::GridX/GridY, "script",
+    // "pool" or "spawn" on a map; false for a wrong kind or grid. The map's next chunk-order pass takes it (TakeSeed,
+    // at the assign), its first task performs it (PlantSeed; the script, a gossip close, needs a task with a bot
+    // player as its source; pool steps the first spawned pool member on the map; spawn summons a creature one cell
+    // beyond the task's widened area), and after L4 ReportSeed stores and logs in which phase it was queued and
+    // whether the tail applied it
     static bool ArmSeed(std::string const& kind, uint32 mapId, uint32 gridX, uint32 gridY);
     static std::string SeedResult();
     void TakeSeed(uint32 mapId);
@@ -206,6 +244,8 @@ private:
         uint32 serialQueued = 0;    // grid loads, RunSerial calls and immediate script starts the tasks queued
         uint32 phaseGridLoads = 0;  // grid object loads inside a task (NoteGridLoaded)
         uint32 phaseScripts = 0;    // script schedule runs inside a task (NoteScriptRun)
+        std::array<uint32, 3> phaseWrites{};  // NoteSerialWrite inside a task, by SerialWrite
+        uint32 deferredSpawns = 0;            // spawns whose cell link the tasks queued (QueueSpawn)
     };
 
     struct GridLoad
@@ -214,11 +254,22 @@ private:
         uint16 y;
     };
 
+    // A queued pool step's object: a creature's or game object's spawn id, a pool id, a quest id
+    struct PoolStep
+    {
+        PoolKind kind = PoolKind::Creature;
+        uint32 id = 0;
+
+        bool operator==(PoolStep const&) const = default;
+    };
+
     enum class SeedKind : uint8
     {
         None,
         GridLoad,
-        Script
+        Script,
+        Pool,
+        Spawn
     };
 
     // An armed ".debug chunks seed"; phase -1 until a task performs it
@@ -232,6 +283,13 @@ private:
         ChunkGrid::Chunk chunk{};
         bool loadedBefore = false;  // gridload: the grid was loaded when the task asked for it
         bool queued = false;        // still pending right after the task's call
+        PoolStep pool{};            // pool: the member stepped (id 0: none spawned on the map)
+        uint32 poolId = 0;
+        bool applied = false;  // pool: the tail ran its step
+        ObjectGuid spawn;      // spawn: the summoned creature
+        int cellX = 0;         // spawn: its search cell
+        int cellY = 0;
+        bool foundBefore = false;  // spawn: a grid search found it right after the summon
     };
 
     static std::size_t IndexOf(ChunkGrid::Chunk chunk)
@@ -248,6 +306,11 @@ private:
     bool RefreshesInTask(Map const& map, Unit const& unit, ChunkGrid::Chunk chunk) const;
     static bool GridsLoadedAround(Map const& map, WorldObject const& player);
     static bool HoldsSeedScript(Map const& map);
+    bool HasPoolStep(PoolStep step) const;
+    void NotePoolStepApplied(PoolStep step);
+    bool PlantPoolStep(Map& map);
+    bool PlantSpawn(Map& map, ChunkGrid::Chunk chunk, Slice const& slice);
+    std::string SpawnSeedResult(Map& map) const;
 
     std::vector<Slice> _slices;
     std::vector<WorldObject*> _serial;
@@ -258,9 +321,12 @@ private:
     std::vector<DynamicObject*> _dynamicObjectsTail;
     std::vector<Unit*> _visibilityTail;
     std::vector<Unit*> _refresh;
-    // What the tasks queued for L2 (MC10a)
+    // What the tasks queued for L2 (MC10a); of the work, the spawns whose cell link waits (an entry is cleared when
+    // the link runs or is dropped) and the pool steps (MC10b)
     std::vector<GridLoad> _gridLoads;
     std::vector<std::function<void()>> _work;
+    std::vector<WorldObject const*> _spawns;
+    std::vector<PoolStep> _poolSteps;
     Seed _seed;
     // Task times (MC.24), one entry per chunk: this pass's and the previous pass's; the mean of the previous pass
     std::vector<TaskTime> _current;

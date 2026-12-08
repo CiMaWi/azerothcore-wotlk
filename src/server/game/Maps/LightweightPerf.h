@@ -145,6 +145,12 @@ enum MapRow : std::size_t
     ChunkSerialQueued,
     ChunkPhaseGridLoaded,
     ChunkPhaseScriptRun,
+    // One call per chunked pass each (MC10b), total = the pool steps, spawn-group spawns and despawns and changes of
+    // the zone-wide visible list inside a task (expected 0), and the spawns whose cell link a task queued for the tail
+    ChunkPhasePoolStep,
+    ChunkPhaseSpawnGroup,
+    ChunkPhaseZoneWide,
+    ChunkDeferredSpawn,
     // Pair counters per ReachCounter::Site (calls = lookups made while a subject updates, total = far ones)
     ReachRows,
     // Census per ReachCounter link family (calls = links seen, total = far ones, maximum = farthest far one in yd)

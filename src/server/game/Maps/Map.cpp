@@ -315,12 +315,44 @@ void Map::InitializeObject(GameObject*  /*obj*/)
     //obj->_moveState = MAP_OBJECT_CELL_MOVE_NONE;
 }
 
+namespace
+{
+// Map-chunks MC10b: a corpse (a grid load links it itself) and a transport (serial, MC.8) are linked at once
+template <class T>
+bool MayLinkInTail([[maybe_unused]] T const* obj)
+{
+    if constexpr (std::is_same_v<T, Corpse>)
+        return false;
+    else if constexpr (std::is_same_v<T, GameObject>)
+        return !obj->IsTransport();
+    else
+        return true;
+}
+
+template <class T>
+void ShowOnCreate(T* obj)
+{
+    // something, such as vehicle, needs to be update immediately
+    // also, trigger needs to cast spell, if not update, cannot see visual
+    obj->UpdateObjectVisibilityOnCreate();
+
+    // Post-visibility so accessories seat after the vehicle's create packet reaches clients.
+    if (obj->IsCreature())
+        if (Vehicle* vehicle = obj->ToCreature()->GetVehicleKit())
+            vehicle->Reset();
+}
+}  // namespace
+
 template<class T>
 bool Map::AddToMap(T* obj, bool checkTransport)
 {
     //TODO: Needs clean up. An object should not be added to map twice.
     if (obj->IsInWorld())
     {
+        // Its cell link waits for the chunk order's tail (map-chunks MC10b), which then shows it
+        if (!obj->IsInGrid() && ChunkPass::SpawnPending(*this, obj))
+            return true;
+
         ASSERT(obj->IsInGrid());
         obj->UpdateObjectVisibility(true);
         return true;
@@ -344,7 +376,12 @@ bool Map::AddToMap(T* obj, bool checkTransport)
     else
         EnsureGridCreated(GridCoord(cell.GridX(), cell.GridY()));
 
-    AddToGrid(obj, cell);
+    // Inside a chunk task a spawn whose cell lies outside the task's widened area gets its cell link and its showing
+    // in the tail (map-chunks MC10b, L2); the rest of the add runs now and the caller keeps its pointer
+    bool const linkInTail = MayLinkInTail(obj) && ChunkPass::DefersSpawn(*this, static_cast<int>(cellCoord.x_coord),
+                                                                         static_cast<int>(cellCoord.y_coord));
+    if (!linkInTail)
+        AddToGrid(obj, cell);
 
     //Must already be set before AddToMap. Usually during obj->Create.
     //obj->SetMap(this);
@@ -357,14 +394,36 @@ bool Map::AddToMap(T* obj, bool checkTransport)
 
     InitializeObject(obj);
 
-    //something, such as vehicle, needs to be update immediately
-    //also, trigger needs to cast spell, if not update, cannot see visual
-    obj->UpdateObjectVisibilityOnCreate();
+    if (!linkInTail)
+    {
+        ShowOnCreate(obj);
+        return true;
+    }
 
-    // Post-visibility so accessories seat after the vehicle's create packet reaches clients.
-    if (obj->IsCreature())
-        if (Vehicle* vehicle = obj->ToCreature()->GetVehicleKit())
-            vehicle->Reset();
+    // Removed from the map before the tail, it is dropped (ChunkPass::CancelSpawn)
+    auto link = [this, obj, cell]()
+    {
+        // Linked once, in the cell of its position now: a move before the tail kept its cell or queued a move-list
+        // entry, relinked in L5
+        if (obj->IsInGrid())
+            return;
+
+        CellCoord const now = Acore::ComputeCellCoord(obj->GetPositionX(), obj->GetPositionY());
+        Cell const linkCell = now.IsCoordValid() ? Cell(now) : cell;
+        EnsureGridCreated(GridCoord(linkCell.GridX(), linkCell.GridY()));
+        AddToGrid(obj, linkCell);
+        if (obj->IsInWorld())
+        {
+            ShowOnCreate(obj);
+            return;
+        }
+
+        // Left the world before the tail: linked, as its removal from the map unlinks it, and off the far-visible
+        // list, as its removal from the world took nothing off
+        if (obj->IsFarVisible())
+            RemoveWorldObjectFromFarVisibleMap(obj);
+    };
+    ChunkPass::QueueSpawn(*this, obj, std::move(link));
     return true;
 }
 
@@ -970,28 +1029,58 @@ void Map::AddWorldObjectToFarVisibleMap(WorldObject* obj)
 
 void Map::RemoveWorldObjectFromFarVisibleMap(WorldObject* obj)
 {
+    // A spawn whose cell link waits for the chunk order's tail (map-chunks MC10b) is not in the list, as the add
+    // above returns before linking it
     if (Creature* creature = obj->ToCreature())
     {
+        if (!creature->IsInGrid())
+            return;
+
         Cell curr_cell = creature->GetCurrentCell();
         MapGridType* grid = GetMapGrid(curr_cell.GridX(), curr_cell.GridY());
         grid->RemoveFarVisibleObject(curr_cell.CellX(), curr_cell.CellY(), creature);
     }
     else if (GameObject* go = obj->ToGameObject())
     {
+        if (!go->IsInGrid())
+            return;
+
         Cell curr_cell = go->GetCurrentCell();
         MapGridType* grid = GetMapGrid(curr_cell.GridX(), curr_cell.GridY());
         grid->RemoveFarVisibleObject(curr_cell.CellX(), curr_cell.CellY(), go);
     }
 }
 
-// Used in VisibilityDistanceType::Infinite
+// Used in VisibilityDistanceType::Infinite. Every player's visibility update reads the list, so a change asked inside
+// a chunk task waits for the tail (map-chunks MC10b; the readers skip an object no longer in the world). The queued
+// pointer stays valid: a world object is deleted only after the pass (Map::DelayedUpdate) or at the map's unload
 void Map::AddWorldObjectToZoneWideVisibleMap(uint32 zoneId, WorldObject* obj)
 {
+    if (ChunkPass::TaskOn(*this))
+    {
+        // A removal from the world before the tail queues its own change after this one
+        auto add = [this, zoneId, obj]()
+        {
+            if (obj->IsInWorld())
+                AddWorldObjectToZoneWideVisibleMap(zoneId, obj);
+        };
+        RunSerial(std::move(add));
+        return;
+    }
+
+    ChunkPass::NoteSerialWrite(*this, ChunkPass::SerialWrite::ZoneWide);
     _zoneWideVisibleWorldObjectsMap[zoneId].insert(obj);
 }
 
 void Map::RemoveWorldObjectFromZoneWideVisibleMap(uint32 zoneId, WorldObject* obj)
 {
+    if (ChunkPass::TaskOn(*this))
+    {
+        RunSerial([this, zoneId, obj]() { RemoveWorldObjectFromZoneWideVisibleMap(zoneId, obj); });
+        return;
+    }
+
+    ChunkPass::NoteSerialWrite(*this, ChunkPass::SerialWrite::ZoneWide);
     ZoneWideVisibleWorldObjectsMap::iterator itr = _zoneWideVisibleWorldObjectsMap.find(zoneId);
     if (itr == _zoneWideVisibleWorldObjectsMap.end())
         return;
@@ -1068,7 +1157,9 @@ void Map::RemoveFromMap(T* obj, bool remove)
 {
     obj->RemoveFromWorld();
 
-    obj->RemoveFromGrid();
+    // A spawn whose cell link waits for the chunk order's tail (map-chunks MC10b) is in no cell: the link is dropped
+    if (obj->IsInGrid() || !ChunkPass::CancelSpawn(*this, obj))
+        obj->RemoveFromGrid();
 
     obj->ResetMap();
 
@@ -2998,6 +3089,8 @@ bool Map::IsSpawnGroupActive(uint32 groupId) const
 
 bool Map::SpawnGroupSpawn(uint32 groupId, bool ignoreRespawn /*= false*/, bool force /*= false*/)
 {
+    // Spawns map-wide: a caller inside a chunk task asks through RunSerial (map-chunks MC10b)
+    ChunkPass::NoteSerialWrite(*this, ChunkPass::SerialWrite::SpawnGroup);
     SpawnGroupTemplateData const* groupData = sObjectMgr->GetSpawnGroupData(groupId);
     if (!groupData || (groupData->flags & SPAWNGROUP_FLAG_SYSTEM))
     {
@@ -3082,6 +3175,8 @@ bool Map::SpawnGroupSpawn(uint32 groupId, bool ignoreRespawn /*= false*/, bool f
 
 bool Map::SpawnGroupDespawn(uint32 groupId, bool deleteRespawnTimes /*= false*/)
 {
+    // As SpawnGroupSpawn
+    ChunkPass::NoteSerialWrite(*this, ChunkPass::SerialWrite::SpawnGroup);
     SpawnGroupTemplateData const* groupData = sObjectMgr->GetSpawnGroupData(groupId);
     if (!groupData || (groupData->flags & SPAWNGROUP_FLAG_SYSTEM))
     {

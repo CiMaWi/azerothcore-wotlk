@@ -22,6 +22,7 @@
 #include "DynamicObject.h"
 #include "GameObject.h"
 #include "GridDefines.h"
+#include "GridTerrainData.h"
 #include "LightweightPerf.h"
 #include "Log.h"
 #include "Map.h"
@@ -30,13 +31,16 @@
 #include "ObjectDefines.h"
 #include "ObjectMgr.h"
 #include "Player.h"
+#include "PoolMgr.h"
 #include "ReachCounter.h"
 #include "StringFormat.h"
+#include "TemporarySummon.h"
 #include "World.h"
 #include "WorldSession.h"
 #include <algorithm>
 #include <atomic>
 #include <limits>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <unordered_set>
@@ -72,6 +76,18 @@ ScriptInfo const& SeedScript()
         return info;
     }();
     return script;
+}
+
+// The seed's spawn: a World Invisible Trigger for a minute
+constexpr uint32 SeedCreature = 12999;
+constexpr uint32 SeedSpawnMs = 60 * IN_MILLISECONDS;
+
+// A grid search around the creature finds it: it is linked into a cell of a loaded grid
+bool FoundBySearch(Creature const& creature)
+{
+    std::list<Creature*> found;
+    creature.GetCreatureListWithEntryInGrid(found, creature.GetEntry(), 5.0f);
+    return std::find(found.begin(), found.end(), &creature) != found.end();
 }
 
 struct SearchCell
@@ -172,6 +188,103 @@ void ChunkPass::ApplySerial(Map& map)
         work();
 
     _work.clear();
+    _spawns.clear();
+    _poolSteps.clear();
+}
+
+bool ChunkPass::DefersSpawn(Map const& map, int cellX, int cellY)
+{
+    RunningTask const* const task = TaskOn(map);
+    return task && (task->pass._handOverAll || !Grid::InWidened(cellX, cellY, task->chunk, task->pass._offset));
+}
+
+void ChunkPass::QueueSpawn(Map const& map, WorldObject const* object, std::function<void()> link)
+{
+    RunningTask const* const task = TaskOn(map);
+    // Called after DefersSpawn only: outside a task the link runs at once
+    if (!task)
+    {
+        link();
+        return;
+    }
+
+    ChunkPass& pass = task->pass;
+    std::size_t const index = pass._spawns.size();
+    pass._spawns.push_back(object);
+    ++pass._counts.deferredSpawns;
+    ReachCounter::Shared(ReachCounter::SharedDeferredSpawn);
+    pass.QueueWork(
+        [&pass, index, link = std::move(link)]()
+        {
+            // Dropped when the object left the map before the tail (CancelSpawn): the pointer is not read
+            if (!pass._spawns[index])
+                return;
+
+            pass._spawns[index] = nullptr;
+            link();
+        });
+}
+
+bool ChunkPass::SpawnPending(Map const& map, WorldObject const* object)
+{
+    ChunkPass const* const pass = map._chunkPass.get();
+    return pass && std::find(pass->_spawns.begin(), pass->_spawns.end(), object) != pass->_spawns.end();
+}
+
+bool ChunkPass::CancelSpawn(Map const& map, WorldObject const* object)
+{
+    ChunkPass* const pass = map._chunkPass.get();
+    if (!pass)
+        return false;
+
+    auto const entry = std::find(pass->_spawns.begin(), pass->_spawns.end(), object);
+    if (entry == pass->_spawns.end())
+        return false;
+
+    *entry = nullptr;
+    return true;
+}
+
+bool ChunkPass::QueuePoolStep(Map const& map, PoolKind kind, uint32 id, std::function<void()> step)
+{
+    RunningTask const* const task = TaskOn(map);
+    if (!task)
+        return false;
+
+    ChunkPass& pass = task->pass;
+    PoolStep const key{kind, id};
+    if (pass.HasPoolStep(key))
+        return true;
+
+    pass._poolSteps.push_back(key);
+    pass.QueueWork(
+        [&pass, key, step = std::move(step)]()
+        {
+            step();
+            pass.NotePoolStepApplied(key);
+        });
+    return true;
+}
+
+bool ChunkPass::HasPoolStep(PoolStep step) const
+{
+    return std::find(_poolSteps.begin(), _poolSteps.end(), step) != _poolSteps.end();
+}
+
+void ChunkPass::NotePoolStepApplied(PoolStep step)
+{
+    if (_seed.kind == SeedKind::Pool && _seed.pool == step)
+        _seed.applied = true;
+}
+
+void ChunkPass::NoteSerialWrite(Map const& map, SerialWrite write)
+{
+    static constexpr std::array<ReachCounter::SharedMember, 3> Members{
+        ReachCounter::SharedPoolStep, ReachCounter::SharedSpawnGroup, ReachCounter::SharedZoneWideList};
+    std::size_t const index = static_cast<std::size_t>(write);
+    ReachCounter::Shared(Members[index]);
+    if (RunningTask const* task = TaskOn(map))
+        ++task->pass._counts.phaseWrites[index];
 }
 
 bool ChunkPass::ArmSeed(std::string const& kind, uint32 mapId, uint32 gridX, uint32 gridY)
@@ -181,6 +294,10 @@ bool ChunkPass::ArmSeed(std::string const& kind, uint32 mapId, uint32 gridX, uin
         seedKind = SeedKind::GridLoad;
     else if (kind == "script")
         seedKind = SeedKind::Script;
+    else if (kind == "pool")
+        seedKind = SeedKind::Pool;
+    else if (kind == "spawn")
+        seedKind = SeedKind::Spawn;
     else
         return false;
 
@@ -191,7 +308,7 @@ bool ChunkPass::ArmSeed(std::string const& kind, uint32 mapId, uint32 gridX, uin
     armedGridY = static_cast<uint16>(gridY);
     seedResult = seedKind == SeedKind::GridLoad
                      ? Acore::StringFormat("armed gridload map {} grid {},{}", mapId, gridX, gridY)
-                     : Acore::StringFormat("armed script map {}", mapId);
+                     : Acore::StringFormat("armed {} map {}", kind, mapId);
     seedArmed.store(true, std::memory_order_release);
     return true;
 }
@@ -245,7 +362,7 @@ void ChunkPass::PlantSeed(Map& map, Slice const& slice)
             _seed.queued = !map.IsGridLoaded(grid);
         }
     }
-    else
+    else if (_seed.kind == SeedKind::Script)
     {
         auto const source = std::find_if(slice.players.begin(), slice.players.end(), [&map](Player* player)
                                          { return player->IsInWorld() && player->FindMap() == &map; });
@@ -255,9 +372,89 @@ void ChunkPass::PlantSeed(Map& map, Slice const& slice)
         map.ScriptCommandStart(SeedScript(), 0, *source, nullptr);
         _seed.queued = HoldsSeedScript(map);
     }
+    else if (_seed.kind == SeedKind::Pool)
+        _seed.queued = PlantPoolStep(map);
+    else
+        _seed.queued = PlantSpawn(map, task->chunk, slice);
 
     _seed.phase = task->phase;
     _seed.chunk = task->chunk;
+}
+
+// The first pool member in the world on the map, a game object (a herb, a vein) before a creature: its step is asked
+// inside the task, which queues it. True when it is queued
+bool ChunkPass::PlantPoolStep(Map& map)
+{
+    for (auto const& entry : map.GetGameObjectBySpawnIdStore())
+    {
+        if (uint32 const poolId = sPoolMgr->IsPartOfAPool<GameObject>(entry.first))
+        {
+            _seed.pool = {PoolKind::GameObject, entry.first};
+            _seed.poolId = poolId;
+            sPoolMgr->UpdatePool<GameObject>(map.GetPoolData(), poolId, entry.first);
+            return HasPoolStep(_seed.pool);
+        }
+    }
+
+    for (auto const& entry : map.GetCreatureBySpawnIdStore())
+    {
+        if (uint32 const poolId = sPoolMgr->IsPartOfAPool<Creature>(entry.first))
+        {
+            _seed.pool = {PoolKind::Creature, entry.first};
+            _seed.poolId = poolId;
+            sPoolMgr->UpdatePool<Creature>(map.GetPoolData(), poolId, entry.first);
+            return HasPoolStep(_seed.pool);
+        }
+    }
+
+    return false;
+}
+
+// The seed creature, summoned in the row of the task's first subject one cell beyond the widened area's far side (10
+// cells outside the chunk; at the map's edge its near side). True when its cell link is queued
+bool ChunkPass::PlantSpawn(Map& map, ChunkGrid::Chunk chunk, Slice const& slice)
+{
+    WorldObject const* const subject =
+        slice.players.empty() ? slice.objects.front() : static_cast<WorldObject const*>(slice.players.front());
+    ChunkGrid::Span x;
+    ChunkGrid::Span y;
+    WidenedArea(chunk, x, y);
+    _seed.cellX = x.hi + 1 < ChunkGrid::MapCells ? x.hi + 1 : x.lo - 1;
+    _seed.cellY = CellOf(*subject).y;
+    // The middle of the search cell (Acore::ComputeCellCoord inverted)
+    float const posX = (CENTER_GRID_CELL_ID - _seed.cellX - 0.5f) * SIZE_OF_GRID_CELL;
+    float const posY = (CENTER_GRID_CELL_ID - _seed.cellY - 0.5f) * SIZE_OF_GRID_CELL;
+    float posZ = map.GetHeight(subject->GetPhaseMask(), posX, posY, MAX_HEIGHT);
+    if (posZ <= INVALID_HEIGHT)
+        posZ = subject->GetPositionZ();
+
+    TempSummon* const summon = map.SummonCreature(SeedCreature, Position(posX, posY, posZ, 0.0f), nullptr, SeedSpawnMs);
+    if (!summon)
+        return false;
+
+    _seed.spawn = summon->GetGUID();
+    _seed.foundBefore = FoundBySearch(*summon);
+    return !summon->IsInGrid();
+}
+
+// Whether the creature is in its cell and found by a grid search after the tail; then it is unsummoned
+std::string ChunkPass::SpawnSeedResult(Map& map) const
+{
+    if (_seed.spawn.IsEmpty())
+        return Acore::StringFormat("spawn map {}: the summon failed in phase {}", _seed.mapId, _seed.phase);
+
+    Creature* const summon = map.GetCreature(_seed.spawn);
+    bool const inCell = summon && summon->IsInGrid();
+    bool const foundAfter = summon && FoundBySearch(*summon);
+    if (summon)
+        summon->DespawnOrUnsummon();
+
+    return Acore::StringFormat(
+        "spawn map {} cell {},{}: {} before the tail, {} after (queued in phase {}, task {},{}; grid search before: "
+        "{}, after: {})",
+        _seed.mapId, _seed.cellX, _seed.cellY, _seed.queued ? "not in its cell" : "in its cell",
+        inCell ? "in its cell" : "not in its cell", _seed.phase, _seed.chunk.column, _seed.chunk.row,
+        _seed.foundBefore ? "found" : "not found", foundAfter ? "found" : "not found");
 }
 
 void ChunkPass::ReportSeed(Map& map)
@@ -270,7 +467,16 @@ void ChunkPass::ReportSeed(Map& map)
         gridLoad ? Acore::StringFormat("gridload map {} grid {},{}", _seed.mapId, _seed.gridX, _seed.gridY)
                  : Acore::StringFormat("script map {}", _seed.mapId);
     std::string result;
-    if (_seed.loadedBefore)
+    if (_seed.kind == SeedKind::Spawn)
+        result = SpawnSeedResult(map);
+    else if (_seed.kind == SeedKind::Pool && !_seed.pool.id)
+        result = Acore::StringFormat("pool map {}: no pool member in the world in phase {}", _seed.mapId, _seed.phase);
+    else if (_seed.kind == SeedKind::Pool)
+        result = Acore::StringFormat("pool map {} {} {} (pool {}): {} in phase {}, {} in the tail (task {},{})",
+                                     _seed.mapId, _seed.pool.kind == PoolKind::GameObject ? "gameobject" : "creature",
+                                     _seed.pool.id, _seed.poolId, _seed.queued ? "queued" : "not queued", _seed.phase,
+                                     _seed.applied ? "applied" : "not applied", _seed.chunk.column, _seed.chunk.row);
+    else if (_seed.loadedBefore)
         result = Acore::StringFormat("{}: the grid was loaded already in phase {}, nothing queued", what, _seed.phase);
     else
     {
@@ -383,7 +589,8 @@ bool ChunkPass::RelinksOutside(Map const& map, T const& obj, ChunkGrid::Chunk ch
     if (obj.FindMap() != &map || Map::MoveStateOf(obj) != MAP_OBJECT_CELL_MOVE_ACTIVE || !obj.IsInWorld())
         return false;
 
-    if (_handOverAll)
+    // A spawn whose cell link waits for L2 (MC10b) has no cell to leave yet: it relinks in L5
+    if (_handOverAll || !obj.IsInGrid())
         return true;
 
     SearchCell const from = CellOf(Map::CurrentCellOf(obj).GetCellCoord());
@@ -532,8 +739,8 @@ void ChunkPass::EndPass(uint32 mapId)
                   _gridLoads.size(), _work.size());
 
     // A call on every chunked pass in each row, so "0" is told apart from "no chunked pass"
-    static_assert(LightweightPerf::ChunkPhaseScriptRun == LightweightPerf::ChunkMismatch + 6);
-    std::array<LightweightPerf::Row, 7> rows{};
+    static_assert(LightweightPerf::ChunkDeferredSpawn == LightweightPerf::ChunkMismatch + 10);
+    std::array<LightweightPerf::Row, 11> rows{};
     rows[0].Add(mismatch ? 1 : 0);
     rows[1].Add(_counts.playersLeft);
     rows[2].Add(_counts.relinkTail);
@@ -541,6 +748,10 @@ void ChunkPass::EndPass(uint32 mapId)
     rows[4].Add(_counts.serialQueued);
     rows[5].Add(_counts.phaseGridLoads);
     rows[6].Add(_counts.phaseScripts);
+    rows[7].Add(_counts.phaseWrites[static_cast<std::size_t>(SerialWrite::PoolStep)]);
+    rows[8].Add(_counts.phaseWrites[static_cast<std::size_t>(SerialWrite::SpawnGroup)]);
+    rows[9].Add(_counts.phaseWrites[static_cast<std::size_t>(SerialWrite::ZoneWide)]);
+    rows[10].Add(_counts.deferredSpawns);
     LightweightPerf::MergeMapRows(mapId, LightweightPerf::ChunkMismatch, rows.data(), rows.size());
 
     // MC.24: the mean over this pass's tasks, then this pass is the previous one

@@ -1304,10 +1304,11 @@ public:
         return true;
     }
 
-    // Test only (MC10a): "gridload <map> <gridX> <gridY>" (the grid as .gps prints it) or "script <map>" arms one
-    // action that the first task of the map's next chunk-order pass performs: it asks for the grid or starts an
-    // immediate script, which must wait for the tail. Without arguments the last result, e.g. "gridload map 0 grid
-    // 30,40: queued in phase 1, applied in the tail (task 3,2; grid loaded)"; until a pass reports, "armed ..."
+    // Test only (MC10a, MC10b): "gridload <map> <gridX> <gridY>" (the grid as .gps prints it), "script <map>", "pool
+    // <map>" or "spawn <map>" arms one action that the first task of the map's next chunk-order pass performs: it asks
+    // for the grid, starts an immediate script, steps a pool or summons a creature beyond its widened area, which must
+    // wait for the tail. Without arguments the last result, e.g. "gridload map 0 grid 30,40: queued in phase 1, applied
+    // in the tail (task 3,2; grid loaded)"; until a pass reports, "armed ..."
     static bool HandleDebugChunksSeedCommand(ChatHandler* handler, Optional<std::string> kind, Optional<uint32> mapId,
                                              Optional<uint32> gridX, Optional<uint32> gridY)
     {
@@ -1321,7 +1322,8 @@ public:
         if (!mapId || (gridLoad && (!gridX || !gridY)) ||
             !ChunkPass::ArmSeed(*kind, *mapId, gridX.value_or(0), gridY.value_or(0)))
         {
-            handler->SendSysMessage("chunks seed: gridload <map> <gridX> <gridY> | script <map>");
+            handler->SendSysMessage(
+                "chunks seed: gridload <map> <gridX> <gridY> | script <map> | pool <map> | spawn <map>");
             return false;
         }
 

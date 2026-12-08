@@ -3054,9 +3054,13 @@ void SmartScript::ProcessAction(SmartScriptHolder& e, Unit* unit, uint32 var0, u
             if (!obj)
                 break;
 
-            obj->GetMap()->SpawnGroupSpawn(e.action.groupSpawn.groupId,
-                e.action.groupSpawn.ignoreRespawn != 0,
-                e.action.groupSpawn.force != 0);
+            // A spawn group spawns map-wide: inside a chunk task it waits for the tail as a whole (map-chunks MC10b)
+            Map* map = obj->GetMap();
+            uint32 const groupId = e.action.groupSpawn.groupId;
+            bool const ignoreRespawn = e.action.groupSpawn.ignoreRespawn != 0;
+            bool const force = e.action.groupSpawn.force != 0;
+            map->RunSerial([map, groupId, ignoreRespawn, force]()
+                           { map->SpawnGroupSpawn(groupId, ignoreRespawn, force); });
             break;
         }
         case SMART_ACTION_DESPAWN_SPAWNGROUP:
@@ -3065,8 +3069,13 @@ void SmartScript::ProcessAction(SmartScriptHolder& e, Unit* unit, uint32 var0, u
             if (!obj)
                 break;
 
-            obj->GetMap()->SpawnGroupDespawn(e.action.groupSpawn.groupId,
-                e.action.groupSpawn.ignoreRespawn != 0); // reuse ignoreRespawn as deleteRespawnTimes
+            // As the spawn above
+            Map* map = obj->GetMap();
+            uint32 const groupId = e.action.groupSpawn.groupId;
+            // reuse ignoreRespawn as deleteRespawnTimes
+            bool const deleteRespawnTimes = e.action.groupSpawn.ignoreRespawn != 0;
+            map->RunSerial([map, groupId, deleteRespawnTimes]()
+                           { map->SpawnGroupDespawn(groupId, deleteRespawnTimes); });
             break;
         }
         case SMART_ACTION_SET_GUID:
