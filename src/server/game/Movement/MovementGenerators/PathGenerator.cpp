@@ -230,6 +230,12 @@ bool PathGenerator::CalculatePath(float x, float y, float z, float destX, float 
     _cornerSearch = CornerSearch();
     _vesselAnswer = false;
 
+    // The search bound (SearchBound.h, pathing PA158): a bounded caller's range and cost bound by the straight line on
+    // the map; a caller's own limit stands before the cost bound
+    Acore::CornerPath::BoundRule const rule = Acore::CornerPath::RuleFor(
+        _caller, std::hypot(destX - x, destY - y), _lengthLimit > 0.0f || _costLimit > 0.0f);
+    _ruleBound = rule.costBound;
+
     // Vessel mode is decided at each call: a movement generator keeps its path object over many calls, and its unit
     // boards or leaves between two of them.
     if (CalculateVesselPath(start, dest))
@@ -264,6 +270,24 @@ bool PathGenerator::CalculatePath(float x, float y, float z, float destX, float 
             _type = PathType(PATHFIND_NORMAL | PATHFIND_NOT_USING_PATH);
         }
 
+        return true;
+    }
+
+    // Over the bound's range a bounded caller gets no way and no search runs: the answer of a search that found no
+    // way within its bound (BuildCornerPath), built here as AnswerNoCornerWay would give a stated place its line
+    if (rule.refused)
+    {
+        BuildShortcut();
+        _type = PathType(PATHFIND_NOPATH | PATHFIND_SHORT);
+        _searchStatus = DT_FAILURE | DT_BUFFER_TOO_SMALL;
+        _cornerSearch.source = _source;
+        _cornerSearch.bot = _cornerBot;
+        _cornerSearch.caller = _caller;
+        _cornerSearch.refused = true;
+        if (void (*const hook)(CornerSearch const&) = CornerSearchHook)
+            hook(_cornerSearch);
+
+        TellBoundHit("refused at range", Acore::CornerPath::SEARCH_RANGE_YARDS, start, dest);
         return true;
     }
 
@@ -389,6 +413,7 @@ bool PathGenerator::CalculateRegionPath(float x, float y, float z, PathRegion co
     _searchStatus = 0;
     _cornerSearch = CornerSearch();
     _vesselAnswer = false;
+    _ruleBound = 0.0f;
 
     // aboard a transport there is no world floor under the unit to search from
     if (_source->GetTransport())
@@ -891,6 +916,13 @@ namespace
         return budget.Tell(CUT_TOLD_PER_MINUTE, untold);
     }
 
+    // True when a search the bound ended is told now (PathGenerator::TellBoundHit), with its own budget
+    bool TellBoundSearch(uint32& untold)
+    {
+        static MinuteBudget budget;
+        return budget.Tell(CUT_TOLD_PER_MINUTE, untold);
+    }
+
     // The ground lookup against the mesh on a corner path (pathing PA152). A point's height is the mesh's (the detail
     // mesh's, MapHeights.h), and the lookup (NormalizePath: the server's collision searched down from 0.5 above the
     // point) moves it onto the floor. Where a mesh polygon reaches past the collision's floor (a pier's or a tower's
@@ -969,6 +1001,35 @@ namespace
         double const part = span > 0.0 ? (t - cuts[cut - 1].first) / span : 1.0;
         return float(cuts[cut - 1].second + part * (cuts[cut].second - cuts[cut - 1].second));
     }
+}
+
+void PathGenerator::TellBoundHit(char const* what, float bound, G3D::Vector3 const& startPos,
+                                 G3D::Vector3 const& endPos)
+{
+    // A follow's are ordinary, and a caller that asks every tick is told once per target (its mark, SetCaller): the
+    // count rows (CornerSearchHook) hold every one
+    if (!Acore::CornerPath::TellsAtBound(_caller) || (_toldBound && *_toldBound))
+        return;
+
+    if (_toldBound)
+        *_toldBound = true;
+
+    uint32 untold = 0;
+    if (!TellBoundSearch(untold))
+        return;
+
+    Unit const* mover = _source->ToUnit();
+    Unit const* victim = mover ? mover->GetVictim() : nullptr;
+    LOG_ERROR("movement",
+              "PathGenerator::CalculatePath: {} (bot {}) corner search {} {} yd (straight {} yd), caller {}, mover {}, "
+              "on map {} from ({}, {}, {}) to ({}, {}, {}); victim {} at ({}, {}, {}); {} bound searches untold "
+              "before",
+              _source->GetGUID().ToString(), _cornerBot, what, bound,
+              std::hypot(endPos.x - startPos.x, endPos.y - startPos.y), Acore::CornerPath::CallerWord(_caller),
+              mover ? uint32(mover->GetMotionMaster()->GetCurrentMovementGeneratorType()) : 0u, _source->GetMapId(),
+              startPos.x, startPos.y, startPos.z, endPos.x, endPos.y, endPos.z,
+              victim ? victim->GetGUID().ToString() : std::string("none"), victim ? victim->GetPositionX() : 0.0f,
+              victim ? victim->GetPositionY() : 0.0f, victim ? victim->GetPositionZ() : 0.0f, untold);
 }
 
 // A place of the corner search by the query given: PathGenerator::CornerPlace's rule
@@ -1135,15 +1196,17 @@ PathType PathGenerator::BuildVesselPath(G3D::Vector3 const& start, G3D::Vector3 
         settings.maxCost = _lengthLimit;
         settings.waterEntryPenalty = 0.0;
     }
+    else if (_ruleBound > 0.0f)
+        settings.maxCost = _ruleBound;
 
     CP::Answer const answer = CP::FindPath(*_navMesh, settings, from, goal);
     uint32 untold = 0;
     if (answer.status == CP::Status::LIMIT && TellCutSearch(untold))
         LOG_ERROR("movement",
-                  "PathGenerator::BuildVesselPath: {} (bot {}) corner search cut at {} nodes on a vessel of map {} "
-                  "from ({}, {}, {}) to ({}, {}, {}) in the vessel's frame; {} cut searches untold before",
-                  _source->GetGUID().ToString(), _cornerBot, answer.counters.nodesMade, _source->GetMapId(), start.x,
-                  start.y, start.z, end.x, end.y, end.z, untold);
+                  "PathGenerator::BuildVesselPath: {} (bot {}, caller {}) corner search cut at {} nodes on a vessel of "
+                  "map {} from ({}, {}, {}) to ({}, {}, {}) in the vessel's frame; {} cut searches untold before",
+                  _source->GetGUID().ToString(), _cornerBot, CP::CallerWord(_caller), answer.counters.nodesMade,
+                  _source->GetMapId(), start.x, start.y, start.z, end.x, end.y, end.z, untold);
     if (answer.status == CP::Status::TOO_LONG)
         return PathType(PATHFIND_NOPATH | PATHFIND_SHORT);
 
@@ -1239,6 +1302,8 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
     }
     else if (_costLimit > 0.0f)
         settings.maxCost = _costLimit;
+    else if (_ruleBound > 0.0f)
+        settings.maxCost = _ruleBound;
 
     void (*const hook)(CornerSearch const&) = CornerSearchHook;
     std::chrono::steady_clock::time_point began;
@@ -1253,6 +1318,7 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
     _cornerSearch.source = _source;
     _cornerSearch.region = region != nullptr;
     _cornerSearch.bot = _cornerBot;
+    _cornerSearch.caller = _caller;
     _cornerSearch.status = uint8(answer.status);
     _cornerSearch.waterEntries = uint32(answer.waterEntries.size());
     _cornerSearch.nodes = answer.counters.nodesMade;
@@ -1277,17 +1343,22 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
         Unit const* mover = _source->ToUnit();
         Unit const* victim = mover ? mover->GetVictim() : nullptr;
         LOG_ERROR("movement",
-                  "PathGenerator::BuildCornerPath: {} (bot {}) corner search cut at {} nodes, length limit {} yd, "
-                  "mover {}, forced end {}, way {} yd, on floor {:#04x} of map {} from ({}, {}, {}) "
+                  "PathGenerator::BuildCornerPath: {} (bot {}, caller {}) corner search cut at {} nodes, length limit "
+                  "{} yd, mover {}, forced end {}, way {} yd, on floor {:#04x} of map {} from ({}, {}, {}) "
                   "to {} ({}, {}, {}); "
                   "victim {} at ({}, {}, {}); {} cut searches untold before",
-                  _source->GetGUID().ToString(), _cornerBot, answer.counters.nodesMade, _lengthLimit,
+                  _source->GetGUID().ToString(), _cornerBot, CP::CallerWord(_caller), answer.counters.nodesMade,
+                  _lengthLimit,
                   mover ? uint32(mover->GetMotionMaster()->GetCurrentMovementGeneratorType()) : 0u, _forceDestination,
                   answer.mapLength, kinds, _source->GetMapId(), startPos.x, startPos.y, startPos.z,
                   region ? "the region round" : "the point", endPos.x, endPos.y, endPos.z,
                   victim ? victim->GetGUID().ToString() : std::string("none"), victim ? victim->GetPositionX() : 0.0f,
                   victim ? victim->GetPositionY() : 0.0f, victim ? victim->GetPositionZ() : 0.0f, untold);
     }
+
+    // A chase's or a fight's search that found no way within the bound's cost (SearchBound.h): a fault, told
+    if (answer.status == CP::Status::TOO_LONG && _ruleBound > 0.0f)
+        TellBoundHit("ended at cost bound", _ruleBound, startPos, endPos);
 
     // A region's way may be the start alone (a start in the region); its SHORT is a way, to the nearest point
     bool const shortOf = region && answer.status == CP::Status::SHORT;

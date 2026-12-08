@@ -141,6 +141,7 @@ void FleeingMovementGenerator<T>::SetTargetLocation(T* owner)
         _path->SetSlopeCheck(true);
 
     _path->SetPathLengthLimit(30.0f);
+    _path->SetCaller(Acore::CornerPath::Caller::Flee);
     bool result = _path->CalculatePath(destination.GetPositionX(), destination.GetPositionY(), destination.GetPositionZ());
     if (!result || (_path->GetPathType() & PathType(PATHFIND_NOPATH | PATHFIND_SHORTCUT | PATHFIND_FARFROMPOLY | PATHFIND_NOT_USING_PATH)))
     {

@@ -23,6 +23,7 @@
 #include "MMapMgr.h"
 #include "MapDefines.h"
 #include "MoveSplineInitArgs.h"
+#include "SearchBound.h"
 #include "SharedDefines.h"
 #include <G3D/Vector3.h>
 #include <vector>
@@ -128,6 +129,14 @@ class PathGenerator
         // The dearest way the caller wants in the search's cost, the water's entry price kept (an approach's bound,
         // pathing PA115e); a length limit stands before it
         void SetPathCostLimit(float cost) { _costLimit = cost; }
+        // Who asks (SearchBound.h): a chase, a follow, a bot's fight approach and its line of sight take the search
+        // bound and the range, and the told rows and the count rows name the caller. told, when given, is the
+        // caller's mark that its target was told at the bound already (a chase's or a fight's: once per target).
+        void SetCaller(Acore::CornerPath::Caller caller, bool* told = nullptr)
+        {
+            _caller = caller;
+            _toldBound = told;
+        }
         void SetUseRaycast(bool useRaycast) { _useRaycast = useRaycast; }
         // Replace the active filter's exclude bitmask. Caller may pass
         // a single NavTerrain or an OR'd combination (NavTerrain values
@@ -217,6 +226,8 @@ class PathGenerator
             bool region = false;      // CalculateRegionPath's search (Acore::CornerPath::FindRegion)
             float endFloor = 0.0f;    // a found way's end: the mesh's height there (the floor the search chose), before
                                       // the ground lookup puts the end on the ground (pathing PA155)
+            Acore::CornerPath::Caller caller = Acore::CornerPath::Caller::Other;  // SetCaller's
+            bool refused = false;  // over the bound's range: no search ran (status 0), the answer is no way (PA158)
         };
         // A unit of the corner search: its world paths are corner searches. And whether the last CalculatePath's
         // answer is the world's: a vessel's deck answers by its own search, and a caller treats that answer as it
@@ -362,6 +373,9 @@ class PathGenerator
         CornerSearch _cornerSearch;                       // the last CalculatePath's (GetCornerSearch)
         float _lengthLimit = 0.0f;                        // SetPathLengthLimit's yards; 0: none
         float _costLimit = 0.0f;                          // SetPathCostLimit's cost; 0: none
+        Acore::CornerPath::Caller _caller = Acore::CornerPath::Caller::Other;  // SetCaller's
+        bool* _toldBound = nullptr;  // SetCaller's told mark; none: told every time (within the minute's budget)
+        float _ruleBound = 0.0f;     // the search bound's cost for this CalculatePath (SearchBound.h); 0: none
 
         dtQueryFilterExt _filter;  // use single filter for all movements, update it when needed
 
@@ -389,6 +403,9 @@ class PathGenerator
         // region: CalculateRegionPath's goal, endPos then its centre
         void BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 const& endPos,
                              PathRegion const* region = nullptr);
+        // A search the bound ended (SearchBound.h): told once per target of a caller it tells (TellsAtBound), within
+        // the minute's budget. what: "refused at range" or "ended at cost bound"; bound: that range or cost in yards
+        void TellBoundHit(char const* what, float bound, G3D::Vector3 const& startPos, G3D::Vector3 const& endPos);
         // The polygon of the filter's floor at a point by the search's two boxes (3 x 5 x 3 yd, then 3 x 50 x 3 yd)
         // and the point on it; false when none lies within CORNER_PATH_PLACE_YARDS
         bool CornerPlace(float const* point, dtQueryFilter const& filter, dtPolyRef& ref, float* onPoly) const;

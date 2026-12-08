@@ -74,6 +74,7 @@ private:
     bool _movingTowards = true;
     bool _mutualChase = true;
     bool _fallbackPositioning = false;
+    bool _toldBound = false;  // the search bound's row was told for this target (PathGenerator::SetCaller)
 
     ChaseMovementMode m_currentMode;
 };

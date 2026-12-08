@@ -76,6 +76,7 @@ void ChaseMovementGenerator<T>::SetNewTarget(Unit* target)
 {
     SetTarget(target);
     _fallbackPositioning = false;
+    _toldBound = false;
     _lastTargetPosition.reset();
 }
 
@@ -126,6 +127,9 @@ bool ChaseMovementGenerator<T>::DispatchSplineToPosition(T* owner, float x, floa
         return !(pathType & PATHFIND_NOPATH);
     };
 
+    // Every chase search takes the search bound (SearchBound.h, pathing PA158); it meets it only by a fault, told once
+    // per target
+    i_path->SetCaller(Acore::CornerPath::Caller::Chase, &_toldBound);
     bool pathFailed = !i_path->CalculatePath(x, y, z, forceDest) || !isPathUsable();
     bool usedFallback = false;
 
@@ -135,7 +139,8 @@ bool ChaseMovementGenerator<T>::DispatchSplineToPosition(T* owner, float x, floa
     // ring covers the navmesh. Retry against the nearest point on the ring, ignoring the
     // chase angle, via GetNearPoint2D: GetNearPoint's LoS repositioning must be avoided
     // here, it can rotate the point to the far side of the target.
-    if (pathFailed && (!_range || _range->MaxRange <= CONTACT_DISTANCE)
+    // A target over the bound's range is as far for every retry: no retry then.
+    if (pathFailed && !i_path->GetCornerSearch().refused && (!_range || _range->MaxRange <= CONTACT_DISTANCE)
         && !GetTarget()->IsCharmedOwnedByPlayerOrPlayer() && GetTarget()->GetCombatReach() > NOMINAL_MELEE_RANGE)
     {
         GetTarget()->GetNearPoint2D(owner, x, y, 0.0f, GetTarget()->GetAngle(owner));
@@ -425,6 +430,7 @@ void ChaseMovementGenerator<Player>::DoInitialize(Player* owner)
     i_path = nullptr;
     _lastTargetPosition.reset();
     _fallbackPositioning = false;
+    _toldBound = false;
     owner->StopMoving();
     owner->AddUnitState(UNIT_STATE_CHASE);
 }
@@ -435,6 +441,7 @@ void ChaseMovementGenerator<Creature>::DoInitialize(Creature* owner)
     i_path = nullptr;
     _lastTargetPosition.reset();
     _fallbackPositioning = false;
+    _toldBound = false;
     i_recheckDistance.Reset(0);
     i_leashExtensionTimer.Reset(owner->GetAttackTime(BASE_ATTACK));
     owner->AddUnitState(UNIT_STATE_CHASE);
@@ -718,6 +725,9 @@ bool FollowMovementGenerator<T>::DoUpdate(T* owner, uint32 time_diff)
         // A pet of the corner search states no place when it follows its master (pathing PA115d1): without a way it
         // stays, as every follower does, and the teleport below fetches it. A vessel's deck answers as before.
         bool const stated = forceDest && !(followingMaster && i_path->IsCornerUnit());
+        // The search bound (SearchBound.h): a follower far behind meets it in ordinary play, counted and not told; it
+        // then ends as a search without a way (pathing PA158)
+        i_path->SetCaller(Acore::CornerPath::Caller::Follow);
         bool success = i_path->CalculatePath(x, y, z, stated);
         if (!success || (i_path->GetPathType() & PATHFIND_NOPATH && (!followingMaster || i_path->IsCornerSearch())))
         {

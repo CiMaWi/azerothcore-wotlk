@@ -26,6 +26,13 @@
       "success": "corner-path: \\d+ passed, 0 failed"
     },
     {
+      "file": "search-bound-selftest.cpp",
+      "includes": [
+        "src/common/Navigation"
+      ],
+      "success": "search-bound: \\d+ passed, 0 failed"
+    },
+    {
       "file": "move-pieces-selftest.cpp",
       "includes": [
         "src/server/game/Movement/Spline"
