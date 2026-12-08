@@ -17,6 +17,7 @@
 
 #include "ChunkPass.h"
 
+#include "Cell.h"
 #include "Creature.h"
 #include "DynamicObject.h"
 #include "GameObject.h"
@@ -26,6 +27,8 @@
 #include "Map.h"
 #include "MapSectionStats.h"
 #include "Object.h"
+#include "ObjectDefines.h"
+#include "ObjectMgr.h"
 #include "Player.h"
 #include "ReachCounter.h"
 #include "StringFormat.h"
@@ -35,12 +38,41 @@
 #include <atomic>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <unordered_set>
 
 namespace
 {
 // ".debug chunks handover", written by the console, read at each assign
 std::atomic<bool> handOverAll{false};
+
+// The chunk task running on this thread (ChunkPass::RunningTask); none outside the phases
+thread_local ChunkPass::RunningTask const* runningTask = nullptr;
+
+// ".debug chunks seed": armed by the console (world thread), taken by the named map at its next chunk-order assign;
+// the flag spares the maps the lock while nothing is armed. The result is written by the map thread and read by the
+// console, under the lock
+std::atomic<bool> seedArmed{false};
+std::mutex seedMutex;
+uint8 armedKind = 0;
+uint32 armedMap = 0;
+uint16 armedGridX = 0;
+uint16 armedGridY = 0;
+std::string seedResult = "none";
+
+// The seed's script command: a gossip close sent to its bot player (a source-less command logs an error). Static, as
+// the schedule keeps a pointer to it until it runs
+ScriptInfo const& SeedScript()
+{
+    static ScriptInfo const script = []()
+    {
+        ScriptInfo info{};
+        info.type = SCRIPTS_EVENT;
+        info.command = SCRIPT_COMMAND_CLOSE_GOSSIP;
+        return info;
+    }();
+    return script;
+}
 
 struct SearchCell
 {
@@ -61,7 +93,199 @@ SearchCell CellOf(WorldObject const& subject)
 SearchCell CellOf(CellCoord const& cell) { return {static_cast<int>(cell.x_coord), static_cast<int>(cell.y_coord)}; }
 }  // namespace
 
+ChunkPass::RunningTask::RunningTask(ChunkPass& pass, Map const& map, ChunkGrid::Chunk chunk, int phase)
+    : pass(pass), map(map), chunk(chunk), phase(phase), _previous(runningTask)
+{
+    runningTask = this;
+}
+
+ChunkPass::RunningTask::~RunningTask() { runningTask = _previous; }
+
 ChunkPass::ChunkPass() : _slices(Grid::MaxChunks), _current(Grid::MaxChunks), _previous(Grid::MaxChunks) {}
+
+ChunkPass::RunningTask const* ChunkPass::TaskOn(Map const& map)
+{
+    RunningTask const* const task = runningTask;
+    return task && &task->map == &map ? task : nullptr;
+}
+
+void ChunkPass::WidenedArea(ChunkGrid::Chunk chunk, ChunkGrid::Span& x, ChunkGrid::Span& y) const
+{
+    x = Grid::WidenedSpan(chunk.column, _offset.x);
+    y = Grid::WidenedSpan(chunk.row, _offset.y);
+}
+
+bool ChunkPass::QueueGridLoad(Map const& map, uint16 gridX, uint16 gridY)
+{
+    RunningTask const* const task = TaskOn(map);
+    if (!task)
+        return false;
+
+    std::vector<GridLoad>& loads = task->pass._gridLoads;
+    auto const same = [gridX, gridY](GridLoad const& load) { return load.x == gridX && load.y == gridY; };
+    if (std::none_of(loads.begin(), loads.end(), same))
+    {
+        loads.push_back({gridX, gridY});
+        ++task->pass._counts.serialQueued;
+    }
+
+    return true;
+}
+
+bool ChunkPass::HoldScript(Map const& map)
+{
+    RunningTask const* const task = TaskOn(map);
+    if (!task)
+        return false;
+
+    ++task->pass._counts.serialQueued;
+    return true;
+}
+
+void ChunkPass::QueueWork(std::function<void()> work)
+{
+    _work.push_back(std::move(work));
+    ++_counts.serialQueued;
+}
+
+void ChunkPass::NoteGridLoaded(Map const& map)
+{
+    if (RunningTask const* task = TaskOn(map))
+        ++task->pass._counts.phaseGridLoads;
+}
+
+void ChunkPass::NoteScriptRun(Map const& map)
+{
+    if (RunningTask const* task = TaskOn(map))
+        ++task->pass._counts.phaseScripts;
+}
+
+void ChunkPass::ApplySerial(Map& map)
+{
+    // No task runs now: a load or a work item here runs at once and queues nothing
+    for (GridLoad const& load : _gridLoads)
+        if (map._mapGridManager.LoadGrid(load.x, load.y))
+            map.Balance();
+
+    _gridLoads.clear();
+    for (std::function<void()>& work : _work)
+        work();
+
+    _work.clear();
+}
+
+bool ChunkPass::ArmSeed(std::string const& kind, uint32 mapId, uint32 gridX, uint32 gridY)
+{
+    SeedKind seedKind = SeedKind::None;
+    if (kind == "gridload" && gridX < MAX_NUMBER_OF_GRIDS && gridY < MAX_NUMBER_OF_GRIDS)
+        seedKind = SeedKind::GridLoad;
+    else if (kind == "script")
+        seedKind = SeedKind::Script;
+    else
+        return false;
+
+    std::lock_guard<std::mutex> lock(seedMutex);
+    armedKind = static_cast<uint8>(seedKind);
+    armedMap = mapId;
+    armedGridX = static_cast<uint16>(gridX);
+    armedGridY = static_cast<uint16>(gridY);
+    seedResult = seedKind == SeedKind::GridLoad
+                     ? Acore::StringFormat("armed gridload map {} grid {},{}", mapId, gridX, gridY)
+                     : Acore::StringFormat("armed script map {}", mapId);
+    seedArmed.store(true, std::memory_order_release);
+    return true;
+}
+
+std::string ChunkPass::SeedResult()
+{
+    std::lock_guard<std::mutex> lock(seedMutex);
+    return seedResult;
+}
+
+void ChunkPass::TakeSeed(uint32 mapId)
+{
+    if (!seedArmed.load(std::memory_order_acquire))
+        return;
+
+    std::lock_guard<std::mutex> lock(seedMutex);
+    if (!seedArmed.load(std::memory_order_relaxed) || armedMap != mapId)
+        return;
+
+    _seed = Seed();
+    _seed.kind = static_cast<SeedKind>(armedKind);
+    _seed.mapId = mapId;
+    _seed.gridX = armedGridX;
+    _seed.gridY = armedGridY;
+    seedArmed.store(false, std::memory_order_relaxed);
+}
+
+bool ChunkPass::HoldsSeedScript(Map const& map)
+{
+    ScriptInfo const* const script = &SeedScript();
+    return std::any_of(map.m_scriptSchedule.begin(), map.m_scriptSchedule.end(),
+                       [script](auto const& entry) { return entry.second.script == script; });
+}
+
+void ChunkPass::PlantSeed(Map& map, Slice const& slice)
+{
+    if (_seed.kind == SeedKind::None || _seed.phase >= 0)
+        return;
+
+    RunningTask const* const task = TaskOn(map);
+    if (!task)
+        return;
+
+    if (_seed.kind == SeedKind::GridLoad)
+    {
+        GridCoord const grid(_seed.gridX, _seed.gridY);
+        _seed.loadedBefore = map.IsGridLoaded(grid);
+        if (!_seed.loadedBefore)
+        {
+            map.EnsureGridLoaded(Cell(CellCoord(_seed.gridX * MAX_NUMBER_OF_CELLS, _seed.gridY * MAX_NUMBER_OF_CELLS)));
+            _seed.queued = !map.IsGridLoaded(grid);
+        }
+    }
+    else
+    {
+        auto const source = std::find_if(slice.players.begin(), slice.players.end(), [&map](Player* player)
+                                         { return player->IsInWorld() && player->FindMap() == &map; });
+        if (source == slice.players.end())
+            return;
+
+        map.ScriptCommandStart(SeedScript(), 0, *source, nullptr);
+        _seed.queued = HoldsSeedScript(map);
+    }
+
+    _seed.phase = task->phase;
+    _seed.chunk = task->chunk;
+}
+
+void ChunkPass::ReportSeed(Map& map)
+{
+    if (_seed.kind == SeedKind::None || _seed.phase < 0)
+        return;
+
+    bool const gridLoad = _seed.kind == SeedKind::GridLoad;
+    std::string const what =
+        gridLoad ? Acore::StringFormat("gridload map {} grid {},{}", _seed.mapId, _seed.gridX, _seed.gridY)
+                 : Acore::StringFormat("script map {}", _seed.mapId);
+    std::string result;
+    if (_seed.loadedBefore)
+        result = Acore::StringFormat("{}: the grid was loaded already in phase {}, nothing queued", what, _seed.phase);
+    else
+    {
+        bool const applied = gridLoad ? map.IsGridLoaded(GridCoord(_seed.gridX, _seed.gridY)) : !HoldsSeedScript(map);
+        result = Acore::StringFormat("{}: {} in phase {}, {} in the tail (task {},{}{})", what,
+                                     _seed.queued ? "queued" : "not queued", _seed.phase,
+                                     applied ? "applied" : "not applied", _seed.chunk.column, _seed.chunk.row,
+                                     gridLoad ? (applied ? "; grid loaded" : "; grid not loaded") : "");
+    }
+
+    LOG_INFO("maps", "Map {} chunk seed: {}", map.GetId(), result);
+    _seed = Seed();
+    std::lock_guard<std::mutex> lock(seedMutex);
+    seedResult = result;
+}
 
 void ChunkPass::AddPlayerCell(WorldObject const& player)
 {
@@ -193,6 +417,53 @@ void ChunkPass::Relink(Map& map, ChunkGrid::Chunk chunk)
     map.MoveAllDynamicObjectsInMoveList();
 }
 
+// Unit::ExecuteDelayedUnitRelocationEvent reads around the unit's own position only without shared vision and, for a
+// player, with itself as the seer, no far sight and no cinematic (MC9e review); a player's refresh also loads the
+// grids in its range (Map::LoadGridsInRange), so one with an unloaded grid there refreshes in the tail, after L2
+bool ChunkPass::RefreshesInTask(Map const& map, Unit const& unit, ChunkGrid::Chunk chunk) const
+{
+    if (_handOverAll || unit.FindMap() != &map || unit.HasSharedVision())
+        return false;
+
+    SearchCell const cell = CellOf(Acore::ComputeCellCoord(unit.GetPositionX(), unit.GetPositionY()));
+    if (!Grid::AtMostOutside(cell.x, cell.y, chunk, _offset, RefreshCells))
+        return false;
+
+    Player const* const player = unit.ToPlayer();
+    if (!player)
+        return true;
+
+    if (player->GetSeer() != player || player->GetFarSightDistance() || player->GetCinematicMgr().IsOnCinematic())
+        return false;
+
+    return GridsLoadedAround(map, *player);
+}
+
+// As Map::LoadGridsInRange(*player, MAX_VISIBILITY_DISTANCE), by grid (at most 2 x 2: the radius is below a grid)
+bool ChunkPass::GridsLoadedAround(Map const& map, WorldObject const& player)
+{
+    if (map._mapGridManager.IsGridsFullyLoaded())
+        return true;
+
+    float const x = player.GetPositionX();
+    float const y = player.GetPositionY();
+    if (!Acore::ComputeCellCoord(x, y).IsCoordValid())
+        return true;
+
+    CellArea const area = Cell::CalculateCellArea(x, y, MAX_VISIBILITY_DISTANCE);
+    if (!area)
+        return true;
+
+    for (uint32 gridX = area.low_bound.x_coord / MAX_NUMBER_OF_CELLS;
+         gridX <= area.high_bound.x_coord / MAX_NUMBER_OF_CELLS; ++gridX)
+        for (uint32 gridY = area.low_bound.y_coord / MAX_NUMBER_OF_CELLS;
+             gridY <= area.high_bound.y_coord / MAX_NUMBER_OF_CELLS; ++gridY)
+            if (!map.IsGridLoaded(GridCoord(gridX, gridY)))
+                return false;
+
+    return true;
+}
+
 void ChunkPass::RefreshVisibility(Map& map, ChunkGrid::Chunk chunk, bool sample)
 {
     std::unordered_set<Unit*>& queued = map.i_objectsForDelayedVisibility;
@@ -202,9 +473,7 @@ void ChunkPass::RefreshVisibility(Map& map, ChunkGrid::Chunk chunk, bool sample)
     // The set is drained before a refresh runs, so nothing writes it while it is read
     for (Unit* unit : queued)
     {
-        SearchCell const cell = CellOf(Acore::ComputeCellCoord(unit->GetPositionX(), unit->GetPositionY()));
-        if (!_handOverAll && unit->FindMap() == &map &&
-            Grid::AtMostOutside(cell.x, cell.y, chunk, _offset, RefreshCells))
+        if (RefreshesInTask(map, *unit, chunk))
             _refresh.push_back(unit);
         else
             _visibilityTail.push_back(unit);
@@ -257,13 +526,21 @@ void ChunkPass::EndPass(uint32 mapId)
                       mapId, _counts.world, _counts.tasks, _counts.serial, _counts.real, _mismatches, _passes);
     }
 
+    // L2 ran the queue and no task has run since (design 2.1)
+    if (!_gridLoads.empty() || !_work.empty())
+        LOG_ERROR("maps", "Map {} chunk pass: {} grid loads and {} calls still queued after the tail", mapId,
+                  _gridLoads.size(), _work.size());
+
     // A call on every chunked pass in each row, so "0" is told apart from "no chunked pass"
-    static_assert(LightweightPerf::ChunkVisibilityTail == LightweightPerf::ChunkMismatch + 3);
-    std::array<LightweightPerf::Row, 4> rows{};
+    static_assert(LightweightPerf::ChunkPhaseScriptRun == LightweightPerf::ChunkMismatch + 6);
+    std::array<LightweightPerf::Row, 7> rows{};
     rows[0].Add(mismatch ? 1 : 0);
     rows[1].Add(_counts.playersLeft);
     rows[2].Add(_counts.relinkTail);
     rows[3].Add(_counts.visibilityTail);
+    rows[4].Add(_counts.serialQueued);
+    rows[5].Add(_counts.phaseGridLoads);
+    rows[6].Add(_counts.phaseScripts);
     LightweightPerf::MergeMapRows(mapId, LightweightPerf::ChunkMismatch, rows.data(), rows.size());
 
     // MC.24: the mean over this pass's tasks, then this pass is the previous one
@@ -434,6 +711,7 @@ void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
 
     // H7: every subject in the world to its slice
     pass.BeginAssign();
+    pass.TakeSeed(GetId());
     for (MapRefMgr::iterator itr = m_mapRefMgr.begin(); itr != m_mapRefMgr.end(); ++itr)
     {
         Player* player = itr->GetSource();
@@ -454,13 +732,16 @@ void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
     // The phases: per chunk P-a the bots' sessions, P-b the bots' updates, P-c the listed objects, each in list order,
     // then P-d the relinks and P-e the visibility refresh of what they moved. A session or an update can take a
     // player off the map, so each step skips what is no longer here; nothing leaves the update list in a phase (the
-    // flush rule runs, the removal waits for L6)
+    // flush rule runs, the removal waits for L6). Inside a task this map's grid object loads, RunSerial calls and
+    // immediate script starts wait for the tail (L2, L4)
     uint32 const unseenInterval = sWorld->getIntConfig(CONFIG_MAP_UPDATE_UNSEEN_CREATURE_INTERVAL);
     std::array<LightweightPerf::Row, LightweightPerf::ObjectKindCount> kinds{};
     LightweightPerf::Row* const sampledKinds = sample ? kinds.data() : nullptr;
     auto const onMap = [this](Player const* player) { return player->IsInWorld() && player->FindMap() == this; };
     auto const task = [&](ChunkGrid::Chunk chunk, ChunkPass::Slice const& slice)
     {
+        ReachCounter::PhaseScope const phaseScope;
+        pass.PlantSeed(*this, slice);
         for (Player* player : slice.players)
         {
             if (!onMap(player))
@@ -488,7 +769,7 @@ void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
         clock.Lap(MAP_SECTION_DELAYED_VISIBILITY);
     };
     WallClock::time_point const phasesStart = wallStart();
-    pass.RunPhases(task);
+    pass.RunPhases(*this, task);
     wallEnd(MAP_SECTION_CHUNK_PHASES, phasesStart);
 
     // L1: the serial slice, transports after their passengers (MC.8)
@@ -500,8 +781,13 @@ void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
     if (sample)
         LightweightPerf::RecordObjectKinds(kinds);
 
-    // L3, L4
+    // L2: what the tasks queued, the grid loads first (timed with the moves, whose relinks asked for most of them)
+    pass.ApplySerial(*this);
+    clock.Lap(MAP_SECTION_MOVES);
+
+    // L3, L4 (the scripts the tasks held run here)
     ChunkPass::SendAndScripts(*this, clock);
+    pass.ReportSeed(*this);
 
     // L5: what the tail moved and queued, with what the tasks handed over
     pass.HandBack(*this);
@@ -539,7 +825,23 @@ std::string Map::GetChunkStatus() const
     return status;
 }
 
-bool Map::GetRunningChunkArea(ChunkGrid::Span& /*x*/, ChunkGrid::Span& /*y*/) const { return false; }
+bool Map::GetRunningChunkArea(ChunkGrid::Span& x, ChunkGrid::Span& y) const
+{
+    ChunkPass::RunningTask const* const task = ChunkPass::TaskOn(*this);
+    if (!task)
+        return false;
+
+    task->pass.WidenedArea(task->chunk, x, y);
+    return true;
+}
+
+void Map::RunSerial(std::function<void()> work)
+{
+    if (ChunkPass::RunningTask const* task = ChunkPass::TaskOn(*this))
+        task->pass.QueueWork(std::move(work));
+    else
+        work();
+}
 
 Cell const& Map::CurrentCellOf(MovableMapObject const& obj) { return obj.GetCurrentCell(); }
 

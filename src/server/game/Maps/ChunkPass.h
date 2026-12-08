@@ -23,6 +23,7 @@
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -42,10 +43,11 @@ struct LinkTally;
 
 // A continent's pass in chunk order (map-chunks batch C; MapUpdate.Chunks not 0 on maps 0, 1, 530, 571): Map holds
 // one per continent from its first chunked pass and Map::UpdateChunked (ChunkPass.cpp) runs it. Included by Map.cpp,
-// ChunkPass.cpp and cs_debug.cpp only. Every pass the assign puts each subject in the world in one place: a bot
-// player and a listed object in the slice of its position's chunk, a listed transport in the serial slice (MC.8); a
-// real client's player is only counted, it updates in the head. A task relinks and refreshes what lies near its chunk
-// (P-d, P-e) and hands the rest to the tail (L5). Of a pass only its counts, its task times and the offset are kept.
+// ChunkPass.cpp, MapGridManager.cpp, MapScripts.cpp and cs_debug.cpp only. Every pass the assign puts each subject in
+// the world in one place: a bot player and a listed object in the slice of its position's chunk, a listed transport in
+// the serial slice (MC.8); a real client's player is only counted, it updates in the head. A task relinks and refreshes
+// what lies near its chunk (P-d, P-e) and hands the rest to the tail (L5). Of a pass only its counts, its task times
+// and the offset are kept.
 class ChunkPass
 {
 public:
@@ -77,6 +79,26 @@ public:
         ReachCounter::LinkTally* census = nullptr;
     };
 
+    // The chunk task that runs on this thread (one per task in RunPhases, kept thread-local in ChunkPass.cpp): inside
+    // it, what must run on one thread queues for the tail (MC10a). Only this map's own task counts: a task may reach
+    // another map (a flight's grid preload), which is not in its phases on this thread
+    class RunningTask
+    {
+    public:
+        RunningTask(ChunkPass& pass, Map const& map, ChunkGrid::Chunk chunk, int phase);
+        ~RunningTask();
+        RunningTask(RunningTask const&) = delete;
+        RunningTask& operator=(RunningTask const&) = delete;
+
+        ChunkPass& pass;
+        Map const& map;
+        ChunkGrid::Chunk const chunk;
+        int const phase;
+
+    private:
+        RunningTask const* _previous;
+    };
+
     ChunkPass();
     ChunkPass(ChunkPass const&) = delete;
     ChunkPass& operator=(ChunkPass const&) = delete;
@@ -93,15 +115,44 @@ public:
     void AddObject(WorldObject* object);
 
     // Phases 0 to 3, inside a phase by chunk row, then column: task(chunk, slice) runs once for each chunk with a
-    // subject and is timed into the current table; the slice is then emptied
+    // subject, as the RunningTask of this thread, and is timed into the current table; the slice is then emptied
     template <class Task>
-    void RunPhases(Task&& task);
+    void RunPhases(Map const& map, Task&& task);
+
+    // This map's task running on this thread; none outside the phases or on another map
+    static RunningTask const* TaskOn(Map const& map);
+    // Map::GetRunningChunkArea: the chunk's widened area in search cells
+    void WidenedArea(ChunkGrid::Chunk chunk, ChunkGrid::Span& x, ChunkGrid::Span& y) const;
+    // MC10a, inside one of this map's tasks (else false and nothing queued): Map::EnsureGridLoaded's caller has created
+    // the grid and its objects load in L2 (true; a grid asked twice in a pass loads once). An immediate script start
+    // is held (true): it stays scheduled and L4 runs it
+    static bool QueueGridLoad(Map const& map, uint16 gridX, uint16 gridY);
+    static bool HoldScript(Map const& map);
+    // Map::RunSerial inside one of this map's tasks: L2 runs the work after the grid loads, in arrival order
+    void QueueWork(std::function<void()> work);
+    // Counted only inside one of this map's tasks (expected 0 since MC10a): a load of the map's grid objects and a run
+    // of its script schedule (count_chunk_phase_grid_loaded, count_chunk_phase_script_run)
+    static void NoteGridLoaded(Map const& map);
+    static void NoteScriptRun(Map const& map);
+    // L2, after the transports: the queued grid loads (each with the collision tree's balance), then the queued work
+    void ApplySerial(Map& map);
+
+    // ".debug chunks seed", test only. ArmSeed (console): "gridload" with a grid as Cell::GridX/GridY or "script" on a
+    // map; false for a wrong kind or grid. The map's next chunk-order pass takes it (TakeSeed, at the assign), its
+    // first task performs it (PlantSeed; the script, a gossip close, needs a task with a bot player as its source),
+    // and after L4 ReportSeed stores and logs in which phase it was queued and whether the tail applied it
+    static bool ArmSeed(std::string const& kind, uint32 mapId, uint32 gridX, uint32 gridY);
+    static std::string SeedResult();
+    void TakeSeed(uint32 mapId);
+    void PlantSeed(Map& map, Slice const& slice);
+    void ReportSeed(Map& map);
 
     // P-d: the move lists' entries whose old and new cell lie in the chunk's widened area are relinked; the others
     // go to the tail with their move state unchanged, so one reset or moved again later is still the tail's
     void Relink(Map& map, ChunkGrid::Chunk chunk);
     // P-e: the queued units on this map at most RefreshCells outside the chunk refresh their visibility; the others
-    // go to the tail
+    // go to the tail, and so do those whose refresh reads around another viewpoint (shared vision; a player's seer,
+    // far sight or cinematic) or would load a grid (a player with an unloaded grid in range)
     void RefreshVisibility(Map& map, ChunkGrid::Chunk chunk, bool sample);
 
     // Map::RemovePlayerFromMap: a player that leaves the map while the phases run (count_chunk_player_left)
@@ -152,6 +203,35 @@ private:
         uint32 playersLeft = 0;                                   // players that left the map in the phases
         uint32 relinkTail = 0;                                    // move-list entries the tasks handed over
         uint32 visibilityTail = 0;                                // queued units the tasks handed over
+        uint32 serialQueued = 0;    // grid loads, RunSerial calls and immediate script starts the tasks queued
+        uint32 phaseGridLoads = 0;  // grid object loads inside a task (NoteGridLoaded)
+        uint32 phaseScripts = 0;    // script schedule runs inside a task (NoteScriptRun)
+    };
+
+    struct GridLoad
+    {
+        uint16 x;
+        uint16 y;
+    };
+
+    enum class SeedKind : uint8
+    {
+        None,
+        GridLoad,
+        Script
+    };
+
+    // An armed ".debug chunks seed"; phase -1 until a task performs it
+    struct Seed
+    {
+        SeedKind kind = SeedKind::None;
+        uint32 mapId = 0;
+        uint16 gridX = 0;
+        uint16 gridY = 0;
+        int phase = -1;
+        ChunkGrid::Chunk chunk{};
+        bool loadedBefore = false;  // gridload: the grid was loaded when the task asked for it
+        bool queued = false;        // still pending right after the task's call
     };
 
     static std::size_t IndexOf(ChunkGrid::Chunk chunk)
@@ -165,6 +245,9 @@ private:
     bool RelinksOutside(Map const& map, T const& obj, ChunkGrid::Chunk chunk) const;
     template <class T>
     void HandOver(Map const& map, ChunkGrid::Chunk chunk, std::vector<T*>& moves, std::vector<T*>& tail);
+    bool RefreshesInTask(Map const& map, Unit const& unit, ChunkGrid::Chunk chunk) const;
+    static bool GridsLoadedAround(Map const& map, WorldObject const& player);
+    static bool HoldsSeedScript(Map const& map);
 
     std::vector<Slice> _slices;
     std::vector<WorldObject*> _serial;
@@ -175,6 +258,10 @@ private:
     std::vector<DynamicObject*> _dynamicObjectsTail;
     std::vector<Unit*> _visibilityTail;
     std::vector<Unit*> _refresh;
+    // What the tasks queued for L2 (MC10a)
+    std::vector<GridLoad> _gridLoads;
+    std::vector<std::function<void()>> _work;
+    Seed _seed;
     // Task times (MC.24), one entry per chunk: this pass's and the previous pass's; the mean of the previous pass
     std::vector<TaskTime> _current;
     std::vector<TaskTime> _previous;
@@ -192,7 +279,7 @@ private:
 };
 
 template <class Task>
-void ChunkPass::RunPhases(Task&& task)
+void ChunkPass::RunPhases(Map const& map, Task&& task)
 {
     int const columns = Grid::ChunksPerAxis(_offset.x);
     int const rows = Grid::ChunksPerAxis(_offset.y);
@@ -214,7 +301,10 @@ void ChunkPass::RunPhases(Task&& task)
                 ++chunks;
                 _counts.tasks += static_cast<uint32>(slice.players.size() + slice.objects.size());
                 std::chrono::steady_clock::time_point const start = std::chrono::steady_clock::now();
-                task(chunk, slice);
+                {
+                    RunningTask const running(*this, map, chunk, phase);
+                    task(chunk, slice);
+                }
                 FinishTask(index, std::chrono::steady_clock::now() - start);
                 slice.players.clear();
                 slice.objects.clear();

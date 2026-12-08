@@ -16,12 +16,14 @@
  */
 
 #include "CellImpl.h"
+#include "ChunkPass.h"
 #include "GameTime.h"
 #include "GridNotifiers.h"
 #include "Map.h"
 #include "MapMgr.h"
 #include "ObjectMgr.h"
 #include "Pet.h"
+#include "ReachCounter.h"
 #include "ScriptMgr.h"
 #include "ScriptedCreature.h"
 #include "Transport.h"
@@ -57,8 +59,9 @@ void Map::ScriptsStart(ScriptMapMap const& scripts, uint32 id, Object* source, O
 
         sScriptMgr->IncreaseScheduledScriptsCount();
     }
-    ///- If one of the effects should be immediate, launch the script execution
-    if (/*start &&*/ immedScript && !i_scriptLock)
+    ///- If one of the effects should be immediate, launch the script execution; inside one of this map's chunk tasks
+    ///- it stays scheduled and the tail's run takes it (map-chunks MC10a)
+    if (/*start &&*/ immedScript && !i_scriptLock && !ChunkPass::HoldScript(*this))
     {
         i_scriptLock = true;
         ScriptsProcess();
@@ -85,8 +88,9 @@ void Map::ScriptCommandStart(ScriptInfo const& script, uint32 delay, Object* sou
 
     sScriptMgr->IncreaseScheduledScriptsCount();
 
-    ///- If effects should be immediate, launch the script execution
-    if (delay == 0 && !i_scriptLock)
+    ///- If effects should be immediate, launch the script execution; inside one of this map's chunk tasks it stays
+    ///- scheduled and the tail's run takes it (map-chunks MC10a)
+    if (delay == 0 && !i_scriptLock && !ChunkPass::HoldScript(*this))
     {
         i_scriptLock = true;
         ScriptsProcess();
@@ -278,6 +282,9 @@ void Map::ScriptsProcess()
 {
     if (m_scriptSchedule.empty())
         return;
+
+    ReachCounter::Shared(ReachCounter::SharedScriptRun);
+    ChunkPass::NoteScriptRun(*this);
 
     ///- Process overdue queued scripts
     ScriptScheduleMap::iterator iter = m_scriptSchedule.begin();

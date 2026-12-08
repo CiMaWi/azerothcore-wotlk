@@ -1,4 +1,5 @@
 #include "MapGridManager.h"
+#include "ChunkPass.h"
 #include "GridObjectLoader.h"
 #include "GridTerrainLoader.h"
 #include "ReachCounter.h"
@@ -40,6 +41,7 @@ bool MapGridManager::LoadGrid(uint16 const x, uint16 const y)
         return false;
 
     ReachCounter::Shared(ReachCounter::SharedGridLoaded);
+    ChunkPass::NoteGridLoaded(*_map);
 
     // Must mark as loaded first, as GridObjectLoader spawning objects can attempt to recursively load the grid
     grid->SetObjectDataLoaded();

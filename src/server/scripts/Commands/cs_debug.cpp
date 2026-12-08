@@ -106,7 +106,8 @@ public:
         {
             { "status",         HandleDebugChunksStatusCommand,        rbac::RBAC_PERM_COMMAND_DEBUG_INFO,     Console::Yes},
             { "tasks",          HandleDebugChunksTasksCommand,         rbac::RBAC_PERM_COMMAND_DEBUG_INFO,     Console::Yes},
-            { "handover",       HandleDebugChunksHandoverCommand,      rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes}
+            { "handover",       HandleDebugChunksHandoverCommand,      rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "seed",           HandleDebugChunksSeedCommand,          rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes}
         };
         static ChatCommandTable debugCommandTable =
         {
@@ -1300,6 +1301,31 @@ public:
 
         ChunkPass::SetHandOverAll(mode == "all");
         handler->PSendSysMessage("chunks handover: {}", mode);
+        return true;
+    }
+
+    // Test only (MC10a): "gridload <map> <gridX> <gridY>" (the grid as .gps prints it) or "script <map>" arms one
+    // action that the first task of the map's next chunk-order pass performs: it asks for the grid or starts an
+    // immediate script, which must wait for the tail. Without arguments the last result, e.g. "gridload map 0 grid
+    // 30,40: queued in phase 1, applied in the tail (task 3,2; grid loaded)"; until a pass reports, "armed ..."
+    static bool HandleDebugChunksSeedCommand(ChatHandler* handler, Optional<std::string> kind, Optional<uint32> mapId,
+                                             Optional<uint32> gridX, Optional<uint32> gridY)
+    {
+        if (!kind)
+        {
+            handler->PSendSysMessage("chunks seed: {}", ChunkPass::SeedResult());
+            return true;
+        }
+
+        bool const gridLoad = *kind == "gridload";
+        if (!mapId || (gridLoad && (!gridX || !gridY)) ||
+            !ChunkPass::ArmSeed(*kind, *mapId, gridX.value_or(0), gridY.value_or(0)))
+        {
+            handler->SendSysMessage("chunks seed: gridload <map> <gridX> <gridY> | script <map>");
+            return false;
+        }
+
+        handler->PSendSysMessage("chunks seed: {}", ChunkPass::SeedResult());
         return true;
     }
 

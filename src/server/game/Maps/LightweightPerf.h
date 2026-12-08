@@ -140,6 +140,11 @@ enum MapRow : std::size_t
     ChunkPlayerLeft,
     ChunkRelinkTail,
     ChunkVisibilityTail,
+    // One call per chunked pass each (MC10a), total = the grid loads, RunSerial calls and immediate script starts the
+    // tasks queued for the tail, and the grid object loads and script schedule runs inside a task (expected 0)
+    ChunkSerialQueued,
+    ChunkPhaseGridLoaded,
+    ChunkPhaseScriptRun,
     // Pair counters per ReachCounter::Site (calls = lookups made while a subject updates, total = far ones)
     ReachRows,
     // Census per ReachCounter link family (calls = links seen, total = far ones, maximum = farthest far one in yd)

@@ -192,7 +192,14 @@ void Map::EnsureGridCreated(GridCoord const& gridCoord)
 
 bool Map::EnsureGridLoaded(Cell const& cell)
 {
-    EnsureGridCreated(GridCoord(cell.GridX(), cell.GridY()));
+    GridCoord const grid(cell.GridX(), cell.GridY());
+    EnsureGridCreated(grid);
+
+    // Inside one of this map's chunk tasks an unloaded grid's objects load in the tail (map-chunks MC10a); the grid
+    // exists, so the caller's own object enters its cell now
+    if (!IsGridLoaded(grid) &&
+        ChunkPass::QueueGridLoad(*this, static_cast<uint16>(grid.x_coord), static_cast<uint16>(grid.y_coord)))
+        return false;
 
     if (_mapGridManager.LoadGrid(cell.GridX(), cell.GridY()))
     {
@@ -1000,8 +1007,6 @@ ZoneWideVisibleWorldObjectsSet const* Map::GetZoneWideVisibleWorldObjectsForZone
 
     return &itr->second;
 }
-
-void Map::RunSerial(std::function<void()> work) { work(); }
 
 void Map::QueueDelayedVisibility(Unit* unit) { i_objectsForDelayedVisibility.insert(unit); }
 
