@@ -54,7 +54,7 @@ constexpr std::size_t ReachSiteCount = 11;
 // ReachCounter::LinkFamilyMax (core and registered families), checked there
 constexpr std::size_t LinkFamilyCount = 32;
 // ReachCounter::SharedCount, checked there
-constexpr std::size_t SharedMemberCount = 13;
+constexpr std::size_t SharedMemberCount = 18;
 
 // Why a non-player object is on a map's update list: the first reason that holds, in this order. Seen: a player
 // has it in view. Cell: a player's marked cells cover it, but no player sees it. The reasons after those keep an

@@ -18,6 +18,7 @@
 #ifndef AZEROTHCORE_REACH_COUNTER_H
 #define AZEROTHCORE_REACH_COUNTER_H
 
+#include "ChunkGrid.h"
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -36,10 +37,11 @@ class WorldObject;
 // Option MapUpdate.ReachCounter; off, a lookup tests one flag.
 namespace ReachCounter
 {
-// The reach around the subject's search cell, in cells (8 x 66.67 = 533.33 yd)
-constexpr int ReachCells = 8;
+// The reach around the subject's search cell, in cells (8 x 66.67 = 533.33 yd): the chunk grid's (MC.10)
+constexpr int ReachCells = ChunkGrid::Default::Reach;
 
 // Out of reach: the two positions' search cells (GridDefines.h) are more than ReachCells apart in x or in y
+// (ChunkGrid::Default::Far)
 bool Far(WorldObject const& subject, WorldObject const& other);
 
 // The leaf lookups: a wrapper that delegates to one of them is counted there only
@@ -101,6 +103,25 @@ private:
     bool _on = false;
 };
 
+// A chunk phase's task runs on this thread (map-chunks: MC10a opens it around a task of a phase, off the serial
+// head and tail). Scopes nest; with none open PhaseOpen is false. It holds whether the counter is on or off.
+class PhaseScope
+{
+public:
+    PhaseScope() : _previous(Enter()) { }
+    ~PhaseScope() { Leave(_previous); }
+    PhaseScope(PhaseScope const&) = delete;
+    PhaseScope& operator=(PhaseScope const&) = delete;
+
+private:
+    static bool Enter();
+    static void Leave(bool previous);
+
+    bool _previous;
+};
+
+bool PhaseOpen();
+
 // The entity whose update makes the lookups. Scopes nest: an inner one names its subject until it ends. Without
 // a task scope on this thread it does nothing.
 class Scope
@@ -149,6 +170,12 @@ enum SharedMember : std::size_t
     SharedGridLoaded,        // MapGridManager::LoadGrid when it loads
     SharedCollisionRebuild,  // BIHWrap::balance when it rebuilds (the map's dynamic collision tree)
     SharedPathSearch,        // PathGenerator::CalculatePath on the map's own nav mesh query
+    // Batch C2: the writes a phase hands to the tail (MC10a, MC10b add the call sites; until then they count nothing)
+    SharedPoolStep,          // a pool's spawn step (PoolMgr)
+    SharedSpawnGroup,        // a spawn group's spawn or despawn
+    SharedZoneWideList,      // a change of the map's zone-wide visible list
+    SharedScriptRun,         // a run of the map's script schedule (ScriptsProcess)
+    SharedDeferredSpawn,     // a spawn the phase hands to the tail
     SharedCount
 };
 

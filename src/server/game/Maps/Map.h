@@ -19,6 +19,7 @@
 #define ACORE_MAP_H
 
 #include "Cell.h"
+#include "ChunkGrid.h"
 #include "DBCStructure.h"
 #include "DataMap.h"
 #include "Define.h"
@@ -41,10 +42,12 @@
 #include "Timer.h"
 #include "GridTerrainData.h"
 #include <bitset>
+#include <functional>
 #include <list>
 #include <memory>
 #include <set>
 #include <shared_mutex>
+#include <string>
 
 class Unit;
 class WorldPacket;
@@ -58,6 +61,14 @@ class TempSummon;
 class Player;
 class CreatureGroup;
 struct ScriptInfo;
+class ChunkPass;
+class MapSectionClock;
+class MovableMapObject;
+class UpdatableMapObject;
+namespace LightweightPerf
+{
+struct Row;
+}
 struct ScriptAction;
 struct Position;
 class Battleground;
@@ -169,6 +180,7 @@ class Map : public GridRefMgr<MapGridType>
 {
     friend class MapReference;
     friend class GridObjectLoader;
+    friend class ChunkPass;
 public:
     Map(uint32 id, uint32 InstanceId, uint8 SpawnMode, Map* _parent = nullptr);
     ~Map() override;
@@ -197,6 +209,15 @@ public:
     void MarkNearbyCellsOf(WorldObject* obj);
 
     virtual void Update(const uint32, const uint32, bool thread = true);
+
+    // MapUpdate.Chunks as this map's last pass read it; 0 on every map but the four continents (map-chunks MC.12)
+    [[nodiscard]] uint32 GetChunksSwitch() const { return _chunksSwitch; }
+    // This map's line of ".debug chunks status"
+    [[nodiscard]] std::string GetChunkStatus() const;
+    // The running chunk task's widened area in search cells; no task running: false
+    bool GetRunningChunkArea(ChunkGrid::Span& x, ChunkGrid::Span& y) const;
+    // Work that must not run inside a chunk task: the tail runs it (map-chunks MC10a); until then it runs at once
+    void RunSerial(std::function<void()> work);
 
     [[nodiscard]] float GetVisibilityRange() const { return m_VisibleDistance; }
     void SetVisibilityRange(float range) { m_VisibleDistance = range; }
@@ -237,7 +258,7 @@ public:
     [[nodiscard]] Map const* GetParent() const { return m_parentMap; }
 
     // pussywizard:
-    std::unordered_set<Unit*> i_objectsForDelayedVisibility;
+    void QueueDelayedVisibility(Unit* unit);
     void HandleDelayedVisibility();
 
     // some calls like isInWater should not use vmaps due to processor power
@@ -650,6 +671,22 @@ private:
     void DeleteFromWorld(T*);
 
     void UpdateNonPlayerObjects(uint32 const diff);
+    // Today's pass in list order: MapUpdate.Chunks 0, and every map but the four continents
+    void UpdateWhole(uint32 const t_diff, uint32 const s_diff);
+    // A continent's pass in chunk order (ChunkPass.cpp)
+    void UpdateChunked(uint32 const t_diff, uint32 const s_diff);
+    // The per-subject bodies both orders share: a player's update (its session before, the marking after are the
+    // caller's) and a listed object's (recheck: the pass that rechecks the list; kinds: the sample's time per kind,
+    // null when the pass is not sampled; removing it from the list is the caller's)
+    void UpdatePlayerSubject(Player* player, uint32 const s_diff, bool const sample, ReachCounter::LinkTally* census,
+                             MapSectionClock& clock);
+    void UpdateObjectSubject(WorldObject* obj, uint32 const diff, uint32 const unseenInterval,
+                             ReachCounter::LinkTally* census, bool const recheck, LightweightPerf::Row* kinds);
+    // What ChunkPass reads of an object that opens it to Map only: the cell it is linked in, its
+    // MapObjectCellMoveState, its UpdatableMapObject::UpdateState
+    static Cell const& CurrentCellOf(MovableMapObject const& obj);
+    static uint8 MoveStateOf(MovableMapObject const& obj);
+    static uint8 UpdateStateOf(UpdatableMapObject const& obj);
 
     void _AddObjectToUpdateList(WorldObject* obj);
     void _RemoveObjectFromUpdateList(WorldObject* obj);
@@ -715,6 +752,10 @@ private:
     PendingAddUpdatableObjectList _pendingAddUpdatableObjectList;
     IntervalTimer _updatableObjectListRecheckTimer;
     ZoneWideVisibleWorldObjectsMap _zoneWideVisibleWorldObjectsMap;
+    std::unordered_set<Unit*> i_objectsForDelayedVisibility;
+    // A continent's chunk order, made at its first chunked pass (destroyed in ~Map, where the type is complete)
+    std::unique_ptr<ChunkPass> _chunkPass;
+    uint32 _chunksSwitch = 0;
 
     TimeTrackerSmall _redirectKickTimer;
     TimeTrackerSmall _lastAnnounceRedirectKickTimer;

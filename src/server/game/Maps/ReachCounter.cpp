@@ -107,7 +107,12 @@ constexpr char const* SharedNames[] = {"shared_object_store_insert",
                                        "shared_grid_created",
                                        "shared_grid_loaded",
                                        "shared_collision_rebuild",
-                                       "shared_path_search"};
+                                       "shared_path_search",
+                                       "shared_pool_step",
+                                       "shared_spawn_group",
+                                       "shared_zone_wide_list",
+                                       "shared_script_run",
+                                       "shared_deferred_spawn"};
 static_assert(std::size(SharedNames) == SharedCount);
 static_assert(SharedCount == LightweightPerf::SharedMemberCount);
 static_assert(LightweightPerf::PacketFar == LightweightPerf::SharedRows + SharedCount);
@@ -215,6 +220,8 @@ struct Buffer
 thread_local Buffer taskBuffer;
 thread_local Buffer* currentTask = nullptr;
 thread_local WorldObject const* currentSubject = nullptr;
+// A chunk phase's task runs on this thread (PhaseScope)
+thread_local bool phaseOpen = false;
 
 // Module families and walkers: written at module init before the first map update, published by the counts; read
 // by the census and the snapshot
@@ -433,10 +440,20 @@ bool Far(WorldObject const& subject, WorldObject const& other)
 {
     CellCoord const from = Acore::ComputeCellCoord(subject.GetPositionX(), subject.GetPositionY());
     CellCoord const to = Acore::ComputeCellCoord(other.GetPositionX(), other.GetPositionY());
-    int const dx = static_cast<int>(to.x_coord) - static_cast<int>(from.x_coord);
-    int const dy = static_cast<int>(to.y_coord) - static_cast<int>(from.y_coord);
-    return std::abs(dx) > ReachCells || std::abs(dy) > ReachCells;
+    return ChunkGrid::Default::Far(static_cast<int>(from.x_coord), static_cast<int>(from.y_coord),
+                                   static_cast<int>(to.x_coord), static_cast<int>(to.y_coord));
 }
+
+bool PhaseScope::Enter()
+{
+    bool const previous = phaseOpen;
+    phaseOpen = true;
+    return previous;
+}
+
+void PhaseScope::Leave(bool previous) { phaseOpen = previous; }
+
+bool PhaseOpen() { return phaseOpen; }
 
 void Configure(bool on)
 {

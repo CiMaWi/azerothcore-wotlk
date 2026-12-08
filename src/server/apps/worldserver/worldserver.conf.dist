@@ -1394,6 +1394,19 @@ MapUpdate.UnseenCreatureInterval = 1000
 MapUpdate.ReachCounter = 1
 
 #
+#    MapUpdate.Chunks
+#        Description: The order in which maps 0, 1, 530 and 571 update their players and objects.
+#                     Every map reads it at the start of its update; other maps always keep the
+#                     list order. ".debug chunks status" prints what each continent last read.
+#                     Reloadable.
+#        Default:     0 - (List order: every player, then every listed object)
+#                     1 - (Chunk order on one thread)
+#                     N - (At most N threads on one phase of a map; runs as 1 until a later
+#                          step adds the threads)
+
+MapUpdate.Chunks = 0
+
+#
 #    MoveMaps.Enable
 #        Description: Enable/Disable pathfinding using mmaps - recommended.
 #        Default:     0 - (Disabled)

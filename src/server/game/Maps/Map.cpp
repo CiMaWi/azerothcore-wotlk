@@ -19,6 +19,7 @@
 #include "Battleground.h"
 #include "CellImpl.h"
 #include "Chat.h"
+#include "ChunkPass.h"
 #include "CreatureGroups.h"
 #include "DisableMgr.h"
 #include "DynamicTree.h"
@@ -494,6 +495,16 @@ static void SampleDelayedVisibility(std::unordered_set<Unit*>& movers)
 
 void Map::Update(const uint32 t_diff, const uint32 s_diff, bool  /*thread*/)
 {
+    // MapUpdate.Chunks, read once at the start of the pass; only the four continents run in chunks (MC.12)
+    _chunksSwitch = ReachCounter::CountsMap(this) ? sWorld->getIntConfig(CONFIG_MAP_UPDATE_CHUNKS) : 0;
+    if (_chunksSwitch)
+        UpdateChunked(t_diff, s_diff);
+    else
+        UpdateWhole(t_diff, s_diff);
+}
+
+void Map::UpdateWhole(uint32 const t_diff, uint32 const s_diff)
+{
     // Off, or on a map other than the four continents, the reach scopes below cost a flag test
     ReachCounter::TaskScope reachTask(this);
     // The pass that rechecks the update list is the perf sample (below): known here, before the timer moves, so the
@@ -564,17 +575,7 @@ void Map::Update(const uint32 t_diff, const uint32 s_diff, bool  /*thread*/)
         if (!player || !player->IsInWorld())
             continue;
 
-        {
-            LightweightPerf::UnitScope scope(sample,
-                                             player->IsInCombat() ? LightweightPerf::PlayerFight
-                                                                  : LightweightPerf::PlayerIdle);
-            ReachCounter::Scope reach(player);
-            player->Update(s_diff);
-        }
-        if (census)
-            ReachCounter::Census(*player, ReachCounter::LinkAction::Count, *census);
-        ++mapSectionStats.playerUpdates;
-        clock.Lap(MAP_SECTION_PLAYER_UPDATE);
+        UpdatePlayerSubject(player, s_diff, sample, census, clock);
 
         if (_updatableObjectListRecheckTimer.Passed())
         {
@@ -636,6 +637,22 @@ void Map::Update(const uint32 t_diff, const uint32 s_diff, bool  /*thread*/)
         METRIC_TAG("map_instanceid", std::to_string(GetInstanceId())));
 
     SendMapSectionStats(GetId(), players);
+}
+
+void Map::UpdatePlayerSubject(Player* player, uint32 const s_diff, bool const sample, ReachCounter::LinkTally* census,
+                              MapSectionClock& clock)
+{
+    {
+        LightweightPerf::UnitScope scope(sample,
+                                         player->IsInCombat() ? LightweightPerf::PlayerFight
+                                                              : LightweightPerf::PlayerIdle);
+        ReachCounter::Scope reach(player);
+        player->Update(s_diff);
+    }
+    if (census)
+        ReachCounter::Census(*player, ReachCounter::LinkAction::Count, *census);
+    ++mapSectionStats.playerUpdates;
+    clock.Lap(MAP_SECTION_PLAYER_UPDATE);
 }
 
 // Files an object of the update list under the reason that keeps it there, for the perf sample. The reasons are
@@ -707,6 +724,63 @@ bool Map::TakeUpdateDiff(WorldObject* obj, uint32 diff, uint32 unseenInterval, u
     return false;
 }
 
+// The two kinds of pass differ: the recheck pass (the perf sample) opens the reach scope before the diff is taken,
+// flushes the time a creature that leaves the list has gathered and times the update by kind; the others open the
+// scope around the update only
+void Map::UpdateObjectSubject(WorldObject* obj, uint32 const diff, uint32 const unseenInterval,
+                              ReachCounter::LinkTally* census, bool const recheck, LightweightPerf::Row* kinds)
+{
+    if (census)
+        if (Unit* unit = obj->ToUnit())
+            ReachCounter::Census(*unit, ReachCounter::LinkAction::Count, *census);
+
+    uint32 updateDiff = 0;
+    if (!recheck)
+    {
+        if (TakeUpdateDiff(obj, diff, unseenInterval, updateDiff))
+        {
+            ReachCounter::Scope reach(obj);
+            obj->Update(updateDiff);
+        }
+        return;
+    }
+
+    ReachCounter::Scope reach(obj);
+    bool updated = TakeUpdateDiff(obj, diff, unseenInterval, updateDiff);
+    // A creature that leaves the list first gets the time it gathered on it (interval 0: all it has)
+    if (!updated && !obj->IsUpdateNeeded())
+        updated = TakeUpdateDiff(obj, 0, 0, updateDiff);
+
+    // The sample times updated objects only, so it shows what the skipped ones no longer cost
+    if (updated && kinds)
+    {
+        // An object's current cell is open to Map only
+        auto const cellMarked = [this](WorldObject* listed)
+        {
+            if (Creature* creature = listed->ToCreature())
+                return isCellMarked(creature->GetCurrentCell().GetCellCoord().GetId());
+            if (GameObject* gameObject = listed->ToGameObject())
+                return isCellMarked(gameObject->GetCurrentCell().GetCellCoord().GetId());
+            return false;
+        };
+        LightweightPerf::ObjectKind const kind = ObjectKindOf(obj, cellMarked(obj));
+        auto const start = std::chrono::steady_clock::now();
+        if (kind == LightweightPerf::CreatureSeen)
+        {
+            LightweightPerf::UnitScope scope(true, obj->ToCreature()->IsInCombat()
+                                                       ? LightweightPerf::CreatureFight
+                                                       : LightweightPerf::CreatureIdle);
+            obj->Update(updateDiff);
+        }
+        else
+            obj->Update(updateDiff);
+        kinds[kind].Add(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - start).count());
+    }
+    else if (updated)
+        obj->Update(updateDiff);
+}
+
 void Map::UpdateNonPlayerObjects(uint32 const diff)
 {
     uint32 const unseenInterval = sWorld->getIntConfig(CONFIG_MAP_UPDATE_UNSEEN_CREATURE_INTERVAL);
@@ -721,15 +795,6 @@ void Map::UpdateNonPlayerObjects(uint32 const diff)
         // 30 s costs nothing
         bool const sampled = LightweightPerf::MapTimed();
         ReachCounter::LinkTally* const census = ReachCounter::CensusDue(sampled) ? ReachCounter::TaskTally() : nullptr;
-        // An object's current cell is open to Map only
-        auto const cellMarked = [this](WorldObject* obj)
-        {
-            if (Creature* creature = obj->ToCreature())
-                return isCellMarked(creature->GetCurrentCell().GetCellCoord().GetId());
-            if (GameObject* gameObject = obj->ToGameObject())
-                return isCellMarked(gameObject->GetCurrentCell().GetCellCoord().GetId());
-            return false;
-        };
         std::array<LightweightPerf::Row, LightweightPerf::ObjectKindCount> kinds{};
         for (uint32 i = 0; i < _updatableObjectList.size();)
         {
@@ -740,36 +805,7 @@ void Map::UpdateNonPlayerObjects(uint32 const diff)
                 continue;
             }
 
-            if (census)
-                if (Unit* unit = obj->ToUnit())
-                    ReachCounter::Census(*unit, ReachCounter::LinkAction::Count, *census);
-
-            uint32 updateDiff = 0;
-            ReachCounter::Scope reach(obj);
-            bool updated = TakeUpdateDiff(obj, diff, unseenInterval, updateDiff);
-            // A creature that leaves the list first gets the time it gathered on it (interval 0: all it has)
-            if (!updated && !obj->IsUpdateNeeded())
-                updated = TakeUpdateDiff(obj, 0, 0, updateDiff);
-
-            // The sample times updated objects only, so it shows what the skipped ones no longer cost
-            if (updated && sampled)
-            {
-                LightweightPerf::ObjectKind const kind = ObjectKindOf(obj, cellMarked(obj));
-                auto const start = std::chrono::steady_clock::now();
-                if (kind == LightweightPerf::CreatureSeen)
-                {
-                    LightweightPerf::UnitScope scope(true, obj->ToCreature()->IsInCombat()
-                                                               ? LightweightPerf::CreatureFight
-                                                               : LightweightPerf::CreatureIdle);
-                    obj->Update(updateDiff);
-                }
-                else
-                    obj->Update(updateDiff);
-                kinds[kind].Add(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    std::chrono::steady_clock::now() - start).count());
-            }
-            else if (updated)
-                obj->Update(updateDiff);
+            UpdateObjectSubject(obj, diff, unseenInterval, census, true, sampled ? kinds.data() : nullptr);
 
             if (!obj->IsUpdateNeeded())
             {
@@ -793,16 +829,7 @@ void Map::UpdateNonPlayerObjects(uint32 const diff)
             if (!obj->IsInWorld())
                 continue;
 
-            if (census)
-                if (Unit* unit = obj->ToUnit())
-                    ReachCounter::Census(*unit, ReachCounter::LinkAction::Count, *census);
-
-            uint32 updateDiff = 0;
-            if (TakeUpdateDiff(obj, diff, unseenInterval, updateDiff))
-            {
-                ReachCounter::Scope reach(obj);
-                obj->Update(updateDiff);
-            }
+            UpdateObjectSubject(obj, diff, unseenInterval, census, false, nullptr);
         }
     }
 }
@@ -929,6 +956,10 @@ ZoneWideVisibleWorldObjectsSet const* Map::GetZoneWideVisibleWorldObjectsForZone
 
     return &itr->second;
 }
+
+void Map::RunSerial(std::function<void()> work) { work(); }
+
+void Map::QueueDelayedVisibility(Unit* unit) { i_objectsForDelayedVisibility.insert(unit); }
 
 void Map::HandleDelayedVisibility()
 {

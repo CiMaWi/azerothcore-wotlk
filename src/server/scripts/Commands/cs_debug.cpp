@@ -101,6 +101,10 @@ public:
             { "shared",         HandleDebugReachSharedCommand,         rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "test",           HandleDebugReachTestCommand,           rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes}
         };
+        static ChatCommandTable debugChunksCommandTable =
+        {
+            { "status",         HandleDebugChunksStatusCommand,        rbac::RBAC_PERM_COMMAND_DEBUG_INFO,     Console::Yes}
+        };
         static ChatCommandTable debugCommandTable =
         {
             { "setbit",         HandleDebugSet32BitCommand,            rbac::RBAC_PERM_COMMAND_DEBUG,          Console::No },
@@ -111,6 +115,7 @@ public:
             { "anim",           HandleDebugAnimCommand,                rbac::RBAC_PERM_COMMAND_DEBUG_COSMETIC, Console::No },
             { "arena",          HandleDebugArenaCommand,               rbac::RBAC_PERM_COMMAND_DEBUG,          Console::No },
             { "bg",             HandleDebugBattlegroundCommand,        rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "chunks",         debugChunksCommandTable },
             { "cooldown",       HandleDebugCooldownCommand,            rbac::RBAC_PERM_COMMAND_DEBUG,          Console::No },
             { "getitemstate",   HandleDebugGetItemStateCommand,        rbac::RBAC_PERM_COMMAND_DEBUG_INFO,     Console::No },
             { "lootrecipient",  HandleDebugGetLootRecipientCommand,    rbac::RBAC_PERM_COMMAND_DEBUG_INFO,     Console::No },
@@ -1228,6 +1233,28 @@ public:
 
         handler->PSendSysMessage("Playing emote {}", EnumUtils::ToConstant(emote));
 
+        return true;
+    }
+
+    // Per continent (maps 0, 1, 530, 571) the MapUpdate.Chunks value its last pass read; other maps keep the list
+    // order. A continent not loaded has no line
+    static bool HandleDebugChunksStatusCommand(ChatHandler* handler)
+    {
+        std::vector<std::pair<uint32, std::string>> lines;
+        sMapMgr->DoForAllMaps([&lines](Map* map)
+        {
+            if (ReachCounter::CountsMap(map))
+                lines.emplace_back(map->GetId(), map->GetChunkStatus());
+        });
+        if (lines.empty())
+        {
+            handler->SendSysMessage("chunks status: no continent loaded");
+            return true;
+        }
+
+        std::sort(lines.begin(), lines.end());
+        for (std::pair<uint32, std::string> const& line : lines)
+            handler->PSendSysMessage("chunks status: {}", line.second);
         return true;
     }
 
