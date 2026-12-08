@@ -159,6 +159,7 @@ void RandomMovementGenerator<Creature>::_setRandomLocation(Creature* creature)
             if (_pathGenerator->IsCornerUnit())
                 _pathGenerator->SetPathLengthLimit(creature->GetExactDist(x, y, levelZ) * MAX_PATH_LENGHT_FACTOR);
 
+            _pathGenerator->SetCaller(Acore::CornerPath::Caller::RandomWalk);
             bool result = _pathGenerator->CalculatePath(x, y, levelZ, false);
             if (result && !(_pathGenerator->GetPathType() & PATHFIND_NOPATH))
             {

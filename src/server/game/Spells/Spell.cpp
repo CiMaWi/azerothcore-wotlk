@@ -6500,6 +6500,7 @@ SpellCastResult Spell::CheckCast(bool strict, uint32* /*param1*/, uint32* /*para
 
                         m_preGeneratedPath = std::make_unique<PathGenerator>(unitCaster);
                         m_preGeneratedPath->SetPathLengthLimit(range);
+                        m_preGeneratedPath->SetCaller(Acore::CornerPath::Caller::Charge);
 
                         float destX = target->GetPositionX();
                         float destY = target->GetPositionY();
