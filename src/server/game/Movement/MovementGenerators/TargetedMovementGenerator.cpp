@@ -16,6 +16,7 @@
  */
 
 #include "TargetedMovementGenerator.h"
+#include "ChaseDestination.h"
 #include "Creature.h"
 #include "CreatureAI.h"
 #include "MoveSplineInit.h"
@@ -398,6 +399,14 @@ bool ChaseMovementGenerator<T>::DoUpdate(T* owner, uint32 time_diff)
                 // otherwise, we fall back to nearpoint finding
                 target->GetNearPoint(owner, x, y, z, (moveToward ? maxTarget : minTarget) - chaseRange - additionalRange, 0, angle ? target->ToAbsoluteAngle(angle->RelativeAngle) : target->GetAngle(owner));
                 shortenPath = false;
+
+                // a near point on another level than the victim's (over a drop) is not asked: the victim is, as above
+                // (ChaseDestination.h, pathing PA159)
+                if (!Acore::Chase::UsesNearPoint(z, target->GetPositionZ(), maxTarget, owner->CanFly()))
+                {
+                    target->GetPosition(x, y, z);
+                    shortenPath = true;
+                }
             }
 
             bool walk = false;
