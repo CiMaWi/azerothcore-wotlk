@@ -46,6 +46,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <fstream>
 #include <map>
 #include <mutex>
@@ -428,6 +429,15 @@ void WriteCells(Buffer const& buffer, std::uint64_t passNs, std::uint64_t taskNs
 }
 }  // namespace
 
+bool Far(WorldObject const& subject, WorldObject const& other)
+{
+    CellCoord const from = Acore::ComputeCellCoord(subject.GetPositionX(), subject.GetPositionY());
+    CellCoord const to = Acore::ComputeCellCoord(other.GetPositionX(), other.GetPositionY());
+    int const dx = static_cast<int>(to.x_coord) - static_cast<int>(from.x_coord);
+    int const dy = static_cast<int>(to.y_coord) - static_cast<int>(from.y_coord);
+    return std::abs(dx) > ReachCells || std::abs(dy) > ReachCells;
+}
+
 void Configure(bool on)
 {
     // Set at the first configuration, before any map update, and never changed after: map threads read it unlocked
@@ -463,16 +473,13 @@ void Record(Site site, WorldObject const* found)
 
     ++task->calls[site];
     // A player from the global store may be on another map: only one on this task's map can be far
-    if (!found || found->FindMap() != task->map)
-        return;
-
-    float const dx = found->GetPositionX() - subject->GetPositionX();
-    float const dy = found->GetPositionY() - subject->GetPositionY();
-    float const squared = dx * dx + dy * dy;
-    if (squared <= Cutoff * Cutoff)
+    if (!found || found->FindMap() != task->map || !Far(*subject, *found))
         return;
 
     ++task->distant[site];
+    float const dx = found->GetPositionX() - subject->GetPositionX();
+    float const dy = found->GetPositionY() - subject->GetPositionY();
+    float const squared = dx * dx + dy * dy;
     Hit hit;
     hit.site = site;
 #ifdef _WIN32
@@ -511,16 +518,13 @@ void RecordPacket(Player const* target, std::uint32_t opcode)
 
     ++task->packets;
     // A player on another map (or between maps) is no reach
-    if (target->FindMap() != task->map)
-        return;
-
-    float const dx = target->GetPositionX() - subject->GetPositionX();
-    float const dy = target->GetPositionY() - subject->GetPositionY();
-    float const squared = dx * dx + dy * dy;
-    if (squared <= Cutoff * Cutoff)
+    if (target->FindMap() != task->map || !Far(*subject, *target))
         return;
 
     ++task->packetsFar;
+    float const dx = target->GetPositionX() - subject->GetPositionX();
+    float const dy = target->GetPositionY() - subject->GetPositionY();
+    float const squared = dx * dx + dy * dy;
     Hit hit;
     hit.site = SitePacketFar;
     hit.opcode = opcode;
@@ -697,6 +701,10 @@ void Scope::Leave(WorldObject const* previous)
 
 void SampleCells()
 {
+    // Off (the start): no clock per cell and chunk-times.csv is not opened
+    if (!cellsOn.load(std::memory_order_relaxed))
+        return;
+
     Buffer* const task = currentTask;
     if (!task || task->sampling || task->depth)
         return;
@@ -736,6 +744,10 @@ std::uint64_t TaskPackets(bool farOnly)
 std::atomic<bool> censusOn{false};
 
 void SetCensus(bool on) { censusOn.store(on, std::memory_order_relaxed); }
+
+std::atomic<bool> cellsOn{false};
+
+void SetCells(bool on) { cellsOn.store(on, std::memory_order_relaxed); }
 
 LinkTally* TaskTally()
 {
@@ -794,14 +806,13 @@ void CountLink(LinkTally& tally, std::size_t family, WorldObject const& subject,
         return;
 
     ++tally.seen[family];
-    float const dx = other->GetPositionX() - subject.GetPositionX();
-    float const dy = other->GetPositionY() - subject.GetPositionY();
-    float const squared = dx * dx + dy * dy;
-    if (squared <= Cutoff * Cutoff)
+    if (!Far(subject, *other))
         return;
 
     ++tally.distant[family];
-    tally.farthest[family] = std::max(tally.farthest[family], std::sqrt(squared));
+    float const dx = other->GetPositionX() - subject.GetPositionX();
+    float const dy = other->GetPositionY() - subject.GetPositionY();
+    tally.farthest[family] = std::max(tally.farthest[family], std::sqrt(dx * dx + dy * dy));
 }
 
 void Census(Unit& unit, LinkAction action, LinkTally& tally)
@@ -1015,8 +1026,9 @@ std::vector<std::string> Report(std::size_t top, std::string const& tsvPath)
                         : Acore::StringFormat("reach: could not write {}", tsvPath));
     {
         std::lock_guard<std::mutex> guard(cellsMutex);
-        lines.push_back(Acore::StringFormat("reach: chunk-times.csv {} sampled passes, {} clamped", cellPassesWritten,
-                                            cellClamps));
+        lines.push_back(Acore::StringFormat("reach: chunk-times.csv {} sampled passes, {} clamped, sample {}",
+                                            cellPassesWritten, cellClamps,
+                                            cellsOn.load(std::memory_order_relaxed) ? "on" : "off"));
     }
     return lines;
 }
