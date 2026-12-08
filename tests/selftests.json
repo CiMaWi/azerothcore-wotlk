@@ -33,6 +33,13 @@
       "success": "search-bound: \\d+ passed, 0 failed"
     },
     {
+      "file": "chunk-grid-selftest.cpp",
+      "includes": [
+        "src/server/game/Maps"
+      ],
+      "success": "chunk-grid: \\d+ passed, 0 failed"
+    },
+    {
       "file": "chase-destination-selftest.cpp",
       "includes": [
         "src/server/game/Movement/MovementGenerators"
