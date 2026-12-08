@@ -81,6 +81,10 @@ struct DynTreeImpl : public ParentTree
 
     void balance()
     {
+        // No insert or remove since the last full rebuild: no node is dirty (a read's rebuild leaves this count)
+        if (!unbalanced_times)
+            return;
+
         base::balance();
         unbalanced_times = 0;
     }

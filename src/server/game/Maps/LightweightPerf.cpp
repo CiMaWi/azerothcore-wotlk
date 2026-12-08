@@ -217,7 +217,10 @@ constexpr char const* MapNames[] = {"sessions",
                                     "count_chunk_phase_pool_step",
                                     "count_chunk_phase_spawn_group",
                                     "count_chunk_phase_zone_wide",
-                                    "count_chunk_deferred_spawn"};
+                                    "count_chunk_deferred_spawn",
+                                    "count_chunk_collision_balance",
+                                    "count_chunk_phase_collision_rebuild",
+                                    "count_chunk_serial_collision_rebuild"};
 static_assert(std::size(WorldNames) == WorldPhaseCount);
 static_assert(std::size(MapNames) == ReachRows);
 

@@ -17,6 +17,7 @@
 
 #include "ChunkPass.h"
 
+#include "BoundingIntervalHierarchyWrapper.h"
 #include "Cell.h"
 #include "Creature.h"
 #include "DynamicObject.h"
@@ -113,9 +114,14 @@ ChunkPass::RunningTask::RunningTask(ChunkPass& pass, Map const& map, ChunkGrid::
     : pass(pass), map(map), chunk(chunk), phase(phase), _previous(runningTask)
 {
     runningTask = this;
+    BIHHoldRebuild = true;
 }
 
-ChunkPass::RunningTask::~RunningTask() { runningTask = _previous; }
+ChunkPass::RunningTask::~RunningTask()
+{
+    runningTask = _previous;
+    BIHHoldRebuild = _previous != nullptr;
+}
 
 ChunkPass::ChunkPass() : _slices(Grid::MaxChunks), _current(Grid::MaxChunks), _previous(Grid::MaxChunks) {}
 
@@ -529,6 +535,13 @@ void ChunkPass::ChooseOffset()
     _offsetScore = choice.score;
 }
 
+void ChunkPass::BalanceCollision(Map& map)
+{
+    uint32 const before = BIHRebuildCount;
+    map.Balance();
+    _counts.collisionBalance = BIHRebuildCount - before;
+}
+
 void ChunkPass::BeginAssign()
 {
     _counts = Counts();
@@ -739,8 +752,8 @@ void ChunkPass::EndPass(uint32 mapId)
                   _gridLoads.size(), _work.size());
 
     // A call on every chunked pass in each row, so "0" is told apart from "no chunked pass"
-    static_assert(LightweightPerf::ChunkDeferredSpawn == LightweightPerf::ChunkMismatch + 10);
-    std::array<LightweightPerf::Row, 11> rows{};
+    static_assert(LightweightPerf::ChunkSerialCollisionRebuild == LightweightPerf::ChunkMismatch + 13);
+    std::array<LightweightPerf::Row, 14> rows{};
     rows[0].Add(mismatch ? 1 : 0);
     rows[1].Add(_counts.playersLeft);
     rows[2].Add(_counts.relinkTail);
@@ -752,6 +765,9 @@ void ChunkPass::EndPass(uint32 mapId)
     rows[8].Add(_counts.phaseWrites[static_cast<std::size_t>(SerialWrite::SpawnGroup)]);
     rows[9].Add(_counts.phaseWrites[static_cast<std::size_t>(SerialWrite::ZoneWide)]);
     rows[10].Add(_counts.deferredSpawns);
+    rows[11].Add(_counts.collisionBalance);
+    rows[12].Add(_counts.phaseRebuilds);
+    rows[13].Add(_counts.serialRebuilds);
     LightweightPerf::MergeMapRows(mapId, LightweightPerf::ChunkMismatch, rows.data(), rows.size());
 
     // MC.24: the mean over this pass's tasks, then this pass is the previous one
@@ -828,7 +844,7 @@ ChunkPass const* ChunkPass::Of(Map const& map) { return map._chunkPass.get(); }
 
 void ChunkPass::SetHandOverAll(bool all) { handOverAll.store(all, std::memory_order_relaxed); }
 
-// Design 1.2: the head (H1 to H8), the phases (P-a to P-e), the tail (L1, L3 to L8, the recheck's removal as a sweep
+// Design 1.2: the head (H1 to H9), the phases (P-a to P-e), the tail (L1, L3 to L8, the recheck's removal as a sweep
 // in L6). The serial sections are UpdateWhole's, shared through ChunkPass's static helpers (Map.cpp).
 void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
 {
@@ -852,9 +868,7 @@ void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
                 uint64(std::chrono::duration_cast<std::chrono::nanoseconds>(WallClock::now() - start).count());
     };
 
-    if (t_diff)
-        _mapCollisionData.GetDynamicTree().update(t_diff);
-
+    // No timer rebuild of the collision tree here (UpdateWhole keeps it): H9 rebuilds before the phases
     clock.Lap(MAP_SECTION_REST);
 
     // H1: the sessions of players with a real client; a bot's session updates in its chunk's task
@@ -940,6 +954,10 @@ void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
     // H8: what the head moved and queued, so the first task drains only its own
     ChunkPass::MovesAndVisibility(*this, sample, clock);
 
+    // H9: the dynamic collision tree rebuilt once; a line-of-sight or height read inside a task takes it as built
+    pass.BalanceCollision(*this);
+    clock.Lap(MAP_SECTION_REST);
+
     // The phases: per chunk P-a the bots' sessions, P-b the bots' updates, P-c the listed objects, each in list order,
     // then P-d the relinks and P-e the visibility refresh of what they moved. A session or an update can take a
     // player off the map, so each step skips what is no longer here; nothing leaves the update list in a phase (the
@@ -980,8 +998,10 @@ void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
         clock.Lap(MAP_SECTION_DELAYED_VISIBILITY);
     };
     WallClock::time_point const phasesStart = wallStart();
+    uint32 const rebuildsBefore = BIHRebuildCount;
     pass.RunPhases(*this, task);
     wallEnd(MAP_SECTION_CHUNK_PHASES, phasesStart);
+    uint32 const phaseRebuilds = BIHRebuildCount - rebuildsBefore;
 
     // L1: the serial slice, transports after their passengers (MC.8)
     for (WorldObject* obj : pass.SerialSlice())
@@ -989,6 +1009,7 @@ void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
             UpdateObjectSubject(obj, t_diff, unseenInterval, census, recheck, sampledKinds);
 
     clock.Lap(MAP_SECTION_NON_PLAYER_OBJECTS);
+    pass.CountRebuilds(phaseRebuilds, BIHRebuildCount - rebuildsBefore - phaseRebuilds);
     if (sample)
         LightweightPerf::RecordObjectKinds(kinds);
 

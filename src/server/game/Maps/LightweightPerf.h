@@ -151,6 +151,11 @@ enum MapRow : std::size_t
     ChunkPhaseSpawnGroup,
     ChunkPhaseZoneWide,
     ChunkDeferredSpawn,
+    // One call per chunked pass each (MC11), total = the dynamic collision tree nodes rebuilt before the phases (H9),
+    // by reads in the phases (expected 0) and by reads in the serial slice's updates (L1)
+    ChunkCollisionBalance,
+    ChunkPhaseCollisionRebuild,
+    ChunkSerialCollisionRebuild,
     // Pair counters per ReachCounter::Site (calls = lookups made while a subject updates, total = far ones)
     ReachRows,
     // Census per ReachCounter link family (calls = links seen, total = far ones, maximum = farthest far one in yd)

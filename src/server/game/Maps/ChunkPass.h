@@ -81,8 +81,9 @@ public:
     };
 
     // The chunk task that runs on this thread (one per task in RunPhases, kept thread-local in ChunkPass.cpp): inside
-    // it, what must run on one thread queues for the tail (MC10a). Only this map's own task counts: a task may reach
-    // another map (a flight's grid preload), which is not in its phases on this thread
+    // it, what must run on one thread queues for the tail (MC10a), and a collision read rebuilds no tree (MC11).
+    // Only this map's own task counts: a task may reach another map (a flight's grid preload), which is not in its
+    // phases on this thread
     class RunningTask
     {
     public:
@@ -200,6 +201,17 @@ public:
             ++_counts.playersLeft;
     }
 
+    // H9 (MC11), the head's last act: every dirty node of the map's dynamic collision tree rebuilt, counted in
+    // count_chunk_collision_balance. A read inside a task then takes the built tree (BIHHoldRebuild, set by
+    // RunningTask); the head's and tail's reads rebuild a dirty node as before
+    void BalanceCollision(Map& map);
+    // The collision tree nodes rebuilt on this thread in the phases and in L1 (count_chunk_phase_collision_rebuild,
+    // count_chunk_serial_collision_rebuild): what is left of count_shared_collision_rebuild's in-scope count
+    void CountRebuilds(uint32 phases, uint32 serial)
+    {
+        _counts.phaseRebuilds = phases;
+        _counts.serialRebuilds = serial;
+    }
     [[nodiscard]] std::vector<WorldObject*> const& SerialSlice() const { return _serial; }
     // L5, before the relinks: what the tasks handed over goes back to the map's lists
     void HandBack(Map& map);
@@ -246,6 +258,9 @@ private:
         uint32 phaseScripts = 0;    // script schedule runs inside a task (NoteScriptRun)
         std::array<uint32, 3> phaseWrites{};  // NoteSerialWrite inside a task, by SerialWrite
         uint32 deferredSpawns = 0;            // spawns whose cell link the tasks queued (QueueSpawn)
+        uint32 collisionBalance = 0;          // dynamic collision tree nodes rebuilt in H9 (BalanceCollision)
+        uint32 phaseRebuilds = 0;             // ... rebuilt on this thread while the phases ran (expected 0)
+        uint32 serialRebuilds = 0;            // ... rebuilt in L1, by the reads of the serial slice's updates
     };
 
     struct GridLoad
