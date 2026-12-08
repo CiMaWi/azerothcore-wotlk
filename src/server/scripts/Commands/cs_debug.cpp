@@ -24,6 +24,7 @@
 #include "CharacterCache.h"
 #include "DatabaseEnv.h"
 #include "Chat.h"
+#include "ChunkPass.h"
 #include "CommandScript.h"
 #include "GameTime.h"
 #include "GridNotifiersImpl.h"
@@ -103,7 +104,9 @@ public:
         };
         static ChatCommandTable debugChunksCommandTable =
         {
-            { "status",         HandleDebugChunksStatusCommand,        rbac::RBAC_PERM_COMMAND_DEBUG_INFO,     Console::Yes}
+            { "status",         HandleDebugChunksStatusCommand,        rbac::RBAC_PERM_COMMAND_DEBUG_INFO,     Console::Yes},
+            { "tasks",          HandleDebugChunksTasksCommand,         rbac::RBAC_PERM_COMMAND_DEBUG_INFO,     Console::Yes},
+            { "handover",       HandleDebugChunksHandoverCommand,      rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes}
         };
         static ChatCommandTable debugCommandTable =
         {
@@ -1255,6 +1258,48 @@ public:
         std::sort(lines.begin(), lines.end());
         for (std::pair<uint32, std::string> const& line : lines)
             handler->PSendSysMessage("chunks status: {}", line.second);
+        return true;
+    }
+
+    // Per continent that has run in chunk order (maps 0, 1, 530, 571): its last chunked pass's tasks (MC.24), a total
+    // line, then per chunk row "column:subjects/bot players/us"
+    static bool HandleDebugChunksTasksCommand(ChatHandler* handler)
+    {
+        std::vector<std::pair<uint32, std::vector<std::string>>> maps;
+        sMapMgr->DoForAllMaps(
+            [&maps](Map* map)
+            {
+                if (ChunkPass const* pass = ReachCounter::CountsMap(map) ? ChunkPass::Of(*map) : nullptr)
+                {
+                    maps.emplace_back(map->GetId(), std::vector<std::string>());
+                    pass->TaskLines(map->GetId(), maps.back().second);
+                }
+            });
+        if (maps.empty())
+        {
+            handler->SendSysMessage("chunks tasks: no continent has run in chunk order");
+            return true;
+        }
+
+        std::sort(maps.begin(), maps.end());
+        for (std::pair<uint32, std::vector<std::string>> const& map : maps)
+            for (std::string const& line : map.second)
+                handler->PSendSysMessage("chunks tasks: {}", line);
+        return true;
+    }
+
+    // Test only: "all" hands every relink and visibility refresh of a chunk task to the tail (L5), so the hand-over
+    // runs on ordinary traffic; "area" is the rule (P-d, P-e). Not saved: a start is "area"
+    static bool HandleDebugChunksHandoverCommand(ChatHandler* handler, std::string mode)
+    {
+        if (mode != "all" && mode != "area")
+        {
+            handler->SendSysMessage("chunks handover: all|area");
+            return false;
+        }
+
+        ChunkPass::SetHandOverAll(mode == "all");
+        handler->PSendSysMessage("chunks handover: {}", mode);
         return true;
     }
 

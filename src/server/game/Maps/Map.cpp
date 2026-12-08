@@ -452,7 +452,7 @@ static_assert(MAP_SECTION_DELAYED_VISIBILITY == 9 && MAP_SECTION_REST == 10 && M
 
 // Sends this map update's section times (us) and counters, one value each; only when Map::Update armed the stats.
 // The two chunk sections only for a pass in chunk order (chunked).
-void SendMapSectionStats(uint32 mapId, uint32 players, bool chunked)
+static void SendMapSectionStats(uint32 mapId, uint32 players, bool chunked)
 {
     MapSectionStats& stats = mapSectionStats;
     static_assert(MAX_MAP_SECTIONS == LightweightPerf::MapSectionCount);
@@ -485,7 +485,7 @@ void SendMapSectionStats(uint32 mapId, uint32 players, bool chunked)
 }
 
 // The sample's delayed relocations, timed by mover type with the objects their notifiers visit
-void SampleDelayedVisibility(std::unordered_set<Unit*>& movers)
+static void SampleDelayedVisibility(std::unordered_set<Unit*>& movers)
 {
     for (Unit* mover : movers)
     {
@@ -499,31 +499,27 @@ void SampleDelayedVisibility(std::unordered_set<Unit*>& movers)
 void Map::Update(const uint32 t_diff, const uint32 s_diff, bool  /*thread*/)
 {
     // MapUpdate.Chunks, read once at the start of the pass; only the four continents run in chunks (MC.12)
+    bool const wasChunked = _chunksSwitch != 0;
     _chunksSwitch = ReachCounter::CountsMap(this) ? sWorld->getIntConfig(CONFIG_MAP_UPDATE_CHUNKS) : 0;
     if (_chunksSwitch)
+    {
+        // Task times from before passes in list order say nothing about this one (MC.24)
+        if (!wasChunked && _chunkPass)
+            _chunkPass->VoidTimes();
+
         UpdateChunked(t_diff, s_diff);
+    }
     else
         UpdateWhole(t_diff, s_diff);
 }
 
+// The serial sections are ChunkPass's static helpers (below), which the chunk order (ChunkPass.cpp) shares
 void Map::UpdateWhole(uint32 const t_diff, uint32 const s_diff)
 {
     // Off, or on a map other than the four continents, the reach scopes below cost a flag test
     ReachCounter::TaskScope reachTask(this);
-    // The pass that rechecks the update list is the perf sample (below): known here, before the timer moves, so the
-    // sessions' time also lands in their players' search cells
-    if (ReachCounter::Enabled() && LightweightPerf::MapTimed() &&
-        _updatableObjectListRecheckTimer.GetCurrent() + static_cast<time_t>(t_diff) >=
-            _updatableObjectListRecheckTimer.GetInterval())
-        ReachCounter::SampleCells();
     uint32 const players = m_mapRefMgr.getSize();
-    bool const metrics = players && sMetric->IsEnabled();
-    bool const timed = metrics || LightweightPerf::Enabled();
-    if (timed)
-        mapSectionStats = MapSectionStats();
-
-    mapSectionStats.on = metrics;
-    MapSectionClock clock(timed);
+    MapSectionClock clock(ChunkPass::OpenPass(*this, t_diff, players));
 
     if (t_diff)
         _mapCollisionData.GetDynamicTree().update(t_diff);
@@ -545,30 +541,12 @@ void Map::UpdateWhole(uint32 const t_diff, uint32 const s_diff)
         }
     }
 
-    Events.Update(t_diff);
-    clock.Lap(MAP_SECTION_EVENTS);
+    ChunkPass::EventsAndRespawns(*this, t_diff, clock);
 
-    /// Process any due respawns (non-compatibility mode spawns)
-    if (!sWorld->getBoolConfig(CONFIG_RESPAWN_FORCE_COMPATIBILITY_MODE))
-    {
-        if (_respawnCheckTimer <= t_diff)
-        {
-            ProcessRespawns();
-            _respawnCheckTimer = 5000; // Check every 5 seconds
-        }
-        else
-            _respawnCheckTimer -= t_diff;
-    }
-
-    clock.Lap(MAP_SECTION_RESPAWNS);
-
-    _updatableObjectListRecheckTimer.Update(t_diff);
     // The recheck update is also the perf sample (UpdateNonPlayerObjects): only it times unit phases and relocations
-    bool const sample = _updatableObjectListRecheckTimer.Passed() && LightweightPerf::MapTimed();
-    // The census of stored links rides the sample (or the console switch); off, the flag test is all it costs
-    ReachCounter::LinkTally* const census = ReachCounter::CensusDue(sample) ? ReachCounter::TaskTally() : nullptr;
-    resetMarkedCells();
-    clock.Lap(MAP_SECTION_MARK_CELLS);
+    ChunkPass::Recheck const head = ChunkPass::RecheckHead(*this, t_diff, clock);
+    bool const sample = head.sample;
+    ReachCounter::LinkTally* const census = head.census;
 
     // Update players
     for (m_mapRefIter = m_mapRefMgr.begin(); m_mapRefIter != m_mapRefMgr.end(); ++m_mapRefIter)
@@ -600,55 +578,119 @@ void Map::UpdateWhole(uint32 const t_diff, uint32 const s_diff)
     UpdateNonPlayerObjects(t_diff);
     clock.Lap(MAP_SECTION_NON_PLAYER_OBJECTS);
 
-    SendObjectUpdates();
+    ChunkPass::SendAndScripts(*this, clock);
+    ChunkPass::MovesAndVisibility(*this, sample, clock);
+    ChunkPass::ClosePass(*this, t_diff, players, false, clock);
+}
+
+// UpdateWhole's serial sections in their order, which the chunk order shares (ChunkPass.h): kept here, so an
+// upstream change to Map::Update lands where both orders read it
+bool ChunkPass::OpenPass(Map& map, uint32 t_diff, uint32 players)
+{
+    // The pass that rechecks the update list is the perf sample (below): known here, before the timer moves, so the
+    // sessions' time also lands in their players' search cells
+    if (ReachCounter::Enabled() && LightweightPerf::MapTimed() &&
+        map._updatableObjectListRecheckTimer.GetCurrent() + static_cast<time_t>(t_diff) >=
+            map._updatableObjectListRecheckTimer.GetInterval())
+        ReachCounter::SampleCells();
+    bool const metrics = players && sMetric->IsEnabled();
+    bool const timed = metrics || LightweightPerf::Enabled();
+    if (timed)
+        mapSectionStats = MapSectionStats();
+
+    mapSectionStats.on = metrics;
+    return timed;
+}
+
+void ChunkPass::EventsAndRespawns(Map& map, uint32 t_diff, MapSectionClock& clock)
+{
+    map.Events.Update(t_diff);
+    clock.Lap(MAP_SECTION_EVENTS);
+
+    /// Process any due respawns (non-compatibility mode spawns)
+    if (!sWorld->getBoolConfig(CONFIG_RESPAWN_FORCE_COMPATIBILITY_MODE))
+    {
+        if (map._respawnCheckTimer <= t_diff)
+        {
+            map.ProcessRespawns();
+            map._respawnCheckTimer = 5000;  // Check every 5 seconds
+        }
+        else
+            map._respawnCheckTimer -= t_diff;
+    }
+
+    clock.Lap(MAP_SECTION_RESPAWNS);
+}
+
+ChunkPass::Recheck ChunkPass::RecheckHead(Map& map, uint32 t_diff, MapSectionClock& clock)
+{
+    Recheck head;
+    map._updatableObjectListRecheckTimer.Update(t_diff);
+    head.recheck = map._updatableObjectListRecheckTimer.Passed();
+    head.sample = head.recheck && LightweightPerf::MapTimed();
+    // The census of stored links rides the sample (or the console switch); off, the flag test is all it costs
+    head.census = ReachCounter::CensusDue(head.sample) ? ReachCounter::TaskTally() : nullptr;
+    map.resetMarkedCells();
+    clock.Lap(MAP_SECTION_MARK_CELLS);
+    return head;
+}
+
+void ChunkPass::SendAndScripts(Map& map, MapSectionClock& clock)
+{
+    map.SendObjectUpdates();
     clock.Lap(MAP_SECTION_SEND_OBJECT_UPDATES);
 
     ///- Process necessary scripts
-    if (!m_scriptSchedule.empty())
+    if (!map.m_scriptSchedule.empty())
     {
-        i_scriptLock = true;
-        ScriptsProcess();
-        i_scriptLock = false;
+        map.i_scriptLock = true;
+        map.ScriptsProcess();
+        map.i_scriptLock = false;
     }
 
     clock.Lap(MAP_SECTION_SCRIPTS);
+}
 
-    MoveAllCreaturesInMoveList();
-    MoveAllGameObjectsInMoveList();
-    MoveAllDynamicObjectsInMoveList();
+void ChunkPass::MovesAndVisibility(Map& map, bool sample, MapSectionClock& clock)
+{
+    map.MoveAllCreaturesInMoveList();
+    map.MoveAllGameObjectsInMoveList();
+    map.MoveAllDynamicObjectsInMoveList();
     clock.Lap(MAP_SECTION_MOVES);
 
     if (sample)
-        SampleDelayedVisibility(i_objectsForDelayedVisibility);
-    HandleDelayedVisibility();
+        SampleDelayedVisibility(map.i_objectsForDelayedVisibility);
+    map.HandleDelayedVisibility();
     clock.Lap(MAP_SECTION_DELAYED_VISIBILITY);
+}
 
-    UpdatePlayersRedirectKickEvent(t_diff);
+void ChunkPass::ClosePass(Map& map, uint32 t_diff, uint32 players, bool chunked, MapSectionClock& clock)
+{
+    map.UpdatePlayersRedirectKickEvent(t_diff);
 
-    UpdateWeather(t_diff);
-    UpdateExpiredCorpses(t_diff);
+    map.UpdateWeather(t_diff);
+    map.UpdateExpiredCorpses(t_diff);
 
-    sScriptMgr->OnMapUpdate(this, t_diff);
+    sScriptMgr->OnMapUpdate(&map, t_diff);
     clock.Lap(MAP_SECTION_REST);
 
-    METRIC_VALUE("map_creatures", uint64(GetObjectsStore().Size<Creature>()),
-        METRIC_TAG("map_id", std::to_string(GetId())),
-        METRIC_TAG("map_instanceid", std::to_string(GetInstanceId())));
+    METRIC_VALUE("map_creatures", uint64(map.GetObjectsStore().Size<Creature>()),
+                 METRIC_TAG("map_id", std::to_string(map.GetId())),
+                 METRIC_TAG("map_instanceid", std::to_string(map.GetInstanceId())));
 
-    METRIC_VALUE("map_gameobjects", uint64(GetObjectsStore().Size<GameObject>()),
-        METRIC_TAG("map_id", std::to_string(GetId())),
-        METRIC_TAG("map_instanceid", std::to_string(GetInstanceId())));
+    METRIC_VALUE("map_gameobjects", uint64(map.GetObjectsStore().Size<GameObject>()),
+                 METRIC_TAG("map_id", std::to_string(map.GetId())),
+                 METRIC_TAG("map_instanceid", std::to_string(map.GetInstanceId())));
 
-    SendMapSectionStats(GetId(), players, false);
+    SendMapSectionStats(map.GetId(), players, chunked);
 }
 
 void Map::UpdatePlayerSubject(Player* player, uint32 const s_diff, bool const sample, ReachCounter::LinkTally* census,
                               MapSectionClock& clock)
 {
     {
-        LightweightPerf::UnitScope scope(sample,
-                                         player->IsInCombat() ? LightweightPerf::PlayerFight
-                                                              : LightweightPerf::PlayerIdle);
+        LightweightPerf::UnitScope scope(
+            sample, player->IsInCombat() ? LightweightPerf::PlayerFight : LightweightPerf::PlayerIdle);
         ReachCounter::Scope reach(player);
         player->Update(s_diff);
     }
@@ -770,15 +812,14 @@ void Map::UpdateObjectSubject(WorldObject* obj, uint32 const diff, uint32 const 
         auto const start = std::chrono::steady_clock::now();
         if (kind == LightweightPerf::CreatureSeen)
         {
-            LightweightPerf::UnitScope scope(true, obj->ToCreature()->IsInCombat()
-                                                       ? LightweightPerf::CreatureFight
-                                                       : LightweightPerf::CreatureIdle);
+            LightweightPerf::UnitScope scope(
+                true, obj->ToCreature()->IsInCombat() ? LightweightPerf::CreatureFight : LightweightPerf::CreatureIdle);
             obj->Update(updateDiff);
         }
         else
             obj->Update(updateDiff);
-        kinds[kind].Add(std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now() - start).count());
+        kinds[kind].Add(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
     }
     else if (updated)
         obj->Update(updateDiff);
@@ -990,6 +1031,10 @@ struct ResetNotifier
 
 void Map::RemovePlayerFromMap(Player* player, bool remove)
 {
+    // A player that leaves while the chunk phases run is counted (count_chunk_player_left, map-chunks MC9e)
+    if (_chunkPass)
+        _chunkPass->NotePlayerLeft();
+
     UpdatePlayerZoneStats(player->GetZoneId(), MAP_INVALID_ZONE);
 
     player->GetThreatMgr().RemoveMeFromThreatLists(); // pussywizard: multithreading crashfix

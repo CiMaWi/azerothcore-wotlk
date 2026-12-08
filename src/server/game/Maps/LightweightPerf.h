@@ -135,6 +135,11 @@ enum MapRow : std::size_t
     LiveAiChecks,
     // One call per chunked pass (map-chunks MC9d), total = the passes whose subjects did not add up
     ChunkMismatch,
+    // One call per chunked pass each (MC9e), total = the players that left the map while the phases ran, the
+    // move-list entries and the queued units the tasks handed to the tail
+    ChunkPlayerLeft,
+    ChunkRelinkTail,
+    ChunkVisibilityTail,
     // Pair counters per ReachCounter::Site (calls = lookups made while a subject updates, total = far ones)
     ReachRows,
     // Census per ReachCounter link family (calls = links seen, total = far ones, maximum = farthest far one in yd)

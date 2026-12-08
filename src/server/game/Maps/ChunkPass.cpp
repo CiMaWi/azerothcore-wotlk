@@ -25,20 +25,23 @@
 #include "Log.h"
 #include "Map.h"
 #include "MapSectionStats.h"
-#include "Metric.h"
 #include "Object.h"
 #include "Player.h"
 #include "ReachCounter.h"
-#include "ScriptMgr.h"
 #include "StringFormat.h"
 #include "World.h"
 #include "WorldSession.h"
 #include <algorithm>
-#include <chrono>
+#include <atomic>
+#include <limits>
 #include <memory>
+#include <unordered_set>
 
 namespace
 {
+// ".debug chunks handover", written by the console, read at each assign
+std::atomic<bool> handOverAll{false};
+
 struct SearchCell
 {
     int x;
@@ -53,7 +56,12 @@ SearchCell CellOf(WorldObject const& subject)
     return {std::clamp(static_cast<int>(cell.x_coord), 0, ChunkGrid::MapCells - 1),
             std::clamp(static_cast<int>(cell.y_coord), 0, ChunkGrid::MapCells - 1)};
 }
+
+// The area tests take cells unclipped: a position off the map's cells lies outside every area near it
+SearchCell CellOf(CellCoord const& cell) { return {static_cast<int>(cell.x_coord), static_cast<int>(cell.y_coord)}; }
 }  // namespace
+
+ChunkPass::ChunkPass() : _slices(Grid::MaxChunks), _current(Grid::MaxChunks), _previous(Grid::MaxChunks) {}
 
 void ChunkPass::AddPlayerCell(WorldObject const& player)
 {
@@ -81,13 +89,22 @@ void ChunkPass::ChooseOffset()
     _playerCells.clear();
     ++_offsetChoices;
     if (choice.offset != _offset)
+    {
         ++_offsetChanges;
+        // The chunks are other squares now: no chunk has a previous time
+        std::fill(_previous.begin(), _previous.end(), TaskTime());
+    }
 
     _offset = choice.offset;
     _offsetScore = choice.score;
 }
 
-void ChunkPass::BeginAssign() { _counts = Counts(); }
+void ChunkPass::BeginAssign()
+{
+    _counts = Counts();
+    std::fill(_current.begin(), _current.end(), TaskTime());
+    _handOverAll = handOverAll.load(std::memory_order_relaxed);
+}
 
 void ChunkPass::AddPlayer(Player* player)
 {
@@ -95,9 +112,15 @@ void ChunkPass::AddPlayer(Player* player)
     // A real client's player updates in the head (design 1.3); a headless session is a bot's, the module's test
     // player's or a real player's own bot's
     if (!player->GetSession()->IsHeadless())
+    {
         ++_counts.real;
-    else
-        SliceOf(*player).players.push_back(player);
+        return;
+    }
+
+    std::size_t const index = SliceIndexOf(*player);
+    _slices[index].players.push_back(player);
+    ++_current[index].subjects;
+    ++_current[index].players;
 }
 
 void ChunkPass::AddObject(WorldObject* object)
@@ -105,15 +128,115 @@ void ChunkPass::AddObject(WorldObject* object)
     ++_counts.world;
     GameObject const* gameObject = object->ToGameObject();
     if (gameObject && gameObject->IsTransport())
+    {
         _serial.push_back(object);
-    else
-        SliceOf(*object).objects.push_back(object);
+        return;
+    }
+
+    std::size_t const index = SliceIndexOf(*object);
+    _slices[index].objects.push_back(object);
+    ++_current[index].subjects;
 }
 
-ChunkPass::Slice& ChunkPass::SliceOf(WorldObject const& subject)
+std::size_t ChunkPass::SliceIndexOf(WorldObject const& subject) const
 {
     SearchCell const cell = CellOf(subject);
-    return _slices[IndexOf(Grid::ChunkOf(cell.x, cell.y, _offset))];
+    return IndexOf(Grid::ChunkOf(cell.x, cell.y, _offset));
+}
+
+void ChunkPass::FinishTask(std::size_t index, std::chrono::steady_clock::duration elapsed)
+{
+    uint64 const ns = static_cast<uint64>(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
+    _taskNs += ns;
+    _current[index].us = static_cast<uint32>(std::min<uint64>((ns + 500) / 1000, std::numeric_limits<uint32>::max()));
+}
+
+// An entry that MoveAll* would skip or only reset stays in the task; one it would relink goes to the tail unless the
+// cell it is linked in and its position's cell both lie in the chunk's widened area
+template <class T>
+bool ChunkPass::RelinksOutside(Map const& map, T const& obj, ChunkGrid::Chunk chunk) const
+{
+    if (obj.FindMap() != &map || Map::MoveStateOf(obj) != MAP_OBJECT_CELL_MOVE_ACTIVE || !obj.IsInWorld())
+        return false;
+
+    if (_handOverAll)
+        return true;
+
+    SearchCell const from = CellOf(Map::CurrentCellOf(obj).GetCellCoord());
+    SearchCell const to = CellOf(Acore::ComputeCellCoord(obj.GetPositionX(), obj.GetPositionY()));
+    return !Grid::InWidened(from.x, from.y, chunk, _offset) || !Grid::InWidened(to.x, to.y, chunk, _offset);
+}
+
+// In list order: the kept entries close up, the others join the tail's list
+template <class T>
+void ChunkPass::HandOver(Map const& map, ChunkGrid::Chunk chunk, std::vector<T*>& moves, std::vector<T*>& tail)
+{
+    std::size_t kept = 0;
+    for (T* obj : moves)
+    {
+        if (RelinksOutside(map, *obj, chunk))
+            tail.push_back(obj);
+        else
+            moves[kept++] = obj;
+    }
+
+    moves.resize(kept);
+}
+
+void ChunkPass::Relink(Map& map, ChunkGrid::Chunk chunk)
+{
+    HandOver(map, chunk, map._creaturesToMove, _creaturesTail);
+    HandOver(map, chunk, map._gameObjectsToMove, _gameObjectsTail);
+    HandOver(map, chunk, map._dynamicObjectsToMove, _dynamicObjectsTail);
+    map.MoveAllCreaturesInMoveList();
+    map.MoveAllGameObjectsInMoveList();
+    map.MoveAllDynamicObjectsInMoveList();
+}
+
+void ChunkPass::RefreshVisibility(Map& map, ChunkGrid::Chunk chunk, bool sample)
+{
+    std::unordered_set<Unit*>& queued = map.i_objectsForDelayedVisibility;
+    if (queued.empty())
+        return;
+
+    // The set is drained before a refresh runs, so nothing writes it while it is read
+    for (Unit* unit : queued)
+    {
+        SearchCell const cell = CellOf(Acore::ComputeCellCoord(unit->GetPositionX(), unit->GetPositionY()));
+        if (!_handOverAll && unit->FindMap() == &map &&
+            Grid::AtMostOutside(cell.x, cell.y, chunk, _offset, RefreshCells))
+            _refresh.push_back(unit);
+        else
+            _visibilityTail.push_back(unit);
+    }
+
+    queued.clear();
+    // As HandleDelayedVisibility, with SampleDelayedVisibility's scope on the sample pass
+    for (Unit* unit : _refresh)
+    {
+        LightweightPerf::VisibilityScope scope(sample, unit->IsPlayer());
+        ReachCounter::Scope reach(unit);
+        unit->ExecuteDelayedUnitRelocationEvent();
+    }
+
+    _refresh.clear();
+}
+
+void ChunkPass::HandBack(Map& map)
+{
+    _counts.relinkTail =
+        static_cast<uint32>(_creaturesTail.size() + _gameObjectsTail.size() + _dynamicObjectsTail.size());
+    _counts.visibilityTail = static_cast<uint32>(_visibilityTail.size());
+    // Ahead of what the tail queued itself, in the order the entries were added
+    map._creaturesToMove.insert(map._creaturesToMove.begin(), _creaturesTail.begin(), _creaturesTail.end());
+    map._gameObjectsToMove.insert(map._gameObjectsToMove.begin(), _gameObjectsTail.begin(), _gameObjectsTail.end());
+    map._dynamicObjectsToMove.insert(map._dynamicObjectsToMove.begin(), _dynamicObjectsTail.begin(),
+                                     _dynamicObjectsTail.end());
+    map.i_objectsForDelayedVisibility.insert(_visibilityTail.begin(), _visibilityTail.end());
+    _creaturesTail.clear();
+    _gameObjectsTail.clear();
+    _dynamicObjectsTail.clear();
+    _visibilityTail.clear();
 }
 
 void ChunkPass::EndPass(uint32 mapId)
@@ -134,24 +257,91 @@ void ChunkPass::EndPass(uint32 mapId)
                       mapId, _counts.world, _counts.tasks, _counts.serial, _counts.real, _mismatches, _passes);
     }
 
-    // A call on every chunked pass, so "0 mismatches" is told apart from "no chunked pass"
-    LightweightPerf::Row row;
-    row.Add(mismatch ? 1 : 0);
-    LightweightPerf::MergeMapRows(mapId, LightweightPerf::ChunkMismatch, &row, 1);
+    // A call on every chunked pass in each row, so "0" is told apart from "no chunked pass"
+    static_assert(LightweightPerf::ChunkVisibilityTail == LightweightPerf::ChunkMismatch + 3);
+    std::array<LightweightPerf::Row, 4> rows{};
+    rows[0].Add(mismatch ? 1 : 0);
+    rows[1].Add(_counts.playersLeft);
+    rows[2].Add(_counts.relinkTail);
+    rows[3].Add(_counts.visibilityTail);
+    LightweightPerf::MergeMapRows(mapId, LightweightPerf::ChunkMismatch, rows.data(), rows.size());
+
+    // MC.24: the mean over this pass's tasks, then this pass is the previous one
+    if (_counts.tasks)
+        _nsPerSubject = static_cast<double>(_taskNs) / _counts.tasks;
+
+    _taskNs = 0;
+    _current.swap(_previous);
+}
+
+void ChunkPass::VoidTimes()
+{
+    std::fill(_previous.begin(), _previous.end(), TaskTime());
+    _nsPerSubject = 0;
 }
 
 std::string ChunkPass::Status() const
 {
+    std::size_t longest = _previous.size();
+    for (std::size_t i = 0; i < _previous.size(); ++i)
+        if (_previous[i].subjects && (longest == _previous.size() || _previous[i].us > _previous[longest].us))
+            longest = i;
+
+    std::string task = "none";
+    if (longest < _previous.size())
+    {
+        TaskTime const& time = _previous[longest];
+        task = Acore::StringFormat("{},{} us {} subjects {} players {}", longest % Grid::MaxChunksPerAxis,
+                                   longest / Grid::MaxChunksPerAxis, time.us, time.subjects, time.players);
+    }
+
     return Acore::StringFormat(
         " offset {},{} chosen {} changed {} score {} | passes {} | chunks per phase {}/{}/{}/{} | slices {} serial {} "
-        "real {} world {} | mismatches {}",
+        "real {} world {} | mismatches {} | longest task {}",
         _offset.x, _offset.y, _offsetChoices, _offsetChanges, _offsetScore, _passes, _counts.phaseChunks[0],
         _counts.phaseChunks[1], _counts.phaseChunks[2], _counts.phaseChunks[3], _counts.tasks, _counts.serial,
-        _counts.real, _counts.world, _mismatches);
+        _counts.real, _counts.world, _mismatches, task);
 }
 
-// Design 1.2: the head (H1 to H7), the phases (P-a to P-c), the tail (L1, then UpdateWhole's sections in their
-// order with the recheck's removal as a sweep, L6). The serial sections are UpdateWhole's lines; keep them alike.
+void ChunkPass::TaskLines(uint32 mapId, std::vector<std::string>& lines) const
+{
+    std::size_t const first = lines.size();
+    lines.emplace_back();
+    uint32 tasks = 0;
+    uint64 subjects = 0;
+    uint64 players = 0;
+    uint64 us = 0;
+    for (int row = 0; row < Grid::MaxChunksPerAxis; ++row)
+    {
+        std::string line;
+        for (int column = 0; column < Grid::MaxChunksPerAxis; ++column)
+        {
+            TaskTime const& time = _previous[IndexOf({column, row})];
+            if (!time.subjects)
+                continue;
+
+            ++tasks;
+            subjects += time.subjects;
+            players += time.players;
+            us += time.us;
+            line += Acore::StringFormat(" {}:{}/{}/{}", column, time.subjects, time.players, time.us);
+        }
+
+        if (!line.empty())
+            lines.push_back(Acore::StringFormat("map {} row {} |{}", mapId, row, line));
+    }
+
+    lines[first] = Acore::StringFormat("map {} offset {},{} tasks {} subjects {} players {} us {} ns per subject {}",
+                                       mapId, _offset.x, _offset.y, tasks, subjects, players, us,
+                                       static_cast<uint64>(_nsPerSubject + 0.5));
+}
+
+ChunkPass const* ChunkPass::Of(Map const& map) { return map._chunkPass.get(); }
+
+void ChunkPass::SetHandOverAll(bool all) { handOverAll.store(all, std::memory_order_relaxed); }
+
+// Design 1.2: the head (H1 to H8), the phases (P-a to P-e), the tail (L1, L3 to L8, the recheck's removal as a sweep
+// in L6). The serial sections are UpdateWhole's, shared through ChunkPass's static helpers (Map.cpp).
 void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
 {
     if (!_chunkPass)
@@ -161,19 +351,8 @@ void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
 
     // Off, or on a map other than the four continents, the reach scopes below cost a flag test
     ReachCounter::TaskScope reachTask(this);
-    // The pass that rechecks the update list is the perf sample (below): known here, before the timer moves, so the
-    // sessions' time also lands in their players' search cells
-    if (ReachCounter::Enabled() && LightweightPerf::MapTimed() &&
-        _updatableObjectListRecheckTimer.GetCurrent() + static_cast<time_t>(t_diff) >=
-            _updatableObjectListRecheckTimer.GetInterval())
-        ReachCounter::SampleCells();
     uint32 const players = m_mapRefMgr.getSize();
-    bool const metrics = players && sMetric->IsEnabled();
-    bool const timed = metrics || LightweightPerf::Enabled();
-    if (timed)
-        mapSectionStats = MapSectionStats();
-
-    mapSectionStats.on = metrics;
+    bool const timed = ChunkPass::OpenPass(*this, t_diff, players);
     MapSectionClock clock(timed);
     // chunk_assign and chunk_phases span laps (a lap is exclusive), so they take their own clock reads
     using WallClock = std::chrono::steady_clock;
@@ -204,32 +383,14 @@ void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
         }
     }
 
-    // H2
-    Events.Update(t_diff);
-    clock.Lap(MAP_SECTION_EVENTS);
+    // H2, H3
+    ChunkPass::EventsAndRespawns(*this, t_diff, clock);
 
-    // H3: due respawns (non-compatibility mode spawns)
-    if (!sWorld->getBoolConfig(CONFIG_RESPAWN_FORCE_COMPATIBILITY_MODE))
-    {
-        if (_respawnCheckTimer <= t_diff)
-        {
-            ProcessRespawns();
-            _respawnCheckTimer = 5000;  // Check every 5 seconds
-        }
-        else
-            _respawnCheckTimer -= t_diff;
-    }
-
-    clock.Lap(MAP_SECTION_RESPAWNS);
-
-    // H4. The recheck pass (every 30 s) is also the perf sample; only the sweep (L6) resets the timer
-    _updatableObjectListRecheckTimer.Update(t_diff);
-    bool const recheck = _updatableObjectListRecheckTimer.Passed();
-    bool const sample = recheck && LightweightPerf::MapTimed();
-    // The census of stored links rides the sample (or the console switch); off, the flag test is all it costs
-    ReachCounter::LinkTally* const census = ReachCounter::CensusDue(sample) ? ReachCounter::TaskTally() : nullptr;
-    resetMarkedCells();
-    clock.Lap(MAP_SECTION_MARK_CELLS);
+    // H4; only the sweep (L6) resets the recheck timer
+    ChunkPass::Recheck const head = ChunkPass::RecheckHead(*this, t_diff, clock);
+    bool const recheck = head.recheck;
+    bool const sample = head.sample;
+    ReachCounter::LinkTally* const census = head.census;
 
     // H5: the update of players with a real client
     for (m_mapRefIter = m_mapRefMgr.begin(); m_mapRefIter != m_mapRefMgr.end(); ++m_mapRefIter)
@@ -287,14 +448,18 @@ void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
     clock.Lap(MAP_SECTION_NON_PLAYER_OBJECTS);
     wallEnd(MAP_SECTION_CHUNK_ASSIGN, assignStart);
 
-    // The phases: per chunk P-a the bots' sessions, P-b the bots' updates, P-c the listed objects, each in list order.
-    // A session or an update can take a player off the map, so each step skips what is no longer here; nothing
-    // leaves the update list in a phase (the flush rule runs, the removal waits for L6)
+    // H8: what the head moved and queued, so the first task drains only its own
+    ChunkPass::MovesAndVisibility(*this, sample, clock);
+
+    // The phases: per chunk P-a the bots' sessions, P-b the bots' updates, P-c the listed objects, each in list order,
+    // then P-d the relinks and P-e the visibility refresh of what they moved. A session or an update can take a
+    // player off the map, so each step skips what is no longer here; nothing leaves the update list in a phase (the
+    // flush rule runs, the removal waits for L6)
     uint32 const unseenInterval = sWorld->getIntConfig(CONFIG_MAP_UPDATE_UNSEEN_CREATURE_INTERVAL);
     std::array<LightweightPerf::Row, LightweightPerf::ObjectKindCount> kinds{};
     LightweightPerf::Row* const sampledKinds = sample ? kinds.data() : nullptr;
     auto const onMap = [this](Player const* player) { return player->IsInWorld() && player->FindMap() == this; };
-    auto const task = [&](ChunkPass::Slice const& slice)
+    auto const task = [&](ChunkGrid::Chunk chunk, ChunkPass::Slice const& slice)
     {
         for (Player* player : slice.players)
         {
@@ -317,6 +482,10 @@ void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
                 UpdateObjectSubject(obj, t_diff, unseenInterval, census, recheck, sampledKinds);
 
         clock.Lap(MAP_SECTION_NON_PLAYER_OBJECTS);
+        pass.Relink(*this, chunk);
+        clock.Lap(MAP_SECTION_MOVES);
+        pass.RefreshVisibility(*this, chunk, sample);
+        clock.Lap(MAP_SECTION_DELAYED_VISIBILITY);
     };
     WallClock::time_point const phasesStart = wallStart();
     pass.RunPhases(task);
@@ -328,34 +497,16 @@ void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
             UpdateObjectSubject(obj, t_diff, unseenInterval, census, recheck, sampledKinds);
 
     clock.Lap(MAP_SECTION_NON_PLAYER_OBJECTS);
-    pass.EndPass(GetId());
     if (sample)
         LightweightPerf::RecordObjectKinds(kinds);
 
-    // L3
-    SendObjectUpdates();
-    clock.Lap(MAP_SECTION_SEND_OBJECT_UPDATES);
+    // L3, L4
+    ChunkPass::SendAndScripts(*this, clock);
 
-    // L4: necessary scripts
-    if (!m_scriptSchedule.empty())
-    {
-        i_scriptLock = true;
-        ScriptsProcess();
-        i_scriptLock = false;
-    }
-
-    clock.Lap(MAP_SECTION_SCRIPTS);
-
-    // L5
-    MoveAllCreaturesInMoveList();
-    MoveAllGameObjectsInMoveList();
-    MoveAllDynamicObjectsInMoveList();
-    clock.Lap(MAP_SECTION_MOVES);
-
-    if (sample)
-        SampleDelayedVisibility(i_objectsForDelayedVisibility);
-    HandleDelayedVisibility();
-    clock.Lap(MAP_SECTION_DELAYED_VISIBILITY);
+    // L5: what the tail moved and queued, with what the tasks handed over
+    pass.HandBack(*this);
+    ChunkPass::MovesAndVisibility(*this, sample, clock);
+    pass.EndPass(GetId());
 
     // L6, the recheck pass: every object in the world that no longer needs updates leaves the list (one out of the
     // world stays, as in UpdateWhole)
@@ -375,25 +526,8 @@ void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
         clock.Lap(MAP_SECTION_NON_PLAYER_OBJECTS);
     }
 
-    // L7
-    UpdatePlayersRedirectKickEvent(t_diff);
-
-    UpdateWeather(t_diff);
-    UpdateExpiredCorpses(t_diff);
-
-    sScriptMgr->OnMapUpdate(this, t_diff);
-    clock.Lap(MAP_SECTION_REST);
-
-    // L8
-    METRIC_VALUE("map_creatures", uint64(GetObjectsStore().Size<Creature>()),
-                 METRIC_TAG("map_id", std::to_string(GetId())),
-                 METRIC_TAG("map_instanceid", std::to_string(GetInstanceId())));
-
-    METRIC_VALUE("map_gameobjects", uint64(GetObjectsStore().Size<GameObject>()),
-                 METRIC_TAG("map_id", std::to_string(GetId())),
-                 METRIC_TAG("map_instanceid", std::to_string(GetInstanceId())));
-
-    SendMapSectionStats(GetId(), players, true);
+    // L7, L8
+    ChunkPass::ClosePass(*this, t_diff, players, true, clock);
 }
 
 std::string Map::GetChunkStatus() const

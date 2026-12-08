@@ -21,25 +21,38 @@
 #include "ChunkGrid.h"
 #include "Define.h"
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <string>
-#include <unordered_set>
 #include <vector>
 
+class Creature;
+class DynamicObject;
+class GameObject;
+class Map;
+class MapSectionClock;
 class Player;
 class Unit;
 class WorldObject;
 
+namespace ReachCounter
+{
+struct LinkTally;
+}
+
 // A continent's pass in chunk order (map-chunks batch C; MapUpdate.Chunks not 0 on maps 0, 1, 530, 571): Map holds
-// one per continent from its first chunked pass and Map::UpdateChunked (ChunkPass.cpp) runs it. Included by Map.cpp
-// and ChunkPass.cpp only. Every pass the assign puts each subject in the world in one place: a bot player and a
-// listed object in the slice of its position's chunk, a listed transport in the serial slice (MC.8); a real
-// client's player is only counted, it updates in the head. The phases run the slices and empty them: of a pass
-// only its counts and the offset are kept.
+// one per continent from its first chunked pass and Map::UpdateChunked (ChunkPass.cpp) runs it. Included by Map.cpp,
+// ChunkPass.cpp and cs_debug.cpp only. Every pass the assign puts each subject in the world in one place: a bot
+// player and a listed object in the slice of its position's chunk, a listed transport in the serial slice (MC.8); a
+// real client's player is only counted, it updates in the head. A task relinks and refreshes what lies near its chunk
+// (P-d, P-e) and hands the rest to the tail (L5). Of a pass only its counts, its task times and the offset are kept.
 class ChunkPass
 {
 public:
     using Grid = ChunkGrid::Default;
+    // P-e: a queued unit refreshes in the task when it stands at most this many cells outside the chunk; the refresh
+    // reads up to 7 cells around it (design 1.2), so it stays inside the widened area
+    static constexpr int RefreshCells = 1;
 
     // One chunk's subjects in list order, for one pass; the vectors keep their capacity from pass to pass
     struct Slice
@@ -48,32 +61,84 @@ public:
         std::vector<WorldObject*> objects;
     };
 
-    ChunkPass() : _slices(Grid::MaxChunks) {}
+    // A chunk's task in one pass (MC.24); a chunk without a subject has no task and an empty entry
+    struct TaskTime
+    {
+        uint32 us = 0;        // the task's time, P-a to P-e
+        uint32 subjects = 0;  // its slice: bot players and listed objects
+        uint32 players = 0;   // of them bot players
+    };
+
+    // H4: the pass that rechecks the update list (every 30 s) is the perf sample, and the census rides the sample
+    struct Recheck
+    {
+        bool recheck = false;
+        bool sample = false;
+        ReachCounter::LinkTally* census = nullptr;
+    };
+
+    ChunkPass();
     ChunkPass(ChunkPass const&) = delete;
     ChunkPass& operator=(ChunkPass const&) = delete;
 
     // The recheck pass, before the assign: every player's cell, then the offset whose phases carry the fewest
-    // players in their fullest chunk (MC.7; a tie keeps the offset)
+    // players in their fullest chunk (MC.7; a tie keeps the offset). A new offset voids the previous task times
     void AddPlayerCell(WorldObject const& player);
     void ChooseOffset();
 
-    // The assign: each player and each listed object in the world, once
+    // The assign: each player and each listed object in the world, once; each slice's size goes into the current
+    // task table
     void BeginAssign();
     void AddPlayer(Player* player);
     void AddObject(WorldObject* object);
 
-    // Phases 0 to 3, inside a phase by chunk row, then column: the task runs once for each chunk with a subject,
-    // whose slice is then emptied
+    // Phases 0 to 3, inside a phase by chunk row, then column: task(chunk, slice) runs once for each chunk with a
+    // subject and is timed into the current table; the slice is then emptied
     template <class Task>
     void RunPhases(Task&& task);
 
-    [[nodiscard]] std::vector<WorldObject*> const& SerialSlice() const { return _serial; }
-    // After the serial slice: the count check (a mismatch is logged and counted in count_chunk_mismatch); the
-    // serial slice is emptied
-    void EndPass(uint32 mapId);
+    // P-d: the move lists' entries whose old and new cell lie in the chunk's widened area are relinked; the others
+    // go to the tail with their move state unchanged, so one reset or moved again later is still the tail's
+    void Relink(Map& map, ChunkGrid::Chunk chunk);
+    // P-e: the queued units on this map at most RefreshCells outside the chunk refresh their visibility; the others
+    // go to the tail
+    void RefreshVisibility(Map& map, ChunkGrid::Chunk chunk, bool sample);
 
-    // ".debug chunks status": the offset, the last pass's counts, the mismatches so far
+    // Map::RemovePlayerFromMap: a player that leaves the map while the phases run (count_chunk_player_left)
+    void NotePlayerLeft()
+    {
+        if (_inPhases)
+            ++_counts.playersLeft;
+    }
+
+    [[nodiscard]] std::vector<WorldObject*> const& SerialSlice() const { return _serial; }
+    // L5, before the relinks: what the tasks handed over goes back to the map's lists
+    void HandBack(Map& map);
+    // After L5: the count check (a mismatch is logged and counted in count_chunk_mismatch), the pass's count rows,
+    // the mean time per subject, and the current task table becomes the previous one; the serial slice is emptied
+    void EndPass(uint32 mapId);
+    // The first chunked pass after the switch was 0: no previous task times and no mean
+    void VoidTimes();
+
+    // ".debug chunks status": the offset, the last pass's counts and longest task, the mismatches so far
     [[nodiscard]] std::string Status() const;
+    // ".debug chunks tasks": the last pass's tasks, a total line, then one line per chunk row with a task
+    void TaskLines(uint32 mapId, std::vector<std::string>& lines) const;
+    // A continent's pass state; none before its first chunked pass
+    static ChunkPass const* Of(Map const& map);
+    // ".debug chunks handover all|area", test only: all hands every relink and refresh of a task to the tail, so the
+    // hand-over runs on ordinary traffic; each map reads it at its next assign
+    static void SetHandOverAll(bool all);
+
+    // UpdateWhole's serial sections, which the chunk order shares: defined in Map.cpp beside UpdateWhole, so an
+    // upstream change to them lands in one place. As Map's friend they reach its private members without Map.h.
+    // OpenPass returns whether the pass is timed (the section clock's switch)
+    static bool OpenPass(Map& map, uint32 t_diff, uint32 players);
+    static void EventsAndRespawns(Map& map, uint32 t_diff, MapSectionClock& clock);
+    static Recheck RecheckHead(Map& map, uint32 t_diff, MapSectionClock& clock);
+    static void SendAndScripts(Map& map, MapSectionClock& clock);
+    static void MovesAndVisibility(Map& map, bool sample, MapSectionClock& clock);
+    static void ClosePass(Map& map, uint32 t_diff, uint32 players, bool chunked, MapSectionClock& clock);
 
 private:
     // One pass's counts: the subjects the tasks, the serial slice and the head updated add up to those in the world
@@ -84,6 +149,9 @@ private:
         uint32 tasks = 0;                                         // subjects in the slices the phases ran
         uint32 serial = 0;                                        // the serial slice
         uint32 real = 0;                                          // real clients' players
+        uint32 playersLeft = 0;                                   // players that left the map in the phases
+        uint32 relinkTail = 0;                                    // move-list entries the tasks handed over
+        uint32 visibilityTail = 0;                                // queued units the tasks handed over
     };
 
     static std::size_t IndexOf(ChunkGrid::Chunk chunk)
@@ -91,11 +159,27 @@ private:
         return static_cast<std::size_t>(chunk.row * Grid::MaxChunksPerAxis + chunk.column);
     }
 
-    Slice& SliceOf(WorldObject const& subject);
+    std::size_t SliceIndexOf(WorldObject const& subject) const;
+    void FinishTask(std::size_t index, std::chrono::steady_clock::duration elapsed);
+    template <class T>
+    bool RelinksOutside(Map const& map, T const& obj, ChunkGrid::Chunk chunk) const;
+    template <class T>
+    void HandOver(Map const& map, ChunkGrid::Chunk chunk, std::vector<T*>& moves, std::vector<T*>& tail);
 
     std::vector<Slice> _slices;
     std::vector<WorldObject*> _serial;
     std::vector<ChunkGrid::CellLoad> _playerCells;
+    // What the tasks handed to the tail, in the order they did; _refresh is P-e's drained share of one task
+    std::vector<Creature*> _creaturesTail;
+    std::vector<GameObject*> _gameObjectsTail;
+    std::vector<DynamicObject*> _dynamicObjectsTail;
+    std::vector<Unit*> _visibilityTail;
+    std::vector<Unit*> _refresh;
+    // Task times (MC.24), one entry per chunk: this pass's and the previous pass's; the mean of the previous pass
+    std::vector<TaskTime> _current;
+    std::vector<TaskTime> _previous;
+    uint64 _taskNs = 0;
+    double _nsPerSubject = 0;
     ChunkGrid::Offset _offset;
     uint64 _offsetScore = 0;
     uint32 _offsetChoices = 0;
@@ -103,6 +187,8 @@ private:
     Counts _counts;
     uint64 _passes = 0;
     uint64 _mismatches = 0;
+    bool _inPhases = false;
+    bool _handOverAll = false;
 };
 
 template <class Task>
@@ -110,6 +196,7 @@ void ChunkPass::RunPhases(Task&& task)
 {
     int const columns = Grid::ChunksPerAxis(_offset.x);
     int const rows = Grid::ChunksPerAxis(_offset.y);
+    _inPhases = true;
     for (int phase = 0; phase < ChunkGrid::PhaseCount; ++phase)
     {
         uint32 chunks = 0;
@@ -118,13 +205,17 @@ void ChunkPass::RunPhases(Task&& task)
         {
             for (int column = phase % 2; column < columns; column += 2)
             {
-                Slice& slice = _slices[IndexOf({column, row})];
+                ChunkGrid::Chunk const chunk{column, row};
+                std::size_t const index = IndexOf(chunk);
+                Slice& slice = _slices[index];
                 if (slice.players.empty() && slice.objects.empty())
                     continue;
 
                 ++chunks;
                 _counts.tasks += static_cast<uint32>(slice.players.size() + slice.objects.size());
-                task(slice);
+                std::chrono::steady_clock::time_point const start = std::chrono::steady_clock::now();
+                task(chunk, slice);
+                FinishTask(index, std::chrono::steady_clock::now() - start);
                 slice.players.clear();
                 slice.objects.clear();
             }
@@ -132,10 +223,8 @@ void ChunkPass::RunPhases(Task&& task)
 
         _counts.phaseChunks[phase] = chunks;
     }
-}
 
-// Map.cpp's pass helpers that the chunk order shares with the list order
-void SendMapSectionStats(uint32 mapId, uint32 players, bool chunked);
-void SampleDelayedVisibility(std::unordered_set<Unit*>& movers);
+    _inPhases = false;
+}
 
 #endif
