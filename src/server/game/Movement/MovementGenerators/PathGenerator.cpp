@@ -392,6 +392,8 @@ static Acore::CornerPath::Region CornerRegionOf(PathRegion const& region, float 
     out.facing = region.facing;
     out.beside = region.beside;
     out.behind = region.behind;
+    out.frontDegrees = region.frontDegrees;
+    out.behindDegrees = region.behindDegrees;
     out.heightPrice = region.heightPrice;
     return out;
 }

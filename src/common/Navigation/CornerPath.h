@@ -488,14 +488,19 @@ struct Region
     double above = 0.0;
     std::vector<Occupant> occupants;
     // A target with a front (a creature): an end beside it costs `beside` yards more, one behind it `behind` more.
-    // Seen from the centre, an end within 45 degrees of the facing is in front, one more than 135 degrees off it
-    // behind, every other one beside it; on a bound it takes the cheaper side. The price is on the end only: it
+    // Seen from the centre, an end within `frontDegrees` of the facing is in front, one more than `behindDegrees` off
+    // it behind, every other one beside it; on a bound it takes the cheaper side. The price is on the end only: it
     // changes which end is taken, never the lengths of a way. Without a front no end pays anything.
     bool front = false;
     // The facing as the game holds an orientation: radians from the world's x axis towards its y axis.
     float facing = 0.0f;
     double beside = 0.0;
     double behind = 0.0;
+    // The sectors' bounds, degrees off the facing: 0 < frontDegrees < 90 < behindDegrees < 180, so every sector is
+    // convex. A caller that names a side by its own bounds sets these inside them (pathing PA167: an end the search
+    // takes on a bound then lies inside the side it names, not on its edge).
+    double frontDegrees = 45.0;
+    double behindDegrees = 135.0;
     // Yards an end costs per yard of height between its ground and the centre (pathing PA155); on the end only, as the
     // side prices. 0: every floor in the band is alike.
     double heightPrice = 0.0;
