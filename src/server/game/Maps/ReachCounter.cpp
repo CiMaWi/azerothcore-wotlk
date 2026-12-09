@@ -112,7 +112,12 @@ constexpr char const* SharedNames[] = {"shared_object_store_insert",
                                        "shared_spawn_group",
                                        "shared_zone_wide_list",
                                        "shared_script_run",
-                                       "shared_deferred_spawn"};
+                                       "shared_deferred_spawn",
+                                       "shared_zone_count",
+                                       "shared_zone_info",
+                                       "shared_corpse",
+                                       "shared_spawn_id_lookup",
+                                       "shared_store_slot"};
 static_assert(std::size(SharedNames) == SharedCount);
 static_assert(SharedCount == LightweightPerf::SharedMemberCount);
 static_assert(LightweightPerf::PacketFar == LightweightPerf::SharedRows + SharedCount);
@@ -220,8 +225,6 @@ struct Buffer
 thread_local Buffer taskBuffer;
 thread_local Buffer* currentTask = nullptr;
 thread_local WorldObject const* currentSubject = nullptr;
-// A chunk phase's task runs on this thread (PhaseScope)
-thread_local bool phaseOpen = false;
 
 // Module families and walkers: written at module init before the first map update, published by the counts; read
 // by the census and the snapshot
@@ -444,6 +447,9 @@ bool Far(WorldObject const& subject, WorldObject const& other)
                                    static_cast<int>(to.x_coord), static_cast<int>(to.y_coord));
 }
 
+// A chunk phase's task runs on this thread (PhaseScope)
+thread_local bool phaseOpen = false;
+
 bool PhaseScope::Enter()
 {
     bool const previous = phaseOpen;
@@ -453,7 +459,9 @@ bool PhaseScope::Enter()
 
 void PhaseScope::Leave(bool previous) { phaseOpen = previous; }
 
-bool PhaseOpen() { return phaseOpen; }
+void RecordCellWrite(Map const& /*map*/, int /*cellX*/, int /*cellY*/) {}
+
+void RecordSearchArea(Map const& /*map*/, CellArea const& /*area*/) {}
 
 void Configure(bool on)
 {

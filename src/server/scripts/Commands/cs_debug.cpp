@@ -1323,7 +1323,8 @@ public:
             !ChunkPass::ArmSeed(*kind, *mapId, gridX.value_or(0), gridY.value_or(0)))
         {
             handler->SendSysMessage(
-                "chunks seed: gridload <map> <gridX> <gridY> | script <map> | pool <map> | spawn <map>");
+                "chunks seed: gridload <map> <gridX> <gridY> | script <map> | pool <map> | spawn <map> | "
+                "listlock <map>");
             return false;
         }
 

@@ -41,12 +41,16 @@
 #include "SpawnData.h"
 #include "Timer.h"
 #include "GridTerrainData.h"
+#include <array>
+#include <atomic>
 #include <bitset>
 #include <functional>
 #include <list>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <shared_mutex>
+#include <source_location>
 #include <string>
 
 class Unit;
@@ -437,6 +441,7 @@ public:
     [[nodiscard]] time_t GetLinkedRespawnTime(ObjectGuid guid) const;
     [[nodiscard]] time_t GetCreatureRespawnTime(ObjectGuid::LowType dbGuid) const
     {
+        ListGuard const guard(*this);
         std::unordered_map<ObjectGuid::LowType /*dbGUID*/, time_t>::const_iterator itr = _creatureRespawnTimes.find(dbGuid);
         if (itr != _creatureRespawnTimes.end())
             return itr->second;
@@ -446,6 +451,7 @@ public:
 
     [[nodiscard]] time_t GetGORespawnTime(ObjectGuid::LowType dbGuid) const
     {
+        ListGuard const guard(*this);
         std::unordered_map<ObjectGuid::LowType /*dbGUID*/, time_t>::const_iterator itr = _goRespawnTimes.find(dbGuid);
         if (itr != _goRespawnTimes.end())
             return itr->second;
@@ -556,17 +562,49 @@ public:
         return GetGuidSequenceGenerator<high>().Generate();
     }
 
-    void AddUpdateObject(Object* obj)
-    {
-        ReachCounter::Shared(ReachCounter::SharedUpdateObjects);
-        _updateObjects.insert(obj);
-    }
+    void AddUpdateObject(Object* obj);
+    void RemoveUpdateObject(Object* obj);
 
-    void RemoveUpdateObject(Object* obj)
+    // The list lock (map-chunks MC12a): one leaf mutex for the shared lists a chunk task writes at a low rate (the
+    // removal list, the update objects, the pending adds, the respawn tables and their queue, the script schedule's
+    // inserts, the adds to Events, CreatureGroupHolder, RunSerial's queue). It is held around the container's own
+    // operation only; a loop copies under it and works on the copy. Taken while this thread holds a list lock, it
+    // counts count_chunk_list_lock_nested and logs the site once; on the same map it does not lock again
+    class ListGuard
     {
-        ReachCounter::Shared(ReachCounter::SharedUpdateObjects);
-        _updateObjects.erase(obj);
-    }
+    public:
+        explicit ListGuard(Map const& map, std::source_location const& site = std::source_location::current());
+        ~ListGuard();
+        ListGuard(ListGuard const&) = delete;
+        ListGuard& operator=(ListGuard const&) = delete;
+
+    private:
+        Map const& _map;
+        Map const* _previous;
+        bool _locked = false;
+    };
+
+    // Batch D's chunk slots (MC12c): the slot of this thread's chunk worker, 1 to MaxChunkSlots; 0 is the
+    // coordinator and every serial part
+    static constexpr uint8 MaxChunkSlots = 16;
+    static uint8 GetChunkSlot();
+    static void SetChunkSlot(uint8 slot);
+
+    // MC12d: the object store's inserts and removes (a chunk task's go to its slot's table, merged in the tail) and
+    // the guid lookup that reads the calling slot's table first while that table is not empty
+    template<class T>
+    void StoreInsert(ObjectGuid const& guid, T* object);
+    template<class T>
+    void StoreRemove(ObjectGuid const& guid);
+    template<class T>
+    T* StoreFind(ObjectGuid const& guid);
+
+    // MC12e: the objects of a spawn id, copied under the list lock (a raw spawn-id store read in a phase is counted)
+    void GetCreaturesBySpawnId(ObjectGuid::LowType spawnId, std::vector<Creature*>& creatures) const;
+    void GetGameObjectsBySpawnId(ObjectGuid::LowType spawnId, std::vector<GameObject*>& gameObjects) const;
+
+    // MC12g: a collision model released in a phase is freed in the tail (count_chunk_model_deferred)
+    void FreeModelDeferred(GameObjectModel* model);
 
     size_t GetUpdatableObjectsCount() const { return _updatableObjectList.size(); }
 
@@ -630,6 +668,23 @@ protected:
 
     std::mutex Lock;
 
+    // The list lock (ListGuard): mutable, const readers take it too
+    mutable std::mutex _listLock;
+    mutable std::atomic<uint32> _listLockNested{0};
+    // Per chunk slot (index slot - 1) its worker's move lists and delayed-visibility set (MC12c) and its object
+    // store table (MC12d); made by the first step that uses them
+    struct ChunkSlotLists
+    {
+        std::vector<Creature*> creaturesToMove;
+        std::vector<GameObject*> gameObjectsToMove;
+        std::vector<DynamicObject*> dynamicObjectsToMove;
+        std::unordered_set<Unit*> objectsForDelayedVisibility;
+        MapStoredObjectTypesContainer store;
+    };
+    std::unique_ptr<std::array<ChunkSlotLists, MaxChunkSlots>> _chunkSlotLists;
+    // MC12g: the collision models whose free waits for the tail
+    std::vector<GameObjectModel*> _modelsToFree;
+
     MapGridManager _mapGridManager;
     MapEntry const* i_mapEntry;
     MapCollisionData _mapCollisionData;
@@ -689,6 +744,8 @@ private:
     static uint8 UpdateStateOf(UpdatableMapObject const& obj);
 
     void _AddObjectToUpdateList(WorldObject* obj);
+    // The pending adds, taken under the list lock, join the update list
+    void AddPendingObjectsToUpdateList();
     void _RemoveObjectFromUpdateList(WorldObject* obj);
     // Whether an object of the update list updates on this pass, and with which diff
     static bool TakeUpdateDiff(WorldObject* obj, uint32 diff, uint32 unseenInterval, uint32& updateDiff);
@@ -728,14 +785,12 @@ private:
 
     IntervalTimer _corpseUpdateTimer;
 
+    // Map::Map makes the generator of every map-specific kind (GenerateLowGuid takes no other), so a chunk task
+    // never inserts here (map-chunks MC12a)
     template<HighGuid high>
     inline ObjectGuidGeneratorBase& GetGuidSequenceGenerator()
     {
-        auto itr = _guidGenerators.find(high);
-        if (itr == _guidGenerators.end())
-            itr = _guidGenerators.insert(std::make_pair(high, std::unique_ptr<ObjectGuidGenerator<high>>(new ObjectGuidGenerator<high>()))).first;
-
-        return *itr->second;
+        return *_guidGenerators.find(high)->second;
     }
 
     std::map<HighGuid, std::unique_ptr<ObjectGuidGeneratorBase>> _guidGenerators;

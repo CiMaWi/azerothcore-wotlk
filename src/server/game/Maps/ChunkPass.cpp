@@ -27,6 +27,7 @@
 #include "LightweightPerf.h"
 #include "Log.h"
 #include "Map.h"
+#include "MapMgr.h"
 #include "MapSectionStats.h"
 #include "Object.h"
 #include "ObjectDefines.h"
@@ -145,6 +146,7 @@ bool ChunkPass::QueueGridLoad(Map const& map, uint16 gridX, uint16 gridY)
 
     std::vector<GridLoad>& loads = task->pass._gridLoads;
     auto const same = [gridX, gridY](GridLoad const& load) { return load.x == gridX && load.y == gridY; };
+    Map::ListGuard const guard(map);
     if (std::none_of(loads.begin(), loads.end(), same))
     {
         loads.push_back({gridX, gridY});
@@ -164,7 +166,13 @@ bool ChunkPass::HoldScript(Map const& map)
     return true;
 }
 
-void ChunkPass::QueueWork(std::function<void()> work)
+void ChunkPass::QueueWork(Map const& map, std::function<void()> work)
+{
+    Map::ListGuard const guard(map);
+    AppendWork(std::move(work));
+}
+
+void ChunkPass::AppendWork(std::function<void()> work)
 {
     _work.push_back(std::move(work));
     ++_counts.serialQueued;
@@ -184,16 +192,24 @@ void ChunkPass::NoteScriptRun(Map const& map)
 
 void ChunkPass::ApplySerial(Map& map)
 {
-    // No task runs now: a load or a work item here runs at once and queues nothing
-    for (GridLoad const& load : _gridLoads)
+    // No task runs now: a load or a work item here runs at once and queues nothing. The queues are taken under the
+    // list lock and run from the copy
+    std::vector<GridLoad> loads;
+    std::vector<std::function<void()>> works;
+    {
+        Map::ListGuard const guard(map);
+        loads.swap(_gridLoads);
+        works.swap(_work);
+    }
+
+    for (GridLoad const& load : loads)
         if (map._mapGridManager.LoadGrid(load.x, load.y))
             map.Balance();
 
-    _gridLoads.clear();
-    for (std::function<void()>& work : _work)
+    for (std::function<void()>& work : works)
         work();
 
-    _work.clear();
+    Map::ListGuard const guard(map);
     _spawns.clear();
     _poolSteps.clear();
 }
@@ -215,18 +231,23 @@ void ChunkPass::QueueSpawn(Map const& map, WorldObject const* object, std::funct
     }
 
     ChunkPass& pass = task->pass;
+    ReachCounter::Shared(ReachCounter::SharedDeferredSpawn);
+    Map::ListGuard const guard(map);
     std::size_t const index = pass._spawns.size();
     pass._spawns.push_back(object);
     ++pass._counts.deferredSpawns;
-    ReachCounter::Shared(ReachCounter::SharedDeferredSpawn);
-    pass.QueueWork(
-        [&pass, index, link = std::move(link)]()
+    pass.AppendWork(
+        [&pass, mapOf = &map, index, link = std::move(link)]()
         {
             // Dropped when the object left the map before the tail (CancelSpawn): the pointer is not read
-            if (!pass._spawns[index])
-                return;
+            {
+                Map::ListGuard const guard(*mapOf);
+                if (!pass._spawns[index])
+                    return;
 
-            pass._spawns[index] = nullptr;
+                pass._spawns[index] = nullptr;
+            }
+
             link();
         });
 }
@@ -234,7 +255,11 @@ void ChunkPass::QueueSpawn(Map const& map, WorldObject const* object, std::funct
 bool ChunkPass::SpawnPending(Map const& map, WorldObject const* object)
 {
     ChunkPass const* const pass = map._chunkPass.get();
-    return pass && std::find(pass->_spawns.begin(), pass->_spawns.end(), object) != pass->_spawns.end();
+    if (!pass)
+        return false;
+
+    Map::ListGuard const guard(map);
+    return std::find(pass->_spawns.begin(), pass->_spawns.end(), object) != pass->_spawns.end();
 }
 
 bool ChunkPass::CancelSpawn(Map const& map, WorldObject const* object)
@@ -243,6 +268,7 @@ bool ChunkPass::CancelSpawn(Map const& map, WorldObject const* object)
     if (!pass)
         return false;
 
+    Map::ListGuard const guard(map);
     auto const entry = std::find(pass->_spawns.begin(), pass->_spawns.end(), object);
     if (entry == pass->_spawns.end())
         return false;
@@ -259,11 +285,12 @@ bool ChunkPass::QueuePoolStep(Map const& map, PoolKind kind, uint32 id, std::fun
 
     ChunkPass& pass = task->pass;
     PoolStep const key{kind, id};
+    Map::ListGuard const guard(map);
     if (pass.HasPoolStep(key))
         return true;
 
     pass._poolSteps.push_back(key);
-    pass.QueueWork(
+    pass.AppendWork(
         [&pass, key, step = std::move(step)]()
         {
             step();
@@ -295,6 +322,35 @@ void ChunkPass::NoteSerialWrite(Map const& map, SerialWrite write)
 
 bool ChunkPass::ArmSeed(std::string const& kind, uint32 mapId, uint32 gridX, uint32 gridY)
 {
+    // "listlock" runs at once on this thread (MC12a): the list lock taken twice counts one nest, does not lock again
+    // and is free after; the nest is taken back from the map's count, so the pass rows stay those of play
+    if (kind == "listlock")
+    {
+        Map* const map = sMapMgr->FindBaseMap(mapId);
+        if (!map)
+            return false;
+
+        uint32 nested = 0;
+        {
+            uint32 const before = map->_listLockNested.load(std::memory_order_relaxed);
+            Map::ListGuard const outer(*map);
+            Map::ListGuard const inner(*map);
+            nested = map->_listLockNested.load(std::memory_order_relaxed) - before;
+        }
+
+        bool const free = map->_listLock.try_lock();
+        if (free)
+            map->_listLock.unlock();
+
+        if (nested)
+            map->_listLockNested.fetch_sub(1, std::memory_order_relaxed);
+
+        std::lock_guard<std::mutex> lock(seedMutex);
+        seedResult = Acore::StringFormat("listlock map {}: {} nest counted (expected 1), lock free after: {}", mapId,
+                                         nested, free ? "yes" : "no");
+        return true;
+    }
+
     SeedKind seedKind = SeedKind::None;
     if (kind == "gridload" && gridX < MAX_NUMBER_OF_GRIDS && gridY < MAX_NUMBER_OF_GRIDS)
         seedKind = SeedKind::GridLoad;
@@ -728,8 +784,9 @@ void ChunkPass::HandBack(Map& map)
     _visibilityTail.clear();
 }
 
-void ChunkPass::EndPass(uint32 mapId)
+void ChunkPass::EndPass(Map const& map)
 {
+    uint32 const mapId = map.GetId();
     _counts.serial = static_cast<uint32>(_serial.size());
     _serial.clear();
     ++_passes;
@@ -752,8 +809,8 @@ void ChunkPass::EndPass(uint32 mapId)
                   _gridLoads.size(), _work.size());
 
     // A call on every chunked pass in each row, so "0" is told apart from "no chunked pass"
-    static_assert(LightweightPerf::ChunkSerialCollisionRebuild == LightweightPerf::ChunkMismatch + 13);
-    std::array<LightweightPerf::Row, 14> rows{};
+    static_assert(LightweightPerf::ChunkSearchOutside == LightweightPerf::ChunkMismatch + 23);
+    std::array<LightweightPerf::Row, 24> rows{};
     rows[0].Add(mismatch ? 1 : 0);
     rows[1].Add(_counts.playersLeft);
     rows[2].Add(_counts.relinkTail);
@@ -768,6 +825,10 @@ void ChunkPass::EndPass(uint32 mapId)
     rows[11].Add(_counts.collisionBalance);
     rows[12].Add(_counts.phaseRebuilds);
     rows[13].Add(_counts.serialRebuilds);
+    // The nests since the last chunked pass, on any thread (MC12a); rows 15 to 23 stay 0 until batch D's steps
+    rows[14].Add(map._listLockNested.exchange(0, std::memory_order_relaxed));
+    for (std::size_t row = 15; row < rows.size(); ++row)
+        rows[row].Add(0);
     LightweightPerf::MergeMapRows(mapId, LightweightPerf::ChunkMismatch, rows.data(), rows.size());
 
     // MC.24: the mean over this pass's tasks, then this pass is the previous one
@@ -904,9 +965,7 @@ void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
 
     // H6: the pending adds join the update list
     WallClock::time_point const assignStart = wallStart();
-    for (WorldObject* obj : _pendingAddUpdatableObjectList)
-        _AddObjectToUpdateList(obj);
-    _pendingAddUpdatableObjectList.clear();
+    AddPendingObjectsToUpdateList();
     clock.Lap(MAP_SECTION_NON_PLAYER_OBJECTS);
 
     // H7, the recheck pass: the offset from where the players stand, and the cells near every player and its
@@ -1024,7 +1083,7 @@ void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
     // L5: what the tail moved and queued, with what the tasks handed over
     pass.HandBack(*this);
     ChunkPass::MovesAndVisibility(*this, sample, clock);
-    pass.EndPass(GetId());
+    pass.EndPass(*this);
 
     // L6, the recheck pass: every object in the world that no longer needs updates leaves the list (one out of the
     // world stays, as in UpdateWhole)
@@ -1070,7 +1129,7 @@ bool Map::GetRunningChunkArea(ChunkGrid::Span& x, ChunkGrid::Span& y) const
 void Map::RunSerial(std::function<void()> work)
 {
     if (ChunkPass::RunningTask const* task = ChunkPass::TaskOn(*this))
-        task->pass.QueueWork(std::move(work));
+        task->pass.QueueWork(*this, std::move(work));
     else
         work();
 }

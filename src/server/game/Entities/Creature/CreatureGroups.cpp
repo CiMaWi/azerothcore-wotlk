@@ -46,22 +46,29 @@ void FormationMgr::AddCreatureToGroup(uint32 groupId, Creature* member)
         return;
     }
 
-    CreatureGroupHolderType::iterator itr = map->CreatureGroupHolder.find(groupId);
+    // The find and the insert of a new group in one block under the map's list lock (map-chunks MC12a)
+    CreatureGroup* group = nullptr;
+    bool created = false;
+    {
+        Map::ListGuard const guard(*map);
+        CreatureGroupHolderType::iterator itr = map->CreatureGroupHolder.find(groupId);
+        if (itr != map->CreatureGroupHolder.end())
+            group = itr->second;
+        else
+        {
+            group = new CreatureGroup(groupId);
+            map->CreatureGroupHolder[groupId] = group;
+            created = true;
+        }
+    }
 
-    //Add member to an existing group
-    if (itr != map->CreatureGroupHolder.end())
-    {
-        LOG_DEBUG("entities.unit", "Group found: {}, inserting creature {}, Group InstanceID {}", groupId, member->GetGUID().ToString(), member->GetInstanceId());
-        itr->second->AddMember(member);
-    }
-    //Create new group
-    else
-    {
+    if (created)
         LOG_DEBUG("entities.unit", "Group not found: {}. Creating new group.", groupId);
-        CreatureGroup* group = new CreatureGroup(groupId);
-        map->CreatureGroupHolder[groupId] = group;
-        group->AddMember(member);
-    }
+    else
+        LOG_DEBUG("entities.unit", "Group found: {}, inserting creature {}, Group InstanceID {}", groupId,
+                  member->GetGUID().ToString(), member->GetInstanceId());
+
+    group->AddMember(member);
 }
 
 void FormationMgr::RemoveCreatureFromGroup(CreatureGroup* group, Creature* member)
@@ -78,7 +85,10 @@ void FormationMgr::RemoveCreatureFromGroup(CreatureGroup* group, Creature* membe
         }
 
         LOG_DEBUG("entities.unit", "Deleting group with InstanceID {}", member->GetInstanceId());
-        map->CreatureGroupHolder.erase(group->GetId());
+        {
+            Map::ListGuard const guard(*map);
+            map->CreatureGroupHolder.erase(group->GetId());
+        }
         delete group;
     }
 }

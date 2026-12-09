@@ -56,7 +56,7 @@ constexpr std::size_t ReachSiteCount = 11;
 // ReachCounter::LinkFamilyMax (core and registered families), checked there
 constexpr std::size_t LinkFamilyCount = 32;
 // ReachCounter::SharedCount, checked there
-constexpr std::size_t SharedMemberCount = 18;
+constexpr std::size_t SharedMemberCount = 23;
 
 // Why a non-player object is on a map's update list: the first reason that holds, in this order. Seen: a player
 // has it in view. Cell: a player's marked cells cover it, but no player sees it. The reasons after those keep an
@@ -156,6 +156,21 @@ enum MapRow : std::size_t
     ChunkCollisionBalance,
     ChunkPhaseCollisionRebuild,
     ChunkSerialCollisionRebuild,
+    // One call per chunked pass each (batch D: MC12a fills the first, MC12c to MC12h the others), total = the list
+    // lock taken while holding one (expected 0), the slots that left a barrier, the object store changes kept in a
+    // slot's table, the grids created in a phase, the collision models whose free waited for the tail, the raw
+    // spawn-id store reads in a phase, the nav queries a phase shared, the nav queries made, and the cell writes
+    // and grid searches outside the task's widened area (expected 0)
+    ChunkListLockNested,
+    ChunkSlotLeft,
+    ChunkStoreSlot,
+    ChunkPhaseGridCreated,
+    ChunkModelDeferred,
+    ChunkPhaseRawSpawnStore,
+    ChunkPhaseSharedNavQuery,
+    ChunkNavQueryMade,
+    ChunkCellWriteOutside,
+    ChunkSearchOutside,
     // Pair counters per ReachCounter::Site (calls = lookups made while a subject updates, total = far ones)
     ReachRows,
     // Census per ReachCounter link family (calls = links seen, total = far ones, maximum = farthest far one in yd)

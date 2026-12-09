@@ -220,7 +220,17 @@ constexpr char const* MapNames[] = {"sessions",
                                     "count_chunk_deferred_spawn",
                                     "count_chunk_collision_balance",
                                     "count_chunk_phase_collision_rebuild",
-                                    "count_chunk_serial_collision_rebuild"};
+                                    "count_chunk_serial_collision_rebuild",
+                                    "count_chunk_list_lock_nested",
+                                    "count_chunk_slot_left",
+                                    "count_chunk_store_slot",
+                                    "count_chunk_phase_grid_created",
+                                    "count_chunk_model_deferred",
+                                    "count_chunk_phase_raw_spawn_store",
+                                    "count_chunk_phase_shared_nav_query",
+                                    "count_chunk_nav_query_made",
+                                    "count_chunk_cell_write_outside",
+                                    "count_chunk_search_outside"};
 static_assert(std::size(WorldNames) == WorldPhaseCount);
 static_assert(std::size(MapNames) == ReachRows);
 

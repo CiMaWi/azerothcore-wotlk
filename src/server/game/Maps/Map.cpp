@@ -53,6 +53,63 @@
 
 #define MAP_INVALID_ZONE        0xFFFFFFFF
 
+namespace
+{
+// The map whose list lock this thread holds (Map::ListGuard), and how many guards it has open
+thread_local Map const* listLockHolder = nullptr;
+thread_local uint32 listLockDepth = 0;
+// The first nested list lock is logged, the others only counted
+std::atomic<bool> listLockNestLogged{false};
+// The chunk slot of this thread's worker (Map::GetChunkSlot); 0: the coordinator and the serial parts
+thread_local uint8 chunkSlot = 0;
+}  // namespace
+
+Map::ListGuard::ListGuard(Map const& map, std::source_location const& site) : _map(map), _previous(listLockHolder)
+{
+    if (listLockDepth++)
+    {
+        map._listLockNested.fetch_add(1, std::memory_order_relaxed);
+        if (!listLockNestLogged.exchange(true, std::memory_order_relaxed))
+            LOG_ERROR("maps", "Map {}: the list lock was taken while holding one, at {}:{} (logged once)", map.GetId(),
+                      site.file_name(), site.line());
+
+        // Its own map's lock is held already: taking it again would never return
+        if (_previous == &map)
+            return;
+    }
+
+    map._listLock.lock();
+    _locked = true;
+    listLockHolder = &map;
+}
+
+Map::ListGuard::~ListGuard()
+{
+    if (_locked)
+        _map._listLock.unlock();
+
+    listLockHolder = _previous;
+    --listLockDepth;
+}
+
+uint8 Map::GetChunkSlot() { return chunkSlot; }
+
+void Map::SetChunkSlot(uint8 slot) { chunkSlot = slot; }
+
+void Map::AddUpdateObject(Object* obj)
+{
+    ReachCounter::Shared(ReachCounter::SharedUpdateObjects);
+    ListGuard const guard(*this);
+    _updateObjects.insert(obj);
+}
+
+void Map::RemoveUpdateObject(Object* obj)
+{
+    ReachCounter::Shared(ReachCounter::SharedUpdateObjects);
+    ListGuard const guard(*this);
+    _updateObjects.erase(obj);
+}
+
 ZoneDynamicInfo::ZoneDynamicInfo() : MusicId(0), DefaultWeather(nullptr), WeatherId(WEATHER_STATE_FINE),
                                      WeatherGrade(0.0f), OverrideLightId(0), LightFadeInTime(0) { }
 
@@ -77,6 +134,15 @@ Map::Map(uint32 id, uint32 InstanceId, uint8 SpawnMode, Map* _parent) :
     _transportsUpdateIter(_transports.end()), i_scriptLock(false), _defaultLight(GetDefaultMapLight(id))
 {
     m_parentMap = (_parent ? _parent : this);
+
+    // Every map-specific guid kind now, so GenerateLowGuid never inserts a generator (map-chunks MC12a)
+    _guidGenerators.emplace(HighGuid::Transport, std::make_unique<ObjectGuidGenerator<HighGuid::Transport>>());
+    _guidGenerators.emplace(HighGuid::Unit, std::make_unique<ObjectGuidGenerator<HighGuid::Unit>>());
+    _guidGenerators.emplace(HighGuid::Vehicle, std::make_unique<ObjectGuidGenerator<HighGuid::Vehicle>>());
+    _guidGenerators.emplace(HighGuid::Pet, std::make_unique<ObjectGuidGenerator<HighGuid::Pet>>());
+    _guidGenerators.emplace(HighGuid::GameObject, std::make_unique<ObjectGuidGenerator<HighGuid::GameObject>>());
+    _guidGenerators.emplace(HighGuid::DynamicObject, std::make_unique<ObjectGuidGenerator<HighGuid::DynamicObject>>());
+    _guidGenerators.emplace(HighGuid::Corpse, std::make_unique<ObjectGuidGenerator<HighGuid::Corpse>>());
 
     _zonePlayerCountMap.clear();
     _updatableObjectListRecheckTimer.SetInterval(UPDATABLE_OBJECT_LIST_RECHECK_TIMER);
@@ -895,9 +961,7 @@ void Map::UpdateNonPlayerObjects(uint32 const diff)
 {
     uint32 const unseenInterval = sWorld->getIntConfig(CONFIG_MAP_UPDATE_UNSEEN_CREATURE_INTERVAL);
 
-    for (WorldObject* obj : _pendingAddUpdatableObjectList)
-        _AddObjectToUpdateList(obj);
-    _pendingAddUpdatableObjectList.clear();
+    AddPendingObjectsToUpdateList();
 
     if (_updatableObjectListRecheckTimer.Passed())
     {
@@ -954,8 +1018,27 @@ void Map::AddObjectToPendingUpdateList(WorldObject* obj)
         return;
 
     ReachCounter::Shared(ReachCounter::SharedUpdateListAdd);
-    _pendingAddUpdatableObjectList.insert(obj);
+    {
+        ListGuard const guard(*this);
+        _pendingAddUpdatableObjectList.insert(obj);
+    }
     mapUpdatableObject->SetUpdateState(UpdatableMapObject::UpdateState::PendingAdd);
+}
+
+void Map::AddPendingObjectsToUpdateList()
+{
+    // A copy, so the list lock is not held while the objects join (a scratch per thread, no allocation once grown)
+    thread_local std::vector<WorldObject*> pending;
+    {
+        ListGuard const guard(*this);
+        pending.assign(_pendingAddUpdatableObjectList.begin(), _pendingAddUpdatableObjectList.end());
+        _pendingAddUpdatableObjectList.clear();
+    }
+
+    for (WorldObject* obj : pending)
+        _AddObjectToUpdateList(obj);
+
+    pending.clear();
 }
 
 // Internal use only
@@ -998,6 +1081,7 @@ void Map::RemoveObjectFromMapUpdateList(WorldObject* obj)
     if (mapUpdatableObject->GetUpdateState() == UpdatableMapObject::UpdateState::PendingAdd)
     {
         ReachCounter::Shared(ReachCounter::SharedUpdateListRemove);
+        ListGuard const guard(*this);
         _pendingAddUpdatableObjectList.erase(obj);
     }
     else if (mapUpdatableObject->GetUpdateState() == UpdatableMapObject::UpdateState::Updating)
@@ -2156,12 +2240,20 @@ void Map::SendObjectUpdates()
 {
     UpdateDataMapType update_players;
 
-    while (!_updateObjects.empty())
+    // One at a time under the list lock, as before: an object BuildUpdate adds or removes is seen by the next take
+    while (true)
     {
-        Object* obj = *_updateObjects.begin();
-        ASSERT(obj->IsInWorld());
+        Object* obj = nullptr;
+        {
+            ListGuard const guard(*this);
+            if (_updateObjects.empty())
+                break;
 
-        _updateObjects.erase(_updateObjects.begin());
+            obj = *_updateObjects.begin();
+            _updateObjects.erase(_updateObjects.begin());
+        }
+
+        ASSERT(obj->IsInWorld());
         obj->BuildUpdate(update_players);
     }
 
@@ -2253,17 +2345,26 @@ void Map::AddObjectToRemoveList(WorldObject* obj)
     obj->CleanupsBeforeDelete(false);                            // remove or simplify at least cross referenced links
 
     ReachCounter::Shared(ReachCounter::SharedRemoveList);
+    ListGuard const guard(*this);
     i_objectsToRemove.insert(obj);
     //LOG_DEBUG("maps", "Object ({}) added to removing list.", obj->GetGUID().ToString());
 }
 
 void Map::RemoveAllObjectsInRemoveList()
 {
-    while (!i_objectsToRemove.empty())
+    // One at a time under the list lock: a removal may add others
+    while (true)
     {
-        std::unordered_set<WorldObject*>::iterator itr = i_objectsToRemove.begin();
-        WorldObject* obj = *itr;
-        i_objectsToRemove.erase(itr);
+        WorldObject* obj = nullptr;
+        {
+            ListGuard const guard(*this);
+            if (i_objectsToRemove.empty())
+                break;
+
+            std::unordered_set<WorldObject*>::iterator itr = i_objectsToRemove.begin();
+            obj = *itr;
+            i_objectsToRemove.erase(itr);
+        }
 
         switch (obj->GetTypeId())
         {
@@ -2926,12 +3027,15 @@ void Map::SaveCreatureRespawnTime(ObjectGuid::LowType spawnId, time_t& respawnTi
 
     // Remove old queue entry if updating an existing respawn time
     ReachCounter::Shared(ReachCounter::SharedRespawn);
-    auto itr = _creatureRespawnTimes.find(spawnId);
-    if (itr != _creatureRespawnTimes.end())
-        _respawnQueue.erase({itr->second, SPAWN_TYPE_CREATURE, spawnId});
+    {
+        ListGuard const guard(*this);
+        auto itr = _creatureRespawnTimes.find(spawnId);
+        if (itr != _creatureRespawnTimes.end())
+            _respawnQueue.erase({itr->second, SPAWN_TYPE_CREATURE, spawnId});
 
-    _creatureRespawnTimes[spawnId] = respawnTime;
-    _respawnQueue.insert({respawnTime, SPAWN_TYPE_CREATURE, spawnId});
+        _creatureRespawnTimes[spawnId] = respawnTime;
+        _respawnQueue.insert({respawnTime, SPAWN_TYPE_CREATURE, spawnId});
+    }
 
     CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_REP_CREATURE_RESPAWN);
     stmt->SetData(0, spawnId);
@@ -2944,11 +3048,14 @@ void Map::SaveCreatureRespawnTime(ObjectGuid::LowType spawnId, time_t& respawnTi
 void Map::RemoveCreatureRespawnTime(ObjectGuid::LowType spawnId)
 {
     ReachCounter::Shared(ReachCounter::SharedRespawn);
-    auto itr = _creatureRespawnTimes.find(spawnId);
-    if (itr != _creatureRespawnTimes.end())
     {
-        _respawnQueue.erase({itr->second, SPAWN_TYPE_CREATURE, spawnId});
-        _creatureRespawnTimes.erase(itr);
+        ListGuard const guard(*this);
+        auto itr = _creatureRespawnTimes.find(spawnId);
+        if (itr != _creatureRespawnTimes.end())
+        {
+            _respawnQueue.erase({itr->second, SPAWN_TYPE_CREATURE, spawnId});
+            _creatureRespawnTimes.erase(itr);
+        }
     }
 
     CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_CREATURE_RESPAWN);
@@ -2980,12 +3087,15 @@ void Map::SaveGORespawnTime(ObjectGuid::LowType spawnId, time_t& respawnTime)
 
     // Remove old queue entry if updating an existing respawn time
     ReachCounter::Shared(ReachCounter::SharedRespawn);
-    auto itr = _goRespawnTimes.find(spawnId);
-    if (itr != _goRespawnTimes.end())
-        _respawnQueue.erase({itr->second, SPAWN_TYPE_GAMEOBJECT, spawnId});
+    {
+        ListGuard const guard(*this);
+        auto itr = _goRespawnTimes.find(spawnId);
+        if (itr != _goRespawnTimes.end())
+            _respawnQueue.erase({itr->second, SPAWN_TYPE_GAMEOBJECT, spawnId});
 
-    _goRespawnTimes[spawnId] = respawnTime;
-    _respawnQueue.insert({respawnTime, SPAWN_TYPE_GAMEOBJECT, spawnId});
+        _goRespawnTimes[spawnId] = respawnTime;
+        _respawnQueue.insert({respawnTime, SPAWN_TYPE_GAMEOBJECT, spawnId});
+    }
 
     CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_REP_GO_RESPAWN);
     stmt->SetData(0, spawnId);
@@ -2998,11 +3108,14 @@ void Map::SaveGORespawnTime(ObjectGuid::LowType spawnId, time_t& respawnTime)
 void Map::RemoveGORespawnTime(ObjectGuid::LowType spawnId)
 {
     ReachCounter::Shared(ReachCounter::SharedRespawn);
-    auto itr = _goRespawnTimes.find(spawnId);
-    if (itr != _goRespawnTimes.end())
     {
-        _respawnQueue.erase({itr->second, SPAWN_TYPE_GAMEOBJECT, spawnId});
-        _goRespawnTimes.erase(itr);
+        ListGuard const guard(*this);
+        auto itr = _goRespawnTimes.find(spawnId);
+        if (itr != _goRespawnTimes.end())
+        {
+            _respawnQueue.erase({itr->second, SPAWN_TYPE_GAMEOBJECT, spawnId});
+            _goRespawnTimes.erase(itr);
+        }
     }
 
     CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_GO_RESPAWN);
@@ -3025,6 +3138,7 @@ void Map::LoadRespawnTimes()
             ObjectGuid::LowType lowguid = fields[0].Get<uint32>();
             time_t respawnTime = time_t(fields[1].Get<uint32>());
 
+            ListGuard const guard(*this);
             _creatureRespawnTimes[lowguid] = respawnTime;
             _respawnQueue.insert({respawnTime, SPAWN_TYPE_CREATURE, lowguid});
         } while (result->NextRow());
@@ -3041,6 +3155,7 @@ void Map::LoadRespawnTimes()
             ObjectGuid::LowType lowguid = fields[0].Get<uint32>();
             time_t respawnTime = time_t(fields[1].Get<uint32>());
 
+            ListGuard const guard(*this);
             _goRespawnTimes[lowguid] = respawnTime;
             _respawnQueue.insert({respawnTime, SPAWN_TYPE_GAMEOBJECT, lowguid});
         } while (result->NextRow());
@@ -3049,9 +3164,12 @@ void Map::LoadRespawnTimes()
 
 void Map::DeleteRespawnTimes()
 {
-    _creatureRespawnTimes.clear();
-    _goRespawnTimes.clear();
-    _respawnQueue.clear();
+    {
+        ListGuard const guard(*this);
+        _creatureRespawnTimes.clear();
+        _goRespawnTimes.clear();
+        _respawnQueue.clear();
+    }
 
     DeleteRespawnTimesInDB(GetId(), GetInstanceId());
 }
@@ -3240,18 +3358,26 @@ void Map::ProcessRespawns()
 
     // Process due respawns from the time-ordered queue.
     // Entries are sorted by respawnTime — once we hit a future time, we're done.
-    while (!_respawnQueue.empty())
+    while (true)
     {
-        auto it = _respawnQueue.begin();
-        if (it->respawnTime > now)
-            break; // nothing else is due this tick
+        SpawnObjectType type;
+        ObjectGuid::LowType spawnId;
+        {
+            ListGuard const guard(*this);
+            if (_respawnQueue.empty())
+                break;
 
-        SpawnObjectType type = it->type;
-        ObjectGuid::LowType spawnId = it->spawnId;
+            auto it = _respawnQueue.begin();
+            if (it->respawnTime > now)
+                break;  // nothing else is due this tick
 
-        // Remove from queue first — handlers below call Remove*RespawnTime()
-        // which also erases from queue, so we must pop before processing.
-        _respawnQueue.erase(it);
+            type = it->type;
+            spawnId = it->spawnId;
+
+            // Remove from queue first — handlers below call Remove*RespawnTime()
+            // which also erases from queue, so we must pop before processing.
+            _respawnQueue.erase(it);
+        }
 
         if (type == SPAWN_TYPE_CREATURE)
             ProcessCreatureRespawn(spawnId);
@@ -3293,6 +3419,7 @@ void Map::ProcessCreatureRespawn(ObjectGuid::LowType spawnId)
     if (!IsSpawnGroupActive(data->spawnGroupId))
     {
         // Re-queue — will be checked again next ProcessRespawns() tick
+        ListGuard const guard(*this);
         _respawnQueue.insert({GameTime::GetGameTime().count() + 5, SPAWN_TYPE_CREATURE, spawnId});
         return;
     }
@@ -3300,6 +3427,7 @@ void Map::ProcessCreatureRespawn(ObjectGuid::LowType spawnId)
     // Skip if grid isn't loaded (will be handled in grid loader)
     if (!IsGridLoaded(data->posX, data->posY))
     {
+        ListGuard const guard(*this);
         _respawnQueue.insert({GameTime::GetGameTime().count() + 5, SPAWN_TYPE_CREATURE, spawnId});
         return;
     }
@@ -3322,6 +3450,7 @@ void Map::ProcessCreatureRespawn(ObjectGuid::LowType spawnId)
         if (InstanceScript* script = instanceMap->GetInstanceScript())
             if (!forced && script->IsBossSpawnDone(spawnId))
             {
+                ListGuard const guard(*this);
                 _respawnQueue.insert({GameTime::GetGameTime().count() + 5, SPAWN_TYPE_CREATURE, spawnId});
                 return;
             }
@@ -3383,6 +3512,7 @@ void Map::ProcessGameObjectRespawn(ObjectGuid::LowType spawnId)
     // Don't respawn if the spawn group is not active
     if (!IsSpawnGroupActive(data->spawnGroupId))
     {
+        ListGuard const guard(*this);
         _respawnQueue.insert({GameTime::GetGameTime().count() + 5, SPAWN_TYPE_GAMEOBJECT, spawnId});
         return;
     }
@@ -3390,6 +3520,7 @@ void Map::ProcessGameObjectRespawn(ObjectGuid::LowType spawnId)
     // Skip if grid isn't loaded (will be handled in grid loader)
     if (!IsGridLoaded(data->posX, data->posY))
     {
+        ListGuard const guard(*this);
         _respawnQueue.insert({GameTime::GetGameTime().count() + 5, SPAWN_TYPE_GAMEOBJECT, spawnId});
         return;
     }
@@ -3649,6 +3780,7 @@ void Map::RemoveOldCorpses()
 
 void Map::ScheduleCreatureRespawn(ObjectGuid creatureGuid, Milliseconds respawnTimer, Position pos)
 {
+    ListGuard const guard(*this);
     Events.AddEventAtOffset([this, creatureGuid, pos]()
     {
         if (Creature* creature = GetCreature(creatureGuid))

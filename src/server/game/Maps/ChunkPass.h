@@ -130,8 +130,9 @@ public:
     // is held (true): it stays scheduled and L4 runs it
     static bool QueueGridLoad(Map const& map, uint16 gridX, uint16 gridY);
     static bool HoldScript(Map const& map);
-    // Map::RunSerial inside one of this map's tasks: L2 runs the work after the grid loads, in arrival order
-    void QueueWork(std::function<void()> work);
+    // Map::RunSerial inside one of this map's tasks: L2 runs the work after the grid loads, in arrival order. The
+    // queues (_gridLoads, _work, _spawns, _poolSteps) are written under the map's list lock (MC12a)
+    void QueueWork(Map const& map, std::function<void()> work);
     // Counted only inside one of this map's tasks (expected 0 since MC10a): a load of the map's grid objects and a run
     // of its script schedule (count_chunk_phase_grid_loaded, count_chunk_phase_script_run)
     static void NoteGridLoaded(Map const& map);
@@ -217,7 +218,7 @@ public:
     void HandBack(Map& map);
     // After L5: the count check (a mismatch is logged and counted in count_chunk_mismatch), the pass's count rows,
     // the mean time per subject, and the current task table becomes the previous one; the serial slice is emptied
-    void EndPass(uint32 mapId);
+    void EndPass(Map const& map);
     // The first chunked pass after the switch was 0: no previous task times and no mean
     void VoidTimes();
 
@@ -322,6 +323,8 @@ private:
     static bool GridsLoadedAround(Map const& map, WorldObject const& player);
     static bool HoldsSeedScript(Map const& map);
     bool HasPoolStep(PoolStep step) const;
+    // QueueWork's append; the caller holds the map's list lock
+    void AppendWork(std::function<void()> work);
     void NotePoolStepApplied(PoolStep step);
     bool PlantPoolStep(Map& map);
     bool PlantSpawn(Map& map, ChunkGrid::Chunk chunk, Slice const& slice);

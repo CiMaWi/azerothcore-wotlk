@@ -53,7 +53,12 @@ void Map::ScriptsStart(ScriptMapMap const& scripts, uint32 id, Object* source, O
         sa.ownerGUID  = ownerGUID;
 
         sa.script = &iter->second;
-        m_scriptSchedule.insert(ScriptScheduleMap::value_type(time_t(GameTime::GetGameTime().count() + iter->first), sa));
+        {
+            ListGuard const guard(*this);
+            m_scriptSchedule.insert(
+                ScriptScheduleMap::value_type(time_t(GameTime::GetGameTime().count() + iter->first), sa));
+        }
+
         if (iter->first == 0)
             immedScript = true;
 
@@ -84,7 +89,10 @@ void Map::ScriptCommandStart(ScriptInfo const& script, uint32 delay, Object* sou
     sa.ownerGUID  = ownerGUID;
 
     sa.script = &script;
-    m_scriptSchedule.insert(ScriptScheduleMap::value_type(time_t(GameTime::GetGameTime().count() + delay), sa));
+    {
+        ListGuard const guard(*this);
+        m_scriptSchedule.insert(ScriptScheduleMap::value_type(time_t(GameTime::GetGameTime().count() + delay), sa));
+    }
 
     sScriptMgr->IncreaseScheduledScriptsCount();
 

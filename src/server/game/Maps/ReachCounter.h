@@ -26,6 +26,7 @@
 #include <string>
 #include <vector>
 
+struct CellArea;
 class Map;
 class Player;
 class Unit;
@@ -120,7 +121,28 @@ private:
     bool _previous;
 };
 
-bool PhaseOpen();
+// Set by PhaseScope; read inline, so a check off a phase costs one flag test
+extern thread_local bool phaseOpen;
+
+inline bool PhaseOpen() { return phaseOpen; }
+
+// Batch D2's two check sites (map-chunks MC12h fills the bodies; until then they count nothing): a write to a cell
+// and a grid search's cell area, each outside the running task's widened area (count_chunk_cell_write_outside,
+// count_chunk_search_outside). Off a phase: one flag test
+void RecordCellWrite(Map const& map, int cellX, int cellY);
+void RecordSearchArea(Map const& map, CellArea const& area);
+
+inline void CheckCellWrite(Map const& map, int cellX, int cellY)
+{
+    if (PhaseOpen())
+        RecordCellWrite(map, cellX, cellY);
+}
+
+inline void CheckSearchArea(Map const& map, CellArea const& area)
+{
+    if (PhaseOpen())
+        RecordSearchArea(map, area);
+}
 
 // The entity whose update makes the lookups. Scopes nest: an inner one names its subject until it ends. Without
 // a task scope on this thread it does nothing.
@@ -176,6 +198,12 @@ enum SharedMember : std::size_t
     SharedZoneWideList,      // a change of the map's zone-wide visible list
     SharedScriptRun,         // a run of the map's script schedule (ScriptsProcess)
     SharedDeferredSpawn,     // a spawn the phase hands to the tail
+    // Batch D (MC12a declares them; MC12b, MC12d, MC12e add the call sites)
+    SharedZoneCount,         // a change of the map's player count per zone
+    SharedZoneInfo,          // a change of the map's zone dynamic info (weather, music, light)
+    SharedCorpse,            // a change of the map's corpse lists
+    SharedSpawnIdLookup,     // a lookup in a spawn-id store (Map::GetCreaturesBySpawnId, GetGameObjectsBySpawnId)
+    SharedStoreSlot,         // an object store change a chunk task keeps in its slot's table
     SharedCount
 };
 

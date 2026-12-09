@@ -81,6 +81,8 @@ inline void Cell::Visit(CellCoord const& standing_cell, TypeContainerVisitor<T, 
 
     //lets calculate object coord offsets from cell borders.
     CellArea area = Cell::CalculateCellArea(x_off, y_off, radius);
+    // Inside a chunk phase: whether the search stays in the task's widened area (map-chunks MC12h)
+    ReachCounter::CheckSearchArea(map, area);
     //if radius fits inside standing cell
     if (!area)
     {
