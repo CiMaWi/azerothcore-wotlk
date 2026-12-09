@@ -6,6 +6,7 @@
 #include <G3D/Table.h>
 
 #include "Errors.h"
+#include <atomic>
 
 template <class Node>
 class NodeArray
@@ -167,9 +168,17 @@ public:
         ASSERT(x < CELL_NUMBER && y < CELL_NUMBER);
         if (!nodes[x][y])
         {
-            nodes[x][y] = NodeCreatorFunc::makeNode(x, y);
+            // Published with one release store (map-chunks MC12g): the writers run under the dynamic tree's lock, a
+            // ray of another chunk task reads a cell's node without one (nodeAt)
+            std::atomic_ref<Node*>(nodes[x][y]).store(NodeCreatorFunc::makeNode(x, y), std::memory_order_release);
         }
         return *nodes[x][y];
+    }
+
+    // A cell's node in one atomic load (MC12g): getGrid may publish a new node from another chunk task's thread
+    Node* nodeAt(int x, int y) const
+    {
+        return std::atomic_ref<Node*>(const_cast<Node*&>(nodes[x][y])).load(std::memory_order_acquire);
     }
 
     template<typename RayCallback>
@@ -191,7 +200,7 @@ public:
 
         if (cell == last_cell)
         {
-            if (Node* node = nodes[cell.x][cell.y])
+            if (Node* node = nodeAt(cell.x, cell.y))
             {
                 node->intersectRay(ray, intersectCallback, max_dist, stopAtFirstHit);
             }
@@ -237,7 +246,7 @@ public:
         float tDeltaY = voxel * std::fabs(ky_inv);
         do
         {
-            if (Node* node = nodes[cell.x][cell.y])
+            if (Node* node = nodeAt(cell.x, cell.y))
             {
                 //float enterdist = max_dist;
                 node->intersectRay(ray, intersectCallback, max_dist, stopAtFirstHit);
@@ -268,7 +277,7 @@ public:
         {
             return;
         }
-        if (Node* node = nodes[cell.x][cell.y])
+        if (Node* node = nodeAt(cell.x, cell.y))
         {
             node->intersectPoint(point, intersectCallback);
         }
@@ -283,7 +292,7 @@ public:
         {
             return;
         }
-        if (Node* node = nodes[cell.x][cell.y])
+        if (Node* node = nodeAt(cell.x, cell.y))
         {
             node->intersectRay(ray, intersectCallback, max_dist, false);
         }
