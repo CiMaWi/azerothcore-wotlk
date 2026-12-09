@@ -21,6 +21,7 @@
 #include <atomic>
 #include <chrono>
 #include <locale>
+#include <memory>
 #include <mutex>
 #include <sstream>
 
@@ -57,6 +58,19 @@ struct Interval
     std::array<MapRows, MaxMaps + 1> maps{};
     std::size_t mapCount = 0;
 };
+
+// An interval is about 0.6 MB: cleared in place and copied to the heap, never built on the stack (the console's
+// world thread overflowed its 1 MB stack with a copy and an `= {}` temporary in one frame, MC12a)
+void Clear(Interval& target)
+{
+    target.world.fill(Row{});
+    for (MapRows& map : target.maps)
+    {
+        map.id = 0;
+        map.rows.fill(Row{});
+    }
+    target.mapCount = 0;
+}
 
 std::atomic<bool> enabled{false};
 std::atomic<std::uint64_t> epoch{0};
@@ -287,7 +301,7 @@ void Configure(bool on)
 
     enabled.store(on, std::memory_order_relaxed);
     epoch.fetch_add(1, std::memory_order_relaxed);
-    interval = {};
+    Clear(interval);
     since = Now();
 }
 
@@ -526,7 +540,8 @@ WorldPhaseScope::~WorldPhaseScope()
 
 std::string Snapshot(bool reset, bool metricsEnabled)
 {
-    Interval result;
+    std::unique_ptr<Interval> const copy = std::make_unique<Interval>();
+    Interval& result = *copy;
     std::uint64_t elapsed = 0;
     bool on;
     {
@@ -540,7 +555,7 @@ std::string Snapshot(bool reset, bool metricsEnabled)
             result = interval;
             elapsed = since && now >= since ? now - since : 0;
         }
-        interval = {};
+        Clear(interval);
         since = now;
     }
 
