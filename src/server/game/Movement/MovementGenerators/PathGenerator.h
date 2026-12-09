@@ -84,6 +84,8 @@ struct PathRegion
     float facing = 0.0f;  // behind it `behind` more; facing is the game's orientation
     float beside = 0.0f;
     float behind = 0.0f;
+    float frontDegrees = 45.0f;  // the sectors' bounds off the facing (Region::frontDegrees, behindDegrees)
+    float behindDegrees = 135.0f;
     float heightPrice = 0.0f;  // yards an end costs per yard of height off the centre: the target's floor (PA155)
 };
 

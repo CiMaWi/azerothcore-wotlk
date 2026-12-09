@@ -1045,7 +1045,7 @@ bool NearestIn(std::vector<Vec> const& piece, Vec from, double least, double gre
 }
 
 // A sector of the directions from a region's centre, with its price (Region::front): from `right` counter-clockwise
-// to `left`, a quarter turn.
+// to `left`, less than a half turn (Region::frontDegrees, behindDegrees), so it is convex.
 struct Face
 {
     Vec right;
@@ -1076,7 +1076,9 @@ public:
                    finite(occupant.pos[2]);
         if (region.front)
             good = good && finite(region.facing) && finite(region.beside) && finite(region.behind) &&
-                   region.beside >= 0.0 && region.behind >= 0.0;
+                   region.beside >= 0.0 && region.behind >= 0.0 && finite(region.frontDegrees) &&
+                   finite(region.behindDegrees) && region.frontDegrees > 0.0 && region.frontDegrees < 90.0 &&
+                   region.behindDegrees > 90.0 && region.behindDegrees < 180.0;
         if (!good)
             return false;
         _region = &region;
@@ -1093,9 +1095,12 @@ public:
             double const turn = static_cast<double>(region.facing);
             Vec const facing = {std::sin(turn), std::cos(turn)};
             double const prices[4] = {0.0, region.beside, region.behind, region.beside};
+            // front, beside on the left, behind, beside on the right: each from its right bound to its left one
+            double const front = region.frontDegrees * HALF_TURN / 180.0;
+            double const back = region.behindDegrees * HALF_TURN / 180.0;
+            double const bounds[5] = {-front, front, back, 2.0 * HALF_TURN - back, 2.0 * HALF_TURN - front};
             for (int i = 0; i < 4; ++i)
-                _faces.push_back({Turned(facing, (2 * i - 1) * HALF_TURN / 4.0),
-                                  Turned(facing, (2 * i + 1) * HALF_TURN / 4.0), prices[i], {}});
+                _faces.push_back({Turned(facing, bounds[i]), Turned(facing, bounds[i + 1]), prices[i], {}});
         }
         else
             _faces.push_back({Vec(), Vec(), 0.0, {}});
