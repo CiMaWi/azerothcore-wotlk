@@ -163,6 +163,9 @@ public:
     // of its script schedule (count_chunk_phase_grid_loaded, count_chunk_phase_script_run)
     static void NoteGridLoaded(Map const& map);
     static void NoteScriptRun(Map const& map);
+    // MC12e: a raw spawn-id store getter called inside a chunk task of any map (count_chunk_phase_raw_spawn_store,
+    // expected 0); the first one is logged with both maps and the task's phase and slot
+    static void NoteRawSpawnStore(Map const& map);
     // L2, after the transports: the queued grid loads (each with the collision tree's balance), then the queued work
     void ApplySerial(Map& map);
 
@@ -296,6 +299,7 @@ private:
         uint32 serialRebuilds = 0;            // ... rebuilt in L1, by the reads of the serial slice's updates
         uint32 slotsLeft = 0;                 // slots that held an entry at a barrier (expected 0)
         uint32 storeSlot = 0;                 // object store entries the slots' tables gave the store (MC12d)
+        uint32 phaseRawSpawnStore = 0;        // raw spawn-id store reads inside a task (MC12e, expected 0)
     };
 
     struct GridLoad

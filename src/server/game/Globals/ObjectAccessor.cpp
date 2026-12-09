@@ -321,9 +321,10 @@ Creature* ObjectAccessor::GetSpawnedCreatureByDBGUID(uint32 mapId, uint64 guid)
     Creature* creature = nullptr;
     if (Map* map = sMapMgr->FindBaseMap(mapId))
     {
-        auto bounds = map->GetCreatureBySpawnIdStore().equal_range(guid);
-        if (bounds.first != bounds.second)
-            creature = bounds.first->second;
+        std::vector<Creature*> creatures;
+        map->GetCreaturesBySpawnId(guid, creatures);
+        if (!creatures.empty())
+            creature = creatures.front();
     }
 
     ReachCounter::Check(ReachCounter::SiteSpawnedCreature, creature);
@@ -341,9 +342,10 @@ GameObject* ObjectAccessor::GetSpawnedGameObjectByDBGUID(uint32 mapId, uint64 gu
     GameObject* go = nullptr;
     if (Map* map = sMapMgr->FindBaseMap(mapId))
     {
-        auto bounds = map->GetGameObjectBySpawnIdStore().equal_range(guid);
-        if (bounds.first != bounds.second)
-            go = bounds.first->second;
+        std::vector<GameObject*> gameObjects;
+        map->GetGameObjectsBySpawnId(guid, gameObjects);
+        if (!gameObjects.empty())
+            go = gameObjects.front();
     }
 
     ReachCounter::Check(ReachCounter::SiteSpawnedGameObject, go);

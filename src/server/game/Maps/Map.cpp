@@ -20,6 +20,7 @@
 #include "CellImpl.h"
 #include "Chat.h"
 #include "ChunkPass.h"
+#include "Containers.h"
 #include "CreatureGroups.h"
 #include "DisableMgr.h"
 #include "DynamicTree.h"
@@ -3056,9 +3057,67 @@ void BattlegroundMap::RemoveAllPlayers()
                     player->TeleportTo(player->GetEntryPoint());
 }
 
-Map::CreatureBySpawnIdContainer& Map::GetCreatureBySpawnIdStore() { return _creatureBySpawnIdStore; }
+// The raw stores are for serial readers (world thread, commands, the head and the tail); a call inside a chunk task
+// is counted (MC12e, count_chunk_phase_raw_spawn_store)
+Map::CreatureBySpawnIdContainer& Map::GetCreatureBySpawnIdStore()
+{
+    ChunkPass::NoteRawSpawnStore(*this);
+    return _creatureBySpawnIdStore;
+}
 
-Map::GameObjectBySpawnIdContainer& Map::GetGameObjectBySpawnIdStore() { return _gameobjectBySpawnIdStore; }
+Map::GameObjectBySpawnIdContainer& Map::GetGameObjectBySpawnIdStore()
+{
+    ChunkPass::NoteRawSpawnStore(*this);
+    return _gameobjectBySpawnIdStore;
+}
+
+// MC12e: a spawn id's objects copied under the list lock; the caller acts on the copy after the lock is released
+void Map::GetCreaturesBySpawnId(ObjectGuid::LowType spawnId, std::vector<Creature*>& creatures) const
+{
+    ReachCounter::Shared(ReachCounter::SharedSpawnIdLookup);
+    creatures.clear();
+    ListGuard const guard(*this);
+    auto const bounds = _creatureBySpawnIdStore.equal_range(spawnId);
+    creatures.reserve(std::distance(bounds.first, bounds.second));
+    for (auto itr = bounds.first; itr != bounds.second; ++itr)
+        creatures.push_back(itr->second);
+}
+
+void Map::GetGameObjectsBySpawnId(ObjectGuid::LowType spawnId, std::vector<GameObject*>& gameObjects) const
+{
+    ReachCounter::Shared(ReachCounter::SharedSpawnIdLookup);
+    gameObjects.clear();
+    ListGuard const guard(*this);
+    auto const bounds = _gameobjectBySpawnIdStore.equal_range(spawnId);
+    gameObjects.reserve(std::distance(bounds.first, bounds.second));
+    for (auto itr = bounds.first; itr != bounds.second; ++itr)
+        gameObjects.push_back(itr->second);
+}
+
+// MC12e: an object with a spawn id enters or leaves the world, possibly inside a chunk task
+void Map::AddToSpawnIdStore(Creature* creature)
+{
+    ListGuard const guard(*this);
+    _creatureBySpawnIdStore.emplace(creature->GetSpawnId(), creature);
+}
+
+void Map::RemoveFromSpawnIdStore(Creature* creature)
+{
+    ListGuard const guard(*this);
+    Acore::Containers::MultimapErasePair(_creatureBySpawnIdStore, creature->GetSpawnId(), creature);
+}
+
+void Map::AddToSpawnIdStore(GameObject* gameObject)
+{
+    ListGuard const guard(*this);
+    _gameobjectBySpawnIdStore.emplace(gameObject->GetSpawnId(), gameObject);
+}
+
+void Map::RemoveFromSpawnIdStore(GameObject* gameObject)
+{
+    ListGuard const guard(*this);
+    Acore::Containers::MultimapErasePair(_gameobjectBySpawnIdStore, gameObject->GetSpawnId(), gameObject);
+}
 
 void Map::GetCorpsesInGrid(uint32 gridId, std::vector<Corpse*>& corpses) const
 {

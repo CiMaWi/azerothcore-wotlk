@@ -237,26 +237,20 @@ void PoolGroup<T>::DespawnObject(SpawnedPoolData& spawns, ObjectGuid::LowType gu
 template<>
 void PoolGroup<Creature>::Despawn1Object(SpawnedPoolData& spawns, ObjectGuid::LowType guid)
 {
-    auto creatureBounds = spawns.GetMap()->GetCreatureBySpawnIdStore().equal_range(guid);
-    for (auto itr = creatureBounds.first; itr != creatureBounds.second;)
-    {
-        Creature* creature = itr->second;
-        ++itr;
+    std::vector<Creature*> creatures;
+    spawns.GetMap()->GetCreaturesBySpawnId(guid, creatures);
+    for (Creature* creature : creatures)
         creature->AddObjectToRemoveList();
-    }
 }
 
 // Same on one gameobject
 template<>
 void PoolGroup<GameObject>::Despawn1Object(SpawnedPoolData& spawns, ObjectGuid::LowType guid)
 {
-    auto gameobjectBounds = spawns.GetMap()->GetGameObjectBySpawnIdStore().equal_range(guid);
-    for (auto itr = gameobjectBounds.first; itr != gameobjectBounds.second;)
-    {
-        GameObject* go = itr->second;
-        ++itr;
+    std::vector<GameObject*> gameObjects;
+    spawns.GetMap()->GetGameObjectsBySpawnId(guid, gameObjects);
+    for (GameObject* go : gameObjects)
         go->AddObjectToRemoveList();
-    }
 }
 
 // Same on one pool

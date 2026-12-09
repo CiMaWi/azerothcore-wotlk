@@ -49,6 +49,16 @@
 #include <mutex>
 #include <unordered_set>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace
 {
 // ".debug chunks handover", written by the console, read at each assign
@@ -266,6 +276,44 @@ void ChunkPass::NoteScriptRun(Map const& map)
 {
     if (RunningTask const* task = TaskOn(map))
         ++task->pass._counts.phaseScripts;
+}
+
+void ChunkPass::NoteRawSpawnStore(Map const& map)
+{
+    // Any map's store: a task may read another map's (a module's lookup by map id); counted on the task's pass
+    RunningTask const* const task = runningTask;
+    if (!task)
+        return;
+
+    ++task->pass._counts.phaseRawSpawnStore;
+
+    // The getter's caller (frame 0 is this function, 1 the getter), logged once per caller as an offset into the
+    // executable, so the code location resolves from its symbols: a core reader is a fault, a module's is MC14's
+    std::uintptr_t caller = 0;
+    std::uintptr_t base = 0;
+#ifdef _WIN32
+    void* raw[1] = {};
+    if (CaptureStackBackTrace(2, 1, raw, nullptr) == 1)
+        caller = reinterpret_cast<std::uintptr_t>(raw[0]);
+    base = reinterpret_cast<std::uintptr_t>(GetModuleHandle(nullptr));
+#endif
+    static std::mutex loggedMutex;
+    static std::array<std::uintptr_t, 32> logged{};
+    static std::size_t loggedCount = 0;
+    {
+        std::lock_guard<std::mutex> const lock(loggedMutex);
+        if (loggedCount == logged.size() ||
+            std::find(logged.begin(), logged.begin() + loggedCount, caller) != logged.begin() + loggedCount)
+            return;
+
+        logged[loggedCount++] = caller;
+    }
+
+    LOG_ERROR("maps",
+              "Map {}: a raw spawn-id store read inside a chunk task of map {} (phase {}, slot {}), caller "
+              "exe+0x{:x}; readers inside an update use Map::GetCreaturesBySpawnId/GetGameObjectsBySpawnId (logged "
+              "once per caller)",
+              map.GetId(), task->map.GetId(), task->phase, task->slot, caller ? caller - base : 0);
 }
 
 void ChunkPass::ApplySerial(Map& map)
@@ -547,29 +595,44 @@ void ChunkPass::PlantSeed(Map& map, Slice const& slice)
 // inside the task, which queues it. True when it is queued
 bool ChunkPass::PlantPoolStep(Map& map)
 {
-    for (auto const& entry : map.GetGameObjectBySpawnIdStore())
+    // The task reads the spawn-id stores under the list lock (MC12e) and asks for the step after releasing it
+    PoolStep member{};
+    uint32 poolId = 0;
     {
-        if (uint32 const poolId = sPoolMgr->IsPartOfAPool<GameObject>(entry.first))
+        Map::ListGuard const guard(map);
+        for (auto const& entry : map._gameobjectBySpawnIdStore)
         {
-            _seed.pool = {PoolKind::GameObject, entry.first};
-            _seed.poolId = poolId;
-            sPoolMgr->UpdatePool<GameObject>(map.GetPoolData(), poolId, entry.first);
-            return HasPoolStep(_seed.pool);
+            if ((poolId = sPoolMgr->IsPartOfAPool<GameObject>(entry.first)))
+            {
+                member = {PoolKind::GameObject, entry.first};
+                break;
+            }
+        }
+
+        if (!poolId)
+        {
+            for (auto const& entry : map._creatureBySpawnIdStore)
+            {
+                if ((poolId = sPoolMgr->IsPartOfAPool<Creature>(entry.first)))
+                {
+                    member = {PoolKind::Creature, entry.first};
+                    break;
+                }
+            }
         }
     }
 
-    for (auto const& entry : map.GetCreatureBySpawnIdStore())
-    {
-        if (uint32 const poolId = sPoolMgr->IsPartOfAPool<Creature>(entry.first))
-        {
-            _seed.pool = {PoolKind::Creature, entry.first};
-            _seed.poolId = poolId;
-            sPoolMgr->UpdatePool<Creature>(map.GetPoolData(), poolId, entry.first);
-            return HasPoolStep(_seed.pool);
-        }
-    }
+    if (!poolId)
+        return false;
 
-    return false;
+    _seed.pool = member;
+    _seed.poolId = poolId;
+    if (member.kind == PoolKind::GameObject)
+        sPoolMgr->UpdatePool<GameObject>(map.GetPoolData(), poolId, member.id);
+    else
+        sPoolMgr->UpdatePool<Creature>(map.GetPoolData(), poolId, member.id);
+
+    return HasPoolStep(_seed.pool);
 }
 
 // The seed creature, summoned in the row of the task's first subject one cell beyond the widened area's far side (10
@@ -1086,12 +1149,14 @@ void ChunkPass::EndPass(Map const& map)
     rows[12].Add(_counts.phaseRebuilds);
     rows[13].Add(_counts.serialRebuilds);
     // The nests since the last chunked pass, on any thread (MC12a); the slots left at a barrier (MC12c); the store
-    // entries the slots' tables gave (MC12d); rows 17 to 23 stay 0 until batch D's steps
+    // entries the slots' tables gave (MC12d); the raw spawn-id store reads in a task (MC12e); the other rows from 17
+    // to 23 stay 0 until batch D's steps
     rows[14].Add(map._listLockNested.exchange(0, std::memory_order_relaxed));
     rows[15].Add(_counts.slotsLeft);
     rows[16].Add(_counts.storeSlot);
+    constexpr std::size_t rawSpawnStore = LightweightPerf::ChunkPhaseRawSpawnStore - LightweightPerf::ChunkMismatch;
     for (std::size_t row = 17; row < rows.size(); ++row)
-        rows[row].Add(0);
+        rows[row].Add(row == rawSpawnStore ? _counts.phaseRawSpawnStore : 0);
     LightweightPerf::MergeMapRows(mapId, LightweightPerf::ChunkMismatch, rows.data(), rows.size());
 
     // MC.24: the mean over this pass's tasks, then this pass is the previous one

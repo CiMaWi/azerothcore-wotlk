@@ -278,11 +278,9 @@ inline void Map::_ScriptProcessDoor(Object* source, Object* target, ScriptInfo c
 
 inline GameObject* Map::_FindGameObject(WorldObject* searchObject, ObjectGuid::LowType guid) const
 {
-    auto bounds = searchObject->GetMap()->GetGameObjectBySpawnIdStore().equal_range(guid);
-    if (bounds.first == bounds.second)
-        return nullptr;
-
-    return bounds.first->second;
+    std::vector<GameObject*> gameObjects;
+    searchObject->GetMap()->GetGameObjectsBySpawnId(guid, gameObjects);
+    return gameObjects.empty() ? nullptr : gameObjects.front();
 }
 
 /// Process queued scripts
@@ -800,15 +798,15 @@ void Map::ScriptsProcess()
                     }
 
                     Creature* cTarget = nullptr;
-                    auto creatureBounds = _creatureBySpawnIdStore.equal_range(step.script->CallScript.CreatureEntry);
-                    if (creatureBounds.first != creatureBounds.second)
+                    std::vector<Creature*> creatures;
+                    GetCreaturesBySpawnId(step.script->CallScript.CreatureEntry, creatures);
+                    if (!creatures.empty())
                     {
                         // Prefer alive (last respawned) creature
-                        auto creatureItr = std::find_if(creatureBounds.first, creatureBounds.second, [](Map::CreatureBySpawnIdContainer::value_type const& pair)
-                        {
-                            return pair.second->IsAlive();
-                        });
-                        cTarget = creatureItr != creatureBounds.second ? creatureItr->second : creatureBounds.first->second;
+                        auto const creatureItr =
+                            std::find_if(creatures.begin(), creatures.end(),
+                                         [](Creature const* creature) { return creature->IsAlive(); });
+                        cTarget = creatureItr != creatures.end() ? *creatureItr : creatures.front();
                     }
 
                     if (!cTarget)

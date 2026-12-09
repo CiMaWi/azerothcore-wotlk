@@ -5297,9 +5297,10 @@ bool Player::LoadFromDB(ObjectGuid playerGuid, CharacterDatabaseQueryHolder cons
             map = sMapMgr->CreateMap(mapId, this);
             if (map)
             {
-                auto bounds = map->GetGameObjectBySpawnIdStore().equal_range(std::abs(transLowGUID));
-                if (bounds.first != bounds.second)
-                    transGO = bounds.first->second->ToTransport();
+                std::vector<GameObject*> gameObjects;
+                map->GetGameObjectsBySpawnId(std::abs(transLowGUID), gameObjects);
+                if (!gameObjects.empty())
+                    transGO = gameObjects.front()->ToTransport();
             }
         }
 
