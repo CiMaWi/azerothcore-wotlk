@@ -3131,25 +3131,38 @@ template void Map::StoreRemove<DynamicObject>(ObjectGuid const&);
 template void Map::StoreRemove<Corpse>(ObjectGuid const&);
 
 // On the coordinator, outside the tasks (each barrier, the tail's start): slot 0's table, then slots 1 to 16, into
-// the store; an entry's last write wins. An insert is applied only while its object is still in the world, so a
-// removal another slot made in the same phase, applied first, leaves no object out of the world in the store
+// the store; within one table an entry's last write wins. Across the tables every removal goes first, then the inserts
+// of objects still in the world: a guid one slot removed and another re-added in the same phase stays in the store,
+// one inserted by one slot and removed by another does not, whatever the slots' order
 void Map::ApplyChunkSlotStores()
 {
     if (!_chunkSlotLists || !_chunkPass)
         return;
 
     uint32 applied = 0;
-    auto const apply = [this, &applied](MapStoredObjectTypesContainer& table, auto* type)
+    auto const apply = [this, &applied](MapStoredObjectTypesContainer& table, auto* type, bool const inserts)
     {
         using T = std::remove_pointer_t<decltype(type)>;
         std::unordered_map<ObjectGuid, T*>& entries = TableOf<T>(table);
         if (entries.empty())
             return;
 
-        applied += static_cast<uint32>(entries.size());
+        if (!inserts)
+        {
+            applied += static_cast<uint32>(entries.size());
+            for (auto const& [guid, object] : entries)
+                if (!object)
+                    StoreRemove<T>(guid);
+
+            return;
+        }
+
         for (auto const& [guid, object] : entries)
         {
-            if (object && object->IsInWorld())
+            if (!object)
+                continue;
+
+            if (object->IsInWorld())
                 StoreInsert<T>(guid, object);
             else
                 StoreRemove<T>(guid);
@@ -3157,18 +3170,23 @@ void Map::ApplyChunkSlotStores()
 
         entries.clear();
     };
-    auto const applyTable = [&apply](MapStoredObjectTypesContainer& table)
+    auto const applyTables = [this, &apply](bool const inserts)
     {
-        apply(table, static_cast<Creature*>(nullptr));
-        apply(table, static_cast<GameObject*>(nullptr));
-        apply(table, static_cast<DynamicObject*>(nullptr));
-        apply(table, static_cast<Corpse*>(nullptr));
+        auto const applyTable = [&apply, inserts](MapStoredObjectTypesContainer& table)
+        {
+            apply(table, static_cast<Creature*>(nullptr), inserts);
+            apply(table, static_cast<GameObject*>(nullptr), inserts);
+            apply(table, static_cast<DynamicObject*>(nullptr), inserts);
+            apply(table, static_cast<Corpse*>(nullptr), inserts);
+        };
+
+        applyTable(_chunkPass->SlotZeroStore());
+        for (ChunkSlotLists& lists : *_chunkSlotLists)
+            applyTable(lists.store);
     };
 
-    applyTable(_chunkPass->SlotZeroStore());
-    for (ChunkSlotLists& lists : *_chunkSlotLists)
-        applyTable(lists.store);
-
+    applyTables(false);
+    applyTables(true);
     _chunkPass->CountStoreApplied(applied);
 }
 
