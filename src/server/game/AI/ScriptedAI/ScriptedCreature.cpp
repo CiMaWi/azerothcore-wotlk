@@ -308,26 +308,22 @@ void ScriptedAI::DoPlayMusic(uint32 soundId, bool zone)
 
     if (me && me->FindMap())
     {
-        Map::PlayerList const& players = me->GetMap()->GetPlayers();
         targets = new ObjectList();
 
-        if (!players.IsEmpty())
+        // Inside a chunk task the walk reads a copy of the players (map-chunks MC12b, U5)
+        me->GetMap()->DoForAllPlayers([&](Player* player)
         {
-            for (Map::PlayerList::const_iterator i = players.begin(); i != players.end(); ++i)
-                if (Player* player = i->GetSource())
+            if (player->GetZoneId() == me->GetZoneId())
+            {
+                if (!zone)
                 {
-                    if (player->GetZoneId() == me->GetZoneId())
-                    {
-                        if (!zone)
-                        {
-                            if (player->GetAreaId() == me->GetAreaId())
-                                targets->push_back(player);
-                        }
-                        else
-                            targets->push_back(player);
-                    }
+                    if (player->GetAreaId() == me->GetAreaId())
+                        targets->push_back(player);
                 }
-        }
+                else
+                    targets->push_back(player);
+            }
+        });
     }
 
     if (targets)
@@ -590,18 +586,18 @@ enum eNPCs
 
 Player* ScriptedAI::SelectTargetFromPlayerList(float maxdist, uint32 excludeAura, bool mustBeInLOS) const
 {
-    Map::PlayerList const& pList = me->GetMap()->GetPlayers();
+    // Inside a chunk task the walk reads a copy of the players (map-chunks MC12b, U5)
     std::vector<Player*> tList;
-    for(Map::PlayerList::const_iterator itr = pList.begin(); itr != pList.end(); ++itr)
+    me->GetMap()->DoForAllPlayers([&](Player* player)
     {
-        if (!me->IsWithinDistInMap(itr->GetSource(), maxdist, true, false, false) || !itr->GetSource()->IsAlive() || itr->GetSource()->IsGameMaster())
-            continue;
-        if (excludeAura && itr->GetSource()->HasAura(excludeAura))
-            continue;
-        if (mustBeInLOS && !me->IsWithinLOSInMap(itr->GetSource()))
-            continue;
-        tList.push_back(itr->GetSource());
-    }
+        if (!me->IsWithinDistInMap(player, maxdist, true, false, false) || !player->IsAlive() || player->IsGameMaster())
+            return;
+        if (excludeAura && player->HasAura(excludeAura))
+            return;
+        if (mustBeInLOS && !me->IsWithinLOSInMap(player))
+            return;
+        tList.push_back(player);
+    });
     if (!tList.empty())
         return tList[urand(0, tList.size() - 1)];
     else

@@ -355,25 +355,20 @@ void SmartScript::ProcessAction(SmartScriptHolder& e, Unit* unit, uint32 var0, u
             {
                 if (me && me->FindMap())
                 {
-                    Map::PlayerList const& players = me->GetMap()->GetPlayers();
-
-                    if (!players.IsEmpty())
+                    // Inside a chunk task the walk reads a copy of the players (map-chunks MC12b, U5)
+                    me->GetMap()->DoForAllPlayers([&](Player* player)
                     {
-                        for (Map::PlayerList::const_iterator i = players.begin(); i != players.end(); ++i)
-                            if (Player* player = i->GetSource())
+                        if (player->GetZoneId() == me->GetZoneId())
+                        {
+                            if (e.action.music.type > 1)
                             {
-                                if (player->GetZoneId() == me->GetZoneId())
-                                {
-                                    if (e.action.music.type > 1)
-                                    {
-                                        if (player->GetAreaId() == me->GetAreaId())
-                                            targets.push_back(player);
-                                    }
-                                    else
-                                        targets.push_back(player);
-                                }
+                                if (player->GetAreaId() == me->GetAreaId())
+                                    targets.push_back(player);
                             }
-                    }
+                            else
+                                targets.push_back(player);
+                        }
+                    });
                 }
             }
             else
@@ -401,25 +396,20 @@ void SmartScript::ProcessAction(SmartScriptHolder& e, Unit* unit, uint32 var0, u
             {
                 if (me && me->FindMap())
                 {
-                    Map::PlayerList const& players = me->GetMap()->GetPlayers();
-
-                    if (!players.IsEmpty())
+                    // Inside a chunk task the walk reads a copy of the players (map-chunks MC12b, U5)
+                    me->GetMap()->DoForAllPlayers([&](Player* player)
                     {
-                        for (Map::PlayerList::const_iterator i = players.begin(); i != players.end(); ++i)
-                            if (Player* player = i->GetSource())
+                        if (player->GetZoneId() == me->GetZoneId())
+                        {
+                            if (e.action.randomMusic.type > 1)
                             {
-                                if (player->GetZoneId() == me->GetZoneId())
-                                {
-                                    if (e.action.randomMusic.type > 1)
-                                    {
-                                        if (player->GetAreaId() == me->GetAreaId())
-                                            targets.push_back(player);
-                                    }
-                                    else
-                                        targets.push_back(player);
-                                }
+                                if (player->GetAreaId() == me->GetAreaId())
+                                    targets.push_back(player);
                             }
-                    }
+                            else
+                                targets.push_back(player);
+                        }
+                    });
                 }
             }
             else

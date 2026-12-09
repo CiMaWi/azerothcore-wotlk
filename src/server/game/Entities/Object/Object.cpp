@@ -3207,21 +3207,70 @@ float WorldObject::GetMapWaterOrGroundLevel(float x, float y, float z, float* gr
         std::max(GetCollisionHeight(),  Z_OFFSET_FIND_HEIGHT));
 }
 
+namespace
+{
+// Map-chunks MC12b (U7): the lazy readers below cache an object's position data in the object. A chunk task writes
+// that cache only for an object inside its widened area, the cells no other task of the phase writes; an object
+// outside it is another task's, so the reader gets a status computed here, uncached, and the object's own update
+// caches it. Outside a chunk task: true (as before)
+bool CachesPositionDataHere(WorldObject const& object)
+{
+    ChunkGrid::Span x{};
+    ChunkGrid::Span y{};
+    if (!object.GetMap()->GetRunningChunkArea(x, y))
+        return true;
+
+    CellCoord const cell = Acore::ComputeCellCoord(object.GetPositionX(), object.GetPositionY());
+    return x.Contains(static_cast<int>(cell.x_coord)) && y.Contains(static_cast<int>(cell.y_coord));
+}
+
+// What WorldObject::UpdatePositionData would cache, without writing it
+PositionFullTerrainStatus UncachedPositionData(WorldObject const& object)
+{
+    PositionFullTerrainStatus data;
+    object.GetMap()->GetFullTerrainStatusForPosition(object.GetPhaseMask(), object.GetPositionX(),
+        object.GetPositionY(), object.GetPositionZ(), object.GetCollisionHeight(), data);
+    return data;
+}
+
+// ProcessPositionDataChanged's zone of an area
+uint32 ZoneOfArea(uint32 areaId)
+{
+    AreaTableEntry const* area = sAreaTableStore.LookupEntry(areaId);
+    return area && area->zone ? area->zone : areaId;
+}
+}  // namespace
+
 float WorldObject::GetFloorZ() const
 {
+    float floorZ = _floorZ;
     if (_updatePositionData)
-        const_cast<WorldObject*>(this)->UpdatePositionData();
+    {
+        if (CachesPositionDataHere(*this))
+        {
+            const_cast<WorldObject*>(this)->UpdatePositionData();
+            floorZ = _floorZ;
+        }
+        else
+            floorZ = UncachedPositionData(*this).floorZ;
+    }
 
     if (!IsInWorld())
-        return _floorZ;
+        return floorZ;
 
-    return std::max<float>(_floorZ, GetMap()->GetGameObjectFloor(GetPhaseMask(), GetPositionX(), GetPositionY(), GetPositionZ() + std::max(GetCollisionHeight(), Z_OFFSET_FIND_HEIGHT)));
+    return std::max<float>(floorZ, GetMap()->GetGameObjectFloor(GetPhaseMask(), GetPositionX(), GetPositionY(),
+        GetPositionZ() + std::max(GetCollisionHeight(), Z_OFFSET_FIND_HEIGHT)));
 }
 
 uint32 WorldObject::GetZoneId() const
 {
     if (_updatePositionData)
+    {
+        if (!CachesPositionDataHere(*this))
+            return ZoneOfArea(UncachedPositionData(*this).areaId);
+
         const_cast<WorldObject*>(this)->UpdatePositionData();
+    }
 
     return _zoneId;
 }
@@ -3229,7 +3278,12 @@ uint32 WorldObject::GetZoneId() const
 uint32 WorldObject::GetAreaId() const
 {
     if (_updatePositionData)
+    {
+        if (!CachesPositionDataHere(*this))
+            return UncachedPositionData(*this).areaId;
+
         const_cast<WorldObject*>(this)->UpdatePositionData();
+    }
 
     return _areaId;
 }
@@ -3237,7 +3291,16 @@ uint32 WorldObject::GetAreaId() const
 void WorldObject::GetZoneAndAreaId(uint32& zoneid, uint32& areaid) const
 {
     if (_updatePositionData)
+    {
+        if (!CachesPositionDataHere(*this))
+        {
+            areaid = UncachedPositionData(*this).areaId;
+            zoneid = ZoneOfArea(areaid);
+            return;
+        }
+
         const_cast<WorldObject*>(this)->UpdatePositionData();
+    }
 
     zoneid = _zoneId;
     areaid = _areaId;
@@ -3246,7 +3309,12 @@ void WorldObject::GetZoneAndAreaId(uint32& zoneid, uint32& areaid) const
 bool WorldObject::IsOutdoors() const
 {
     if (_updatePositionData)
+    {
+        if (!CachesPositionDataHere(*this))
+            return UncachedPositionData(*this).outdoors;
+
         const_cast<WorldObject*>(this)->UpdatePositionData();
+    }
 
     return _outdoors;
 }
@@ -3254,7 +3322,17 @@ bool WorldObject::IsOutdoors() const
 LiquidData const& WorldObject::GetLiquidData() const
 {
     if (_updatePositionData)
+    {
+        if (!CachesPositionDataHere(*this))
+        {
+            // Valid until this thread's next uncached read
+            thread_local LiquidData uncached;
+            uncached = UncachedPositionData(*this).liquidInfo;
+            return uncached;
+        }
+
         const_cast<WorldObject*>(this)->UpdatePositionData();
+    }
 
     return _liquidData;
 }
