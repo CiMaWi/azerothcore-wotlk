@@ -3453,9 +3453,9 @@ double GroundAt(BuiltMesh const& mesh, dtPolyRef ref, XZ at)
     return poly ? Acore::NavHeights::GroundHeight(tile, poly, mesh.origin[0], mesh.origin[2], at.x, at.z) : 0.0;
 }
 
-// The side price of an end in the header's words: within 45 degrees of the facing nothing, beyond 135 `behind`,
-// between them `beside`; on a bound the cheaper side. The centre itself is in front. With `dearer`: the dearest of the
-// sides within `slack` yards of the end instead (an answer's end is a float).
+// The side price of an end in the header's words: within frontDegrees of the facing nothing, beyond behindDegrees
+// `behind`, between them `beside`; on a bound the cheaper side. The centre itself is in front. With `dearer`: the
+// dearest of the sides within `slack` yards of the end instead (an answer's end is a float).
 double SidePrice(BuiltMesh const& mesh, Region const& region, XZ at, bool dearer = false, double slackYards = 0.0)
 {
     if (!region.front)
@@ -3472,11 +3472,11 @@ double SidePrice(BuiltMesh const& mesh, Region const& region, XZ at, bool dearer
     double const slack = 1e-6 + slackYards / std::hypot(dx, dz) * 180.0 / 3.141592653589793;
     double price = dearer ? -1.0 : std::numeric_limits<double>::infinity();
     auto const take = [&](double one) { price = dearer ? std::max(price, one) : std::min(price, one); };
-    if (degrees <= 45.0 + slack)
+    if (degrees <= region.frontDegrees + slack)
         take(0.0);
-    if (degrees >= 45.0 - slack && degrees <= 135.0 + slack)
+    if (degrees >= region.frontDegrees - slack && degrees <= region.behindDegrees + slack)
         take(region.beside);
-    if (degrees >= 135.0 - slack)
+    if (degrees >= region.behindDegrees - slack)
         take(region.behind);
     return price;
 }
@@ -3725,7 +3725,7 @@ void TellRegion(RegionQuestion const& q, Reference& reference, Answer const& got
         std::cout << "  occupant " << at(one.pos) << ", apart " << Num(one.apart) << "\n";
     if (r.front)
         std::cout << "  front " << Num(r.facing) << ", beside " << Num(r.beside) << ", behind " << Num(r.behind)
-                  << "\n";
+                  << ", bounds " << Num(r.frontDegrees) << " and " << Num(r.behindDegrees) << " degrees\n";
     std::cout << "  search: " << way(got) << ", end price " << Num(got.endPrice) << "\n";
     if (!got.points.empty() && !got.polys.empty())
     {
@@ -4062,6 +4062,14 @@ void AskRandom(Options const& options, int index, RandomTally& tally)
             region.facing = static_cast<float>(rng.Unit() * 6.283185307179586);
             region.beside = rng.Unit() * 6.0;
             region.behind = 4.0 + rng.Unit() * 11.0;
+            // the sectors' bounds (pathing PA167): the header's 45 and 135, or any others a caller sets; drawn from
+            // a generator of their own, so the questions keep the draws they had before
+            Rng sectors(rng.state ^ 0x2545f4914f6cdd1dull);
+            if (sectors.Chance(50))
+            {
+                region.frontDegrees = 10.0 + sectors.Unit() * 75.0;
+                region.behindDegrees = 95.0 + sectors.Unit() * 75.0;
+            }
         }
         Answer const got = AskRegion(question);
         std::string const why = JudgeRegion(question, *references[k], got);
@@ -6243,6 +6251,11 @@ int Run(Options const& options)
             faced.behind = 10.0;
             Region unfaced = faced;
             unfaced.front = false;
+            // the front narrowed to 35 degrees (pathing PA167): the end from behind moves round to the narrower bound
+            Region narrowed = faced;
+            narrowed.frontDegrees = 35.0;
+            narrowed.behindDegrees = 125.0;
+            double const bound = 35.0 * 3.141592653589793 / 180.0;
             Region band = around(35, 5, 20, 0, 3);
             // one occupant fills the whole region: the reachable point nearest the centre is the centre
             Region taken = around(35, 5, 1, 0, 3);
@@ -6268,6 +6281,8 @@ int Run(Options const& options)
                 {"three occupants at the counter", west, crowded, Status::FOUND, -1.0, nan, nan},
                 {"a front", sw, faced, Status::FOUND, std::sqrt(101.0 + 10.0 * std::sqrt(2.0)), 15.0 + std::sqrt(0.5),
                  nan},
+                {"a front narrowed to 35 degrees", sw, narrowed, Status::FOUND,
+                 std::hypot(10.0 + std::cos(bound), std::sin(bound)), 15.0 + std::cos(bound), nan},
                 {"no front", sw, unfaced, Status::FOUND, 8.0, 13.0, 5.0},
                 {"the floor under the deck", sw, around(5, 35, 0.5f, 0, 2), Status::FOUND, 28.0, 5.0, 33.0,
                  WaterRule::FLAT, mesh.polys[static_cast<std::size_t>(cell[0][3])]},
