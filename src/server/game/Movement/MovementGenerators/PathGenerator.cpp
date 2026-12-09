@@ -197,6 +197,7 @@ PathGenerator::PathGenerator(dtNavMesh const* navMesh, dtNavMeshQuery const* nav
     _endPosition(G3D::Vector3::zero()), _source(nullptr), _navMesh(navMesh),
     _navMeshQuery(navMeshQuery), _filter(filter)
 {
+    _queryGiven = true;
 }
 
 PathGenerator::~PathGenerator()

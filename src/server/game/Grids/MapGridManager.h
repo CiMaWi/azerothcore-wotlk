@@ -23,6 +23,7 @@
 #include "MapDefines.h"
 #include "MapGrid.h"
 
+#include <atomic>
 #include <mutex>
 
 class Map;
@@ -52,11 +53,14 @@ public:
 private:
     Map* _map;
 
-    uint32 _createdGridsCount;
-    uint32 _loadedGridsCount;
+    std::atomic<uint32> _createdGridsCount;
+    std::atomic<uint32> _loadedGridsCount;
 
     std::mutex _gridLock;
     std::unique_ptr<MapGridType> _mapGrid[MAX_NUMBER_OF_GRIDS][MAX_NUMBER_OF_GRIDS];
+    // Set after the grid is stored, cleared before it goes (map-chunks MC12f): the "created" test of a chunk task
+    // reads it without the creation lock
+    std::atomic<bool> _gridCreated[MAX_NUMBER_OF_GRIDS][MAX_NUMBER_OF_GRIDS]{};
 };
 
 #endif

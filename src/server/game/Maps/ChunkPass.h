@@ -176,10 +176,11 @@ public:
     static void NoteSerialWrite(Map const& map, SerialWrite write);
 
     // ".debug chunks seed", test only. ArmSeed (console): "gridload" with a grid as Cell::GridX/GridY, "script",
-    // "pool" or "spawn" on a map; false for a wrong kind or grid. The map's next chunk-order pass takes it (TakeSeed,
-    // at the assign), its first task performs it (PlantSeed; the script, a gossip close, needs a task with a bot
-    // player as its source; pool steps the first spawned pool member on the map; spawn summons a creature one cell
-    // beyond the task's widened area), and after L4 ReportSeed stores and logs in which phase it was queued and
+    // "pool", "spawn" or "bones" on a map; false for a wrong kind or grid. The map's next chunk-order pass takes it
+    // (TakeSeed, at the assign), its first task performs it (PlantSeed; the script, a gossip close, needs a task with
+    // a bot player as its source; pool steps the first spawned pool member on the map; spawn summons a creature one
+    // cell beyond the task's widened area; bones registers a corpse of a made-up owner at the task's first subject
+    // and turns it into bones, MC12b), and after L4 ReportSeed stores and logs in which phase it was queued and
     // whether the tail applied it
     static bool ArmSeed(std::string const& kind, uint32 mapId, uint32 gridX, uint32 gridY);
     static std::string SeedResult();
@@ -285,7 +286,8 @@ private:
         GridLoad,
         Script,
         Pool,
-        Spawn
+        Spawn,
+        Bones
     };
 
     // An armed ".debug chunks seed"; phase -1 until a task performs it
@@ -306,6 +308,7 @@ private:
         int cellX = 0;         // spawn: its search cell
         int cellY = 0;
         bool foundBefore = false;  // spawn: a grid search found it right after the summon
+        ObjectGuid corpseOwner;    // bones: the corpse's made-up owner
     };
 
     static std::size_t IndexOf(ChunkGrid::Chunk chunk)
@@ -329,6 +332,8 @@ private:
     bool PlantPoolStep(Map& map);
     bool PlantSpawn(Map& map, ChunkGrid::Chunk chunk, Slice const& slice);
     std::string SpawnSeedResult(Map& map) const;
+    bool PlantBones(Map& map, Slice const& slice);
+    std::string BonesSeedResult(Map& map) const;
 
     std::vector<Slice> _slices;
     std::vector<WorldObject*> _serial;

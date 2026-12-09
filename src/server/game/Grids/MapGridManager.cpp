@@ -29,6 +29,7 @@ void MapGridManager::CreateGrid(uint16 const x, uint16 const y)
     loader.LoadTerrain();
 
     _mapGrid[x][y] = std::move(grid);
+    _gridCreated[x][y].store(true, std::memory_order_release);
 
     ++_createdGridsCount;
 }
@@ -73,6 +74,7 @@ void MapGridManager::UnloadGrid(uint16 const x, uint16 const y)
         grid->VisitAllCells(visitor);
     }
 
+    _gridCreated[x][y].store(false, std::memory_order_release);
     _mapGrid[x][y] = nullptr;
 }
 
@@ -81,7 +83,7 @@ bool MapGridManager::IsGridCreated(uint16 const x, uint16 const y) const
     if (!MapGridManager::IsValidGridCoordinates(x, y))
         return false;
 
-    return _mapGrid[x][y].get();
+    return _gridCreated[x][y].load(std::memory_order_acquire);
 }
 
 bool MapGridManager::IsGridLoaded(uint16 const x, uint16 const y) const
@@ -89,7 +91,7 @@ bool MapGridManager::IsGridLoaded(uint16 const x, uint16 const y) const
     if (!MapGridManager::IsValidGridCoordinates(x, y))
         return false;
 
-    return _mapGrid[x][y].get() && _mapGrid[x][y]->IsObjectDataLoaded();
+    return _gridCreated[x][y].load(std::memory_order_acquire) && _mapGrid[x][y]->IsObjectDataLoaded();
 }
 
 MapGridType* MapGridManager::GetGrid(uint16 const x, uint16 const y)

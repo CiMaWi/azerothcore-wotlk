@@ -147,7 +147,11 @@ class PathGenerator
         // The Detour query this generator's world searches use instead of its map's own, which serves the map's thread
         // alone (Detour gives a query no thread promise): a caller that searches the same mesh on threads of its own
         // gives each thread its own query on that mesh (mod-playerbots' route check pairs threads=N, pathing PA.44).
-        void SetNavMeshQuery(dtNavMeshQuery const* navMeshQuery) { _navMeshQuery = navMeshQuery; }
+        void SetNavMeshQuery(dtNavMeshQuery const* navMeshQuery)
+        {
+            _navMeshQuery = navMeshQuery;
+            _queryGiven = true;
+        }
 
         // The search on a vessel's mesh (MMapMgr::GetVesselNavMesh), the only one: vessel mode wraps it with the turn
         // from the world into the vessel's coordinates and back, a probe calls it with a query of its own. start,
@@ -368,6 +372,9 @@ class PathGenerator
         WorldObject const* const _source;       // the object that is moving; none in a vessel search
         dtNavMesh const* _navMesh;              // the nav mesh
         dtNavMeshQuery const* _navMeshQuery;    // the nav mesh query used to find the path
+        // map-chunks MC32: the query was given (SetNavMeshQuery, the mesh constructor), not taken from the map; a
+        // query taken from the map is taken again at each calculation
+        bool _queryGiven = false;
         dtStatus _searchStatus = 0;             // the last world search's status (GetSearchStatus)
         MMAP::MeshTables const* _cornerTables = nullptr;  // set for a unit of the corner search (IsCornerUnit)
         bool _cornerBot = false;                          // the unit is a bot: the steep start, never the line

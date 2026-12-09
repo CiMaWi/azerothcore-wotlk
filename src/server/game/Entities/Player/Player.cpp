@@ -35,6 +35,7 @@
 #include "CharacterCache.h"
 #include "CharacterDatabaseCleaner.h"
 #include "Chat.h"
+#include "ChunkPass.h"
 #include "CombatLogPackets.h"
 #include "Common.h"
 #include "ConditionMgr.h"
@@ -4806,6 +4807,21 @@ void Player::RemoveCorpse()
 void Player::SpawnCorpseBones(bool triggerSave /*= true*/)
 {
     _corpseLocation.WorldRelocate();
+    // Inside a chunk task the corpse turns into bones in the tail (map-chunks MC12b), and with it the ghost flag's
+    // save below
+    if (ChunkPass::TaskOn(*GetMap()))
+    {
+        Map* const map = GetMap();
+        ObjectGuid const guid = GetGUID();
+        map->RunSerial(
+            [map, guid, triggerSave]()
+            {
+                if (Player* player = ObjectAccessor::GetPlayer(map, guid))
+                    player->SpawnCorpseBones(triggerSave);
+            });
+        return;
+    }
+
     if (GetMap()->ConvertCorpseToBones(GetGUID()))
         if (triggerSave && !GetSession()->PlayerLogoutWithSave())   // at logout we will already store the player
         {
@@ -15215,15 +15231,16 @@ void Player::ResetMap()
     // when the first element of the list is being removed
     // nocheck_prev will return the padding element of the RefMgr
     // instead of nullptr in the case of prev
-    GetMap()->UpdateIteratorBack(this);
+    // The iterator fix-up and the unlink happen together under the map's list lock (map-chunks MC12b)
+    Map* const map = GetMap();
     Unit::ResetMap();
-    GetMapRef().unlink();
+    map->UnlinkPlayer(this);
 }
 
 void Player::SetMap(Map* map)
 {
     Unit::SetMap(map);
-    m_mapRef.link(map, this);
+    map->LinkPlayer(this);
 }
 
 void Player::_SaveCharacter(bool create, CharacterDatabaseTransaction trans)

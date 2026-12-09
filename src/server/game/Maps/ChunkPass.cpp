@@ -19,6 +19,7 @@
 
 #include "BoundingIntervalHierarchyWrapper.h"
 #include "Cell.h"
+#include "Corpse.h"
 #include "Creature.h"
 #include "DynamicObject.h"
 #include "GameObject.h"
@@ -360,6 +361,8 @@ bool ChunkPass::ArmSeed(std::string const& kind, uint32 mapId, uint32 gridX, uin
         seedKind = SeedKind::Pool;
     else if (kind == "spawn")
         seedKind = SeedKind::Spawn;
+    else if (kind == "bones")
+        seedKind = SeedKind::Bones;
     else
         return false;
 
@@ -401,6 +404,7 @@ void ChunkPass::TakeSeed(uint32 mapId)
 bool ChunkPass::HoldsSeedScript(Map const& map)
 {
     ScriptInfo const* const script = &SeedScript();
+    Map::ListGuard const guard(map);
     return std::any_of(map.m_scriptSchedule.begin(), map.m_scriptSchedule.end(),
                        [script](auto const& entry) { return entry.second.script == script; });
 }
@@ -436,6 +440,8 @@ void ChunkPass::PlantSeed(Map& map, Slice const& slice)
     }
     else if (_seed.kind == SeedKind::Pool)
         _seed.queued = PlantPoolStep(map);
+    else if (_seed.kind == SeedKind::Bones)
+        _seed.queued = PlantBones(map, slice);
     else
         _seed.queued = PlantSpawn(map, task->chunk, slice);
 
@@ -499,6 +505,58 @@ bool ChunkPass::PlantSpawn(Map& map, ChunkGrid::Chunk chunk, Slice const& slice)
     return !summon->IsInGrid();
 }
 
+// The bones seed's corpse: of a made-up owner, at the task's first subject, registered in the map's corpse lists but
+// not in a cell, then turned into bones inside the task. True when the conversion is queued (the corpse is still
+// registered right after the call)
+bool ChunkPass::PlantBones(Map& map, Slice const& slice)
+{
+    static constexpr ObjectGuid::LowType SeedCorpseOwner = 0xFFFFFFF0;
+    WorldObject const* const subject =
+        slice.players.empty() ? slice.objects.front() : static_cast<WorldObject const*>(slice.players.front());
+    _seed.corpseOwner = ObjectGuid::Create<HighGuid::Player>(SeedCorpseOwner);
+    if (map.GetCorpseByPlayer(_seed.corpseOwner))
+        return false;
+
+    Corpse* const corpse = new Corpse(CORPSE_RESURRECTABLE_PVE);
+    corpse->Create(SeedCorpseOwner);
+    corpse->SetGuidValue(CORPSE_FIELD_OWNER, _seed.corpseOwner);
+    corpse->Relocate(subject->GetPositionX(), subject->GetPositionY(), subject->GetPositionZ(), 0.0f);
+    corpse->SetPhaseMask(subject->GetPhaseMask(), false);
+    corpse->SetCellCoord(Acore::ComputeCellCoord(corpse->GetPositionX(), corpse->GetPositionY()));
+    map.AddCorpse(corpse);
+    map.ConvertCorpseToBones(_seed.corpseOwner);
+    return map.GetCorpseByPlayer(_seed.corpseOwner) != nullptr;
+}
+
+// Whether the tail turned the seed's corpse into bones; the bones (or a corpse left over) are removed then
+std::string ChunkPass::BonesSeedResult(Map& map) const
+{
+    Corpse* const leftover = map.GetCorpseByPlayer(_seed.corpseOwner);
+    std::vector<Corpse*> bonesList;
+    {
+        Map::ListGuard const guard(map);
+        bonesList.assign(map._corpseBones.begin(), map._corpseBones.end());
+    }
+
+    ObjectGuid const owner = _seed.corpseOwner;
+    auto const bones = std::find_if(bonesList.begin(), bonesList.end(),
+                                    [owner](Corpse const* corpse) { return corpse->GetOwnerGUID() == owner; });
+    bool const made = bones != bonesList.end();
+    for (Corpse* const corpse : {made ? *bones : nullptr, leftover})
+    {
+        if (!corpse)
+            continue;
+
+        map.RemoveCorpse(corpse);
+        delete corpse;
+    }
+
+    return Acore::StringFormat("bones map {}: {} in phase {}, {} in the tail (task {},{}; bones {})", _seed.mapId,
+                               _seed.queued ? "queued" : "not queued", _seed.phase,
+                               leftover ? "not applied" : "applied", _seed.chunk.column, _seed.chunk.row,
+                               made ? "made and removed" : "not made");
+}
+
 // Whether the creature is in its cell and found by a grid search after the tail; then it is unsummoned
 std::string ChunkPass::SpawnSeedResult(Map& map) const
 {
@@ -531,6 +589,8 @@ void ChunkPass::ReportSeed(Map& map)
     std::string result;
     if (_seed.kind == SeedKind::Spawn)
         result = SpawnSeedResult(map);
+    else if (_seed.kind == SeedKind::Bones)
+        result = BonesSeedResult(map);
     else if (_seed.kind == SeedKind::Pool && !_seed.pool.id)
         result = Acore::StringFormat("pool map {}: no pool member in the world in phase {}", _seed.mapId, _seed.phase);
     else if (_seed.kind == SeedKind::Pool)

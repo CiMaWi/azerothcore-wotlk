@@ -559,6 +559,9 @@ void Map::UpdatePlayerZoneStats(uint32 oldZone, uint32 newZone)
     if (oldZone == newZone)
         return;
 
+    // A player changes its zone inside its own update, so inside a chunk task (map-chunks MC12b)
+    ListGuard const guard(*this);
+    ReachCounter::Shared(ReachCounter::SharedZoneCount);
     if (oldZone != MAP_INVALID_ZONE)
     {
         uint32& oldZoneCount = _zonePlayerCountMap[oldZone];
@@ -568,6 +571,55 @@ void Map::UpdatePlayerZoneStats(uint32 oldZone, uint32 newZone)
 
     if (newZone != MAP_INVALID_ZONE)
         ++_zonePlayerCountMap[newZone];
+}
+
+uint32 Map::GetPlayerCountInZone(uint32 zoneId) const
+{
+    ListGuard const guard(*this);
+    if (auto const& it = _zonePlayerCountMap.find(zoneId); it != _zonePlayerCountMap.end())
+        return it->second;
+
+    return 0;
+}
+
+void Map::LinkPlayer(Player* player)
+{
+    ListGuard const guard(*this);
+    player->GetMapRef().link(this, player);
+}
+
+void Map::UnlinkPlayer(Player* player)
+{
+    // The head's and tail's walks keep m_mapRefIter; a player that leaves inside a task moves it back under the same
+    // lock as its unlink
+    ListGuard const guard(*this);
+    UpdateIteratorBack(player);
+    player->GetMapRef().unlink();
+}
+
+template <class Fn>
+void Map::ForEachPlayer(Fn&& fn) const
+{
+    if (!ChunkPass::TaskOn(*this))
+    {
+        for (auto const& ref : m_mapRefMgr)
+            if (Player* player = ref.GetSource())
+                fn(player);
+
+        return;
+    }
+
+    std::vector<Player*> players;
+    {
+        ListGuard const guard(*this);
+        players.reserve(m_mapRefMgr.getSize());
+        for (auto const& ref : m_mapRefMgr)
+            players.push_back(ref.GetSource());
+    }
+
+    for (Player* player : players)
+        if (player)
+            fn(player);
 }
 
 // Names of the map_section_us sections in MapUpdateSection order. The table is positional: a new MapUpdateSection
@@ -1608,6 +1660,7 @@ void Map::UnloadAll()
 
     _transports.clear();
 
+    // Map teardown, serial: no task runs, so the corpse lists are cleared without the list lock (map-chunks MC12b)
     for (auto& cellCorpsePair : _corpsesByGrid)
     {
         for (Corpse* corpse : cellCorpsePair.second)
@@ -2306,10 +2359,7 @@ uint32 Map::ApplyDynamicModeRespawnScaling(WorldObject const* obj, uint32 respaw
             return respawnDelay;
     }
 
-    auto it = _zonePlayerCountMap.find(obj->GetZoneId());
-    if (it == _zonePlayerCountMap.end())
-        return respawnDelay;
-    uint32 const playerCount = it->second;
+    uint32 const playerCount = GetPlayerCountInZone(obj->GetZoneId());
     if (!playerCount)
         return respawnDelay;
     double const adjustFactor =  rate / playerCount;
@@ -2402,10 +2452,12 @@ void Map::RemoveAllObjectsInRemoveList()
 uint32 Map::GetPlayersCountExceptGMs(bool aliveOnly /*= false*/) const
 {
     uint32 count = 0;
-    for (auto const& ref : m_mapRefMgr)
-        if (Player* player = ref.GetSource())
+    ForEachPlayer(
+        [&count, aliveOnly](Player* player)
+        {
             if (!player->IsGameMaster() && (!aliveOnly || (player->IsAlive() && !player->HasSpiritOfRedemptionAura())))
                 ++count;
+        });
     return count;
 }
 
@@ -2455,8 +2507,7 @@ void Map::UpdatePlayersRedirectKickEvent(uint32 diff)
 
 void Map::SendToPlayers(WorldPacket const* data) const
 {
-    for (MapRefMgr::const_iterator itr = m_mapRefMgr.begin(); itr != m_mapRefMgr.end(); ++itr)
-        itr->GetSource()->SendDirectMessage(data);
+    ForEachPlayer([data](Player* player) { player->SendDirectMessage(data); });
 }
 
 template bool Map::AddToMap(Corpse*, bool);
@@ -2960,6 +3011,24 @@ void BattlegroundMap::RemoveAllPlayers()
             if (Player* player = itr->GetSource())
                 if (!player->IsBeingTeleportedFar())
                     player->TeleportTo(player->GetEntryPoint());
+}
+
+Map::CreatureBySpawnIdContainer& Map::GetCreatureBySpawnIdStore() { return _creatureBySpawnIdStore; }
+
+Map::GameObjectBySpawnIdContainer& Map::GetGameObjectBySpawnIdStore() { return _gameobjectBySpawnIdStore; }
+
+void Map::GetCorpsesInGrid(uint32 gridId, std::vector<Corpse*>& corpses) const
+{
+    ListGuard const guard(*this);
+    if (auto const itr = _corpsesByGrid.find(gridId); itr != _corpsesByGrid.end())
+        corpses.assign(itr->second.begin(), itr->second.end());
+}
+
+Corpse* Map::GetCorpseByPlayer(ObjectGuid const& ownerGuid) const
+{
+    ListGuard const guard(*this);
+    auto const itr = _corpsesByPlayer.find(ownerGuid);
+    return itr != _corpsesByPlayer.end() ? itr->second : nullptr;
 }
 
 Corpse* Map::GetCorpse(ObjectGuid const& guid)
@@ -3671,9 +3740,13 @@ void Map::AddCorpse(Corpse* corpse)
     corpse->SetMap(this);
 
     GridCoord const gridCoord = Acore::ComputeGridCoord(corpse->GetPositionX(), corpse->GetPositionY());
+    bool const bones = corpse->GetType() == CORPSE_BONES;
+    ObjectGuid const ownerGuid = corpse->GetOwnerGUID();
+    ListGuard const guard(*this);
+    ReachCounter::Shared(ReachCounter::SharedCorpse);
     _corpsesByGrid[gridCoord.GetId()].insert(corpse);
-    if (corpse->GetType() != CORPSE_BONES)
-        _corpsesByPlayer[corpse->GetOwnerGUID()] = corpse;
+    if (!bones)
+        _corpsesByPlayer[ownerGuid] = corpse;
     else
         _corpseBones.insert(corpse);
 }
@@ -3692,9 +3765,13 @@ void Map::RemoveCorpse(Corpse* corpse)
         corpse->ResetMap();
     }
 
+    bool const bones = corpse->GetType() == CORPSE_BONES;
+    ObjectGuid const ownerGuid = corpse->GetOwnerGUID();
+    ListGuard const guard(*this);
+    ReachCounter::Shared(ReachCounter::SharedCorpse);
     _corpsesByGrid[gridCoord.GetId()].erase(corpse);
-    if (corpse->GetType() != CORPSE_BONES)
-        _corpsesByPlayer.erase(corpse->GetOwnerGUID());
+    if (!bones)
+        _corpsesByPlayer.erase(ownerGuid);
     else
         _corpseBones.erase(corpse);
 }
@@ -3704,6 +3781,14 @@ Corpse* Map::ConvertCorpseToBones(ObjectGuid const& ownerGuid, bool insignia /*=
     Corpse* corpse = GetCorpseByPlayer(ownerGuid);
     if (!corpse)
         return nullptr;
+
+    // Inside a chunk task the corpse is removed, deleted and turned into bones in the tail (map-chunks MC12b); the
+    // caller gets no bones then
+    if (ChunkPass::TaskOn(*this))
+    {
+        RunSerial([this, ownerGuid, insignia]() { ConvertCorpseToBones(ownerGuid, insignia); });
+        return nullptr;
+    }
 
     RemoveCorpse(corpse);
 
@@ -3756,20 +3841,24 @@ void Map::RemoveOldCorpses()
 {
     time_t now = GameTime::GetGameTime().count();
 
-    std::vector<ObjectGuid> corpses;
-    corpses.reserve(_corpsesByPlayer.size());
+    // The lists are copied under the list lock and checked outside it (map-chunks MC12b)
+    std::vector<std::pair<ObjectGuid, Corpse*>> corpses;
+    {
+        ListGuard const guard(*this);
+        corpses.assign(_corpsesByPlayer.begin(), _corpsesByPlayer.end());
+    }
 
-    for (auto const& p : _corpsesByPlayer)
-        if (p.second->IsExpired(now))
-            corpses.push_back(p.first);
-
-    for (ObjectGuid const& ownerGuid : corpses)
-        ConvertCorpseToBones(ownerGuid);
+    for (auto const& [ownerGuid, corpse] : corpses)
+        if (corpse->IsExpired(now))
+            ConvertCorpseToBones(ownerGuid);
 
     std::vector<Corpse*> expiredBones;
-    for (Corpse* bones : _corpseBones)
-        if (bones->IsExpired(now))
-            expiredBones.push_back(bones);
+    {
+        ListGuard const guard(*this);
+        expiredBones.assign(_corpseBones.begin(), _corpseBones.end());
+    }
+
+    std::erase_if(expiredBones, [now](Corpse const* bones) { return !bones->IsExpired(now); });
 
     for (Corpse* bones : expiredBones)
     {
@@ -3795,18 +3884,16 @@ bool Map::SendZoneMessage(uint32 zone, WorldPacket const* packet, WorldSession c
 {
     bool foundPlayerToSend = false;
 
-    for (MapReference const& ref : GetPlayers())
-    {
-        Player* player = ref.GetSource();
-        if (player->IsInWorld() &&
-            player->GetZoneId() == zone &&
-            player->GetSession() != self &&
-            (teamId == TEAM_NEUTRAL || player->GetTeamId() == teamId))
+    ForEachPlayer(
+        [&](Player* player)
         {
-            player->SendDirectMessage(packet);
-            foundPlayerToSend = true;
-        }
-    }
+            if (player->IsInWorld() && player->GetZoneId() == zone && player->GetSession() != self &&
+                (teamId == TEAM_NEUTRAL || player->GetTeamId() == teamId))
+            {
+                player->SendDirectMessage(packet);
+                foundPlayerToSend = true;
+            }
+        });
 
     return foundPlayerToSend;
 }
@@ -3819,49 +3906,88 @@ void Map::SendZoneText(uint32 zoneId, char const* text, WorldSession const* self
     SendZoneMessage(zoneId, &data, self, teamId);
 }
 
+namespace
+{
+// A zone's dynamic info as read under the list lock (map-chunks MC12b); the packets are sent outside it. The
+// default weather stays valid: only Map::UpdateWeather, in the serial tail, drops it
+struct ZoneInfoCopy
+{
+    uint32 MusicId = 0;
+    Weather* DefaultWeather = nullptr;
+    WeatherState WeatherId = WEATHER_STATE_FINE;
+    float WeatherGrade = 0.0f;
+    uint32 OverrideLightId = 0;
+    uint32 LightFadeInTime = 0;
+};
+
+ZoneInfoCopy CopyOf(ZoneDynamicInfo const& info)
+{
+    return {info.MusicId,      info.DefaultWeather.get(), info.WeatherId,
+            info.WeatherGrade, info.OverrideLightId,      info.LightFadeInTime};
+}
+
+void SendWeatherOf(ZoneInfoCopy const& info, Player* player)
+{
+    if (WeatherState weatherId = info.WeatherId)
+    {
+        WorldPackets::Misc::Weather weather(weatherId, info.WeatherGrade);
+        player->SendDirectMessage(weather.Write());
+    }
+    else if (info.DefaultWeather)
+        info.DefaultWeather->SendWeatherUpdateToPlayer(player);
+    else
+        Weather::SendFineWeatherUpdateToPlayer(player);
+}
+}  // namespace
+
 void Map::SendZoneDynamicInfo(uint32 zoneId, Player* player) const
 {
-    ZoneDynamicInfoMap::const_iterator itr = _zoneDynamicInfo.find(zoneId);
-    if (itr == _zoneDynamicInfo.end())
-        return;
+    ZoneInfoCopy info;
+    {
+        ListGuard const guard(*this);
+        ZoneDynamicInfoMap::const_iterator itr = _zoneDynamicInfo.find(zoneId);
+        if (itr == _zoneDynamicInfo.end())
+            return;
 
-    if (uint32 music = itr->second.MusicId)
+        info = CopyOf(itr->second);
+    }
+
+    if (uint32 music = info.MusicId)
         player->SendDirectMessage(WorldPackets::Misc::PlayMusic(music).Write());
 
-    SendZoneWeather(itr->second, player);
+    SendWeatherOf(info, player);
 
-    if (uint32 overrideLight = itr->second.OverrideLightId)
+    if (uint32 overrideLight = info.OverrideLightId)
     {
         WorldPacket data(SMSG_OVERRIDE_LIGHT, 4 + 4 + 4);
         data << uint32(_defaultLight);
         data << uint32(overrideLight);
-        data << uint32(itr->second.LightFadeInTime);
+        data << uint32(info.LightFadeInTime);
         player->SendDirectMessage(&data);
     }
 }
 
 void Map::SendZoneWeather(uint32 zoneId, Player* player) const
 {
-    ZoneDynamicInfoMap::const_iterator itr = _zoneDynamicInfo.find(zoneId);
-    if (itr == _zoneDynamicInfo.end())
-        return;
+    ZoneInfoCopy info;
+    {
+        ListGuard const guard(*this);
+        ZoneDynamicInfoMap::const_iterator itr = _zoneDynamicInfo.find(zoneId);
+        if (itr == _zoneDynamicInfo.end())
+            return;
 
-    SendZoneWeather(itr->second, player);
+        info = CopyOf(itr->second);
+    }
+
+    SendWeatherOf(info, player);
 }
 
 void Map::SendZoneWeather(ZoneDynamicInfo const& zoneDynamicInfo, Player* player) const
 {
-    if (WeatherState weatherId = zoneDynamicInfo.WeatherId)
-    {
-        WorldPackets::Misc::Weather weather(weatherId, zoneDynamicInfo.WeatherGrade);
-        player->SendDirectMessage(weather.Write());
-    }
-    else if (zoneDynamicInfo.DefaultWeather)
-        zoneDynamicInfo.DefaultWeather->SendWeatherUpdateToPlayer(player);
-    else
-        Weather::SendFineWeatherUpdateToPlayer(player);
+    SendWeatherOf(CopyOf(zoneDynamicInfo), player);
 }
 
+// Serial (the tail, L7): no task runs, so the walk takes no lock
 void Map::UpdateWeather(uint32 const diff)
 {
     _weatherUpdateTimer.Update(diff);
@@ -3877,22 +4003,24 @@ void Map::UpdateWeather(uint32 const diff)
 
 void Map::PlayDirectSoundToMap(uint32 soundId, uint32 zoneId)
 {
-    Map::PlayerList const& players = GetPlayers();
-    if (!players.IsEmpty())
-    {
-        WorldPacket data(SMSG_PLAY_SOUND, 4);
-        data << uint32(soundId);
+    WorldPacket data(SMSG_PLAY_SOUND, 4);
+    data << uint32(soundId);
 
-        for (Map::PlayerList::const_iterator itr = players.begin(); itr != players.end(); ++itr)
-            if (Player* player = itr->GetSource())
-                if (!zoneId || player->GetZoneId() == zoneId)
-                    player->SendDirectMessage(&data);
-    }
+    ForEachPlayer(
+        [&data, zoneId](Player* player)
+        {
+            if (!zoneId || player->GetZoneId() == zoneId)
+                player->SendDirectMessage(&data);
+        });
 }
 
 void Map::SetZoneMusic(uint32 zoneId, uint32 musicId)
 {
-    _zoneDynamicInfo[zoneId].MusicId = musicId;
+    {
+        ListGuard const guard(*this);
+        ReachCounter::Shared(ReachCounter::SharedZoneInfo);
+        _zoneDynamicInfo[zoneId].MusicId = musicId;
+    }
 
     WorldPackets::Misc::PlayMusic playMusic(musicId);
     SendZoneMessage(zoneId, WorldPackets::Misc::PlayMusic(musicId).Write());
@@ -3904,32 +4032,49 @@ Weather* Map::GetOrGenerateZoneDefaultWeather(uint32 zoneId)
     if (!weatherData)
         return nullptr;
 
-    ZoneDynamicInfo& info = _zoneDynamicInfo[zoneId];
-
-    if (!info.DefaultWeather)
     {
-        info.DefaultWeather = std::make_unique<Weather>(this, zoneId, weatherData);
-        info.DefaultWeather->ReGenerate();
-        info.DefaultWeather->UpdateWeather();
+        ListGuard const guard(*this);
+        if (auto const itr = _zoneDynamicInfo.find(zoneId); itr != _zoneDynamicInfo.end() && itr->second.DefaultWeather)
+            return itr->second.DefaultWeather.get();
     }
+
+    // Made outside the list lock (its first update sends to the zone, map-chunks MC12b). Two tasks that make one at
+    // once: the first stored wins, the other is dropped after the lock (its weather packet went out already)
+    std::unique_ptr<Weather> weather = std::make_unique<Weather>(this, zoneId, weatherData);
+    weather->ReGenerate();
+    weather->UpdateWeather();
+
+    ListGuard const guard(*this);
+    ReachCounter::Shared(ReachCounter::SharedZoneInfo);
+    ZoneDynamicInfo& info = _zoneDynamicInfo[zoneId];
+    if (!info.DefaultWeather)
+        info.DefaultWeather = std::move(weather);
 
     return info.DefaultWeather.get();
 }
 
 void Map::SetZoneWeather(uint32 zoneId, WeatherState weatherId, float weatherGrade)
 {
-    ZoneDynamicInfo& info = _zoneDynamicInfo[zoneId];
-    info.WeatherId = weatherId;
-    info.WeatherGrade = weatherGrade;
+    {
+        ListGuard const guard(*this);
+        ReachCounter::Shared(ReachCounter::SharedZoneInfo);
+        ZoneDynamicInfo& info = _zoneDynamicInfo[zoneId];
+        info.WeatherId = weatherId;
+        info.WeatherGrade = weatherGrade;
+    }
 
     SendZoneMessage(zoneId, WorldPackets::Misc::Weather(weatherId, weatherGrade).Write());
 }
 
 void Map::SetZoneOverrideLight(uint32 zoneId, uint32 lightId, Milliseconds fadeInTime)
 {
-    ZoneDynamicInfo& info = _zoneDynamicInfo[zoneId];
-    info.OverrideLightId = lightId;
-    info.LightFadeInTime = static_cast<uint32>(fadeInTime.count());
+    {
+        ListGuard const guard(*this);
+        ReachCounter::Shared(ReachCounter::SharedZoneInfo);
+        ZoneDynamicInfo& info = _zoneDynamicInfo[zoneId];
+        info.OverrideLightId = lightId;
+        info.LightFadeInTime = static_cast<uint32>(fadeInTime.count());
+    }
 
     WorldPacket data(SMSG_OVERRIDE_LIGHT, 4 + 4 + 4);
     data << uint32(_defaultLight);
@@ -3938,16 +4083,7 @@ void Map::SetZoneOverrideLight(uint32 zoneId, uint32 lightId, Milliseconds fadeI
     SendZoneMessage(zoneId, &data);
 }
 
-void Map::DoForAllPlayers(std::function<void(Player*)> exec)
-{
-    for (auto const& it : GetPlayers())
-    {
-        if (Player* player = it.GetSource())
-        {
-            exec(player);
-        }
-    }
-}
+void Map::DoForAllPlayers(std::function<void(Player*)> exec) { ForEachPlayer(exec); }
 
 /**
  * @brief Check if a given source can reach a specific point following a path

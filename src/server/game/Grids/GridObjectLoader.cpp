@@ -159,15 +159,15 @@ void GridObjectLoader::LoadAllCellsInGrid()
     LoadGameObjects(cell_guids.gameobjects, _map);
     LoadCreatures(cell_guids.creatures, _map);
 
-    if (std::unordered_set<Corpse*> const* corpses = _map->GetCorpsesInGrid(_grid.GetId()))
+    // A copy taken under the map's list lock (map-chunks MC12b)
+    std::vector<Corpse*> corpses;
+    _map->GetCorpsesInGrid(_grid.GetId(), corpses);
+    for (Corpse* corpse : corpses)
     {
-        for (Corpse* corpse : *corpses)
-        {
-            if (corpse->IsInGrid())
-                continue;
+        if (corpse->IsInGrid())
+            continue;
 
-            AddObjectHelper<Corpse>(_map, corpse);
-        }
+        AddObjectHelper<Corpse>(_map, corpse);
     }
 }
 

@@ -360,6 +360,11 @@ public:
     typedef MapRefMgr PlayerList;
     [[nodiscard]] PlayerList const& GetPlayers() const { return m_mapRefMgr; }
 
+    // A player's link into and out of the player list, under the list lock (map-chunks MC12b): Player::SetMap and
+    // Player::ResetMap (a player leaves the map inside its own update, so inside a chunk task)
+    void LinkPlayer(Player* player);
+    void UnlinkPlayer(Player* player);
+
     //per-map script storage
     void ScriptsStart(std::map<uint32, std::multimap<uint32, ScriptInfo> > const& scripts, uint32 id, Object* source, Object* target);
     void ScriptCommandStart(ScriptInfo const& script, uint32 delay, Object* source, Object* target);
@@ -383,29 +388,18 @@ public:
 
     MapStoredObjectTypesContainer& GetObjectsStore() { return _objectsStore; }
 
+    // The raw spawn-id stores, out of line so MC12e can count a call made inside a chunk phase
+    // (count_chunk_phase_raw_spawn_store); readers inside an update use GetCreaturesBySpawnId/GetGameObjectsBySpawnId
     typedef std::unordered_multimap<ObjectGuid::LowType, Creature*> CreatureBySpawnIdContainer;
-    CreatureBySpawnIdContainer& GetCreatureBySpawnIdStore() { return _creatureBySpawnIdStore; }
+    CreatureBySpawnIdContainer& GetCreatureBySpawnIdStore();
 
     typedef std::unordered_multimap<ObjectGuid::LowType, GameObject*> GameObjectBySpawnIdContainer;
-    GameObjectBySpawnIdContainer& GetGameObjectBySpawnIdStore() { return _gameobjectBySpawnIdStore; }
+    GameObjectBySpawnIdContainer& GetGameObjectBySpawnIdStore();
 
-    [[nodiscard]] std::unordered_set<Corpse*> const* GetCorpsesInGrid(uint32 gridId) const
-    {
-        auto itr = _corpsesByGrid.find(gridId);
-        if (itr != _corpsesByGrid.end())
-            return &itr->second;
-
-        return nullptr;
-    }
-
-    [[nodiscard]] Corpse* GetCorpseByPlayer(ObjectGuid const& ownerGuid) const
-    {
-        auto itr = _corpsesByPlayer.find(ownerGuid);
-        if (itr != _corpsesByPlayer.end())
-            return itr->second;
-
-        return nullptr;
-    }
+    // The corpse lists are read and written under the list lock (map-chunks MC12b): the corpses of a grid come as a
+    // copy
+    void GetCorpsesInGrid(uint32 gridId, std::vector<Corpse*>& corpses) const;
+    [[nodiscard]] Corpse* GetCorpseByPlayer(ObjectGuid const& ownerGuid) const;
 
     SpawnedPoolData& GetPoolData() { return *_poolData; }
     [[nodiscard]] SpawnedPoolData const& GetPoolData() const { return *_poolData; }
@@ -598,10 +592,23 @@ public:
     void StoreRemove(ObjectGuid const& guid);
     template<class T>
     T* StoreFind(ObjectGuid const& guid);
+    // MC12d: the barrier and the start of the tail apply every slot's table to the store
+    void ApplyChunkSlotStores();
 
     // MC12e: the objects of a spawn id, copied under the list lock (a raw spawn-id store read in a phase is counted)
     void GetCreaturesBySpawnId(ObjectGuid::LowType spawnId, std::vector<Creature*>& creatures) const;
     void GetGameObjectsBySpawnId(ObjectGuid::LowType spawnId, std::vector<GameObject*>& gameObjects) const;
+    // MC12e: the spawn-id stores' writers (an object enters or leaves the world), under the list lock
+    void AddToSpawnIdStore(Creature* creature);
+    void RemoveFromSpawnIdStore(Creature* creature);
+    void AddToSpawnIdStore(GameObject* gameObject);
+    void RemoveFromSpawnIdStore(GameObject* gameObject);
+
+    // MC12f: before a chunked map's first chunk-ordered pass, in the head, every grid of the map is created with its
+    // cells; the status line names how many and how long it took
+    void CreateGridsUpFront();
+    [[nodiscard]] uint32 GetGridsCreatedUpFront() const { return _gridsCreatedUpFront; }
+    [[nodiscard]] uint32 GetGridsUpFrontMs() const { return _gridsUpFrontMs; }
 
     // MC12g: a collision model released in a phase is freed in the tail (count_chunk_model_deferred)
     void FreeModelDeferred(GameObjectModel* model);
@@ -627,18 +634,17 @@ public:
     void RemoveWorldObjectFromZoneWideVisibleMap(uint32 zoneId, WorldObject* obj);
     ZoneWideVisibleWorldObjectsSet const* GetZoneWideVisibleWorldObjectsForZone(uint32 zoneId) const;
 
-    [[nodiscard]] uint32 GetPlayerCountInZone(uint32 zoneId) const
-    {
-        if (auto const& it = _zonePlayerCountMap.find(zoneId); it != _zonePlayerCountMap.end())
-            return it->second;
-
-        return 0;
-    };
+    // Under the list lock (map-chunks MC12b)
+    [[nodiscard]] uint32 GetPlayerCountInZone(uint32 zoneId) const;
 
     MapCollisionData& GetMapCollisionData() { return _mapCollisionData; }
     MapCollisionData const& GetMapCollisionData()  const { return _mapCollisionData; }
 
 private:
+    // fn(Player*) for each player of the list (map-chunks MC12b): inside one of this map's chunk tasks over a copy
+    // taken under the list lock, otherwise over the list itself; fn runs outside the lock. Defined in Map.cpp
+    template <class Fn>
+    void ForEachPlayer(Fn&& fn) const;
 
     template<class T> void InitializeObject(T* obj);
     void AddCreatureToMoveList(Creature* c);
@@ -684,6 +690,9 @@ protected:
     std::unique_ptr<std::array<ChunkSlotLists, MaxChunkSlots>> _chunkSlotLists;
     // MC12g: the collision models whose free waits for the tail
     std::vector<GameObjectModel*> _modelsToFree;
+    // MC12f: the grids CreateGridsUpFront created and the time it took
+    uint32 _gridsCreatedUpFront = 0;
+    uint32 _gridsUpFrontMs = 0;
 
     MapGridManager _mapGridManager;
     MapEntry const* i_mapEntry;

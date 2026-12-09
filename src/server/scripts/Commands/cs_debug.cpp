@@ -1324,7 +1324,7 @@ public:
         {
             handler->SendSysMessage(
                 "chunks seed: gridload <map> <gridX> <gridY> | script <map> | pool <map> | spawn <map> | "
-                "listlock <map>");
+                "bones <map> | listlock <map>");
             return false;
         }
 
