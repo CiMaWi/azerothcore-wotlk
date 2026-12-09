@@ -4808,16 +4808,28 @@ void Player::SpawnCorpseBones(bool triggerSave /*= true*/)
 {
     _corpseLocation.WorldRelocate();
     // Inside a chunk task the corpse turns into bones in the tail (map-chunks MC12b), and with it the ghost flag's
-    // save below
+    // save below. Only the corpse there is now: CreateCorpse calls this before it registers the player's new corpse,
+    // which the tail must not turn into bones
     if (ChunkPass::TaskOn(*GetMap()))
     {
         Map* const map = GetMap();
+        Corpse const* const corpse = map->GetCorpseByPlayer(GetGUID());
+        if (!corpse)
+            return;
+
         ObjectGuid const guid = GetGUID();
+        ObjectGuid const corpseGuid = corpse->GetGUID();
         map->RunSerial(
-            [map, guid, triggerSave]()
+            [map, guid, corpseGuid, triggerSave]()
             {
+                Corpse const* const now = map->GetCorpseByPlayer(guid);
+                if (!now || now->GetGUID() != corpseGuid)
+                    return;
+
                 if (Player* player = ObjectAccessor::GetPlayer(map, guid))
                     player->SpawnCorpseBones(triggerSave);
+                else
+                    map->ConvertCorpseToBones(guid);
             });
         return;
     }

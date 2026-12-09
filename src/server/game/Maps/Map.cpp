@@ -3783,10 +3783,17 @@ Corpse* Map::ConvertCorpseToBones(ObjectGuid const& ownerGuid, bool insignia /*=
         return nullptr;
 
     // Inside a chunk task the corpse is removed, deleted and turned into bones in the tail (map-chunks MC12b); the
-    // caller gets no bones then
+    // caller gets no bones then. Only this corpse: a corpse of the owner registered later stays one
     if (ChunkPass::TaskOn(*this))
     {
-        RunSerial([this, ownerGuid, insignia]() { ConvertCorpseToBones(ownerGuid, insignia); });
+        ObjectGuid const corpseGuid = corpse->GetGUID();
+        RunSerial(
+            [this, ownerGuid, corpseGuid, insignia]()
+            {
+                Corpse const* const now = GetCorpseByPlayer(ownerGuid);
+                if (now && now->GetGUID() == corpseGuid)
+                    ConvertCorpseToBones(ownerGuid, insignia);
+            });
         return nullptr;
     }
 
