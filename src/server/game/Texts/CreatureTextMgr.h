@@ -211,28 +211,35 @@ void CreatureTextMgr::SendChatPacket(WorldObject* source, Builder const& builder
     {
         case TEXT_RANGE_AREA:
             {
+                // Inside a chunk task these walks read a copy of the players (map-chunks MC12b, U5; MC12c)
                 uint32 areaId = source->GetAreaId();
-                Map::PlayerList const& players = source->GetMap()->GetPlayers();
-                for (Map::PlayerList::const_iterator itr = players.begin(); itr != players.end(); ++itr)
-                    if (itr->GetSource()->GetAreaId() == areaId && (teamId == TEAM_NEUTRAL || itr->GetSource()->GetTeamId() == teamId) && (!gmOnly || itr->GetSource()->IsGameMaster()))
-                        localizer(itr->GetSource());
+                source->GetMap()->DoForAllPlayers([&](Player* player)
+                {
+                    if (player->GetAreaId() == areaId && (teamId == TEAM_NEUTRAL || player->GetTeamId() == teamId) &&
+                        (!gmOnly || player->IsGameMaster()))
+                        localizer(player);
+                });
                 return;
             }
         case TEXT_RANGE_ZONE:
             {
                 uint32 zoneId = source->GetZoneId();
-                Map::PlayerList const& players = source->GetMap()->GetPlayers();
-                for (Map::PlayerList::const_iterator itr = players.begin(); itr != players.end(); ++itr)
-                    if (itr->GetSource()->GetZoneId() == zoneId && (teamId == TEAM_NEUTRAL || itr->GetSource()->GetTeamId() == teamId) && (!gmOnly || itr->GetSource()->IsGameMaster()))
-                        localizer(itr->GetSource());
+                source->GetMap()->DoForAllPlayers([&](Player* player)
+                {
+                    if (player->GetZoneId() == zoneId && (teamId == TEAM_NEUTRAL || player->GetTeamId() == teamId) &&
+                        (!gmOnly || player->IsGameMaster()))
+                        localizer(player);
+                });
                 return;
             }
         case TEXT_RANGE_MAP:
             {
-                Map::PlayerList const& players = source->GetMap()->GetPlayers();
-                for (Map::PlayerList::const_iterator itr = players.begin(); itr != players.end(); ++itr)
-                    if ((teamId == TEAM_NEUTRAL || itr->GetSource()->GetTeamId() == teamId) && (!gmOnly || itr->GetSource()->IsGameMaster()))
-                        localizer(itr->GetSource());
+                source->GetMap()->DoForAllPlayers([&](Player* player)
+                {
+                    if ((teamId == TEAM_NEUTRAL || player->GetTeamId() == teamId) &&
+                        (!gmOnly || player->IsGameMaster()))
+                        localizer(player);
+                });
                 return;
             }
         case TEXT_RANGE_WORLD:

@@ -1233,7 +1233,12 @@ ZoneWideVisibleWorldObjectsSet const* Map::GetZoneWideVisibleWorldObjectsForZone
     return &itr->second;
 }
 
-void Map::QueueDelayedVisibility(Unit* unit) { i_objectsForDelayedVisibility.insert(unit); }
+// Into the calling chunk task's slot (MC12c); serial code and slot 0 queue in the map's own set
+void Map::QueueDelayedVisibility(Unit* unit)
+{
+    uint8 const slot = chunkSlot ? ChunkPass::SlotOn(*this) : 0;
+    (slot ? (*_chunkSlotLists)[slot - 1].objectsForDelayedVisibility : i_objectsForDelayedVisibility).insert(unit);
+}
 
 void Map::HandleDelayedVisibility()
 {
@@ -1457,12 +1462,14 @@ void Map::DynamicObjectRelocation(DynamicObject* dynObj, float x, float y, float
     dynObj->UpdateObjectVisibility(false);
 }
 
+// Into the calling chunk task's slot (MC12c); serial code and slot 0 add to the map's own lists
 void Map::AddCreatureToMoveList(Creature* c)
 {
     if (c->_moveState == MAP_OBJECT_CELL_MOVE_NONE)
     {
         ReachCounter::Shared(ReachCounter::SharedMoveList);
-        _creaturesToMove.push_back(c);
+        uint8 const slot = chunkSlot ? ChunkPass::SlotOn(*this) : 0;
+        (slot ? (*_chunkSlotLists)[slot - 1].creaturesToMove : _creaturesToMove).push_back(c);
     }
     c->_moveState = MAP_OBJECT_CELL_MOVE_ACTIVE;
 }
@@ -1478,7 +1485,8 @@ void Map::AddGameObjectToMoveList(GameObject* go)
     if (go->_moveState == MAP_OBJECT_CELL_MOVE_NONE)
     {
         ReachCounter::Shared(ReachCounter::SharedMoveList);
-        _gameObjectsToMove.push_back(go);
+        uint8 const slot = chunkSlot ? ChunkPass::SlotOn(*this) : 0;
+        (slot ? (*_chunkSlotLists)[slot - 1].gameObjectsToMove : _gameObjectsToMove).push_back(go);
     }
     go->_moveState = MAP_OBJECT_CELL_MOVE_ACTIVE;
 }
@@ -1494,7 +1502,8 @@ void Map::AddDynamicObjectToMoveList(DynamicObject* dynObj)
     if (dynObj->_moveState == MAP_OBJECT_CELL_MOVE_NONE)
     {
         ReachCounter::Shared(ReachCounter::SharedMoveList);
-        _dynamicObjectsToMove.push_back(dynObj);
+        uint8 const slot = chunkSlot ? ChunkPass::SlotOn(*this) : 0;
+        (slot ? (*_chunkSlotLists)[slot - 1].dynamicObjectsToMove : _dynamicObjectsToMove).push_back(dynObj);
     }
     dynObj->_moveState = MAP_OBJECT_CELL_MOVE_ACTIVE;
 }
@@ -1505,9 +1514,12 @@ void Map::RemoveDynamicObjectFromMoveList(DynamicObject* dynObj)
         dynObj->_moveState = MAP_OBJECT_CELL_MOVE_INACTIVE;
 }
 
+// Drains the calling chunk task's slot (MC12c); serial code and slot 0 the map's own list
 void Map::MoveAllCreaturesInMoveList()
 {
-    for (std::vector<Creature*>::iterator itr = _creaturesToMove.begin(); itr != _creaturesToMove.end(); ++itr)
+    uint8 const slot = chunkSlot ? ChunkPass::SlotOn(*this) : 0;
+    std::vector<Creature*>& moves = slot ? (*_chunkSlotLists)[slot - 1].creaturesToMove : _creaturesToMove;
+    for (std::vector<Creature*>::iterator itr = moves.begin(); itr != moves.end(); ++itr)
     {
         Creature* c = *itr;
         if (c->FindMap() != this)
@@ -1536,12 +1548,14 @@ void Map::MoveAllCreaturesInMoveList()
             EnsureGridLoaded(new_cell);
         AddToGrid(c, new_cell);
     }
-    _creaturesToMove.clear();
+    moves.clear();
 }
 
 void Map::MoveAllGameObjectsInMoveList()
 {
-    for (std::vector<GameObject*>::iterator itr = _gameObjectsToMove.begin(); itr != _gameObjectsToMove.end(); ++itr)
+    uint8 const slot = chunkSlot ? ChunkPass::SlotOn(*this) : 0;
+    std::vector<GameObject*>& moves = slot ? (*_chunkSlotLists)[slot - 1].gameObjectsToMove : _gameObjectsToMove;
+    for (std::vector<GameObject*>::iterator itr = moves.begin(); itr != moves.end(); ++itr)
     {
         GameObject* go = *itr;
         if (go->FindMap() != this)
@@ -1571,12 +1585,15 @@ void Map::MoveAllGameObjectsInMoveList()
             EnsureGridLoaded(new_cell);
         AddToGrid(go, new_cell);
     }
-    _gameObjectsToMove.clear();
+    moves.clear();
 }
 
 void Map::MoveAllDynamicObjectsInMoveList()
 {
-    for (std::vector<DynamicObject*>::iterator itr = _dynamicObjectsToMove.begin(); itr != _dynamicObjectsToMove.end(); ++itr)
+    uint8 const slot = chunkSlot ? ChunkPass::SlotOn(*this) : 0;
+    std::vector<DynamicObject*>& moves =
+        slot ? (*_chunkSlotLists)[slot - 1].dynamicObjectsToMove : _dynamicObjectsToMove;
+    for (std::vector<DynamicObject*>::iterator itr = moves.begin(); itr != moves.end(); ++itr)
     {
         DynamicObject* dynObj = *itr;
         if (dynObj->FindMap() != this)
@@ -1600,7 +1617,7 @@ void Map::MoveAllDynamicObjectsInMoveList()
             EnsureGridLoaded(new_cell);
         AddToGrid(dynObj, new_cell);
     }
-    _dynamicObjectsToMove.clear();
+    moves.clear();
 }
 
 bool Map::UnloadGrid(MapGridType& grid)
@@ -1637,6 +1654,15 @@ void Map::UnloadAll()
     // clear all delayed moves, useless anyway do this moves before map unload.
     _creaturesToMove.clear();
     _gameObjectsToMove.clear();
+    // The chunk slots' lists are empty outside a pass's phases (MC12c)
+    if (_chunkSlotLists)
+        for (ChunkSlotLists& lists : *_chunkSlotLists)
+        {
+            lists.creaturesToMove.clear();
+            lists.gameObjectsToMove.clear();
+            lists.dynamicObjectsToMove.clear();
+            lists.objectsForDelayedVisibility.clear();
+        }
 
     for (GridRefMgr<MapGridType>::iterator i = GridRefMgr<MapGridType>::begin(); i != GridRefMgr<MapGridType>::end();)
     {

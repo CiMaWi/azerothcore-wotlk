@@ -107,6 +107,7 @@ public:
             { "status",         HandleDebugChunksStatusCommand,        rbac::RBAC_PERM_COMMAND_DEBUG_INFO,     Console::Yes},
             { "tasks",          HandleDebugChunksTasksCommand,         rbac::RBAC_PERM_COMMAND_DEBUG_INFO,     Console::Yes},
             { "handover",       HandleDebugChunksHandoverCommand,      rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "slots",          HandleDebugChunksSlotsCommand,         rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "seed",           HandleDebugChunksSeedCommand,          rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes}
         };
         static ChatCommandTable debugCommandTable =
@@ -1301,6 +1302,30 @@ public:
 
         ChunkPass::SetHandOverAll(mode == "all");
         handler->PSendSysMessage("chunks handover: {}", mode);
+        return true;
+    }
+
+    // Test only (MC12c): "slots N" (1 to 16) lets a phase's chunk tasks take the slots 0 to N - 1 in turn on one
+    // thread, over MapUpdate.ChunkSlots; "slots 0" gives the choice back to the key. Each map reads it at its next
+    // assign; ".debug chunks status" prints the slots of a continent's last pass. Not saved: a start is the key's
+    static bool HandleDebugChunksSlotsCommand(ChatHandler* handler, Optional<uint32> slots)
+    {
+        if (slots)
+        {
+            if (*slots > Map::MaxChunkSlots)
+            {
+                handler->PSendSysMessage("chunks slots: 0 (the key) or 1 to {}", Map::MaxChunkSlots);
+                return false;
+            }
+
+            ChunkPass::SetSlots(*slots);
+        }
+
+        uint32 const seam = ChunkPass::SlotsSeam();
+        if (seam)
+            handler->PSendSysMessage("chunks slots: {}", seam);
+        else
+            handler->SendSysMessage("chunks slots: MapUpdate.ChunkSlots");
         return true;
     }
 

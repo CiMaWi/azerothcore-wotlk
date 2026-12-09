@@ -19,6 +19,7 @@
 
 #include "BoundingIntervalHierarchyWrapper.h"
 #include "Cell.h"
+#include "Config.h"
 #include "Corpse.h"
 #include "Creature.h"
 #include "DynamicObject.h"
@@ -52,6 +53,48 @@ namespace
 {
 // ".debug chunks handover", written by the console, read at each assign
 std::atomic<bool> handOverAll{false};
+// ".debug chunks slots", written by the console, read at each assign; 0: MapUpdate.ChunkSlots decides
+std::atomic<uint32> slotsSeam{0};
+
+// MC12c: the map section rows at the start of the slot task running on this thread, and per slot (index slot - 1)
+// the rows its tasks added since the last barrier. They are this thread's: on one thread the coordinator runs every
+// slot's tasks and the barrier
+thread_local MapSectionStats sectionsAtTaskStart{};
+thread_local std::array<MapSectionStats, Map::MaxChunkSlots> slotSections{};
+
+// The section rows a slot task added move into its slot's buffer; the thread's rows are as at the task's start
+void MoveTaskSections(uint8 slot)
+{
+    MapSectionStats& buffer = slotSections[slot - 1];
+    for (std::size_t section = 0; section < MAX_MAP_SECTIONS; ++section)
+        buffer.sectionNs[section] += mapSectionStats.sectionNs[section] - sectionsAtTaskStart.sectionNs[section];
+    buffer.playerUpdates += mapSectionStats.playerUpdates - sectionsAtTaskStart.playerUpdates;
+    for (std::size_t target = 0; target < MAX_MAP_BLOCK_TARGETS; ++target)
+    {
+        buffer.valuesBuilt[target] += mapSectionStats.valuesBuilt[target] - sectionsAtTaskStart.valuesBuilt[target];
+        buffer.createBuilt[target] += mapSectionStats.createBuilt[target] - sectionsAtTaskStart.createBuilt[target];
+    }
+
+    bool const on = mapSectionStats.on;
+    mapSectionStats = sectionsAtTaskStart;
+    mapSectionStats.on = on;
+}
+
+// The barrier: a slot's section rows back into the thread's rows
+void MergeSlotSections(uint8 slot)
+{
+    MapSectionStats& buffer = slotSections[slot - 1];
+    for (std::size_t section = 0; section < MAX_MAP_SECTIONS; ++section)
+        mapSectionStats.sectionNs[section] += buffer.sectionNs[section];
+    mapSectionStats.playerUpdates += buffer.playerUpdates;
+    for (std::size_t target = 0; target < MAX_MAP_BLOCK_TARGETS; ++target)
+    {
+        mapSectionStats.valuesBuilt[target] += buffer.valuesBuilt[target];
+        mapSectionStats.createBuilt[target] += buffer.createBuilt[target];
+    }
+
+    buffer = MapSectionStats();
+}
 
 // The chunk task running on this thread (ChunkPass::RunningTask); none outside the phases
 thread_local ChunkPass::RunningTask const* runningTask = nullptr;
@@ -112,15 +155,34 @@ SearchCell CellOf(WorldObject const& subject)
 SearchCell CellOf(CellCoord const& cell) { return {static_cast<int>(cell.x_coord), static_cast<int>(cell.y_coord)}; }
 }  // namespace
 
-ChunkPass::RunningTask::RunningTask(ChunkPass& pass, Map const& map, ChunkGrid::Chunk chunk, int phase)
-    : pass(pass), map(map), chunk(chunk), phase(phase), _previous(runningTask)
+ChunkPass::RunningTask::RunningTask(ChunkPass& pass, Map const& map, ChunkGrid::Chunk chunk, int phase, uint8 slot)
+    : pass(pass),
+      map(map),
+      chunk(chunk),
+      phase(phase),
+      slot(slot),
+      _previous(runningTask),
+      _previousSlot(Map::GetChunkSlot())
 {
     runningTask = this;
     BIHHoldRebuild = true;
+    Map::SetChunkSlot(slot);
+    if (slot)
+    {
+        sectionsAtTaskStart = mapSectionStats;
+        ReachCounter::BeginSlotTask();
+    }
 }
 
 ChunkPass::RunningTask::~RunningTask()
 {
+    if (slot)
+    {
+        MoveTaskSections(slot);
+        ReachCounter::EndSlotTask(slot);
+    }
+
+    Map::SetChunkSlot(_previousSlot);
     runningTask = _previous;
     BIHHoldRebuild = _previous != nullptr;
 }
@@ -131,6 +193,12 @@ ChunkPass::RunningTask const* ChunkPass::TaskOn(Map const& map)
 {
     RunningTask const* const task = runningTask;
     return task && &task->map == &map ? task : nullptr;
+}
+
+uint8 ChunkPass::SlotOn(Map const& map)
+{
+    RunningTask const* const task = TaskOn(map);
+    return task ? task->slot : 0;
 }
 
 void ChunkPass::WidenedArea(ChunkGrid::Chunk chunk, ChunkGrid::Span& x, ChunkGrid::Span& y) const
@@ -663,6 +731,10 @@ void ChunkPass::BeginAssign()
     _counts = Counts();
     std::fill(_current.begin(), _current.end(), TaskTime());
     _handOverAll = handOverAll.load(std::memory_order_relaxed);
+    // A test switch, read once per pass on four maps (MC12c): a config read is no cost here
+    uint32 const seam = slotsSeam.load(std::memory_order_relaxed);
+    uint32 const slots = seam ? seam : sConfigMgr->GetOption<uint32>("MapUpdate.ChunkSlots", 1, false);
+    _slots = static_cast<uint8>(std::clamp<uint32>(slots, 1, Map::MaxChunkSlots));
 }
 
 void ChunkPass::AddPlayer(Player* player)
@@ -727,27 +799,41 @@ bool ChunkPass::RelinksOutside(Map const& map, T const& obj, ChunkGrid::Chunk ch
     return !Grid::InWidened(from.x, from.y, chunk, _offset) || !Grid::InWidened(to.x, to.y, chunk, _offset);
 }
 
-// In list order: the kept entries close up, the others join the tail's list
+// In list order: the kept entries close up, the others join the tail's list. The tasks share the tail's list: the
+// entries leaving gather in this thread's list first and join it under the map's list lock (MC12c)
 template <class T>
 void ChunkPass::HandOver(Map const& map, ChunkGrid::Chunk chunk, std::vector<T*>& moves, std::vector<T*>& tail)
 {
+    static thread_local std::vector<T*> leaving;
     std::size_t kept = 0;
     for (T* obj : moves)
     {
         if (RelinksOutside(map, *obj, chunk))
-            tail.push_back(obj);
+            leaving.push_back(obj);
         else
             moves[kept++] = obj;
     }
 
     moves.resize(kept);
+    if (leaving.empty())
+        return;
+
+    {
+        Map::ListGuard const guard(map);
+        tail.insert(tail.end(), leaving.begin(), leaving.end());
+    }
+
+    leaving.clear();
 }
 
+// The task's own slot's lists (MC12c); MoveAll* drain the same ones
 void ChunkPass::Relink(Map& map, ChunkGrid::Chunk chunk)
 {
-    HandOver(map, chunk, map._creaturesToMove, _creaturesTail);
-    HandOver(map, chunk, map._gameObjectsToMove, _gameObjectsTail);
-    HandOver(map, chunk, map._dynamicObjectsToMove, _dynamicObjectsTail);
+    uint8 const slot = SlotOn(map);
+    auto* const lists = slot ? &(*map._chunkSlotLists)[slot - 1] : nullptr;
+    HandOver(map, chunk, lists ? lists->creaturesToMove : map._creaturesToMove, _creaturesTail);
+    HandOver(map, chunk, lists ? lists->gameObjectsToMove : map._gameObjectsToMove, _gameObjectsTail);
+    HandOver(map, chunk, lists ? lists->dynamicObjectsToMove : map._dynamicObjectsToMove, _dynamicObjectsTail);
     map.MoveAllCreaturesInMoveList();
     map.MoveAllGameObjectsInMoveList();
     map.MoveAllDynamicObjectsInMoveList();
@@ -802,29 +888,77 @@ bool ChunkPass::GridsLoadedAround(Map const& map, WorldObject const& player)
 
 void ChunkPass::RefreshVisibility(Map& map, ChunkGrid::Chunk chunk, bool sample)
 {
-    std::unordered_set<Unit*>& queued = map.i_objectsForDelayedVisibility;
+    // The task's own slot's set (MC12c)
+    uint8 const slot = SlotOn(map);
+    std::unordered_set<Unit*>& queued =
+        slot ? (*map._chunkSlotLists)[slot - 1].objectsForDelayedVisibility : map.i_objectsForDelayedVisibility;
     if (queued.empty())
         return;
 
-    // The set is drained before a refresh runs, so nothing writes it while it is read
+    // The set is drained before a refresh runs, so nothing writes it while it is read. This thread's share and the
+    // tail's gather in its own lists; the tail's joins the pass's list under the map's list lock
+    static thread_local std::vector<Unit*> refresh;
+    static thread_local std::vector<Unit*> leaving;
     for (Unit* unit : queued)
     {
         if (RefreshesInTask(map, *unit, chunk))
-            _refresh.push_back(unit);
+            refresh.push_back(unit);
         else
-            _visibilityTail.push_back(unit);
+            leaving.push_back(unit);
     }
 
     queued.clear();
+    if (!leaving.empty())
+    {
+        {
+            Map::ListGuard const guard(map);
+            _visibilityTail.insert(_visibilityTail.end(), leaving.begin(), leaving.end());
+        }
+
+        leaving.clear();
+    }
+
     // As HandleDelayedVisibility, with SampleDelayedVisibility's scope on the sample pass
-    for (Unit* unit : _refresh)
+    for (Unit* unit : refresh)
     {
         LightweightPerf::VisibilityScope scope(sample, unit->IsPlayer());
         ReachCounter::Scope reach(unit);
         unit->ExecuteDelayedUnitRelocationEvent();
     }
 
-    _refresh.clear();
+    refresh.clear();
+}
+
+void ChunkPass::SlotBarrier(Map& map)
+{
+    for (uint8 slot = 1; slot < _slots; ++slot)
+    {
+        auto& lists = (*map._chunkSlotLists)[slot - 1];
+        if (!lists.creaturesToMove.empty() || !lists.gameObjectsToMove.empty() || !lists.dynamicObjectsToMove.empty() ||
+            !lists.objectsForDelayedVisibility.empty())
+        {
+            // An entry queued after its task's drain: the tail handles it, after what the tasks handed over
+            ++_counts.slotsLeft;
+            {
+                Map::ListGuard const guard(map);
+                _creaturesTail.insert(_creaturesTail.end(), lists.creaturesToMove.begin(), lists.creaturesToMove.end());
+                _gameObjectsTail.insert(_gameObjectsTail.end(), lists.gameObjectsToMove.begin(),
+                                        lists.gameObjectsToMove.end());
+                _dynamicObjectsTail.insert(_dynamicObjectsTail.end(), lists.dynamicObjectsToMove.begin(),
+                                           lists.dynamicObjectsToMove.end());
+                _visibilityTail.insert(_visibilityTail.end(), lists.objectsForDelayedVisibility.begin(),
+                                       lists.objectsForDelayedVisibility.end());
+            }
+
+            lists.creaturesToMove.clear();
+            lists.gameObjectsToMove.clear();
+            lists.dynamicObjectsToMove.clear();
+            lists.objectsForDelayedVisibility.clear();
+        }
+
+        MergeSlotSections(slot);
+        ReachCounter::MergeSlot(slot);
+    }
 }
 
 void ChunkPass::HandBack(Map& map)
@@ -885,9 +1019,11 @@ void ChunkPass::EndPass(Map const& map)
     rows[11].Add(_counts.collisionBalance);
     rows[12].Add(_counts.phaseRebuilds);
     rows[13].Add(_counts.serialRebuilds);
-    // The nests since the last chunked pass, on any thread (MC12a); rows 15 to 23 stay 0 until batch D's steps
+    // The nests since the last chunked pass, on any thread (MC12a); the slots left at a barrier (MC12c); rows 16 to
+    // 23 stay 0 until batch D's steps
     rows[14].Add(map._listLockNested.exchange(0, std::memory_order_relaxed));
-    for (std::size_t row = 15; row < rows.size(); ++row)
+    rows[15].Add(_counts.slotsLeft);
+    for (std::size_t row = 16; row < rows.size(); ++row)
         rows[row].Add(0);
     LightweightPerf::MergeMapRows(mapId, LightweightPerf::ChunkMismatch, rows.data(), rows.size());
 
@@ -921,9 +1057,9 @@ std::string ChunkPass::Status() const
     }
 
     return Acore::StringFormat(
-        " offset {},{} chosen {} changed {} score {} | passes {} | chunks per phase {}/{}/{}/{} | slices {} serial {} "
-        "real {} world {} | mismatches {} | longest task {}",
-        _offset.x, _offset.y, _offsetChoices, _offsetChanges, _offsetScore, _passes, _counts.phaseChunks[0],
+        " offset {},{} chosen {} changed {} score {} | passes {} slots {} | chunks per phase {}/{}/{}/{} | slices {} "
+        "serial {} real {} world {} | mismatches {} | longest task {}",
+        _offset.x, _offset.y, _offsetChoices, _offsetChanges, _offsetScore, _passes, _slots, _counts.phaseChunks[0],
         _counts.phaseChunks[1], _counts.phaseChunks[2], _counts.phaseChunks[3], _counts.tasks, _counts.serial,
         _counts.real, _counts.world, _mismatches, task);
 }
@@ -964,6 +1100,13 @@ void ChunkPass::TaskLines(uint32 mapId, std::vector<std::string>& lines) const
 ChunkPass const* ChunkPass::Of(Map const& map) { return map._chunkPass.get(); }
 
 void ChunkPass::SetHandOverAll(bool all) { handOverAll.store(all, std::memory_order_relaxed); }
+
+void ChunkPass::SetSlots(uint32 slots)
+{
+    slotsSeam.store(std::min<uint32>(slots, Map::MaxChunkSlots), std::memory_order_relaxed);
+}
+
+uint32 ChunkPass::SlotsSeam() { return slotsSeam.load(std::memory_order_relaxed); }
 
 // Design 1.2: the head (H1 to H9), the phases (P-a to P-e), the tail (L1, L3 to L8, the recheck's removal as a sweep
 // in L6). The serial sections are UpdateWhole's, shared through ChunkPass's static helpers (Map.cpp).
@@ -1053,8 +1196,11 @@ void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
         clock.Lap(MAP_SECTION_MARK_CELLS);
     }
 
-    // H7: every subject in the world to its slice
+    // H7: every subject in the world to its slice; the slots' lists are made by the first pass with more than one slot
     pass.BeginAssign();
+    if (pass.Slots() > 1 && !_chunkSlotLists)
+        _chunkSlotLists = std::make_unique<std::array<ChunkSlotLists, MaxChunkSlots>>();
+
     pass.TakeSeed(GetId());
     for (MapRefMgr::iterator itr = m_mapRefMgr.begin(); itr != m_mapRefMgr.end(); ++itr)
     {
