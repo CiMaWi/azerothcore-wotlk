@@ -2730,7 +2730,8 @@ void GameObject::UpdateModel()
     if (m_model)
         if (GetMap()->ContainsGameObjectModel(*m_model))
             GetMap()->RemoveGameObjectModel(*m_model);
-    delete m_model;
+    // Inside a chunk phase a ray of another task may still hold the old model: it is freed in the tail (MC12g)
+    GetMap()->FreeModelDeferred(m_model);
     m_model = CreateModel();
     if (m_model)
         GetMap()->InsertGameObjectModel(*m_model);

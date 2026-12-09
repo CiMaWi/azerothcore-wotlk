@@ -22,6 +22,7 @@
 #include "G3D/Array.h"
 #include "G3D/Set.h"
 #include "G3D/Table.h"
+#include <atomic>
 
 // Called when balance() rebuilds a tree; the game sets it once before the first map update (the reach counter)
 inline void (*BIHRebuildHook)() = nullptr;
@@ -44,6 +45,13 @@ class BIHWrap
 
         MDLCallback(RayCallback& callback, T const* const* objects_array, uint32 objects_size ) : objects(objects_array), _callback(callback), objects_size(objects_size) { }
 
+        // A slot's model in one atomic load (map-chunks MC12g): remove() may empty the slot from another chunk task's
+        // thread; a model read before that stays alive, a model removed inside a chunk phase is freed in the tail
+        T const* At(uint32 idx) const
+        {
+            return std::atomic_ref<T const*>(const_cast<T const*&>(objects[idx])).load(std::memory_order_acquire);
+        }
+
         /// Intersect ray
         bool operator() (G3D::Ray const& ray, uint32 idx, float& maxDist, bool stopAtFirstHit)
         {
@@ -51,7 +59,7 @@ class BIHWrap
             {
                 return false;
             }
-            if (T const* obj = objects[idx])
+            if (T const* obj = At(idx))
             {
                 return _callback(ray, *obj, maxDist, stopAtFirstHit);
             }
@@ -65,7 +73,7 @@ class BIHWrap
             {
                 return;
             }
-            if (T const* obj = objects[idx])
+            if (T const* obj = At(idx))
             {
                 _callback(p, *obj);
             }
@@ -93,11 +101,12 @@ public:
         ++unbalanced_times;
         m_objects_to_push.remove(&obj);
         // The built tree indexes m_objects until the next balance(): a read that skips the rebuild (BIHHoldRebuild)
-        // must not reach a removed model, which may be deleted at once
+        // must not reach a removed model. The writers run under the dynamic tree's lock; a ray of another chunk task
+        // reads the slot without one, so the slot is emptied by one atomic pointer store (MC12g)
         for (int i = 0; i < m_objects.size(); ++i)
             if (m_objects[i] == &obj)
             {
-                m_objects[i] = nullptr;
+                std::atomic_ref<T const*>(m_objects[i]).store(nullptr, std::memory_order_release);
                 break;
             }
     }

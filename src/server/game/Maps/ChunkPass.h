@@ -32,6 +32,7 @@
 class Creature;
 class DynamicObject;
 class GameObject;
+class GameObjectModel;
 class Map;
 class MapSectionClock;
 class Player;
@@ -166,6 +167,11 @@ public:
     // MC12f: a grid created inside one of this map's tasks (count_chunk_phase_grid_created, expected 0: a chunked
     // map creates all its grids in the head of its first chunked pass)
     static void NoteGridCreated(Map const& map);
+    // MC12g: a collision model released inside one of this map's tasks waits for the tail (Map::FreeModelDeferred,
+    // count_chunk_model_deferred); the caller holds the map's list lock
+    static void NoteModelDeferred(Map const& map);
+    // MC12g, the tail's start: the models the tasks released are freed (no task runs, so no ray holds one)
+    void FreeDeferredModels(Map& map);
     // MC12e: a raw spawn-id store getter called inside a chunk task of any map (count_chunk_phase_raw_spawn_store,
     // expected 0); the first one is logged with both maps and the task's phase and slot
     static void NoteRawSpawnStore(Map const& map);
@@ -213,8 +219,9 @@ public:
     // a bot player as its source; pool steps the first spawned pool member on the map; spawn summons a creature one
     // cell beyond the task's widened area; bones registers a corpse of a made-up owner at the task's first subject
     // and turns it into bones, MC12b; store summons a creature as spawn does and looks it up at once, in the store and,
-    // from the phase's next task of another slot, by guid, MC12d), and after L4 ReportSeed stores and logs in which
-    // phase it was queued and whether the tail applied it
+    // from the phase's next task of another slot, by guid, MC12d; model replaces the collision model of the first
+    // game object with one in a task's slice, whose old model the tail frees, MC12g), and after L4 ReportSeed stores
+    // and logs in which phase it was queued and whether the tail applied it
     static bool ArmSeed(std::string const& kind, uint32 mapId, uint32 gridX, uint32 gridY);
     static std::string SeedResult();
     void TakeSeed(uint32 mapId);
@@ -304,6 +311,7 @@ private:
         uint32 storeSlot = 0;                 // object store entries the slots' tables gave the store (MC12d)
         uint32 phaseRawSpawnStore = 0;        // raw spawn-id store reads inside a task (MC12e, expected 0)
         uint32 phaseGridCreated = 0;          // grids created inside a task (MC12f, expected 0)
+        uint32 modelDeferred = 0;             // collision models released inside a task, freed in the tail (MC12g)
     };
 
     struct GridLoad
@@ -329,7 +337,8 @@ private:
         Pool,
         Spawn,
         Bones,
-        Store
+        Store,
+        Model
     };
 
     // An armed ".debug chunks seed"; phase -1 until a task performs it
@@ -356,6 +365,10 @@ private:
         bool inStoreBefore = false;  // store: the store itself held it right after the summon
         bool nextProbed = false;     // store: a later task of the phase in another slot looked it up
         bool foundByNext = false;    // store: ... and found it
+        bool modelTaken = false;     // model: a task took the seed (set under the map's list lock)
+        uint32 modelEntry = 0;       // model: the game object's entry
+        GameObjectModel const* oldModel = nullptr;  // model: the replaced model, compared only, never read
+        bool modelFreed = false;                    // model: FreeDeferredModels freed it
     };
 
     static std::size_t IndexOf(ChunkGrid::Chunk chunk)
@@ -387,6 +400,8 @@ private:
     std::string BonesSeedResult(Map& map) const;
     void ProbeStoreSeed(Map& map);
     std::string StoreSeedResult(Map& map) const;
+    bool PlantModel(Map& map, Slice const& slice);
+    std::string ModelSeedResult() const;
 
     std::vector<Slice> _slices;
     std::vector<WorldObject*> _serial;

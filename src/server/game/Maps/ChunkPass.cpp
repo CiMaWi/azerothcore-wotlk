@@ -24,6 +24,7 @@
 #include "Creature.h"
 #include "DynamicObject.h"
 #include "GameObject.h"
+#include "GameObjectModel.h"
 #include "GridDefines.h"
 #include "GridTerrainData.h"
 #include "LightweightPerf.h"
@@ -278,6 +279,26 @@ void ChunkPass::NoteGridCreated(Map const& map)
         ++task->pass._counts.phaseGridCreated;
 }
 
+void ChunkPass::NoteModelDeferred(Map const& map)
+{
+    if (RunningTask const* task = TaskOn(map))
+        ++task->pass._counts.modelDeferred;
+}
+
+void ChunkPass::FreeDeferredModels(Map& map)
+{
+    // RunPhases has joined every task: the list is the tail's alone, and no ray holds a model in it
+    for (GameObjectModel* const model : map._modelsToFree)
+    {
+        if (_seed.kind == SeedKind::Model && model == _seed.oldModel)
+            _seed.modelFreed = true;
+
+        delete model;
+    }
+
+    map._modelsToFree.clear();
+}
+
 void ChunkPass::NoteScriptRun(Map const& map)
 {
     if (RunningTask const* task = TaskOn(map))
@@ -496,6 +517,8 @@ bool ChunkPass::ArmSeed(std::string const& kind, uint32 mapId, uint32 gridX, uin
         seedKind = SeedKind::Bones;
     else if (kind == "store")
         seedKind = SeedKind::Store;
+    else if (kind == "model")
+        seedKind = SeedKind::Model;
     else
         return false;
 
@@ -581,6 +604,12 @@ void ChunkPass::PlantSeed(Map& map, Slice const& slice)
         _seed.queued = PlantPoolStep(map);
     else if (_seed.kind == SeedKind::Bones)
         _seed.queued = PlantBones(map, slice);
+    else if (_seed.kind == SeedKind::Model)
+    {
+        // A task whose slice holds no game object with a model, or after another task took the seed, plants nothing
+        if (!PlantModel(map, slice))
+            return;
+    }
     else
     {
         _seed.queued = PlantSpawn(map, task->chunk, slice);
@@ -691,6 +720,52 @@ bool ChunkPass::PlantBones(Map& map, Slice const& slice)
     return map.GetCorpseByPlayer(_seed.corpseOwner) != nullptr;
 }
 
+// The first game object of the task's slice with a collision model (transports are in the serial slice) has its
+// model replaced, as a display change does; the old one waits for the tail (queued). False when the slice has none
+// or another task took the seed
+bool ChunkPass::PlantModel(Map& map, Slice const& slice)
+{
+    auto const withModel = [](WorldObject* object)
+    {
+        GameObject const* const gameObject = object->ToGameObject();
+        return gameObject && gameObject->IsInWorld() && gameObject->m_model && !gameObject->IsTransport();
+    };
+    auto const found = std::find_if(slice.objects.begin(), slice.objects.end(), withModel);
+    if (found == slice.objects.end())
+        return false;
+
+    {
+        Map::ListGuard const guard(map);
+        if (_seed.modelTaken)
+            return false;
+
+        _seed.modelTaken = true;
+    }
+
+    GameObject* const gameObject = (*found)->ToGameObject();
+    _seed.modelEntry = gameObject->GetEntry();
+    _seed.oldModel = gameObject->m_model;
+    // The display change's path (UpdateModel is protected): the same display id leaves the field as it is
+    gameObject->SetDisplayId(gameObject->GetDisplayId());
+    Map::ListGuard const guard(map);
+    _seed.queued =
+        std::find(map._modelsToFree.begin(), map._modelsToFree.end(), _seed.oldModel) != map._modelsToFree.end();
+    return true;
+}
+
+// Whether the tail's start freed the old model of the seed's game object
+std::string ChunkPass::ModelSeedResult() const
+{
+    if (_seed.phase < 0)
+        return Acore::StringFormat("model map {}: no game object with a model on the map", _seed.mapId);
+
+    char const* const old = _seed.modelFreed ? "freed in the tail"
+                            : _seed.queued   ? "queued but left in the list"
+                                             : "not queued (released at once)";
+    return Acore::StringFormat("model map {}: game object {} replaced in phase {}, old model {} (task {},{})",
+                               _seed.mapId, _seed.modelEntry, _seed.phase, old, _seed.chunk.column, _seed.chunk.row);
+}
+
 // Whether the tail turned the seed's corpse into bones; the bones (or a corpse left over) are removed then
 std::string ChunkPass::BonesSeedResult(Map& map) const
 {
@@ -777,7 +852,8 @@ std::string ChunkPass::SpawnSeedResult(Map& map) const
 
 void ChunkPass::ReportSeed(Map& map)
 {
-    if (_seed.kind == SeedKind::None || _seed.phase < 0)
+    // A model seed no task could plant reports so after its pass; the other kinds wait for a task that performs them
+    if (_seed.kind == SeedKind::None || (_seed.phase < 0 && _seed.kind != SeedKind::Model))
         return;
 
     bool const gridLoad = _seed.kind == SeedKind::GridLoad;
@@ -791,6 +867,8 @@ void ChunkPass::ReportSeed(Map& map)
         result = StoreSeedResult(map);
     else if (_seed.kind == SeedKind::Bones)
         result = BonesSeedResult(map);
+    else if (_seed.kind == SeedKind::Model)
+        result = ModelSeedResult();
     else if (_seed.kind == SeedKind::Pool && !_seed.pool.id)
         result = Acore::StringFormat("pool map {}: no pool member in the world in phase {}", _seed.mapId, _seed.phase);
     else if (_seed.kind == SeedKind::Pool)
@@ -1156,15 +1234,17 @@ void ChunkPass::EndPass(Map const& map)
     rows[13].Add(_counts.serialRebuilds);
     // The nests since the last chunked pass, on any thread (MC12a); the slots left at a barrier (MC12c); the store
     // entries the slots' tables gave (MC12d); the grids created in a task (MC12f); the raw spawn-id store reads in a
-    // task (MC12e); the other rows from 17 to 23 stay 0 until batch D's steps
+    // task (MC12e); the models freed in the tail (MC12g); the other rows from 17 to 23 stay 0 until batch D's steps
     rows[14].Add(map._listLockNested.exchange(0, std::memory_order_relaxed));
     rows[15].Add(_counts.slotsLeft);
     rows[16].Add(_counts.storeSlot);
     constexpr std::size_t gridCreated = LightweightPerf::ChunkPhaseGridCreated - LightweightPerf::ChunkMismatch;
     constexpr std::size_t rawSpawnStore = LightweightPerf::ChunkPhaseRawSpawnStore - LightweightPerf::ChunkMismatch;
+    constexpr std::size_t modelDeferred = LightweightPerf::ChunkModelDeferred - LightweightPerf::ChunkMismatch;
     for (std::size_t row = 17; row < rows.size(); ++row)
         rows[row].Add(row == gridCreated     ? _counts.phaseGridCreated
                       : row == rawSpawnStore ? _counts.phaseRawSpawnStore
+                      : row == modelDeferred ? _counts.modelDeferred
                                              : 0);
     LightweightPerf::MergeMapRows(mapId, LightweightPerf::ChunkMismatch, rows.data(), rows.size());
 
@@ -1279,6 +1359,24 @@ void Map::CreateGridsUpFront()
     _gridsUpFrontMs = uint32(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count());
     LOG_INFO("maps", "Map {} chunk order: {} grids created up front ({} of {} with terrain), all cells, in {} ms",
              GetId(), created, withTerrain, MAX_NUMBER_OF_GRIDS * MAX_NUMBER_OF_GRIDS, _gridsUpFrontMs);
+}
+
+// MC12g: inside one of this map's chunk tasks a ray of another task may hold the model, so it waits for the tail
+// (ChunkPass::FreeDeferredModels); elsewhere (the head, the tail, a map updated whole) it is freed at once
+void Map::FreeModelDeferred(GameObjectModel* model)
+{
+    if (!model)
+        return;
+
+    if (!ChunkPass::TaskOn(*this))
+    {
+        delete model;
+        return;
+    }
+
+    ListGuard const guard(*this);
+    _modelsToFree.push_back(model);
+    ChunkPass::NoteModelDeferred(*this);
 }
 
 void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
@@ -1442,6 +1540,8 @@ void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
     pass.RunPhases(*this, task);
     // MC12d: the tail starts with every slot's object store table applied (each barrier applied its phase's already)
     ApplyChunkSlotStores();
+    // MC12g: and with the collision models the tasks released freed
+    pass.FreeDeferredModels(*this);
     wallEnd(MAP_SECTION_CHUNK_PHASES, phasesStart);
     uint32 const phaseRebuilds = BIHRebuildCount - rebuildsBefore;
 

@@ -30,6 +30,7 @@
 #include <G3D/AABox.h>
 #include <G3D/Ray.h>
 #include <G3D/Vector3.h>
+#include <mutex>
 
 using VMAP::ModelInstance;
 
@@ -67,20 +68,32 @@ struct DynTreeImpl : public ParentTree
     {
     }
 
+    // The writers take the tree's lock (map-chunks MC12g): two chunk tasks of one map may insert or remove a model at
+    // once. Readers (the rays, the height) take none: a removed model's slot is emptied by one atomic store, and a
+    // model removed inside a chunk phase is freed in the tail. Nothing the lock guards calls back into map code
     void insert(Model const& mdl)
     {
+        std::lock_guard<std::mutex> const guard(writeLock);
         base::insert(mdl);
         ++unbalanced_times;
     }
 
     void remove(Model const& mdl)
     {
+        std::lock_guard<std::mutex> const guard(writeLock);
         base::remove(mdl);
         ++unbalanced_times;
     }
 
+    bool contains(Model const& mdl) const
+    {
+        std::lock_guard<std::mutex> const guard(writeLock);
+        return base::contains(mdl);
+    }
+
     void balance()
     {
+        std::lock_guard<std::mutex> const guard(writeLock);
         // No insert or remove since the last full rebuild: no node is dirty (a read's rebuild leaves this count)
         if (!unbalanced_times)
             return;
@@ -109,6 +122,8 @@ struct DynTreeImpl : public ParentTree
 
     TimeTrackerSmall rebalance_timer;
     int unbalanced_times;
+    // Uncontended outside the chunk phases (the head, the tail, a map updated whole)
+    mutable std::mutex writeLock;
 };
 
 DynamicMapTree::DynamicMapTree() : impl(new DynTreeImpl()) { }
