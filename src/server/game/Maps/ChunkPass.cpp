@@ -272,6 +272,12 @@ void ChunkPass::NoteGridLoaded(Map const& map)
         ++task->pass._counts.phaseGridLoads;
 }
 
+void ChunkPass::NoteGridCreated(Map const& map)
+{
+    if (RunningTask const* task = TaskOn(map))
+        ++task->pass._counts.phaseGridCreated;
+}
+
 void ChunkPass::NoteScriptRun(Map const& map)
 {
     if (RunningTask const* task = TaskOn(map))
@@ -1149,14 +1155,17 @@ void ChunkPass::EndPass(Map const& map)
     rows[12].Add(_counts.phaseRebuilds);
     rows[13].Add(_counts.serialRebuilds);
     // The nests since the last chunked pass, on any thread (MC12a); the slots left at a barrier (MC12c); the store
-    // entries the slots' tables gave (MC12d); the raw spawn-id store reads in a task (MC12e); the other rows from 17
-    // to 23 stay 0 until batch D's steps
+    // entries the slots' tables gave (MC12d); the grids created in a task (MC12f); the raw spawn-id store reads in a
+    // task (MC12e); the other rows from 17 to 23 stay 0 until batch D's steps
     rows[14].Add(map._listLockNested.exchange(0, std::memory_order_relaxed));
     rows[15].Add(_counts.slotsLeft);
     rows[16].Add(_counts.storeSlot);
+    constexpr std::size_t gridCreated = LightweightPerf::ChunkPhaseGridCreated - LightweightPerf::ChunkMismatch;
     constexpr std::size_t rawSpawnStore = LightweightPerf::ChunkPhaseRawSpawnStore - LightweightPerf::ChunkMismatch;
     for (std::size_t row = 17; row < rows.size(); ++row)
-        rows[row].Add(row == rawSpawnStore ? _counts.phaseRawSpawnStore : 0);
+        rows[row].Add(row == gridCreated     ? _counts.phaseGridCreated
+                      : row == rawSpawnStore ? _counts.phaseRawSpawnStore
+                                             : 0);
     LightweightPerf::MergeMapRows(mapId, LightweightPerf::ChunkMismatch, rows.data(), rows.size());
 
     // MC.24: the mean over this pass's tasks, then this pass is the previous one
@@ -1242,10 +1251,44 @@ uint32 ChunkPass::SlotsSeam() { return slotsSeam.load(std::memory_order_relaxed)
 
 // Design 1.2: the head (H1 to H9), the phases (P-a to P-e), the tail (L1, L3 to L8, the recheck's removal as a sweep
 // in L6). The serial sections are UpdateWhole's, shared through ChunkPass's static helpers (Map.cpp).
+// MC12f (design 2.5, U1): every grid of the map with its terrain, collision and nav tiles and its 64 cells, once, in
+// the head of the map's first chunked pass, so no phase creates any of them. A grid's objects still load on demand
+// (in the tail inside a pass, MC10a). The status line names the grids and the time
+void Map::CreateGridsUpFront()
+{
+    auto const start = std::chrono::steady_clock::now();
+    uint32 created = 0;
+    uint32 withTerrain = 0;
+    for (uint16 x = 0; x < MAX_NUMBER_OF_GRIDS; ++x)
+        for (uint16 y = 0; y < MAX_NUMBER_OF_GRIDS; ++y)
+        {
+            if (!_mapGridManager.IsGridCreated(x, y))
+            {
+                EnsureGridCreated(GridCoord(x, y));
+                ++created;
+            }
+
+            MapGridType* const grid = _mapGridManager.GetGrid(x, y);
+            grid->CreateAllCells();
+            if (grid->GetTerrainData())
+                ++withTerrain;
+        }
+
+    _gridsCreatedUpFront = created;
+    auto const elapsed = std::chrono::steady_clock::now() - start;
+    _gridsUpFrontMs = uint32(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count());
+    LOG_INFO("maps", "Map {} chunk order: {} grids created up front ({} of {} with terrain), all cells, in {} ms",
+             GetId(), created, withTerrain, MAX_NUMBER_OF_GRIDS * MAX_NUMBER_OF_GRIDS, _gridsUpFrontMs);
+}
+
 void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
 {
+    // The pass state is made once per map, at its first chunked pass: the grids are created with it, in the head
     if (!_chunkPass)
+    {
         _chunkPass = std::make_unique<ChunkPass>();
+        CreateGridsUpFront();
+    }
 
     ChunkPass& pass = *_chunkPass;
 

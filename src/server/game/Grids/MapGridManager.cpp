@@ -6,11 +6,17 @@
 
 void MapGridManager::CreateGrid(uint16 const x, uint16 const y)
 {
+    // The created flag is set after the grid is stored (MC12f): a grid that exists is found without the lock, which
+    // only a creation takes; the test under the lock settles two threads creating the same grid
+    if (IsGridCreated(x, y))
+        return;
+
     std::lock_guard<std::mutex> guard(_gridLock);
     if (IsGridCreated(x, y))
         return;
 
     ReachCounter::Shared(ReachCounter::SharedGridCreated);
+    ChunkPass::NoteGridCreated(*_map);
 
     // If we are an instance, ensure parent map has already created the grid before proceeding.
     // Note: grid loading is locked and is safe across multiple map threads in the

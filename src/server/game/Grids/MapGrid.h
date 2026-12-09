@@ -48,6 +48,15 @@ public:
     bool IsObjectDataLoaded() const { return _objectDataLoaded.load(std::memory_order_acquire); }
     void SetObjectDataLoaded() { _objectDataLoaded.store(true, std::memory_order_release); }
 
+    // Map-chunks MC12f: a chunked continent's grids are created with every cell in the head, so a chunk task's
+    // cell write never creates one; other maps keep creating their cells on first use
+    void CreateAllCells()
+    {
+        for (uint16 x = 0; x < MAX_NUMBER_OF_CELLS; ++x)
+            for (uint16 y = 0; y < MAX_NUMBER_OF_CELLS; ++y)
+                GetOrCreateCell(x, y);
+    }
+
     template<class SPECIFIC_OBJECT> void AddGridObject(uint16 const x, uint16 const y, SPECIFIC_OBJECT* obj)
     {
         GetOrCreateCell(x, y).AddGridObject(obj);
