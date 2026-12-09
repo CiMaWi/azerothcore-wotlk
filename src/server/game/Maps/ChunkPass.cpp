@@ -19,6 +19,7 @@
 
 #include "BoundingIntervalHierarchyWrapper.h"
 #include "Cell.h"
+#include "CellImpl.h"
 #include "Config.h"
 #include "Corpse.h"
 #include "Creature.h"
@@ -285,6 +286,18 @@ void ChunkPass::NoteModelDeferred(Map const& map)
         ++task->pass._counts.modelDeferred;
 }
 
+void ChunkPass::NoteCellWriteOutside(Map const& map)
+{
+    if (RunningTask const* task = TaskOn(map))
+        ++task->pass._counts.cellWriteOutside;
+}
+
+void ChunkPass::NoteSearchOutside(Map const& map)
+{
+    if (RunningTask const* task = TaskOn(map))
+        ++task->pass._counts.searchOutside;
+}
+
 void ChunkPass::FreeDeferredModels(Map& map)
 {
     // RunPhases has joined every task: the list is the tail's alone, and no ray holds a model in it
@@ -519,6 +532,10 @@ bool ChunkPass::ArmSeed(std::string const& kind, uint32 mapId, uint32 gridX, uin
         seedKind = SeedKind::Store;
     else if (kind == "model")
         seedKind = SeedKind::Model;
+    else if (kind == "farlink")
+        seedKind = SeedKind::FarLink;
+    else if (kind == "farsearch")
+        seedKind = SeedKind::FarSearch;
     else
         return false;
 
@@ -610,6 +627,16 @@ void ChunkPass::PlantSeed(Map& map, Slice const& slice)
         if (!PlantModel(map, slice))
             return;
     }
+    else if (_seed.kind == SeedKind::FarLink)
+    {
+        if (!PlantFarLink(map, task->chunk, slice))
+            return;
+    }
+    else if (_seed.kind == SeedKind::FarSearch)
+    {
+        if (!PlantFarSearch(map, task->chunk, slice))
+            return;
+    }
     else
     {
         _seed.queued = PlantSpawn(map, task->chunk, slice);
@@ -695,6 +722,72 @@ bool ChunkPass::PlantSpawn(Map& map, ChunkGrid::Chunk chunk, Slice const& slice)
     _seed.spawn = summon->GetGUID();
     _seed.foundBefore = FoundBySearch(*summon);
     return !summon->IsInGrid();
+}
+
+// The farlink seed: the spawn seed's creature, linked at once into its cell 10 cells outside the widened area (the
+// first one outside: 12 would lie in the same-phase neighbour's area too, and a chunk order at one task thread runs
+// one task at a time, so the write races nothing); the checked write counts once. The tail's own link finds it
+// linked, and FarSeedResult unlinks it by despawning it. False when no task could plant it
+bool ChunkPass::PlantFarLink(Map& map, ChunkGrid::Chunk chunk, Slice const& slice)
+{
+    PlantSpawn(map, chunk, slice);
+    Creature* const summon = _seed.spawn.IsEmpty() ? nullptr : map.GetCreature(_seed.spawn);
+    if (!summon || summon->IsInGrid())
+        return false;
+
+    uint32 const before = _counts.cellWriteOutside;
+    LinkSeedFar(map, summon, _seed.cellX, _seed.cellY);
+    _seed.farCounted = _counts.cellWriteOutside - before;
+    return true;
+}
+
+namespace
+{
+// A grid search that looks at nothing: its cell area is the counted thing
+struct EmptyVisitor
+{
+    template <class T>
+    void Visit(GridRefMgr<T>&)
+    {
+    }
+
+    template <class T>
+    void Visit(std::vector<T>&)
+    {
+    }
+};
+}  // namespace
+
+// The farsearch seed: a grid search of a few yards, centred in the cell 10 cells outside the widened area (read only)
+bool ChunkPass::PlantFarSearch(Map& map, ChunkGrid::Chunk chunk, Slice const& slice)
+{
+    WorldObject const* const subject =
+        slice.players.empty() ? slice.objects.front() : static_cast<WorldObject const*>(slice.players.front());
+    ChunkGrid::Span x;
+    ChunkGrid::Span y;
+    WidenedArea(chunk, x, y);
+    _seed.cellX = x.hi + 1 < ChunkGrid::MapCells ? x.hi + 1 : x.lo - 1;
+    _seed.cellY = CellOf(*subject).y;
+    float const posX = (CENTER_GRID_CELL_ID - _seed.cellX - 0.5f) * SIZE_OF_GRID_CELL;
+    float const posY = (CENTER_GRID_CELL_ID - _seed.cellY - 0.5f) * SIZE_OF_GRID_CELL;
+    EmptyVisitor visitor;
+    uint32 const before = _counts.searchOutside;
+    Cell::VisitObjects(posX, posY, &map, visitor, 5.0f);
+    _seed.farCounted = _counts.searchOutside - before;
+    return true;
+}
+
+// The far seeds' line; the farlink creature is unlinked by its despawn now (the tail: no phase, no count)
+std::string ChunkPass::FarSeedResult(Map& map) const
+{
+    bool const link = _seed.kind == SeedKind::FarLink;
+    if (link)
+        if (Creature* const summon = _seed.spawn.IsEmpty() ? nullptr : map.GetCreature(_seed.spawn))
+            summon->DespawnOrUnsummon();
+
+    return Acore::StringFormat("{} map {}: {} counted outside the widened area in phase {} (task {},{}), counter +{}",
+                               link ? "farlink" : "farsearch", _seed.mapId, link ? "cell write" : "search", _seed.phase,
+                               _seed.chunk.column, _seed.chunk.row, _seed.farCounted);
 }
 
 // The bones seed's corpse: of a made-up owner, at the task's first subject, registered in the map's corpse lists but
@@ -869,6 +962,8 @@ void ChunkPass::ReportSeed(Map& map)
         result = BonesSeedResult(map);
     else if (_seed.kind == SeedKind::Model)
         result = ModelSeedResult();
+    else if (_seed.kind == SeedKind::FarLink || _seed.kind == SeedKind::FarSearch)
+        result = FarSeedResult(map);
     else if (_seed.kind == SeedKind::Pool && !_seed.pool.id)
         result = Acore::StringFormat("pool map {}: no pool member in the world in phase {}", _seed.mapId, _seed.phase);
     else if (_seed.kind == SeedKind::Pool)
@@ -1241,10 +1336,14 @@ void ChunkPass::EndPass(Map const& map)
     constexpr std::size_t gridCreated = LightweightPerf::ChunkPhaseGridCreated - LightweightPerf::ChunkMismatch;
     constexpr std::size_t rawSpawnStore = LightweightPerf::ChunkPhaseRawSpawnStore - LightweightPerf::ChunkMismatch;
     constexpr std::size_t modelDeferred = LightweightPerf::ChunkModelDeferred - LightweightPerf::ChunkMismatch;
+    constexpr std::size_t cellWrite = LightweightPerf::ChunkCellWriteOutside - LightweightPerf::ChunkMismatch;
+    constexpr std::size_t searchOutside = LightweightPerf::ChunkSearchOutside - LightweightPerf::ChunkMismatch;
     for (std::size_t row = 17; row < rows.size(); ++row)
         rows[row].Add(row == gridCreated     ? _counts.phaseGridCreated
                       : row == rawSpawnStore ? _counts.phaseRawSpawnStore
                       : row == modelDeferred ? _counts.modelDeferred
+                      : row == cellWrite     ? _counts.cellWriteOutside
+                      : row == searchOutside ? _counts.searchOutside
                                              : 0);
     LightweightPerf::MergeMapRows(mapId, LightweightPerf::ChunkMismatch, rows.data(), rows.size());
 

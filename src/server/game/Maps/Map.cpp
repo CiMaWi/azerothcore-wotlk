@@ -200,10 +200,22 @@ void Map::InitVisibilityDistance()
     }
 }
 
+namespace
+{
+// map-chunks MC12h: a cell written inside a chunk task is counted when it lies outside the task's widened area
+// (the cell's global coordinates; one flag test off a phase)
+inline void CheckCell(Map const& map, Cell const& cell)
+{
+    ReachCounter::CheckCellWrite(map, cell.GridX() * MAX_NUMBER_OF_CELLS + cell.CellX(),
+                                 cell.GridY() * MAX_NUMBER_OF_CELLS + cell.CellY());
+}
+}  // namespace
+
 // Template specialization of utility methods
 template<class T>
 void Map::AddToGrid(T* obj, Cell const& cell)
 {
+    CheckCell(*this, cell);
     MapGridType* grid = GetMapGrid(cell.GridX(), cell.GridY());
     grid->AddGridObject<T>(cell.CellX(), cell.CellY(), obj);
 
@@ -213,6 +225,7 @@ void Map::AddToGrid(T* obj, Cell const& cell)
 template<>
 void Map::AddToGrid(Creature* obj, Cell const& cell)
 {
+    CheckCell(*this, cell);
     MapGridType* grid = GetMapGrid(cell.GridX(), cell.GridY());
     grid->AddGridObject(cell.CellX(), cell.CellY(), obj);
     if (obj->IsFarVisible())
@@ -224,6 +237,7 @@ void Map::AddToGrid(Creature* obj, Cell const& cell)
 template<>
 void Map::AddToGrid(GameObject* obj, Cell const& cell)
 {
+    CheckCell(*this, cell);
     MapGridType* grid = GetMapGrid(cell.GridX(), cell.GridY());
     grid->AddGridObject(cell.CellX(), cell.CellY(), obj);
     if (obj->IsFarVisible())
@@ -235,6 +249,7 @@ void Map::AddToGrid(GameObject* obj, Cell const& cell)
 template<>
 void Map::AddToGrid(Player* obj, Cell const& cell)
 {
+    CheckCell(*this, cell);
     MapGridType* grid = GetMapGrid(cell.GridX(), cell.GridY());
     grid->AddGridObject(cell.CellX(), cell.CellY(), obj);
 }
@@ -242,6 +257,7 @@ void Map::AddToGrid(Player* obj, Cell const& cell)
 template<>
 void Map::AddToGrid(Corpse* obj, Cell const& cell)
 {
+    CheckCell(*this, cell);
     MapGridType* grid = GetMapGrid(cell.GridX(), cell.GridY());
     // Corpses are a special object type - they can be added to grid via a call to AddToMap
     // or loaded through ObjectGridLoader.
@@ -251,6 +267,12 @@ void Map::AddToGrid(Corpse* obj, Cell const& cell)
     // to avoid failing an assertion in GridObject::AddToGrid
     if (grid->IsObjectDataLoaded())
         grid->AddGridObject(cell.CellX(), cell.CellY(), obj);
+}
+
+// The farlink seed's checked write (ChunkPass::PlantFarLink); the creature is linked in the cell it stands in
+void ChunkPass::LinkSeedFar(Map& map, Creature* creature, int cellX, int cellY)
+{
+    map.AddToGrid(creature, Cell(CellCoord(cellX, cellY)));
 }
 
 template<class T>
@@ -1167,6 +1189,7 @@ void Map::AddWorldObjectToFarVisibleMap(WorldObject* obj)
             return;
 
         Cell curr_cell = creature->GetCurrentCell();
+        CheckCell(*this, curr_cell);
         MapGridType* grid = GetMapGrid(curr_cell.GridX(), curr_cell.GridY());
         grid->AddFarVisibleObject(curr_cell.CellX(), curr_cell.CellY(), creature);
     }
@@ -1176,6 +1199,7 @@ void Map::AddWorldObjectToFarVisibleMap(WorldObject* obj)
             return;
 
         Cell curr_cell = go->GetCurrentCell();
+        CheckCell(*this, curr_cell);
         MapGridType* grid = GetMapGrid(curr_cell.GridX(), curr_cell.GridY());
         grid->AddFarVisibleObject(curr_cell.CellX(), curr_cell.CellY(), go);
     }
@@ -1191,6 +1215,7 @@ void Map::RemoveWorldObjectFromFarVisibleMap(WorldObject* obj)
             return;
 
         Cell curr_cell = creature->GetCurrentCell();
+        CheckCell(*this, curr_cell);
         MapGridType* grid = GetMapGrid(curr_cell.GridX(), curr_cell.GridY());
         grid->RemoveFarVisibleObject(curr_cell.CellX(), curr_cell.CellY(), creature);
     }
@@ -1200,6 +1225,7 @@ void Map::RemoveWorldObjectFromFarVisibleMap(WorldObject* obj)
             return;
 
         Cell curr_cell = go->GetCurrentCell();
+        CheckCell(*this, curr_cell);
         MapGridType* grid = GetMapGrid(curr_cell.GridX(), curr_cell.GridY());
         grid->RemoveFarVisibleObject(curr_cell.CellX(), curr_cell.CellY(), go);
     }
@@ -1296,7 +1322,10 @@ void Map::RemovePlayerFromMap(Player* player, bool remove)
     SendRemoveTransports(player);
 
     if (player->IsInGrid())
+    {
+        CheckCell(*this, Cell(player->GetPositionX(), player->GetPositionY()));
         player->RemoveFromGrid();
+    }
     else
         ASSERT(remove); //maybe deleted in logoutplayer when player is not in a map
 
@@ -1318,7 +1347,14 @@ void Map::RemoveFromMap(T* obj, bool remove)
 
     // A spawn whose cell link waits for the chunk order's tail (map-chunks MC10b) is in no cell: the link is dropped
     if (obj->IsInGrid() || !ChunkPass::CancelSpawn(*this, obj))
+    {
+        // A corpse keeps its cell coordinates, the other objects their current cell
+        if constexpr (std::is_same_v<T, Corpse>)
+            CheckCell(*this, Cell(obj->GetCellCoord()));
+        else
+            CheckCell(*this, obj->GetCurrentCell());
         obj->RemoveFromGrid();
+    }
 
     obj->ResetMap();
 
@@ -1380,6 +1416,7 @@ void Map::PlayerRelocation(Player* player, float x, float y, float z, float o)
 
     if (old_cell.DiffGrid(new_cell) || old_cell.DiffCell(new_cell))
     {
+        CheckCell(*this, old_cell);
         player->RemoveFromGrid();
 
         if (old_cell.DiffGrid(new_cell))
@@ -1561,6 +1598,7 @@ void Map::MoveAllCreaturesInMoveList()
             RemoveWorldObjectFromFarVisibleMap(c);
         }
 
+        CheckCell(*this, c->GetCurrentCell());
         c->RemoveFromGrid();
         if (old_cell.DiffGrid(new_cell))
             EnsureGridLoaded(new_cell);
@@ -1598,6 +1636,7 @@ void Map::MoveAllGameObjectsInMoveList()
             RemoveWorldObjectFromFarVisibleMap(go);
         }
 
+        CheckCell(*this, go->GetCurrentCell());
         go->RemoveFromGrid();
         if (old_cell.DiffGrid(new_cell))
             EnsureGridLoaded(new_cell);
@@ -1630,6 +1669,7 @@ void Map::MoveAllDynamicObjectsInMoveList()
         Cell const& old_cell = dynObj->GetCurrentCell();
         Cell new_cell(dynObj->GetPositionX(), dynObj->GetPositionY());
 
+        CheckCell(*this, dynObj->GetCurrentCell());
         dynObj->RemoveFromGrid();
         if (old_cell.DiffGrid(new_cell))
             EnsureGridLoaded(new_cell);

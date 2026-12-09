@@ -95,6 +95,9 @@ static_assert(LinkFamilyMax == LightweightPerf::LinkFamilyCount);
 
 // Far packets are filed in the hit table under this site, one past the lookups
 constexpr std::size_t SitePacketFar = SiteCount;
+// Cell writes and search areas outside the running task's widened area (map-chunks MC12h), two sites after it
+constexpr std::size_t SiteCellWrite = SiteCount + 1;
+constexpr std::size_t SiteSearchOutside = SiteCount + 2;
 
 constexpr char const* SharedNames[] = {"shared_object_store_insert",
                                        "shared_object_store_erase",
@@ -476,9 +479,70 @@ bool PhaseScope::Enter()
 
 void PhaseScope::Leave(bool previous) { phaseOpen = previous; }
 
-void RecordCellWrite(Map const& /*map*/, int /*cellX*/, int /*cellY*/) {}
+// A cell write or search area outside the widened area: filed with its code location (the frames), not fatal;
+// beyond = the farthest cell's distance past the area. Counted only with the reach counter on, on a map thread inside
+// a task scope
+static void FileOutside(Map const& map, std::size_t site, int beyond)
+{
+    Buffer* const task = currentTask;
+    if (!task || task->map != &map)
+        return;
 
-void RecordSearchArea(Map const& /*map*/, CellArea const& /*area*/) {}
+    Hit hit;
+    hit.site = site;
+#ifdef _WIN32
+    void* raw[FrameCount] = {};
+    USHORT const captured = CaptureStackBackTrace(2, static_cast<DWORD>(FrameCount), raw, nullptr);
+    for (USHORT i = 0; i < captured; ++i)
+        hit.frames[i] = reinterpret_cast<std::uintptr_t>(raw[i]);
+#endif
+    hit.count = 1;
+    hit.maximum = static_cast<float>(beyond);
+    hit.mapId = task->mapId;
+    File(*task, hit);
+    if (site == SiteCellWrite)
+        ChunkPass::NoteCellWriteOutside(map);
+    else
+        ChunkPass::NoteSearchOutside(map);
+}
+
+static int Beyond(ChunkGrid::Span const& span, int low, int high)
+{
+    return std::max({span.lo - low, high - span.hi, 0});
+}
+
+void RecordCellWrite(Map const& map, int cellX, int cellY)
+{
+    if (!Enabled())
+        return;
+
+    ChunkGrid::Span x;
+    ChunkGrid::Span y;
+    if (!map.GetRunningChunkArea(x, y) || (x.Contains(cellX) && y.Contains(cellY)))
+        return;
+
+    FileOutside(map, SiteCellWrite, std::max(Beyond(x, cellX, cellX), Beyond(y, cellY, cellY)));
+}
+
+void RecordSearchArea(Map const& map, CellArea const& area)
+{
+    if (!Enabled())
+        return;
+
+    ChunkGrid::Span x;
+    ChunkGrid::Span y;
+    if (!map.GetRunningChunkArea(x, y))
+        return;
+
+    int const lowX = std::min<int>(area.low_bound.x_coord, area.high_bound.x_coord);
+    int const highX = std::max<int>(area.low_bound.x_coord, area.high_bound.x_coord);
+    int const lowY = std::min<int>(area.low_bound.y_coord, area.high_bound.y_coord);
+    int const highY = std::max<int>(area.low_bound.y_coord, area.high_bound.y_coord);
+    if (lowX >= x.lo && highX <= x.hi && lowY >= y.lo && highY <= y.hi)
+        return;
+
+    FileOutside(map, SiteSearchOutside, std::max(Beyond(x, lowX, highX), Beyond(y, lowY, highY)));
+}
 
 void Configure(bool on)
 {
@@ -492,6 +556,10 @@ char const* SiteName(std::size_t site)
 {
     if (site < SiteCount)
         return SiteNames[site];
+    if (site == SiteCellWrite)
+        return "cell_write_outside";
+    if (site == SiteSearchOutside)
+        return "search_outside";
     return site == SitePacketFar ? "packet_far" : "unknown";
 }
 

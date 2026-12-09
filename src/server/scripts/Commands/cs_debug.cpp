@@ -1336,7 +1336,9 @@ public:
     // in the tail (task 3,2; grid loaded)"; until a pass reports, "armed ...". "store <map>" (MC12d) summons as spawn
     // does and reports whether the summoning task found it by guid, whether the store held it before the barrier and
     // after, and whether the phase's next task of another slot found it. "model <map>" (MC12g) replaces a game
-    // object's collision model in a task and reports whether the tail freed the old one
+    // object's collision model in a task and reports whether the tail freed the old one. "farlink <map>" (MC12h) links
+    // a creature into a cell outside the task's widened area, "farsearch <map>" runs a grid search centred there; the
+    // reach counter counts each once (count_chunk_cell_write_outside, count_chunk_search_outside)
     static bool HandleDebugChunksSeedCommand(ChatHandler* handler, Optional<std::string> kind, Optional<uint32> mapId,
                                              Optional<uint32> gridX, Optional<uint32> gridY)
     {
@@ -1352,7 +1354,7 @@ public:
         {
             handler->SendSysMessage(
                 "chunks seed: gridload <map> <gridX> <gridY> | script <map> | pool <map> | spawn <map> | "
-                "bones <map> | store <map> | model <map> | listlock <map>");
+                "bones <map> | store <map> | model <map> | farlink <map> | farsearch <map> | listlock <map>");
             return false;
         }
 

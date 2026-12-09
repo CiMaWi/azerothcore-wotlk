@@ -170,6 +170,13 @@ public:
     // MC12g: a collision model released inside one of this map's tasks waits for the tail (Map::FreeModelDeferred,
     // count_chunk_model_deferred); the caller holds the map's list lock
     static void NoteModelDeferred(Map const& map);
+    // MC12h, the reach counter's two checks: a cell written (linked, unlinked, far-visible list) and a grid search's
+    // cell area read outside the running task's widened area (count_chunk_cell_write_outside,
+    // count_chunk_search_outside); counted when the hit is filed (reach counter on), never fatal
+    static void NoteCellWriteOutside(Map const& map);
+    static void NoteSearchOutside(Map const& map);
+    // The farlink seed's write, defined in Map.cpp beside the checked AddToGrid it calls
+    static void LinkSeedFar(Map& map, Creature* creature, int cellX, int cellY);
     // MC12g, the tail's start: the models the tasks released are freed (no task runs, so no ray holds one)
     void FreeDeferredModels(Map& map);
     // MC12e: a raw spawn-id store getter called inside a chunk task of any map (count_chunk_phase_raw_spawn_store,
@@ -312,6 +319,8 @@ private:
         uint32 phaseRawSpawnStore = 0;        // raw spawn-id store reads inside a task (MC12e, expected 0)
         uint32 phaseGridCreated = 0;          // grids created inside a task (MC12f, expected 0)
         uint32 modelDeferred = 0;             // collision models released inside a task, freed in the tail (MC12g)
+        uint32 cellWriteOutside = 0;          // cells written outside the task's widened area (MC12h)
+        uint32 searchOutside = 0;             // grid searches reading cells outside it (MC12h)
     };
 
     struct GridLoad
@@ -338,7 +347,9 @@ private:
         Spawn,
         Bones,
         Store,
-        Model
+        Model,
+        FarLink,
+        FarSearch
     };
 
     // An armed ".debug chunks seed"; phase -1 until a task performs it
@@ -369,6 +380,7 @@ private:
         uint32 modelEntry = 0;       // model: the game object's entry
         GameObjectModel const* oldModel = nullptr;  // model: the replaced model, compared only, never read
         bool modelFreed = false;                    // model: FreeDeferredModels freed it
+        uint32 farCounted = 0;                      // farlink, farsearch: the counter's rise in the call
     };
 
     static std::size_t IndexOf(ChunkGrid::Chunk chunk)
@@ -402,6 +414,9 @@ private:
     std::string StoreSeedResult(Map& map) const;
     bool PlantModel(Map& map, Slice const& slice);
     std::string ModelSeedResult() const;
+    bool PlantFarLink(Map& map, ChunkGrid::Chunk chunk, Slice const& slice);
+    bool PlantFarSearch(Map& map, ChunkGrid::Chunk chunk, Slice const& slice);
+    std::string FarSeedResult(Map& map) const;
 
     std::vector<Slice> _slices;
     std::vector<WorldObject*> _serial;
