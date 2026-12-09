@@ -215,7 +215,7 @@ void GameObject::AddToWorld()
             m_zoneScript->OnGameObjectCreate(this);
 
         ReachCounter::Shared(ReachCounter::SharedObjectStoreInsert);
-        GetMap()->GetObjectsStore().Insert<GameObject>(GetGUID(), this);
+        GetMap()->StoreInsert<GameObject>(GetGUID(), this);
         if (m_spawnId)
             GetMap()->GetGameObjectBySpawnIdStore().insert(std::make_pair(m_spawnId, this));
 
@@ -265,7 +265,7 @@ void GameObject::RemoveFromWorld()
         if (m_spawnId)
             Acore::Containers::MultimapErasePair(GetMap()->GetGameObjectBySpawnIdStore(), m_spawnId, this);
         ReachCounter::Shared(ReachCounter::SharedObjectStoreErase);
-        GetMap()->GetObjectsStore().Remove<GameObject>(GetGUID());
+        GetMap()->StoreRemove<GameObject>(GetGUID());
     }
 }
 

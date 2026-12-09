@@ -62,6 +62,23 @@ thread_local uint32 listLockDepth = 0;
 std::atomic<bool> listLockNestLogged{false};
 // The chunk slot of this thread's worker (Map::GetChunkSlot); 0: the coordinator and the serial parts
 thread_local uint8 chunkSlot = 0;
+
+// MC12d: one stored type's entries of an object store table, guid to object; in a chunk slot's table nullptr is a
+// removal ("gone"), told apart from an absent guid
+template <class T, class H, class Tail>
+std::unordered_map<ObjectGuid, T*>& ElementsOf(ContainerUnorderedMap<TypeList<H, Tail>, ObjectGuid>& elements)
+{
+    if constexpr (std::is_same_v<T, H>)
+        return elements._elements._element;
+    else
+        return ElementsOf<T>(elements._TailElements);
+}
+
+template <class T>
+std::unordered_map<ObjectGuid, T*>& TableOf(MapStoredObjectTypesContainer& table)
+{
+    return ElementsOf<T>(table.GetElements());
+}
 }  // namespace
 
 Map::ListGuard::ListGuard(Map const& map, std::source_location const& site) : _map(map), _previous(listLockHolder)
@@ -3057,30 +3074,128 @@ Corpse* Map::GetCorpseByPlayer(ObjectGuid const& ownerGuid) const
     return itr != _corpsesByPlayer.end() ? itr->second : nullptr;
 }
 
+// MC12d (design 2.3): inside a chunk task of a pass with more than one slot the change goes to the slot's table, so
+// the store itself is not written in a phase; everywhere else, and at one slot, it is written directly
+template <class T>
+void Map::StoreInsert(ObjectGuid const& guid, T* object)
+{
+    if (MapStoredObjectTypesContainer* const table = _chunkSlotLists ? ChunkPass::StoreTableOn(*this) : nullptr)
+    {
+        ReachCounter::Shared(ReachCounter::SharedStoreSlot);
+        TableOf<T>(*table)[guid] = object;
+        return;
+    }
+
+    GetObjectsStore().Insert<T>(guid, object);
+}
+
+template <class T>
+void Map::StoreRemove(ObjectGuid const& guid)
+{
+    if (MapStoredObjectTypesContainer* const table = _chunkSlotLists ? ChunkPass::StoreTableOn(*this) : nullptr)
+    {
+        ReachCounter::Shared(ReachCounter::SharedStoreSlot);
+        TableOf<T>(*table)[guid] = nullptr;
+        return;
+    }
+
+    GetObjectsStore().Remove<T>(guid);
+}
+
+// The calling task's table first, only while it holds an entry of the type: its own fresh object is found, its own
+// removal is gone; then the store
+template <class T>
+T* Map::StoreFind(ObjectGuid const& guid)
+{
+    if (MapStoredObjectTypesContainer* const table = _chunkSlotLists ? ChunkPass::StoreTableOn(*this) : nullptr)
+    {
+        std::unordered_map<ObjectGuid, T*> const& entries = TableOf<T>(*table);
+        if (!entries.empty())
+        {
+            auto const entry = entries.find(guid);
+            if (entry != entries.end())
+                return entry->second;
+        }
+    }
+
+    return _objectsStore.Find<T>(guid);
+}
+
+template void Map::StoreInsert<Creature>(ObjectGuid const&, Creature*);
+template void Map::StoreInsert<GameObject>(ObjectGuid const&, GameObject*);
+template void Map::StoreInsert<DynamicObject>(ObjectGuid const&, DynamicObject*);
+template void Map::StoreInsert<Corpse>(ObjectGuid const&, Corpse*);
+template void Map::StoreRemove<Creature>(ObjectGuid const&);
+template void Map::StoreRemove<GameObject>(ObjectGuid const&);
+template void Map::StoreRemove<DynamicObject>(ObjectGuid const&);
+template void Map::StoreRemove<Corpse>(ObjectGuid const&);
+
+// On the coordinator, outside the tasks (each barrier, the tail's start): slot 0's table, then slots 1 to 16, into
+// the store; an entry's last write wins. An insert is applied only while its object is still in the world, so a
+// removal another slot made in the same phase, applied first, leaves no object out of the world in the store
+void Map::ApplyChunkSlotStores()
+{
+    if (!_chunkSlotLists || !_chunkPass)
+        return;
+
+    uint32 applied = 0;
+    auto const apply = [this, &applied](MapStoredObjectTypesContainer& table, auto* type)
+    {
+        using T = std::remove_pointer_t<decltype(type)>;
+        std::unordered_map<ObjectGuid, T*>& entries = TableOf<T>(table);
+        if (entries.empty())
+            return;
+
+        applied += static_cast<uint32>(entries.size());
+        for (auto const& [guid, object] : entries)
+        {
+            if (object && object->IsInWorld())
+                StoreInsert<T>(guid, object);
+            else
+                StoreRemove<T>(guid);
+        }
+
+        entries.clear();
+    };
+    auto const applyTable = [&apply](MapStoredObjectTypesContainer& table)
+    {
+        apply(table, static_cast<Creature*>(nullptr));
+        apply(table, static_cast<GameObject*>(nullptr));
+        apply(table, static_cast<DynamicObject*>(nullptr));
+        apply(table, static_cast<Corpse*>(nullptr));
+    };
+
+    applyTable(_chunkPass->SlotZeroStore());
+    for (ChunkSlotLists& lists : *_chunkSlotLists)
+        applyTable(lists.store);
+
+    _chunkPass->CountStoreApplied(applied);
+}
+
 Corpse* Map::GetCorpse(ObjectGuid const& guid)
 {
-    Corpse* corpse = _objectsStore.Find<Corpse>(guid);
+    Corpse* corpse = StoreFind<Corpse>(guid);
     ReachCounter::Check(ReachCounter::SiteCorpse, corpse);
     return corpse;
 }
 
 Creature* Map::GetCreature(ObjectGuid const& guid)
 {
-    Creature* creature = _objectsStore.Find<Creature>(guid);
+    Creature* creature = StoreFind<Creature>(guid);
     ReachCounter::Check(ReachCounter::SiteCreature, creature);
     return creature;
 }
 
 GameObject* Map::GetGameObject(ObjectGuid const& guid)
 {
-    GameObject* gameObject = _objectsStore.Find<GameObject>(guid);
+    GameObject* gameObject = StoreFind<GameObject>(guid);
     ReachCounter::Check(ReachCounter::SiteGameObject, gameObject);
     return gameObject;
 }
 
 Pet* Map::GetPet(ObjectGuid const& guid)
 {
-    Pet* pet = dynamic_cast<Pet*>(_objectsStore.Find<Creature>(guid));
+    Pet* pet = dynamic_cast<Pet*>(StoreFind<Creature>(guid));
     ReachCounter::Check(ReachCounter::SitePet, pet);
     return pet;
 }
@@ -3096,7 +3211,7 @@ Transport* Map::GetTransport(ObjectGuid const& guid)
 
 DynamicObject* Map::GetDynamicObject(ObjectGuid const& guid)
 {
-    DynamicObject* dynamicObject = _objectsStore.Find<DynamicObject>(guid);
+    DynamicObject* dynamicObject = StoreFind<DynamicObject>(guid);
     ReachCounter::Check(ReachCounter::SiteDynamicObject, dynamicObject);
     return dynamicObject;
 }

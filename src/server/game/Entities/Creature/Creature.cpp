@@ -314,7 +314,7 @@ void Creature::AddToWorld()
         Motion_Initialize();
 
         ReachCounter::Shared(ReachCounter::SharedObjectStoreInsert);
-        GetMap()->GetObjectsStore().Insert<Creature>(GetGUID(), this);
+        GetMap()->StoreInsert<Creature>(GetGUID(), this);
         if (m_spawnId)
         {
             GetMap()->GetCreatureBySpawnIdStore().insert(std::make_pair(m_spawnId, this));
@@ -362,7 +362,7 @@ void Creature::RemoveFromWorld()
             Acore::Containers::MultimapErasePair(GetMap()->GetCreatureBySpawnIdStore(), m_spawnId, this);
 
         ReachCounter::Shared(ReachCounter::SharedObjectStoreErase);
-        GetMap()->GetObjectsStore().Remove<Creature>(GetGUID());
+        GetMap()->StoreRemove<Creature>(GetGUID());
     }
 }
 

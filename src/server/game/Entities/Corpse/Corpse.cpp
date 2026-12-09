@@ -47,7 +47,7 @@ void Corpse::AddToWorld()
     if (!IsInWorld())
     {
         ReachCounter::Shared(ReachCounter::SharedObjectStoreInsert);
-        GetMap()->GetObjectsStore().Insert<Corpse>(GetGUID(), this);
+        GetMap()->StoreInsert<Corpse>(GetGUID(), this);
     }
 
     Object::AddToWorld();
@@ -59,7 +59,7 @@ void Corpse::RemoveFromWorld()
     if (IsInWorld())
     {
         ReachCounter::Shared(ReachCounter::SharedObjectStoreErase);
-        GetMap()->GetObjectsStore().Remove<Corpse>(GetGUID());
+        GetMap()->StoreRemove<Corpse>(GetGUID());
     }
 
     WorldObject::RemoveFromWorld();

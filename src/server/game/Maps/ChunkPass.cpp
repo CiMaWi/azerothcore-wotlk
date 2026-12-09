@@ -201,6 +201,15 @@ uint8 ChunkPass::SlotOn(Map const& map)
     return task ? task->slot : 0;
 }
 
+MapStoredObjectTypesContainer* ChunkPass::StoreTableOn(Map& map)
+{
+    RunningTask const* const task = TaskOn(map);
+    if (!task || task->pass._slots < 2 || !map._chunkSlotLists)
+        return nullptr;
+
+    return task->slot ? &(*map._chunkSlotLists)[task->slot - 1].store : &task->pass._slotZeroStore;
+}
+
 void ChunkPass::WidenedArea(ChunkGrid::Chunk chunk, ChunkGrid::Span& x, ChunkGrid::Span& y) const
 {
     x = Grid::WidenedSpan(chunk.column, _offset.x);
@@ -431,6 +440,8 @@ bool ChunkPass::ArmSeed(std::string const& kind, uint32 mapId, uint32 gridX, uin
         seedKind = SeedKind::Spawn;
     else if (kind == "bones")
         seedKind = SeedKind::Bones;
+    else if (kind == "store")
+        seedKind = SeedKind::Store;
     else
         return false;
 
@@ -479,8 +490,14 @@ bool ChunkPass::HoldsSeedScript(Map const& map)
 
 void ChunkPass::PlantSeed(Map& map, Slice const& slice)
 {
-    if (_seed.kind == SeedKind::None || _seed.phase >= 0)
+    if (_seed.kind == SeedKind::None)
         return;
+
+    if (_seed.phase >= 0)
+    {
+        ProbeStoreSeed(map);
+        return;
+    }
 
     RunningTask const* const task = TaskOn(map);
     if (!task)
@@ -511,7 +528,16 @@ void ChunkPass::PlantSeed(Map& map, Slice const& slice)
     else if (_seed.kind == SeedKind::Bones)
         _seed.queued = PlantBones(map, slice);
     else
+    {
         _seed.queued = PlantSpawn(map, task->chunk, slice);
+        // store: the summoning task finds its creature by guid at once; the store itself holds it only at one slot
+        if (_seed.kind == SeedKind::Store && !_seed.spawn.IsEmpty())
+        {
+            _seed.slot = task->slot;
+            _seed.foundByTask = map.GetCreature(_seed.spawn) != nullptr;
+            _seed.inStoreBefore = map.GetObjectsStore().Find<Creature>(_seed.spawn) != nullptr;
+        }
+    }
 
     _seed.phase = task->phase;
     _seed.chunk = task->chunk;
@@ -625,6 +651,41 @@ std::string ChunkPass::BonesSeedResult(Map& map) const
                                made ? "made and removed" : "not made");
 }
 
+// The store seed's probe: the first later task of the seed's phase that runs in another slot looks the creature up
+void ChunkPass::ProbeStoreSeed(Map& map)
+{
+    if (_seed.kind != SeedKind::Store || _seed.nextProbed || _seed.spawn.IsEmpty())
+        return;
+
+    RunningTask const* const task = TaskOn(map);
+    if (!task || task->phase != _seed.phase || task->slot == _seed.slot)
+        return;
+
+    _seed.nextProbed = true;
+    _seed.foundByNext = map.GetCreature(_seed.spawn) != nullptr;
+}
+
+// Whether the store holds the store seed's creature after the barriers and the tail's start; then it is unsummoned
+std::string ChunkPass::StoreSeedResult(Map& map) const
+{
+    if (_seed.spawn.IsEmpty())
+        return Acore::StringFormat("store map {}: the summon failed in phase {}", _seed.mapId, _seed.phase);
+
+    bool const inStoreAfter = map.GetObjectsStore().Find<Creature>(_seed.spawn) != nullptr;
+    if (Creature* const summon = map.GetCreature(_seed.spawn))
+        summon->DespawnOrUnsummon();
+
+    char const* const next = !_seed.nextProbed   ? "no task of another slot in the phase"
+                             : _seed.foundByNext ? "found by the next slot"
+                                                 : "not found by the next slot";
+    return Acore::StringFormat(
+        "store map {}: {} by its task, {} the store before the barrier, {} after, {} (phase {}, "
+        "slot {} of {}, task {},{})",
+        _seed.mapId, _seed.foundByTask ? "found" : "not found", _seed.inStoreBefore ? "in" : "not in",
+        inStoreAfter ? "in it" : "not in it", next, _seed.phase, _seed.slot, _slots, _seed.chunk.column,
+        _seed.chunk.row);
+}
+
 // Whether the creature is in its cell and found by a grid search after the tail; then it is unsummoned
 std::string ChunkPass::SpawnSeedResult(Map& map) const
 {
@@ -657,6 +718,8 @@ void ChunkPass::ReportSeed(Map& map)
     std::string result;
     if (_seed.kind == SeedKind::Spawn)
         result = SpawnSeedResult(map);
+    else if (_seed.kind == SeedKind::Store)
+        result = StoreSeedResult(map);
     else if (_seed.kind == SeedKind::Bones)
         result = BonesSeedResult(map);
     else if (_seed.kind == SeedKind::Pool && !_seed.pool.id)
@@ -959,6 +1022,9 @@ void ChunkPass::SlotBarrier(Map& map)
         MergeSlotSections(slot);
         ReachCounter::MergeSlot(slot);
     }
+
+    // MC12d: the phase's object store changes, slot 0's included, reach the store; the next phase's tasks see them
+    map.ApplyChunkSlotStores();
 }
 
 void ChunkPass::HandBack(Map& map)
@@ -1019,11 +1085,12 @@ void ChunkPass::EndPass(Map const& map)
     rows[11].Add(_counts.collisionBalance);
     rows[12].Add(_counts.phaseRebuilds);
     rows[13].Add(_counts.serialRebuilds);
-    // The nests since the last chunked pass, on any thread (MC12a); the slots left at a barrier (MC12c); rows 16 to
-    // 23 stay 0 until batch D's steps
+    // The nests since the last chunked pass, on any thread (MC12a); the slots left at a barrier (MC12c); the store
+    // entries the slots' tables gave (MC12d); rows 17 to 23 stay 0 until batch D's steps
     rows[14].Add(map._listLockNested.exchange(0, std::memory_order_relaxed));
     rows[15].Add(_counts.slotsLeft);
-    for (std::size_t row = 16; row < rows.size(); ++row)
+    rows[16].Add(_counts.storeSlot);
+    for (std::size_t row = 17; row < rows.size(); ++row)
         rows[row].Add(0);
     LightweightPerf::MergeMapRows(mapId, LightweightPerf::ChunkMismatch, rows.data(), rows.size());
 
@@ -1265,6 +1332,8 @@ void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
     WallClock::time_point const phasesStart = wallStart();
     uint32 const rebuildsBefore = BIHRebuildCount;
     pass.RunPhases(*this, task);
+    // MC12d: the tail starts with every slot's object store table applied (each barrier applied its phase's already)
+    ApplyChunkSlotStores();
     wallEnd(MAP_SECTION_CHUNK_PHASES, phasesStart);
     uint32 const phaseRebuilds = BIHRebuildCount - rebuildsBefore;
 

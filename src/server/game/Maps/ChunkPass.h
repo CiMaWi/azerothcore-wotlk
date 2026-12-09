@@ -20,6 +20,7 @@
 
 #include "ChunkGrid.h"
 #include "Define.h"
+#include "GridDefines.h"
 #include "ObjectGuid.h"
 #include <array>
 #include <chrono>
@@ -141,6 +142,13 @@ public:
     // The slots this pass's tasks take: ".debug chunks slots" when set, else MapUpdate.ChunkSlots, 1 to
     // Map::MaxChunkSlots, read at the assign. On one thread the slots only rotate (the seam MC15's helpers use)
     [[nodiscard]] uint8 Slots() const { return _slots; }
+    // MC12d: the object store table of this map's task running on this thread when the pass has more than one slot
+    // (slot k's is the map's chunk slot lists k - 1, slot 0's the pass's own); none outside its tasks or at one slot,
+    // where the store is written directly. Map::ApplyChunkSlotStores empties the tables into the store and counts the
+    // entries (count_chunk_store_slot)
+    static MapStoredObjectTypesContainer* StoreTableOn(Map& map);
+    MapStoredObjectTypesContainer& SlotZeroStore() { return _slotZeroStore; }
+    void CountStoreApplied(uint32 entries) { _counts.storeSlot += entries; }
     // Map::GetRunningChunkArea: the chunk's widened area in search cells
     void WidenedArea(ChunkGrid::Chunk chunk, ChunkGrid::Span& x, ChunkGrid::Span& y) const;
     // MC10a, inside one of this map's tasks (else false and nothing queued): Map::EnsureGridLoaded's caller has created
@@ -198,8 +206,9 @@ public:
     // (TakeSeed, at the assign), its first task performs it (PlantSeed; the script, a gossip close, needs a task with
     // a bot player as its source; pool steps the first spawned pool member on the map; spawn summons a creature one
     // cell beyond the task's widened area; bones registers a corpse of a made-up owner at the task's first subject
-    // and turns it into bones, MC12b), and after L4 ReportSeed stores and logs in which phase it was queued and
-    // whether the tail applied it
+    // and turns it into bones, MC12b; store summons a creature as spawn does and looks it up at once, in the store and,
+    // from the phase's next task of another slot, by guid, MC12d), and after L4 ReportSeed stores and logs in which
+    // phase it was queued and whether the tail applied it
     static bool ArmSeed(std::string const& kind, uint32 mapId, uint32 gridX, uint32 gridY);
     static std::string SeedResult();
     void TakeSeed(uint32 mapId);
@@ -286,6 +295,7 @@ private:
         uint32 phaseRebuilds = 0;             // ... rebuilt on this thread while the phases ran (expected 0)
         uint32 serialRebuilds = 0;            // ... rebuilt in L1, by the reads of the serial slice's updates
         uint32 slotsLeft = 0;                 // slots that held an entry at a barrier (expected 0)
+        uint32 storeSlot = 0;                 // object store entries the slots' tables gave the store (MC12d)
     };
 
     struct GridLoad
@@ -310,7 +320,8 @@ private:
         Script,
         Pool,
         Spawn,
-        Bones
+        Bones,
+        Store
     };
 
     // An armed ".debug chunks seed"; phase -1 until a task performs it
@@ -330,8 +341,13 @@ private:
         ObjectGuid spawn;      // spawn: the summoned creature
         int cellX = 0;         // spawn: its search cell
         int cellY = 0;
-        bool foundBefore = false;  // spawn: a grid search found it right after the summon
-        ObjectGuid corpseOwner;    // bones: the corpse's made-up owner
+        bool foundBefore = false;    // spawn: a grid search found it right after the summon
+        ObjectGuid corpseOwner;      // bones: the corpse's made-up owner
+        uint8 slot = 0;              // store: the slot of the task that summoned
+        bool foundByTask = false;    // store: Map::GetCreature found it right after the summon
+        bool inStoreBefore = false;  // store: the store itself held it right after the summon
+        bool nextProbed = false;     // store: a later task of the phase in another slot looked it up
+        bool foundByNext = false;    // store: ... and found it
     };
 
     static std::size_t IndexOf(ChunkGrid::Chunk chunk)
@@ -361,6 +377,8 @@ private:
     std::string SpawnSeedResult(Map& map) const;
     bool PlantBones(Map& map, Slice const& slice);
     std::string BonesSeedResult(Map& map) const;
+    void ProbeStoreSeed(Map& map);
+    std::string StoreSeedResult(Map& map) const;
 
     std::vector<Slice> _slices;
     std::vector<WorldObject*> _serial;
@@ -377,6 +395,8 @@ private:
     std::vector<WorldObject const*> _spawns;
     std::vector<PoolStep> _poolSteps;
     Seed _seed;
+    // MC12d: slot 0's object store table while a pass has more than one slot (StoreTableOn)
+    MapStoredObjectTypesContainer _slotZeroStore;
     // Task times (MC.24), one entry per chunk: this pass's and the previous pass's; the mean of the previous pass
     std::vector<TaskTime> _current;
     std::vector<TaskTime> _previous;

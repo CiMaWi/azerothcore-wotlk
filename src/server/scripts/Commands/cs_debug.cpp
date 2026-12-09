@@ -1333,7 +1333,9 @@ public:
     // <map>" or "spawn <map>" arms one action that the first task of the map's next chunk-order pass performs: it asks
     // for the grid, starts an immediate script, steps a pool or summons a creature beyond its widened area, which must
     // wait for the tail. Without arguments the last result, e.g. "gridload map 0 grid 30,40: queued in phase 1, applied
-    // in the tail (task 3,2; grid loaded)"; until a pass reports, "armed ..."
+    // in the tail (task 3,2; grid loaded)"; until a pass reports, "armed ...". "store <map>" (MC12d) summons as spawn
+    // does and reports whether the summoning task found it by guid, whether the store held it before the barrier and
+    // after, and whether the phase's next task of another slot found it
     static bool HandleDebugChunksSeedCommand(ChatHandler* handler, Optional<std::string> kind, Optional<uint32> mapId,
                                              Optional<uint32> gridX, Optional<uint32> gridY)
     {
@@ -1349,7 +1351,7 @@ public:
         {
             handler->SendSysMessage(
                 "chunks seed: gridload <map> <gridX> <gridY> | script <map> | pool <map> | spawn <map> | "
-                "bones <map> | listlock <map>");
+                "bones <map> | store <map> | listlock <map>");
             return false;
         }
 
