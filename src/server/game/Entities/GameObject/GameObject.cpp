@@ -18,6 +18,7 @@
 #include "AccountMgr.h"
 #include "BattlegroundAV.h"
 #include "CellImpl.h"
+#include "ChunkPass.h"
 #include "CreatureAISelector.h"
 #include "DisableMgr.h"
 #include "GameObjectAI.h"
@@ -3020,11 +3021,25 @@ void GameObject::UpdateModelPosition()
     if (!m_model)
         return;
 
-    if (GetMap()->ContainsGameObjectModel(*m_model))
+    // Inside a chunk task while other threads run tasks of the map, a ray of theirs may read the model between its
+    // removal and its insert: the move waits for the tail (map-chunks MC15a), where the object is looked up again
+    Map* map = GetMap();
+    if (ChunkPass::DefersModelMove(*map))
     {
-        GetMap()->RemoveGameObjectModel(*m_model);
+        ObjectGuid const guid = GetGUID();
+        map->RunSerial([map, guid]()
+        {
+            if (GameObject* gameObject = map->GetGameObject(guid))
+                gameObject->UpdateModelPosition();
+        });
+        return;
+    }
+
+    if (map->ContainsGameObjectModel(*m_model))
+    {
+        map->RemoveGameObjectModel(*m_model);
         m_model->UpdatePosition();
-        GetMap()->InsertGameObjectModel(*m_model);
+        map->InsertGameObjectModel(*m_model);
     }
 }
 

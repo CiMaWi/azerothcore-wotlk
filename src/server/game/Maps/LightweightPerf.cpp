@@ -153,6 +153,12 @@ constexpr char const* MapNames[] = {"sessions",
                                     "rest",
                                     "chunk_assign",
                                     "chunk_phases",
+                                    "chunk_head",
+                                    "chunk_phase_0",
+                                    "chunk_phase_1",
+                                    "chunk_phase_2",
+                                    "chunk_phase_3",
+                                    "chunk_tail",
                                     "task",
                                     "queue",
                                     "cpu",
@@ -250,7 +256,17 @@ constexpr char const* MapNames[] = {"sessions",
                                     "count_botshared_holder_bots",
                                     "count_botshared_players",
                                     "count_botshared_travel_mgr",
-                                    "count_botshared_shared_context"};
+                                    "count_botshared_shared_context",
+                                    "count_chunk_helper_tasks",
+                                    "count_chunk_tickets",
+                                    "count_chunk_tickets_late",
+                                    "count_chunk_model_move_queued",
+                                    "chunk_helper_cpu",
+                                    "count_chunk_tickets_claimed",
+                                    "chunk_barrier_wait",
+                                    "chunk_helper_wake",
+                                    "chunk_list_lock_wait",
+                                    "chunk_pass_mutex_wait"};
 static_assert(std::size(WorldNames) == WorldPhaseCount);
 static_assert(std::size(MapNames) == ReachRows);
 
@@ -315,7 +331,7 @@ std::uint64_t QueuedAt() { return Enabled() ? Now() : 0; }
 
 void SetMapQueuedAt(std::uint64_t queuedAt) { mapQueuedAt = queuedAt; }
 
-MapScope::MapScope(std::uint32_t mapId) : _on(Enabled()), _mapId(mapId)
+MapScope::MapScope(std::uint32_t mapId, bool helper) : _on(Enabled()), _helper(helper), _mapId(mapId)
 {
     std::uint64_t const queuedAt = mapQueuedAt;
     mapQueuedAt = 0;
@@ -326,7 +342,9 @@ MapScope::MapScope(std::uint32_t mapId) : _on(Enabled()), _mapId(mapId)
     _epoch = epoch.load(std::memory_order_relaxed);
     _start = Now();
     _cpuValid = ThreadCpu(_cpuStart);
-    _rows[Queue].Add(queuedAt && queuedAt <= _start ? _start - queuedAt : 0);
+    if (!_helper)
+        _rows[Queue].Add(queuedAt && queuedAt <= _start ? _start - queuedAt : 0);
+
     activeMap = this;
 }
 
@@ -337,11 +355,24 @@ MapScope::~MapScope()
 
     std::uint64_t cpuEnd = 0;
     bool const valid = ThreadCpu(cpuEnd) && _cpuValid && cpuEnd >= _cpuStart;
-    _rows[Task].Add(Now() - _start);
-    if (valid)
-        _rows[Cpu].Add(cpuEnd - _cpuStart);
-    _rows[CpuValid].Add(valid ? 1 : 0);
-    _rows[CpuInvalid].Add(valid ? 0 : 1);
+    if (_helper)
+    {
+        // The task's cpu row keeps one call per map task: the helper adds its time only
+        if (valid)
+        {
+            _rows[Cpu].total += cpuEnd - _cpuStart;
+            _rows[ChunkHelperCpu].Add(cpuEnd - _cpuStart);
+        }
+    }
+    else
+    {
+        _rows[Task].Add(Now() - _start);
+        if (valid)
+            _rows[Cpu].Add(cpuEnd - _cpuStart);
+        _rows[CpuValid].Add(valid ? 1 : 0);
+        _rows[CpuInvalid].Add(valid ? 0 : 1);
+    }
+
     activeMap = nullptr;
 
     std::lock_guard<std::mutex> guard(intervalMutex);

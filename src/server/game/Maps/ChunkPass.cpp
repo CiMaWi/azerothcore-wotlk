@@ -71,16 +71,13 @@ std::atomic<bool> handOverAll{false};
 // ".debug chunks slots", written by the console, read at each assign; 0: MapUpdate.ChunkSlots decides
 std::atomic<uint32> slotsSeam{0};
 
-// MC12c: the map section rows at the start of the slot task running on this thread, and per slot (index slot - 1)
-// the rows its tasks added since the last barrier. They are this thread's: on one thread the coordinator runs every
-// slot's tasks and the barrier
+// MC12c: the map section rows at the start of the slot task running on this thread; the slots' buffers are the
+// pass's (ChunkPass::_slotSections, MC15a), as a helper thread's task fills one the coordinator adds at the barrier
 thread_local MapSectionStats sectionsAtTaskStart{};
-thread_local std::array<MapSectionStats, Map::MaxChunkSlots> slotSections{};
 
 // The section rows a slot task added move into its slot's buffer; the thread's rows are as at the task's start
-void MoveTaskSections(uint8 slot)
+void MoveTaskSections(MapSectionStats& buffer)
 {
-    MapSectionStats& buffer = slotSections[slot - 1];
     for (std::size_t section = 0; section < MAX_MAP_SECTIONS; ++section)
         buffer.sectionNs[section] += mapSectionStats.sectionNs[section] - sectionsAtTaskStart.sectionNs[section];
     buffer.playerUpdates += mapSectionStats.playerUpdates - sectionsAtTaskStart.playerUpdates;
@@ -96,9 +93,8 @@ void MoveTaskSections(uint8 slot)
 }
 
 // The barrier: a slot's section rows back into the thread's rows
-void MergeSlotSections(uint8 slot)
+void MergeSlotSections(MapSectionStats& buffer)
 {
-    MapSectionStats& buffer = slotSections[slot - 1];
     for (std::size_t section = 0; section < MAX_MAP_SECTIONS; ++section)
         mapSectionStats.sectionNs[section] += buffer.sectionNs[section];
     mapSectionStats.playerUpdates += buffer.playerUpdates;
@@ -222,7 +218,9 @@ ChunkPass::RunningTask::RunningTask(ChunkPass& pass, Map const& map, ChunkGrid::
     if (slot)
     {
         sectionsAtTaskStart = mapSectionStats;
-        ReachCounter::BeginSlotTask();
+        // With threads a slot other than 0 is a helper's, whose own reach scope files its rows (ChunkPass::Help)
+        if (pass._threads < 2)
+            ReachCounter::BeginSlotTask();
     }
 }
 
@@ -230,8 +228,9 @@ ChunkPass::RunningTask::~RunningTask()
 {
     if (slot)
     {
-        MoveTaskSections(slot);
-        ReachCounter::EndSlotTask(slot);
+        MoveTaskSections(pass._slotSections[slot - 1]);
+        if (pass._threads < 2)
+            ReachCounter::EndSlotTask(slot);
     }
 
     Map::SetChunkSlot(_previousSlot);
@@ -239,7 +238,10 @@ ChunkPass::RunningTask::~RunningTask()
     BIHHoldRebuild = _previous != nullptr;
 }
 
-ChunkPass::ChunkPass() : _slices(Grid::MaxChunks), _current(Grid::MaxChunks), _previous(Grid::MaxChunks) {}
+ChunkPass::ChunkPass() : _slices(Grid::MaxChunks), _current(Grid::MaxChunks), _previous(Grid::MaxChunks)
+{
+    static_assert(MaxSlots == Map::MaxChunkSlots);
+}
 
 ChunkPass::RunningTask const* ChunkPass::TaskOn(Map const& map)
 {
@@ -657,7 +659,8 @@ std::string ChunkPass::SeedResult()
 
 void ChunkPass::TakeSeed(Map& map)
 {
-    if (!seedArmed.load(std::memory_order_acquire))
+    // A seed's state is written by the task that plants it: a pass with threads leaves it armed (MC15a)
+    if (_threads > 1 || !seedArmed.load(std::memory_order_acquire))
         return;
 
     uint32 const mapId = map.GetId();
@@ -699,7 +702,8 @@ bool ChunkPass::HoldsSeedScript(Map const& map)
 
 void ChunkPass::PlantSeed(Map& map, Slice const& slice)
 {
-    if (_seed.kind == SeedKind::None)
+    // One taken on one thread and not yet planted waits too: its tasks would write it from several threads
+    if (_seed.kind == SeedKind::None || _threads > 1)
         return;
 
     if (_seed.phase >= 0)
@@ -1211,15 +1215,18 @@ void ChunkPass::BalanceCollision(Map& map)
     _counts.collisionBalance = BIHRebuildCount - before;
 }
 
-void ChunkPass::BeginAssign()
+void ChunkPass::BeginAssign(uint32 chunks)
 {
     _counts = Counts();
     std::fill(_current.begin(), _current.end(), TaskTime());
     _handOverAll = handOverAll.load(std::memory_order_relaxed);
-    // A test switch, read once per pass on four maps (MC12c): a config read is no cost here
+    // MC15a: the threads one phase may use; each runs its tasks in a slot of its own, so a pass has at least one
+    // slot per thread. The slots are a test switch, read once per pass on four maps (MC12c): a config read is no
+    // cost here
+    _threads = static_cast<uint8>(ChunkClaim::Threads(chunks, Map::MaxChunkSlots));
     uint32 const seam = slotsSeam.load(std::memory_order_relaxed);
     uint32 const slots = seam ? seam : sConfigMgr->GetOption<uint32>("MapUpdate.ChunkSlots", 1, false);
-    _slots = static_cast<uint8>(std::clamp<uint32>(slots, 1, Map::MaxChunkSlots));
+    _slots = static_cast<uint8>(std::clamp<uint32>(std::max<uint32>(slots, _threads), 1, Map::MaxChunkSlots));
 }
 
 void ChunkPass::AddPlayer(Player* player)
@@ -1263,8 +1270,128 @@ std::size_t ChunkPass::SliceIndexOf(WorldObject const& subject) const
 void ChunkPass::FinishTask(std::size_t index, std::chrono::steady_clock::duration elapsed)
 {
     uint64 const ns = static_cast<uint64>(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
-    _taskNs += ns;
+    _taskNs.fetch_add(ns, std::memory_order_relaxed);
+    // One task per chunk in a pass: the entry is this task's alone
     _current[index].us = static_cast<uint32>(std::min<uint64>((ns + 500) / 1000, std::numeric_limits<uint32>::max()));
+}
+
+void ChunkPass::RunStoredPhases(Map& map)
+{
+    int const columns = Grid::ChunksPerAxis(_offset.x);
+    int const rows = Grid::ChunksPerAxis(_offset.y);
+    bool const threaded = _threads > 1;
+    _running.sectionsOn = mapSectionStats.on;
+    _inPhases = true;
+    for (int phase = 0; phase < ChunkGrid::PhaseCount; ++phase)
+    {
+        // Grid::PhaseOf: column parity + 2 x row parity; the tasks in list order, by chunk row, then column. With
+        // threads the largest go first (MC.24), so the last task to start is a short one
+        _running.order.clear();
+        for (int row = phase / 2; row < rows; row += 2)
+        {
+            for (int column = phase % 2; column < columns; column += 2)
+            {
+                std::size_t const index = IndexOf({column, row});
+                Slice const& slice = _slices[index];
+                if (slice.players.empty() && slice.objects.empty())
+                    continue;
+
+                uint64 const key = threaded ? ChunkClaim::Key(_previous[index].us, _previous[index].subjects,
+                                                              _current[index].subjects, _nsPerSubject)
+                                            : 0;
+                _running.order.push_back({key, index});
+            }
+        }
+
+        if (threaded)
+            ChunkClaim::Sort(_running.order);
+
+        _running.phase = phase;
+        std::size_t const tasks = _running.order.size();
+        uint64 const sequence = _running.claims.Publish(tasks);
+        // A ticket per thread beyond this one, each with a slot of its own; none without the pool
+        std::size_t const tickets = ChunkClaim::Tickets(tasks, _threads);
+        for (std::size_t slot = 1; slot <= tickets; ++slot)
+            if (ScheduleChunkHelp(map, sequence, static_cast<uint8>(slot)))
+                ++_counts.tickets;
+
+        // This thread claims until none is left: with threads in slot 0, on one thread the slots in turn (MC12c).
+        // Then it waits for the tasks other threads claimed; it never waits for a ticket to start
+        std::size_t position = 0;
+        while (_running.claims.Claim(sequence, position))
+            RunTask(map, position, threaded ? 0 : static_cast<uint8>(position % _slots), false);
+
+        _running.claims.Wait();
+        if (_slots > 1)
+            SlotBarrier(map);
+
+        _counts.phaseChunks[phase] = static_cast<uint32>(tasks);
+    }
+
+    _inPhases = false;
+}
+
+void ChunkPass::RunTask(Map& map, std::size_t position, uint8 slot, bool helper)
+{
+    std::size_t const index = _running.order[position].index;
+    Slice& slice = _slices[index];
+    ChunkGrid::Chunk const chunk{static_cast<int>(index % Grid::MaxChunksPerAxis),
+                                 static_cast<int>(index / Grid::MaxChunksPerAxis)};
+    _counts.tasks += static_cast<uint32>(slice.players.size() + slice.objects.size());
+    _slotsRan.fetch_or(1u << slot, std::memory_order_relaxed);
+    if (helper)
+        ++_counts.helperTasks;
+
+    uint32 const rebuildsBefore = BIHRebuildCount;
+    std::chrono::steady_clock::time_point const start = std::chrono::steady_clock::now();
+    {
+        RunningTask const running(*this, map, chunk, _running.phase, slot);
+        _running.call(_running.task, chunk, slice);
+    }
+    FinishTask(index, std::chrono::steady_clock::now() - start);
+    // The coordinator counts its own over the phases (CountRebuilds)
+    if (helper)
+        _counts.phaseRebuilds += BIHRebuildCount - rebuildsBefore;
+
+    slice.players.clear();
+    slice.objects.clear();
+    // Last: past it the coordinator may leave the barrier
+    _running.claims.Finish();
+}
+
+void ChunkPass::Help(Map& map, uint64 sequence, uint8 slot)
+{
+    ChunkPass& pass = *map._chunkPass;
+    std::size_t position = 0;
+    if (!pass._running.claims.Claim(sequence, position))
+    {
+        pass._ticketsLate.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+
+    // The helper's own scopes for the map (design 4.2): its perf rows and its reach rows merge as the map task's when
+    // they end, which touches nothing of the pass; its laps move into its slot's sections task by task. The section
+    // stats count blocks while the map's do
+    LightweightPerf::MapScope const perf(map.GetId(), true);
+    ReachCounter::TaskScope const reach(&map);
+    bool const sectionsOn = mapSectionStats.on;
+    mapSectionStats.on = pass._running.sectionsOn;
+    do
+    {
+        pass.RunTask(map, position, slot, true);
+    } while (pass._running.claims.Claim(sequence, position));
+
+    mapSectionStats.on = sectionsOn;
+}
+
+bool ChunkPass::DefersModelMove(Map const& map)
+{
+    RunningTask const* const task = TaskOn(map);
+    if (!task || task->pass._threads < 2)
+        return false;
+
+    ++task->pass._counts.modelMoveQueued;
+    return true;
 }
 
 // An entry that MoveAll* would skip or only reset stays in the task; one it would relink goes to the tail unless the
@@ -1441,7 +1568,7 @@ void ChunkPass::SlotBarrier(Map& map)
             lists.objectsForDelayedVisibility.clear();
         }
 
-        MergeSlotSections(slot);
+        MergeSlotSections(_slotSections[slot - 1]);
         ReachCounter::MergeSlot(slot);
     }
 
@@ -1472,8 +1599,12 @@ void ChunkPass::EndPass(Map const& map)
     _counts.serial = static_cast<uint32>(_serial.size());
     _serial.clear();
     ++_passes;
+    // MC15a: a ticket that comes after this pass counts in the next one
+    _counts.ticketsLate = _ticketsLate.exchange(0, std::memory_order_relaxed);
+    _lastSlotsRan = _slotsRan.exchange(0, std::memory_order_relaxed);
 
-    bool const mismatch = _counts.tasks + _counts.serial + _counts.real != _counts.world;
+    uint32 const tasks = _counts.tasks;
+    bool const mismatch = tasks + _counts.serial + _counts.real != _counts.world;
     if (mismatch)
     {
         ++_mismatches;
@@ -1482,7 +1613,7 @@ void ChunkPass::EndPass(Map const& map)
             LOG_ERROR("maps",
                       "Map {} chunk pass: {} subjects in the world, {} in tasks + {} serial + {} real clients "
                       "({} mismatches in {} passes)",
-                      mapId, _counts.world, _counts.tasks, _counts.serial, _counts.real, _mismatches, _passes);
+                      mapId, _counts.world, tasks, _counts.serial, _counts.real, _mismatches, _passes);
     }
 
     // L2 ran the queue and no task has run since (design 2.1)
@@ -1491,8 +1622,8 @@ void ChunkPass::EndPass(Map const& map)
                   _gridLoads.size(), _work.size());
 
     // A call on every chunked pass in each row, so "0" is told apart from "no chunked pass"
-    static_assert(LightweightPerf::ChunkBotSharedContext == LightweightPerf::ChunkMismatch + 29);
-    std::array<LightweightPerf::Row, 30> rows{};
+    static_assert(LightweightPerf::ChunkModelMoveQueued == LightweightPerf::ChunkMismatch + 33);
+    std::array<LightweightPerf::Row, 34> rows{};
     rows[0].Add(mismatch ? 1 : 0);
     rows[1].Add(_counts.playersLeft);
     rows[2].Add(_counts.relinkTail);
@@ -1523,23 +1654,30 @@ void ChunkPass::EndPass(Map const& map)
     constexpr std::size_t navQueryMade = LightweightPerf::ChunkNavQueryMade - LightweightPerf::ChunkMismatch;
     // MC14: the bot module's structures written in a task, one row each from ChunkBotSharedAiMap on
     constexpr std::size_t botShared = LightweightPerf::ChunkBotSharedAiMap - LightweightPerf::ChunkMismatch;
-    for (std::size_t row = 17; row < rows.size(); ++row)
-        rows[row].Add(row >= botShared        ? _counts.botShared[row - botShared]
-                      : row == gridCreated    ? _counts.phaseGridCreated
-                      : row == rawSpawnStore  ? _counts.phaseRawSpawnStore
-                      : row == modelDeferred  ? _counts.modelDeferred
-                      : row == cellWrite      ? _counts.cellWriteOutside
-                      : row == searchOutside  ? _counts.searchOutside
-                      : row == sharedNavQuery ? _counts.phaseSharedNavQuery
-                      : row == navQueryMade   ? _counts.navQueryMade
-                                              : 0);
+    // MC15a: the tasks helpers ran, the tickets pushed, the late ones taken above, the model moves left to the tail
+    constexpr std::size_t helperTasks = LightweightPerf::ChunkHelperTasks - LightweightPerf::ChunkMismatch;
+    rows[gridCreated].Add(_counts.phaseGridCreated);
+    rows[rawSpawnStore].Add(_counts.phaseRawSpawnStore);
+    rows[modelDeferred].Add(_counts.modelDeferred);
+    rows[cellWrite].Add(_counts.cellWriteOutside);
+    rows[searchOutside].Add(_counts.searchOutside);
+    rows[sharedNavQuery].Add(_counts.phaseSharedNavQuery);
+    rows[navQueryMade].Add(_counts.navQueryMade);
+    for (std::size_t member = 0; member < BotSharedRows; ++member)
+        rows[botShared + member].Add(_counts.botShared[member]);
+
+    rows[helperTasks].Add(_counts.helperTasks);
+    rows[helperTasks + 1].Add(_counts.tickets);
+    rows[helperTasks + 2].Add(_counts.ticketsLate);
+    rows[helperTasks + 3].Add(_counts.modelMoveQueued);
     LightweightPerf::MergeMapRows(mapId, LightweightPerf::ChunkMismatch, rows.data(), rows.size());
 
     // MC.24: the mean over this pass's tasks, then this pass is the previous one
-    if (_counts.tasks)
-        _nsPerSubject = static_cast<double>(_taskNs) / _counts.tasks;
+    if (tasks)
+        _nsPerSubject = static_cast<double>(_taskNs.exchange(0, std::memory_order_relaxed)) / tasks;
+    else
+        _taskNs.store(0, std::memory_order_relaxed);
 
-    _taskNs = 0;
     _current.swap(_previous);
 }
 
@@ -1564,11 +1702,20 @@ std::string ChunkPass::Status() const
                                    longest / Grid::MaxChunksPerAxis, time.us, time.subjects, time.players);
     }
 
+    // MC15a: the slots that ran a task in the last pass name its threads (0 the map's own, k the ticket of slot k)
+    std::string ran;
+    for (uint8 slot = 0; slot < MaxSlots; ++slot)
+        if (_lastSlotsRan & (1u << slot))
+            ran += Acore::StringFormat("{}{}", ran.empty() ? "" : ",", slot);
+
     return Acore::StringFormat(
-        " offset {},{} chosen {} changed {} score {} | passes {} slots {} | chunks per phase {}/{}/{}/{} | slices {} "
-        "serial {} real {} world {} | mismatches {} | longest task {}",
-        _offset.x, _offset.y, _offsetChoices, _offsetChanges, _offsetScore, _passes, _slots, _counts.phaseChunks[0],
-        _counts.phaseChunks[1], _counts.phaseChunks[2], _counts.phaseChunks[3], _counts.tasks, _counts.serial,
+        " offset {},{} chosen {} changed {} score {} | passes {} slots {} | threads {} ran in slots {} tickets {} late "
+        "{} helper tasks {}{} | chunks per phase {}/{}/{}/{} | slices {} serial {} real {} world {} | mismatches {} | "
+        "longest task {}",
+        _offset.x, _offset.y, _offsetChoices, _offsetChanges, _offsetScore, _passes, _slots, _threads,
+        ran.empty() ? "none" : ran, _counts.tickets, _counts.ticketsLate, static_cast<uint32>(_counts.helperTasks),
+        _threads > 1 ? " (seeds wait for one thread)" : "", _counts.phaseChunks[0], _counts.phaseChunks[1],
+        _counts.phaseChunks[2], _counts.phaseChunks[3], static_cast<uint32>(_counts.tasks), _counts.serial,
         _counts.real, _counts.world, _mismatches, task);
 }
 
@@ -1760,7 +1907,8 @@ void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
     }
 
     // H7: every subject in the world to its slice; the slots' lists are made by the first pass with more than one slot
-    pass.BeginAssign();
+    pass.BeginAssign(_chunksSwitch);
+    bool const threaded = pass.Threads() > 1;
     if (pass.Slots() > 1 && !_chunkSlotLists)
         _chunkSlotLists = std::make_unique<std::array<ChunkSlotLists, MaxChunkSlots>>();
 
@@ -1792,11 +1940,16 @@ void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
     // flush rule runs, the removal waits for L6). Inside a task this map's grid object loads, RunSerial calls and
     // immediate script starts wait for the tail (L2, L4)
     uint32 const unseenInterval = sWorld->getIntConfig(CONFIG_MAP_UPDATE_UNSEEN_CREATURE_INTERVAL);
+    // The object-kind sample is one array on this thread: with threads it is not taken (MC15a), as the census is not
     std::array<LightweightPerf::Row, LightweightPerf::ObjectKindCount> kinds{};
-    LightweightPerf::Row* const sampledKinds = sample ? kinds.data() : nullptr;
+    LightweightPerf::Row* const sampledKinds = sample && !threaded ? kinds.data() : nullptr;
     auto const onMap = [this](Player const* player) { return player->IsInWorld() && player->FindMap() == this; };
+    // With threads the task runs on several at once: what it captures is read only, and each task laps a clock of its
+    // own (the pass's is this thread's); on one thread the pass's clock runs on through the tasks
     auto const task = [&](ChunkGrid::Chunk chunk, ChunkPass::Slice const& slice)
     {
+        MapSectionClock own(threaded && timed);
+        MapSectionClock& lap = threaded ? own : clock;
         ReachCounter::PhaseScope const phaseScope;
         pass.PlantSeed(*this, slice);
         for (Player* player : slice.players)
@@ -1808,26 +1961,29 @@ void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
             MapSessionFilter updater(session);
             ReachCounter::Scope reach(player);
             session->Update(s_diff, updater);
-            clock.Lap(MAP_SECTION_SESSIONS);
+            lap.Lap(MAP_SECTION_SESSIONS);
         }
 
         for (Player* player : slice.players)
             if (onMap(player))
-                UpdatePlayerSubject(player, s_diff, sample, census, clock);
+                UpdatePlayerSubject(player, s_diff, sample, census, lap);
 
         for (WorldObject* obj : slice.objects)
             if (obj->IsInWorld())
                 UpdateObjectSubject(obj, t_diff, unseenInterval, census, recheck, sampledKinds);
 
-        clock.Lap(MAP_SECTION_NON_PLAYER_OBJECTS);
+        lap.Lap(MAP_SECTION_NON_PLAYER_OBJECTS);
         pass.Relink(*this, chunk);
-        clock.Lap(MAP_SECTION_MOVES);
+        lap.Lap(MAP_SECTION_MOVES);
         pass.RefreshVisibility(*this, chunk, sample);
-        clock.Lap(MAP_SECTION_DELAYED_VISIBILITY);
+        lap.Lap(MAP_SECTION_DELAYED_VISIBILITY);
     };
     WallClock::time_point const phasesStart = wallStart();
     uint32 const rebuildsBefore = BIHRebuildCount;
     pass.RunPhases(*this, task);
+    // The tasks lapped their own clocks: the pass's starts again, so the serial slice's lap holds the slice alone
+    if (threaded)
+        clock = MapSectionClock(timed);
     // MC12d: the tail starts with every slot's object store table applied (each barrier applied its phase's already)
     ApplyChunkSlotStores();
     // MC12g: and with the collision models the tasks released freed

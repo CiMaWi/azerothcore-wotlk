@@ -1401,8 +1401,12 @@ MapUpdate.ReachCounter = 1
 #                     Reloadable.
 #        Default:     0 - (List order: every player, then every listed object)
 #                     1 - (Chunk order on one thread)
-#                     N - (At most N threads on one phase of a map; runs as 1 until a later
-#                          step adds the threads)
+#                     N - (Chunk order on at most N threads, 2 to 16: the map's own thread and
+#                          N - 1 help tickets for the free threads of the MapUpdate.Threads pool,
+#                          largest task first; above 16 counts as 16; without the pool, one
+#                          thread. The time-per-cell sample, the link census and the object-kind
+#                          sample are not taken, and ".debug chunks seed" waits for a pass on
+#                          one thread)
 
 MapUpdate.Chunks = 0
 
@@ -1412,7 +1416,8 @@ MapUpdate.Chunks = 0
 #                     slots in turn on one thread, as helper threads will: each slot keeps its own
 #                     move lists, units to refresh and counter rows, summed after each phase.
 #                     ".debug chunks slots N" sets it on a running server until ".debug chunks slots 0".
-#                     Reloadable; every continent reads it at the start of its pass.
+#                     Reloadable; every continent reads it at the start of its pass. With
+#                     MapUpdate.Chunks 2 or more a pass has at least one slot per thread.
 #        Default:     1 - (One slot: the map's own lists)
 #                     N - (2 to 16 slots)
 

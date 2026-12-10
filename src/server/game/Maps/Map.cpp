@@ -667,12 +667,13 @@ void Map::ForEachPlayer(Fn&& fn) const
 static constexpr char const* MapSectionNames[] =
 {
     "sessions", "player_update", "events", "respawns", "mark_cells", "non_player_objects", "send_object_updates",
-    "scripts", "moves", "delayed_visibility", "rest", "chunk_assign", "chunk_phases"
+    "scripts", "moves", "delayed_visibility", "rest", "chunk_assign", "chunk_phases", "chunk_head", "chunk_phase_0",
+    "chunk_phase_1", "chunk_phase_2", "chunk_phase_3", "chunk_tail"
 };
 static_assert(sizeof(MapSectionNames) / sizeof(MapSectionNames[0]) == MAX_MAP_SECTIONS,
     "MapSectionNames must name every MapUpdateSection");
-static_assert(MAP_SECTION_DELAYED_VISIBILITY == 9 && MAP_SECTION_REST == 10 && MAP_SECTION_CHUNK_PHASES == 12,
-    "MapSectionNames follows the MapUpdateSection order");
+static_assert(MAP_SECTION_DELAYED_VISIBILITY == 9 && MAP_SECTION_REST == 10 && MAP_SECTION_CHUNK_PHASES == 12 &&
+    MAP_SECTION_CHUNK_TAIL == 18, "MapSectionNames follows the MapUpdateSection order");
 
 // Sends this map update's section times (us) and counters, one value each; only when Map::Update armed the stats.
 // The two chunk sections only for a pass in chunk order (chunked).
@@ -812,8 +813,9 @@ void Map::UpdateWhole(uint32 const t_diff, uint32 const s_diff)
 bool ChunkPass::OpenPass(Map& map, uint32 t_diff, uint32 players)
 {
     // The pass that rechecks the update list is the perf sample (below): known here, before the timer moves, so the
-    // sessions' time also lands in their players' search cells
-    if (ReachCounter::Enabled() && LightweightPerf::MapTimed() &&
+    // sessions' time also lands in their players' search cells. Not with chunk threads (MapUpdate.Chunks 2 or more,
+    // MC15a): a cell's time is taken on one thread, and the task times of several do not add up to the pass
+    if (ReachCounter::Enabled() && LightweightPerf::MapTimed() && map._chunksSwitch < 2 &&
         map._updatableObjectListRecheckTimer.GetCurrent() + static_cast<time_t>(t_diff) >=
             map._updatableObjectListRecheckTimer.GetInterval())
         ReachCounter::SampleCells();
@@ -852,8 +854,10 @@ ChunkPass::Recheck ChunkPass::RecheckHead(Map& map, uint32 t_diff, MapSectionClo
     map._updatableObjectListRecheckTimer.Update(t_diff);
     head.recheck = map._updatableObjectListRecheckTimer.Passed();
     head.sample = head.recheck && LightweightPerf::MapTimed();
-    // The census of stored links rides the sample (or the console switch); off, the flag test is all it costs
-    head.census = ReachCounter::CensusDue(head.sample) ? ReachCounter::TaskTally() : nullptr;
+    // The census of stored links rides the sample (or the console switch); off, the flag test is all it costs. Not
+    // with chunk threads (MC15a): the tally is this thread's, and the tasks of other threads would write it too
+    head.census =
+        map._chunksSwitch < 2 && ReachCounter::CensusDue(head.sample) ? ReachCounter::TaskTally() : nullptr;
     map.resetMarkedCells();
     clock.Lap(MAP_SECTION_MARK_CELLS);
     return head;

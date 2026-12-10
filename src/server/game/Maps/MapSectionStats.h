@@ -22,8 +22,10 @@
 #include <chrono>
 
 // Section timing and block counters of one Map::Update, sent as metric values when it ends (metrics on only).
-// A map task runs wholly on one map worker thread and Map::Update never nests, so a thread_local that Map::Update
-// resets at its start and sends at its end belongs to that one map update: no locks, no races.
+// A map task runs on one map worker thread and Map::Update never nests, so a thread_local that Map::Update resets at
+// its start and sends at its end belongs to that one map update: no locks, no races. A chunk helper thread (map-chunks
+// MC15a) runs tasks of another thread's map update: each task's rows move into its slot's buffer in the pass, which
+// the map's thread adds to its own at the phase's barrier.
 
 enum MapUpdateSection : uint8
 {
@@ -41,6 +43,13 @@ enum MapUpdateSection : uint8
     // A chunked pass's wall times (map-chunks MC9d): they overlap the laps above and are not added to them
     MAP_SECTION_CHUNK_ASSIGN,       // the pending adds' merge and the assign to chunks
     MAP_SECTION_CHUNK_PHASES,       // the first chunk task's start to the last one's end
+    // Reserved for MC15b (its wall times, made with MC15a's header batch): the head (H1 to H9), each phase, the tail
+    MAP_SECTION_CHUNK_HEAD,
+    MAP_SECTION_CHUNK_PHASE_0,
+    MAP_SECTION_CHUNK_PHASE_1,
+    MAP_SECTION_CHUNK_PHASE_2,
+    MAP_SECTION_CHUNK_PHASE_3,
+    MAP_SECTION_CHUNK_TAIL,
     MAX_MAP_SECTIONS
 };
 

@@ -50,7 +50,7 @@ enum WorldPhase : std::size_t
 
 // MapUpdateSection (MapSectionStats.h): the laps, then a chunked pass's two wall times over them
 constexpr std::size_t MapLapSectionCount = 11;
-constexpr std::size_t MapSectionCount = 13;
+constexpr std::size_t MapSectionCount = 19;
 // ReachCounter::SiteCount, checked there
 constexpr std::size_t ReachSiteCount = 11;
 // ReachCounter::LinkFamilyMax (core and registered families), checked there
@@ -180,6 +180,24 @@ enum MapRow : std::size_t
     ChunkBotSharedPlayers,
     ChunkBotSharedTravelMgr,
     ChunkBotSharedContext,
+    // One call per chunked pass each (MC15a), total = the tasks helper threads ran, the help tickets pushed, the
+    // tickets that found every task of their phase claimed (one that runs after its pass ended counts in the next),
+    // and the game object model moves a task left to the tail because other threads run tasks of its map
+    ChunkHelperTasks,
+    ChunkTickets,
+    ChunkTicketsLate,
+    ChunkModelMoveQueued,
+    // MC15a: calls = the helper runs that ran a task, total = their thread CPU (ns). The map's cpu row holds the same
+    // time without a call, so cpu / task is the number of threads the map's updates used
+    ChunkHelperCpu,
+    // Reserved for MC15b: the tickets that claimed a task (one call per chunked pass); the coordinator's wait at the
+    // barriers, the helpers' wake from a phase's publish to their first claim, and the contended takes of the list
+    // lock and the pass mutex (calls = waits, total = ns)
+    ChunkTicketsClaimed,
+    ChunkBarrierWait,
+    ChunkHelperWake,
+    ChunkListLockWait,
+    ChunkPassMutexWait,
     // Pair counters per ReachCounter::Site (calls = lookups made while a subject updates, total = far ones)
     ReachRows,
     // Census per ReachCounter link family (calls = links seen, total = far ones, maximum = farthest far one in yd)
@@ -212,11 +230,13 @@ void MergeMapRows(std::uint32_t mapId, std::size_t first, Row const* rows, std::
 // World thread only: it reads the world update-time table, whose percentiles sort it without a lock.
 std::string Snapshot(bool reset, bool metricsEnabled);
 
-// One task owns its buffer. Only completion merges into the bounded shared interval.
+// One task owns its buffer. Only completion merges into the bounded shared interval. A chunk helper's scope (helper,
+// map-chunks MC15a) joins a map task another thread times: its rows merge as that task's, its CPU joins the task's
+// cpu row without a call and fills ChunkHelperCpu, and it adds no task, queue or CPU validity row.
 class MapScope
 {
 public:
-    explicit MapScope(std::uint32_t mapId);
+    explicit MapScope(std::uint32_t mapId, bool helper = false);
     ~MapScope();
     MapScope(MapScope const&) = delete;
     MapScope& operator=(MapScope const&) = delete;
@@ -228,6 +248,7 @@ private:
     friend std::uint64_t TaskElapsedNs();
 
     bool _on;
+    bool _helper;
     bool _cpuValid = false;
     std::uint32_t _mapId;
     std::uint64_t _epoch = 0;
