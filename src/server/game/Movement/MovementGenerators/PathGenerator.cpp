@@ -230,6 +230,11 @@ bool PathGenerator::CalculatePath(float x, float y, float z, float destX, float 
     _searchStatus = 0;
     _cornerSearch = CornerSearch();
     _vesselAnswer = false;
+    // map-chunks MC32: a query taken from the map is taken again at each calculation, as a movement generator keeps
+    // its path object over passes that may run on other threads (MMapData::GetNavMeshQuery: a phase's thread has its
+    // own); a given query stays
+    if (!_queryGiven)
+        _navMeshQuery = _source->GetMap()->GetMapCollisionData().GetMMapData().GetNavMeshQuery();
 
     // The search bound (SearchBound.h, pathing PA158): a bounded caller's range and cost bound by the straight line on
     // the map; a caller's own limit stands before the cost bound
@@ -417,6 +422,9 @@ bool PathGenerator::CalculateRegionPath(float x, float y, float z, PathRegion co
     _cornerSearch = CornerSearch();
     _vesselAnswer = false;
     _ruleBound = 0.0f;
+    // map-chunks MC32: as CalculatePath
+    if (!_queryGiven)
+        _navMeshQuery = _source->GetMap()->GetMapCollisionData().GetMMapData().GetNavMeshQuery();
 
     // aboard a transport there is no world floor under the unit to search from
     if (_source->GetTransport())

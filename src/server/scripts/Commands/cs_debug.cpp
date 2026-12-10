@@ -1338,7 +1338,10 @@ public:
     // after, and whether the phase's next task of another slot found it. "model <map>" (MC12g) replaces a game
     // object's collision model in a task and reports whether the tail freed the old one. "farlink <map>" (MC12h) links
     // a creature into a cell outside the task's widened area, "farsearch <map>" runs a grid search centred there; the
-    // reach counter counts each once (count_chunk_cell_write_outside, count_chunk_search_outside)
+    // reach counter counts each once (count_chunk_cell_write_outside, count_chunk_search_outside). "navquery <map>"
+    // (MC32) asks the nav query accessor twice in a task: one pointer, the thread's own, not the map's; "navshared
+    // <map>" calculates a path made in the head while the accessor hands out the map's own query, which counts each
+    // ask (count_chunk_phase_shared_nav_query): the path's re-take, then one ask
     static bool HandleDebugChunksSeedCommand(ChatHandler* handler, Optional<std::string> kind, Optional<uint32> mapId,
                                              Optional<uint32> gridX, Optional<uint32> gridY)
     {
@@ -1354,7 +1357,8 @@ public:
         {
             handler->SendSysMessage(
                 "chunks seed: gridload <map> <gridX> <gridY> | script <map> | pool <map> | spawn <map> | "
-                "bones <map> | store <map> | model <map> | farlink <map> | farsearch <map> | listlock <map>");
+                "bones <map> | store <map> | model <map> | farlink <map> | farsearch <map> | navquery <map> | "
+                "navshared <map> | listlock <map>");
             return false;
         }
 

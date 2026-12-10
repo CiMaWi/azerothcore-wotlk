@@ -15,12 +15,14 @@
  * with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "ChunkPass.h"
 #include "DBCStores.h"
 #include "DetourNavMeshQuery.h"
 #include "DisableMgr.h"
 #include "MapCollisionData.h"
 #include "MapTree.h"
 #include "ModelInstance.h"
+#include "ReachCounter.h"
 #include "VMapFactory.h"
 #include "VMapMgr2.h"
 #include "World.h"
@@ -181,8 +183,22 @@ bool DynamicVMapCollisionData::GetObjectHitPos(uint32 phasemask, float x1, float
     return result;
 }
 
+// map-chunks MC32: inside a chunk phase the calling thread's own query on the mesh (ChunkPass::ThreadNavQuery); the
+// map's own serves the head, the tail and the maps updated whole, and is made on the map's thread (the head of a
+// chunked map's first pass). Off a phase this costs one flag test
 dtNavMeshQuery const* MMapData::GetNavMeshQuery()
 {
+    if (ReachCounter::PhaseOpen())
+    {
+        if (!_navMesh)
+            return nullptr;
+
+        if (dtNavMeshQuery const* query = ChunkPass::ThreadNavQuery(_navMesh))
+            return query;
+
+        ChunkPass::NoteSharedNavQuery();
+    }
+
     if (_navMesh && !_navMeshQuery)
         _navMeshQuery = MMAP::MMapMgr::CreateNavMeshQuery(_navMesh.get());
 
@@ -193,6 +209,15 @@ dtNavMeshQuery const* MMapData::GetVesselNavMeshQuery(uint32 displayId, std::sha
 {
     if (!navMesh)
         return nullptr;
+
+    // MC32: as GetNavMeshQuery, keyed by the vessel's mesh; a phase never touches this map's vessel entries
+    if (ReachCounter::PhaseOpen())
+    {
+        if (dtNavMeshQuery const* query = ChunkPass::ThreadNavQuery(navMesh))
+            return query;
+
+        ChunkPass::NoteSharedNavQuery();
+    }
 
     VesselNavMeshQuery& vesselQuery = _vesselNavMeshQueries[displayId];
     if (!vesselQuery.Query)

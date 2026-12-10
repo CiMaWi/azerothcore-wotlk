@@ -30,12 +30,14 @@
 #include "GridTerrainData.h"
 #include "LightweightPerf.h"
 #include "Log.h"
+#include "MMapMgr.h"
 #include "Map.h"
 #include "MapMgr.h"
 #include "MapSectionStats.h"
 #include "Object.h"
 #include "ObjectDefines.h"
 #include "ObjectMgr.h"
+#include "PathGenerator.h"
 #include "Player.h"
 #include "PoolMgr.h"
 #include "ReachCounter.h"
@@ -49,6 +51,7 @@
 #include <list>
 #include <memory>
 #include <mutex>
+#include <unordered_map>
 #include <unordered_set>
 
 #ifdef _WIN32
@@ -110,6 +113,43 @@ void MergeSlotSections(uint8 slot)
 
 // The chunk task running on this thread (ChunkPass::RunningTask); none outside the phases
 thread_local ChunkPass::RunningTask const* runningTask = nullptr;
+
+// MC32: the thread's own Detour queries, one per mesh (keyed by the mesh, as an instance shares its parent's; a
+// vessel's mesh has its own key), each holding its mesh so the mesh outlives the query. Made inside a phase only,
+// freed when the thread ends: a pool thread lives as long as the process. navSharedSeam: the navshared seed's switch,
+// under which the accessors hand out the map's own query (counted)
+struct ThreadNavQueryEntry
+{
+    std::shared_ptr<dtNavMesh const> mesh;
+    MMAP::ManagedNavMeshQuery query;
+};
+
+thread_local std::unordered_map<dtNavMesh const*, ThreadNavQueryEntry> threadNavQueries;
+thread_local bool navSharedSeam = false;
+
+// The thread's query on the mesh, made at its first request; made tells whether this call made it
+template <class Mesh>
+dtNavMeshQuery const* OwnNavQuery(std::shared_ptr<Mesh> const& mesh, bool& made)
+{
+    made = false;
+    if (navSharedSeam || !mesh)
+        return nullptr;
+
+    ThreadNavQueryEntry& entry = threadNavQueries[mesh.get()];
+    if (!entry.query)
+    {
+        entry.query = MMAP::MMapMgr::CreateNavMeshQuery(mesh.get());
+        made = entry.query != nullptr;
+        if (made)
+            entry.mesh = mesh;
+    }
+
+    return entry.query.get();
+}
+
+// The navshared seed's path object: made in the head (TakeSeed) with the map's own query, used in its source's task,
+// dropped by ReportSeed. One seed is armed at a time
+std::unique_ptr<PathGenerator> seedPath;
 
 // ".debug chunks seed": armed by the console (world thread), taken by the named map at its next chunk-order assign;
 // the flag spares the maps the lock while nothing is armed. The result is written by the map thread and read by the
@@ -284,6 +324,33 @@ void ChunkPass::NoteModelDeferred(Map const& map)
 {
     if (RunningTask const* task = TaskOn(map))
         ++task->pass._counts.modelDeferred;
+}
+
+// MC32: counted to the task running on this thread, whichever map's mesh it asks for (a task may reach another map)
+dtNavMeshQuery const* ChunkPass::ThreadNavQuery(std::shared_ptr<dtNavMesh> const& mesh)
+{
+    bool made = false;
+    dtNavMeshQuery const* const query = OwnNavQuery(mesh, made);
+    if (made && runningTask)
+        ++runningTask->pass._counts.navQueryMade;
+
+    return query;
+}
+
+dtNavMeshQuery const* ChunkPass::ThreadNavQuery(std::shared_ptr<dtNavMesh const> const& mesh)
+{
+    bool made = false;
+    dtNavMeshQuery const* const query = OwnNavQuery(mesh, made);
+    if (made && runningTask)
+        ++runningTask->pass._counts.navQueryMade;
+
+    return query;
+}
+
+void ChunkPass::NoteSharedNavQuery()
+{
+    if (runningTask)
+        ++runningTask->pass._counts.phaseSharedNavQuery;
 }
 
 void ChunkPass::NoteCellWriteOutside(Map const& map)
@@ -536,6 +603,10 @@ bool ChunkPass::ArmSeed(std::string const& kind, uint32 mapId, uint32 gridX, uin
         seedKind = SeedKind::FarLink;
     else if (kind == "farsearch")
         seedKind = SeedKind::FarSearch;
+    else if (kind == "navquery")
+        seedKind = SeedKind::NavQuery;
+    else if (kind == "navshared")
+        seedKind = SeedKind::NavShared;
     else
         return false;
 
@@ -557,11 +628,12 @@ std::string ChunkPass::SeedResult()
     return seedResult;
 }
 
-void ChunkPass::TakeSeed(uint32 mapId)
+void ChunkPass::TakeSeed(Map& map)
 {
     if (!seedArmed.load(std::memory_order_acquire))
         return;
 
+    uint32 const mapId = map.GetId();
     std::lock_guard<std::mutex> lock(seedMutex);
     if (!seedArmed.load(std::memory_order_relaxed) || armedMap != mapId)
         return;
@@ -572,6 +644,22 @@ void ChunkPass::TakeSeed(uint32 mapId)
     _seed.gridX = armedGridX;
     _seed.gridY = armedGridY;
     seedArmed.store(false, std::memory_order_relaxed);
+    if (_seed.kind != SeedKind::NavQuery && _seed.kind != SeedKind::NavShared)
+        return;
+
+    // MC32: the head (no phase open), so the accessor gives the map's own query, and so does the path made here
+    _seed.mapQuery = map.GetMapCollisionData().GetMMapData().GetNavMeshQuery();
+    seedPath.reset();
+    if (_seed.kind != SeedKind::NavShared)
+        return;
+
+    for (auto itr = map.GetPlayers().begin(); itr != map.GetPlayers().end(); ++itr)
+        if (Player* player = itr->GetSource(); player && player->IsInWorld())
+        {
+            _seed.pathSource = player;
+            seedPath = std::make_unique<PathGenerator>(player);
+            break;
+        }
 }
 
 bool ChunkPass::HoldsSeedScript(Map const& map)
@@ -635,6 +723,11 @@ void ChunkPass::PlantSeed(Map& map, Slice const& slice)
     else if (_seed.kind == SeedKind::FarSearch)
     {
         if (!PlantFarSearch(map, task->chunk, slice))
+            return;
+    }
+    else if (_seed.kind == SeedKind::NavQuery || _seed.kind == SeedKind::NavShared)
+    {
+        if (!PlantNavQuery(map, slice))
             return;
     }
     else
@@ -788,6 +881,61 @@ std::string ChunkPass::FarSeedResult(Map& map) const
     return Acore::StringFormat("{} map {}: {} counted outside the widened area in phase {} (task {},{}), counter +{}",
                                link ? "farlink" : "farsearch", _seed.mapId, link ? "cell write" : "search", _seed.phase,
                                _seed.chunk.column, _seed.chunk.row, _seed.farCounted);
+}
+
+// The navquery seeds, inside a task. navquery: two asks of the accessor give one pointer, the thread's own, not the
+// map's. navshared, in the task whose slice holds the path's source: under the seam every ask hands out the map's own
+// query and is counted, so the calculation of the path made in the head counts only if it asks again (a kept query
+// counts none); then one ask counts exactly 1. The seam's map query in a task is safe only at one task thread (test
+// only). False while no task of the pass holds the source
+bool ChunkPass::PlantNavQuery(Map& map, Slice const& slice)
+{
+    MMapData& mmap = map.GetMapCollisionData().GetMMapData();
+    if (_seed.kind == SeedKind::NavQuery)
+    {
+        uint32 const made = _counts.navQueryMade;
+        dtNavMeshQuery const* const first = mmap.GetNavMeshQuery();
+        dtNavMeshQuery const* const second = mmap.GetNavMeshQuery();
+        _seed.sameQuery = first && first == second;
+        _seed.threadQuery = first && first != _seed.mapQuery;
+        _seed.navMade = _counts.navQueryMade - made;
+        _seed.threadMeshes = threadNavQueries.size();
+        return true;
+    }
+
+    auto const source =
+        std::find_if(slice.players.begin(), slice.players.end(), [this, &map](Player* player)
+                     { return player == _seed.pathSource && player->IsInWorld() && player->FindMap() == &map; });
+    if (!seedPath || source == slice.players.end())
+        return false;
+
+    navSharedSeam = true;
+    uint32 const before = _counts.phaseSharedNavQuery;
+    seedPath->CalculatePath((*source)->GetPositionX() + 5.0f, (*source)->GetPositionY() + 5.0f,
+                            (*source)->GetPositionZ(), false);
+    uint32 const afterPath = _counts.phaseSharedNavQuery;
+    (void)mmap.GetNavMeshQuery();
+    navSharedSeam = false;
+    _seed.pathRan = true;
+    _seed.sharedByPath = afterPath - before;
+    _seed.sharedByAsk = _counts.phaseSharedNavQuery - afterPath;
+    return true;
+}
+
+std::string ChunkPass::NavQuerySeedResult() const
+{
+    if (_seed.kind == SeedKind::NavQuery)
+        return Acore::StringFormat(
+            "navquery map {}: same pointer {}, {} the map's own, made +{}, the thread holds queries on {} meshes "
+            "(phase {}, task {},{})",
+            _seed.mapId, _seed.sameQuery ? "2/2" : "no", _seed.threadQuery ? "differs from" : "IS", _seed.navMade,
+            _seed.threadMeshes, _seed.phase, _seed.chunk.column, _seed.chunk.row);
+
+    return Acore::StringFormat(
+        "navshared map {}: the path made in the head {} in phase {} (task {},{}): shared +{} (a kept query: +0), "
+        "one ask: shared +{}",
+        _seed.mapId, _seed.pathRan ? "calculated" : "not calculated", _seed.phase, _seed.chunk.column, _seed.chunk.row,
+        _seed.sharedByPath, _seed.sharedByAsk);
 }
 
 // The bones seed's corpse: of a made-up owner, at the task's first subject, registered in the map's corpse lists but
@@ -964,6 +1112,11 @@ void ChunkPass::ReportSeed(Map& map)
         result = ModelSeedResult();
     else if (_seed.kind == SeedKind::FarLink || _seed.kind == SeedKind::FarSearch)
         result = FarSeedResult(map);
+    else if (_seed.kind == SeedKind::NavQuery || _seed.kind == SeedKind::NavShared)
+    {
+        result = NavQuerySeedResult();
+        seedPath.reset();
+    }
     else if (_seed.kind == SeedKind::Pool && !_seed.pool.id)
         result = Acore::StringFormat("pool map {}: no pool member in the world in phase {}", _seed.mapId, _seed.phase);
     else if (_seed.kind == SeedKind::Pool)
@@ -1329,7 +1482,8 @@ void ChunkPass::EndPass(Map const& map)
     rows[13].Add(_counts.serialRebuilds);
     // The nests since the last chunked pass, on any thread (MC12a); the slots left at a barrier (MC12c); the store
     // entries the slots' tables gave (MC12d); the grids created in a task (MC12f); the raw spawn-id store reads in a
-    // task (MC12e); the models freed in the tail (MC12g); the other rows from 17 to 23 stay 0 until batch D's steps
+    // task (MC12e); the models freed in the tail (MC12g); the reach counter's two checks (MC12h); the Detour queries
+    // made for a task's thread and the map's own handed out in a task (MC32)
     rows[14].Add(map._listLockNested.exchange(0, std::memory_order_relaxed));
     rows[15].Add(_counts.slotsLeft);
     rows[16].Add(_counts.storeSlot);
@@ -1338,13 +1492,17 @@ void ChunkPass::EndPass(Map const& map)
     constexpr std::size_t modelDeferred = LightweightPerf::ChunkModelDeferred - LightweightPerf::ChunkMismatch;
     constexpr std::size_t cellWrite = LightweightPerf::ChunkCellWriteOutside - LightweightPerf::ChunkMismatch;
     constexpr std::size_t searchOutside = LightweightPerf::ChunkSearchOutside - LightweightPerf::ChunkMismatch;
+    constexpr std::size_t sharedNavQuery = LightweightPerf::ChunkPhaseSharedNavQuery - LightweightPerf::ChunkMismatch;
+    constexpr std::size_t navQueryMade = LightweightPerf::ChunkNavQueryMade - LightweightPerf::ChunkMismatch;
     for (std::size_t row = 17; row < rows.size(); ++row)
-        rows[row].Add(row == gridCreated     ? _counts.phaseGridCreated
-                      : row == rawSpawnStore ? _counts.phaseRawSpawnStore
-                      : row == modelDeferred ? _counts.modelDeferred
-                      : row == cellWrite     ? _counts.cellWriteOutside
-                      : row == searchOutside ? _counts.searchOutside
-                                             : 0);
+        rows[row].Add(row == gridCreated      ? _counts.phaseGridCreated
+                      : row == rawSpawnStore  ? _counts.phaseRawSpawnStore
+                      : row == modelDeferred  ? _counts.modelDeferred
+                      : row == cellWrite      ? _counts.cellWriteOutside
+                      : row == searchOutside  ? _counts.searchOutside
+                      : row == sharedNavQuery ? _counts.phaseSharedNavQuery
+                      : row == navQueryMade   ? _counts.navQueryMade
+                                              : 0);
     LightweightPerf::MergeMapRows(mapId, LightweightPerf::ChunkMismatch, rows.data(), rows.size());
 
     // MC.24: the mean over this pass's tasks, then this pass is the previous one
@@ -1485,6 +1643,9 @@ void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
     {
         _chunkPass = std::make_unique<ChunkPass>();
         CreateGridsUpFront();
+        // MC32: the map's own query, made here on the map's thread; inside a phase the accessor gives each thread
+        // its own (ChunkPass::ThreadNavQuery), so the map's own is used in the head and the tail only
+        (void)GetMapCollisionData().GetMMapData().GetNavMeshQuery();
     }
 
     ChunkPass& pass = *_chunkPass;
@@ -1573,7 +1734,7 @@ void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
     if (pass.Slots() > 1 && !_chunkSlotLists)
         _chunkSlotLists = std::make_unique<std::array<ChunkSlotLists, MaxChunkSlots>>();
 
-    pass.TakeSeed(GetId());
+    pass.TakeSeed(*this);
     for (MapRefMgr::iterator itr = m_mapRefMgr.begin(); itr != m_mapRefMgr.end(); ++itr)
     {
         Player* player = itr->GetSource();

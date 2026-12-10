@@ -26,6 +26,7 @@
 #include <chrono>
 #include <cstddef>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -38,6 +39,8 @@ class MapSectionClock;
 class Player;
 class Unit;
 class WorldObject;
+class dtNavMesh;
+class dtNavMeshQuery;
 
 namespace ReachCounter
 {
@@ -170,6 +173,15 @@ public:
     // MC12g: a collision model released inside one of this map's tasks waits for the tail (Map::FreeModelDeferred,
     // count_chunk_model_deferred); the caller holds the map's list lock
     static void NoteModelDeferred(Map const& map);
+    // MC32, the Detour queries inside a phase (ReachCounter::PhaseOpen): MMapData's two accessors hand out the calling
+    // thread's own query on the mesh (a vessel's mesh included), made at the thread's first request for that mesh
+    // (count_chunk_nav_query_made) and freed when the thread ends; the entry holds the mesh, so it outlives the query.
+    // The map's own queries serve the head, the tail and the maps updated whole. Null under the navshared seed: the
+    // accessor then hands out the map's own, counted (NoteSharedNavQuery, count_chunk_phase_shared_nav_query,
+    // expected 0 in play)
+    static dtNavMeshQuery const* ThreadNavQuery(std::shared_ptr<dtNavMesh> const& mesh);
+    static dtNavMeshQuery const* ThreadNavQuery(std::shared_ptr<dtNavMesh const> const& mesh);
+    static void NoteSharedNavQuery();
     // MC12h, the reach counter's two checks: a cell written (linked, unlinked, far-visible list) and a grid search's
     // cell area read outside the running task's widened area (count_chunk_cell_write_outside,
     // count_chunk_search_outside); counted when the hit is filed (reach counter on), never fatal
@@ -228,10 +240,13 @@ public:
     // and turns it into bones, MC12b; store summons a creature as spawn does and looks it up at once, in the store and,
     // from the phase's next task of another slot, by guid, MC12d; model replaces the collision model of the first
     // game object with one in a task's slice, whose old model the tail frees, MC12g), and after L4 ReportSeed stores
-    // and logs in which phase it was queued and whether the tail applied it
+    // and logs in which phase it was queued and whether the tail applied it. MC32: navquery asks the accessor twice in
+    // a task (one pointer, the thread's, not the map's own read in the head); navshared calculates a path, built in
+    // the head with the map's own query, in its source's task while the accessor hands out the map's own, then asks
+    // the accessor once: each ask is counted shared, so a path object that kept its query would count none
     static bool ArmSeed(std::string const& kind, uint32 mapId, uint32 gridX, uint32 gridY);
     static std::string SeedResult();
-    void TakeSeed(uint32 mapId);
+    void TakeSeed(Map& map);
     void PlantSeed(Map& map, Slice const& slice);
     void ReportSeed(Map& map);
 
@@ -321,6 +336,8 @@ private:
         uint32 modelDeferred = 0;             // collision models released inside a task, freed in the tail (MC12g)
         uint32 cellWriteOutside = 0;          // cells written outside the task's widened area (MC12h)
         uint32 searchOutside = 0;             // grid searches reading cells outside it (MC12h)
+        uint32 navQueryMade = 0;              // Detour queries made for a thread in a task (MC32)
+        uint32 phaseSharedNavQuery = 0;       // the map's own query handed out in a task (MC32, expected 0)
     };
 
     struct GridLoad
@@ -349,7 +366,9 @@ private:
         Store,
         Model,
         FarLink,
-        FarSearch
+        FarSearch,
+        NavQuery,
+        NavShared
     };
 
     // An armed ".debug chunks seed"; phase -1 until a task performs it
@@ -381,6 +400,15 @@ private:
         GameObjectModel const* oldModel = nullptr;  // model: the replaced model, compared only, never read
         bool modelFreed = false;                    // model: FreeDeferredModels freed it
         uint32 farCounted = 0;                      // farlink, farsearch: the counter's rise in the call
+        dtNavMeshQuery const* mapQuery = nullptr;   // navquery, navshared: the map's own, read in the head (compared)
+        bool sameQuery = false;                     // navquery: the two asks gave one pointer
+        bool threadQuery = false;                   // navquery: ... and not the map's own
+        uint32 navMade = 0;                         // navquery: queries made by the two asks
+        std::size_t threadMeshes = 0;               // navquery: meshes the thread holds a query on
+        Player const* pathSource = nullptr;         // navshared: the path's source, chosen in the head (compared only)
+        bool pathRan = false;                       // navshared: the path was calculated
+        uint32 sharedByPath = 0;                    // navshared: the shared count's rise in the calculation
+        uint32 sharedByAsk = 0;                     // navshared: ... in the one ask
     };
 
     static std::size_t IndexOf(ChunkGrid::Chunk chunk)
@@ -417,6 +445,8 @@ private:
     bool PlantFarLink(Map& map, ChunkGrid::Chunk chunk, Slice const& slice);
     bool PlantFarSearch(Map& map, ChunkGrid::Chunk chunk, Slice const& slice);
     std::string FarSeedResult(Map& map) const;
+    bool PlantNavQuery(Map& map, Slice const& slice);
+    std::string NavQuerySeedResult() const;
 
     std::vector<Slice> _slices;
     std::vector<WorldObject*> _serial;
