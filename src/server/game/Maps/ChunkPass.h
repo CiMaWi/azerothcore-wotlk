@@ -194,6 +194,10 @@ public:
     // MC12e: a raw spawn-id store getter called inside a chunk task of any map (count_chunk_phase_raw_spawn_store,
     // expected 0); the first one is logged with both maps and the task's phase and slot
     static void NoteRawSpawnStore(Map const& map);
+    // MC14: a write to one of the bot module's structures inside a chunk task (ReachCounter::BotShared, rows
+    // count_botshared_<name>); the first one per structure kept to the world thread is logged with the task
+    static void NoteBotShared(std::size_t member);
+    static constexpr std::size_t BotSharedRows = 6;  // ReachCounter::BotSharedCount, checked there
     // L2, after the transports: the queued grid loads (each with the collision tree's balance), then the queued work
     void ApplySerial(Map& map);
 
@@ -338,6 +342,7 @@ private:
         uint32 searchOutside = 0;             // grid searches reading cells outside it (MC12h)
         uint32 navQueryMade = 0;              // Detour queries made for a thread in a task (MC32)
         uint32 phaseSharedNavQuery = 0;       // the map's own query handed out in a task (MC32, expected 0)
+        std::array<uint32, BotSharedRows> botShared{};  // the bot module's structures written in a task (MC14)
     };
 
     struct GridLoad

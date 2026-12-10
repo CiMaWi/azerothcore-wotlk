@@ -423,6 +423,33 @@ void ChunkPass::NoteRawSpawnStore(Map const& map)
               map.GetId(), task->map.GetId(), task->phase, task->slot, caller ? caller - base : 0);
 }
 
+static_assert(ChunkPass::BotSharedRows == ReachCounter::BotSharedCount);
+
+void ChunkPass::NoteBotShared(std::size_t member)
+{
+    RunningTask const* const task = runningTask;
+    if (!task || member >= BotSharedRows)
+        return;
+
+    ++task->pass._counts.botShared[member];
+    if (member == ReachCounter::BotSharedContext)
+        return;
+
+    static std::array<std::atomic<bool>, BotSharedRows> logged{};
+    if (logged[member].exchange(true, std::memory_order_relaxed))
+        return;
+
+    LOG_ERROR("maps",
+              "Map {}: the bot module's structure {} (ReachCounter::BotShared) written inside a chunk task (phase {}, "
+              "slot {}); it is kept to the world thread (logged once per structure)",
+              task->map.GetId(), member, task->phase, task->slot);
+}
+
+void ReachCounter::RecordBotShared(BotShared member)
+{
+    ChunkPass::NoteBotShared(member);
+}
+
 void ChunkPass::ApplySerial(Map& map)
 {
     // No task runs now: a load or a work item here runs at once and queues nothing. The queues are taken under the
@@ -1464,8 +1491,8 @@ void ChunkPass::EndPass(Map const& map)
                   _gridLoads.size(), _work.size());
 
     // A call on every chunked pass in each row, so "0" is told apart from "no chunked pass"
-    static_assert(LightweightPerf::ChunkSearchOutside == LightweightPerf::ChunkMismatch + 23);
-    std::array<LightweightPerf::Row, 24> rows{};
+    static_assert(LightweightPerf::ChunkBotSharedContext == LightweightPerf::ChunkMismatch + 29);
+    std::array<LightweightPerf::Row, 30> rows{};
     rows[0].Add(mismatch ? 1 : 0);
     rows[1].Add(_counts.playersLeft);
     rows[2].Add(_counts.relinkTail);
@@ -1494,8 +1521,11 @@ void ChunkPass::EndPass(Map const& map)
     constexpr std::size_t searchOutside = LightweightPerf::ChunkSearchOutside - LightweightPerf::ChunkMismatch;
     constexpr std::size_t sharedNavQuery = LightweightPerf::ChunkPhaseSharedNavQuery - LightweightPerf::ChunkMismatch;
     constexpr std::size_t navQueryMade = LightweightPerf::ChunkNavQueryMade - LightweightPerf::ChunkMismatch;
+    // MC14: the bot module's structures written in a task, one row each from ChunkBotSharedAiMap on
+    constexpr std::size_t botShared = LightweightPerf::ChunkBotSharedAiMap - LightweightPerf::ChunkMismatch;
     for (std::size_t row = 17; row < rows.size(); ++row)
-        rows[row].Add(row == gridCreated      ? _counts.phaseGridCreated
+        rows[row].Add(row >= botShared        ? _counts.botShared[row - botShared]
+                      : row == gridCreated    ? _counts.phaseGridCreated
                       : row == rawSpawnStore  ? _counts.phaseRawSpawnStore
                       : row == modelDeferred  ? _counts.modelDeferred
                       : row == cellWrite      ? _counts.cellWriteOutside

@@ -218,6 +218,31 @@ inline void Shared(SharedMember member)
         RecordShared(member);
 }
 
+// map-chunks MC14: the bot module's shared structures. The first five are written only on the world thread while
+// the maps wait; a write inside a chunk task is counted (row count_botshared_<name>, expected 0) and its first one
+// logged. The last is the shared value context, which bots fill from their updates under its lock: a value built
+// inside a task is counted as a readout (the locked path ran there)
+enum BotShared : std::size_t
+{
+    BotSharedAiMap,       // PlayerbotsMgr::_playerbotsAIMap (AddPlayerbotData, RemovePlayerBotData)
+    BotSharedMgrMap,      // PlayerbotsMgr::_playerbotsMgrMap (the same)
+    BotSharedHolderBots,  // PlayerbotHolder::playerBots, a master's bots and the random bots (login, logout)
+    BotSharedPlayers,     // RandomPlayerbotMgr::players (OnPlayerLogin, OnPlayerLogout)
+    BotSharedTravelMgr,   // TravelMgr's caches (TravelMgr::Init)
+    BotSharedContext,     // SharedValueContext: a value made and calculated (getGlobalValue, under its lock)
+    BotSharedCount
+};
+
+// Out of line, called only inside a chunk task
+void RecordBotShared(BotShared member);
+
+// Off a phase: one flag test
+inline void BotSharedWrite(BotShared member)
+{
+    if (PhaseOpen())
+        RecordBotShared(member);
+}
+
 // A packet sent to a player's session while a subject updates (WorldSession::SendPacket). Row count_packet_far:
 // calls = packets to a player other than the subject, total = those to one on the task's map out of reach (Far);
 // far ones are filed with their caller and opcode like far hits

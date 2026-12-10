@@ -171,6 +171,15 @@ enum MapRow : std::size_t
     ChunkNavQueryMade,
     ChunkCellWriteOutside,
     ChunkSearchOutside,
+    // One call per chunked pass each (MC14, ReachCounter::BotShared), total = the writes inside a task to the bot
+    // module's structures kept to the world thread (expected 0), and the shared value context's values built in a
+    // task under its lock (a readout)
+    ChunkBotSharedAiMap,
+    ChunkBotSharedMgrMap,
+    ChunkBotSharedHolderBots,
+    ChunkBotSharedPlayers,
+    ChunkBotSharedTravelMgr,
+    ChunkBotSharedContext,
     // Pair counters per ReachCounter::Site (calls = lookups made while a subject updates, total = far ones)
     ReachRows,
     // Census per ReachCounter link family (calls = links seen, total = far ones, maximum = farthest far one in yd)
