@@ -40,6 +40,13 @@
       "success": "chase-destination: \\d+ passed, 0 failed"
     },
     {
+      "file": "combat-reference-selftest.cpp",
+      "includes": [
+        "src/server/game/Combat"
+      ],
+      "success": "combat-reference: \\d+ passed, 0 failed"
+    },
+    {
       "file": "move-pieces-selftest.cpp",
       "includes": [
         "src/server/game/Movement/Spline"
