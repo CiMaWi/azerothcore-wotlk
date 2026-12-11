@@ -40,6 +40,28 @@
       "success": "chase-destination: \\d+ passed, 0 failed"
     },
     {
+      "file": "straight-step-selftest.cpp",
+      "includes": [
+        "src/server/game/Movement/MovementGenerators",
+        "src/common/Navigation",
+        "deps/recastnavigation/Detour/Include"
+      ],
+      "sources": [
+        "src/common/Navigation/CornerPath.cpp",
+        "deps/recastnavigation/Detour/Source/DetourAlloc.cpp",
+        "deps/recastnavigation/Detour/Source/DetourAssert.cpp",
+        "deps/recastnavigation/Detour/Source/DetourCommon.cpp",
+        "deps/recastnavigation/Detour/Source/DetourNavMesh.cpp",
+        "deps/recastnavigation/Detour/Source/DetourNavMeshBuilder.cpp",
+        "deps/recastnavigation/Detour/Source/DetourNavMeshQuery.cpp",
+        "deps/recastnavigation/Detour/Source/DetourNode.cpp"
+      ],
+      "flags": [
+        "/O2"
+      ],
+      "success": "straight-step: \\d+ passed, 0 failed"
+    },
+    {
       "file": "combat-reference-selftest.cpp",
       "includes": [
         "src/server/game/Combat"
