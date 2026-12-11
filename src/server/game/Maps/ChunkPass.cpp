@@ -47,6 +47,7 @@
 #include "WorldSession.h"
 #include <algorithm>
 #include <atomic>
+#include <fstream>
 #include <limits>
 #include <list>
 #include <memory>
@@ -61,6 +62,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <intrin.h>
 #include <windows.h>
 #endif
 
@@ -70,6 +72,48 @@ namespace
 std::atomic<bool> handOverAll{false};
 // ".debug chunks slots", written by the console, read at each assign; 0: MapUpdate.ChunkSlots decides
 std::atomic<uint32> slotsSeam{0};
+// ".debug chunks tasklog" (MC15b), written by the console, read at each assign; a burst's passes; the file's lock
+// (four continents write one file) and whether this process wrote it already (the first write truncates)
+std::atomic<bool> taskLog{false};
+constexpr uint32 TaskLogBurst = 20;
+std::mutex taskLogMutex;
+bool taskLogOpened = false;
+
+uint64 NsOf(std::chrono::steady_clock::duration elapsed)
+{
+    return static_cast<uint64>(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
+}
+
+uint32 UsOf(uint64 ns)
+{
+    return static_cast<uint32>(std::min<uint64>((ns + 500) / 1000, std::numeric_limits<uint32>::max()));
+}
+
+// MC15b, the task log's CPU clock, as the world row's (LightweightPerf): Windows counts the thread's TSC cycles
+// (GetThreadTimes moves in scheduler ticks), scaled to time by the TSC rate over the task; none elsewhere
+bool ThreadCycles(uint64& cycles)
+{
+#ifdef _WIN32
+    ULONG64 value = 0;
+    if (!QueryThreadCycleTime(GetCurrentThread(), &value))
+        return false;
+
+    cycles = value;
+    return true;
+#else
+    (void)cycles;
+    return false;
+#endif
+}
+
+uint64 Tsc()
+{
+#ifdef _WIN32
+    return __rdtsc();
+#else
+    return 0;
+#endif
+}
 
 // MC12c: the map section rows at the start of the slot task running on this thread; the slots' buffers are the
 // pass's (ChunkPass::_slotSections, MC15a), as a helper thread's task fills one the coordinator adds at the barrier
@@ -1215,7 +1259,7 @@ void ChunkPass::BalanceCollision(Map& map)
     _counts.collisionBalance = BIHRebuildCount - before;
 }
 
-void ChunkPass::BeginAssign(uint32 chunks)
+void ChunkPass::BeginAssign(uint32 chunks, bool timed, bool recheck)
 {
     _counts = Counts();
     std::fill(_current.begin(), _current.end(), TaskTime());
@@ -1227,6 +1271,20 @@ void ChunkPass::BeginAssign(uint32 chunks)
     uint32 const seam = slotsSeam.load(std::memory_order_relaxed);
     uint32 const slots = seam ? seam : sConfigMgr->GetOption<uint32>("MapUpdate.ChunkSlots", 1, false);
     _slots = static_cast<uint8>(std::clamp<uint32>(std::max<uint32>(slots, _threads), 1, Map::MaxChunkSlots));
+    // MC15b: a burst of the task log begins on a recheck pass while the log is on and runs TaskLogBurst passes; the
+    // log switched off or another latched Chunks (a reload) ends it
+    bool const logOn = taskLog.load(std::memory_order_relaxed);
+    if (!logOn || _burstChunks != chunks)
+        _burstLeft = 0;
+    if (logOn && recheck && !_burstLeft)
+    {
+        _burstLeft = TaskLogBurst;
+        _burstChunks = chunks;
+    }
+
+    _timed = timed;
+    _running.logging = _burstLeft != 0;
+    _running.clocked = timed || _running.logging;
 }
 
 void ChunkPass::AddPlayer(Player* player)
@@ -1280,10 +1338,14 @@ void ChunkPass::RunStoredPhases(Map& map)
     int const columns = Grid::ChunksPerAxis(_offset.x);
     int const rows = Grid::ChunksPerAxis(_offset.y);
     bool const threaded = _threads > 1;
+    bool const clocked = _running.clocked;
     _running.sectionsOn = mapSectionStats.on;
     _inPhases = true;
     for (int phase = 0; phase < ChunkGrid::PhaseCount; ++phase)
     {
+        // MC15b: chunk_phase_N, the order's build to the barrier
+        std::chrono::steady_clock::time_point const phaseStart =
+            _timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
         // Grid::PhaseOf: column parity + 2 x row parity; the tasks in list order, by chunk row, then column. With
         // threads the largest go first (MC.24), so the last task to start is a short one
         _running.order.clear();
@@ -1307,6 +1369,10 @@ void ChunkPass::RunStoredPhases(Map& map)
             ChunkClaim::Sort(_running.order);
 
         _running.phase = phase;
+        // MC15b: the wake and the task starts count from here; the publish orders these writes before any claim
+        _running.woken.store(false, std::memory_order_relaxed);
+        if (clocked)
+            _running.published = std::chrono::steady_clock::now();
         std::size_t const tasks = _running.order.size();
         uint64 const sequence = _running.claims.Publish(tasks);
         // A ticket per thread beyond this one, each with a slot of its own; none without the pool
@@ -1321,11 +1387,23 @@ void ChunkPass::RunStoredPhases(Map& map)
         while (_running.claims.Claim(sequence, position))
             RunTask(map, position, threaded ? 0 : static_cast<uint8>(position % _slots), false);
 
+        // MC15b: this thread's wait from its last own task to the barrier's release, with threads only; the wake of
+        // the first ticket that claimed (Wait orders its write before this read)
+        bool const barrierTimed = clocked && threaded && tasks;
+        std::chrono::steady_clock::time_point const ownEnd =
+            barrierTimed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
         _running.claims.Wait();
+        if (barrierTimed)
+            _counts.barrierWait.Add(NsOf(std::chrono::steady_clock::now() - ownEnd));
+        if (_running.woken.load(std::memory_order_relaxed))
+            _counts.helperWake.Add(_running.wakeNs);
         if (_slots > 1)
             SlotBarrier(map);
 
         _counts.phaseChunks[phase] = static_cast<uint32>(tasks);
+        if (_timed)
+            mapSectionStats.sectionNs[MAP_SECTION_CHUNK_PHASE_0 + phase] +=
+                NsOf(std::chrono::steady_clock::now() - phaseStart);
     }
 
     _inPhases = false;
@@ -1343,12 +1421,32 @@ void ChunkPass::RunTask(Map& map, std::size_t position, uint8 slot, bool helper)
         ++_counts.helperTasks;
 
     uint32 const rebuildsBefore = BIHRebuildCount;
+    // MC15b: the task log's thread CPU time, read only while the pass logs
+    bool const logging = _running.logging;
+    uint64 cyclesStart = 0;
+    bool const cycles = logging && ThreadCycles(cyclesStart);
+    uint64 const tscStart = cycles ? Tsc() : 0;
     std::chrono::steady_clock::time_point const start = std::chrono::steady_clock::now();
     {
         RunningTask const running(*this, map, chunk, _running.phase, slot);
         _running.call(_running.task, chunk, slice);
     }
-    FinishTask(index, std::chrono::steady_clock::now() - start);
+    std::chrono::steady_clock::time_point const end = std::chrono::steady_clock::now();
+    FinishTask(index, end - start);
+    if (logging)
+    {
+        // One task per chunk in a pass: the entry is this task's alone
+        TaskTime& entry = _current[index];
+        entry.startUs = UsOf(NsOf(start - _running.published));
+        entry.phase = static_cast<uint8>(_running.phase);
+        entry.slot = slot;
+        uint64 const tscEnd = cycles ? Tsc() : 0;
+        uint64 cyclesEnd = 0;
+        if (cycles && ThreadCycles(cyclesEnd) && cyclesEnd >= cyclesStart && tscEnd > tscStart)
+            entry.cpuUs = UsOf(static_cast<uint64>(static_cast<double>(cyclesEnd - cyclesStart) *
+                                                   static_cast<double>(NsOf(end - start)) /
+                                                   static_cast<double>(tscEnd - tscStart)));
+    }
     // The coordinator counts its own over the phases (CountRebuilds)
     if (helper)
         _counts.phaseRebuilds += BIHRebuildCount - rebuildsBefore;
@@ -1368,6 +1466,12 @@ void ChunkPass::Help(Map& map, uint64 sequence, uint8 slot)
         pass._ticketsLate.fetch_add(1, std::memory_order_relaxed);
         return;
     }
+
+    // MC15b, before the claimed task's Finish (past it the coordinator may leave): the ticket claimed, and the first
+    // ticket of the phase to claim gives the phase's wake
+    ++pass._counts.ticketsClaimed;
+    if (pass._running.clocked && !pass._running.woken.exchange(true, std::memory_order_relaxed))
+        pass._running.wakeNs = NsOf(std::chrono::steady_clock::now() - pass._running.published);
 
     // The helper's own scopes for the map (design 4.2): its perf rows and its reach rows merge as the map task's when
     // they end, which touches nothing of the pass; its laps move into its slot's sections task by task. The section
@@ -1672,6 +1776,35 @@ void ChunkPass::EndPass(Map const& map)
     rows[helperTasks + 3].Add(_counts.modelMoveQueued);
     LightweightPerf::MergeMapRows(mapId, LightweightPerf::ChunkMismatch, rows.data(), rows.size());
 
+    // MC15b: the tickets that claimed a task (a call per chunked pass), then the waits: calls = waits, total and
+    // maximum in ns. A wait row without a wait is left out of a take: at one thread none has one
+    static_assert(LightweightPerf::ChunkPassMutexWait == LightweightPerf::ChunkTicketsClaimed + 4);
+    std::array<LightweightPerf::Row, 5> waits{};
+    waits[0].Add(_counts.ticketsClaimed);
+    auto const fill = [](LightweightPerf::Row& row, uint64 calls, uint64 total, uint64 maximum)
+    {
+        row.calls = calls;
+        row.total = total;
+        row.maximum = maximum;
+    };
+    fill(waits[1], _counts.barrierWait.calls, _counts.barrierWait.total, _counts.barrierWait.maximum);
+    fill(waits[2], _counts.helperWake.calls, _counts.helperWake.total, _counts.helperWake.maximum);
+    uint64 calls = 0;
+    uint64 total = 0;
+    uint64 maximum = 0;
+    _listLockWaits.Drain(calls, total, maximum);
+    fill(waits[3], calls, total, maximum);
+    _running.claims.DrainWaits(calls, total, maximum);
+    fill(waits[4], calls, total, maximum);
+    LightweightPerf::MergeMapRows(mapId, LightweightPerf::ChunkTicketsClaimed, waits.data(), waits.size());
+
+    // MC15b: a burst's pass logs its tasks
+    if (_burstLeft)
+    {
+        WriteTaskLog(mapId);
+        --_burstLeft;
+    }
+
     // MC.24: the mean over this pass's tasks, then this pass is the previous one
     if (tasks)
         _nsPerSubject = static_cast<double>(_taskNs.exchange(0, std::memory_order_relaxed)) / tasks;
@@ -1685,6 +1818,41 @@ void ChunkPass::VoidTimes()
 {
     std::fill(_previous.begin(), _previous.end(), TaskTime());
     _nsPerSubject = 0;
+    // A burst's passes follow each other: one cut by passes in list order ends
+    _burstLeft = 0;
+}
+
+void ChunkPass::CloseTail()
+{
+    if (_timed)
+        mapSectionStats.sectionNs[MAP_SECTION_CHUNK_TAIL] += NsOf(std::chrono::steady_clock::now() - _tailStart);
+}
+
+// One line per task of the pass, in chunk order; the first write of the process makes the file anew with its header
+void ChunkPass::WriteTaskLog(uint32 mapId) const
+{
+    std::string text;
+    for (std::size_t index = 0; index < _current.size(); ++index)
+    {
+        TaskTime const& time = _current[index];
+        if (!time.subjects)
+            continue;
+
+        text += Acore::StringFormat("{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n", mapId, _passes, _burstChunks,
+                                    _offset.x, _offset.y, time.phase, index % Grid::MaxChunksPerAxis,
+                                    index / Grid::MaxChunksPerAxis, time.slot, time.subjects, time.players,
+                                    time.startUs, time.us, time.cpuUs);
+    }
+
+    std::lock_guard<std::mutex> const guard(taskLogMutex);
+    std::ofstream file(sLog->GetLogsDir() + "chunk-tasks.csv", taskLogOpened ? std::ios::app : std::ios::trunc);
+    if (!file)
+        return;
+
+    if (!taskLogOpened)
+        file << "map,pass,chunks,offset_x,offset_y,phase,column,row,slot,subjects,bots,start_us,wall_us,cpu_us\n";
+    file << text;
+    taskLogOpened = true;
 }
 
 std::string ChunkPass::Status() const
@@ -1763,6 +1931,8 @@ void ChunkPass::SetSlots(uint32 slots)
 
 uint32 ChunkPass::SlotsSeam() { return slotsSeam.load(std::memory_order_relaxed); }
 
+void ChunkPass::SetTaskLog(bool on) { taskLog.store(on, std::memory_order_relaxed); }
+
 // Design 1.2: the head (H1 to H9), the phases (P-a to P-e), the tail (L1, L3 to L8, the recheck's removal as a sweep
 // in L6). The serial sections are UpdateWhole's, shared through ChunkPass's static helpers (Map.cpp).
 // MC12f (design 2.5, U1): every grid of the map with its terrain, collision and nav tiles and its 64 cells, once, in
@@ -1815,6 +1985,8 @@ void Map::FreeModelDeferred(GameObjectModel* model)
 
 void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
 {
+    // MC15b: chunk_head starts here (one clock read a pass; the pass's timing is known only after OpenPass)
+    std::chrono::steady_clock::time_point const passStart = std::chrono::steady_clock::now();
     // The pass state is made once per map, at its first chunked pass: the grids are created with it, in the head
     if (!_chunkPass)
     {
@@ -1907,7 +2079,7 @@ void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
     }
 
     // H7: every subject in the world to its slice; the slots' lists are made by the first pass with more than one slot
-    pass.BeginAssign(_chunksSwitch);
+    pass.BeginAssign(_chunksSwitch, timed, recheck);
     bool const threaded = pass.Threads() > 1;
     if (pass.Slots() > 1 && !_chunkSlotLists)
         _chunkSlotLists = std::make_unique<std::array<ChunkSlotLists, MaxChunkSlots>>();
@@ -1979,6 +2151,9 @@ void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
         lap.Lap(MAP_SECTION_DELAYED_VISIBILITY);
     };
     WallClock::time_point const phasesStart = wallStart();
+    // MC15b: chunk_head, from the top of the pass to the phases
+    if (timed)
+        mapSectionStats.sectionNs[MAP_SECTION_CHUNK_HEAD] += NsOf(phasesStart - passStart);
     uint32 const rebuildsBefore = BIHRebuildCount;
     pass.RunPhases(*this, task);
     // The tasks lapped their own clocks: the pass's starts again, so the serial slice's lap holds the slice alone
@@ -1988,7 +2163,11 @@ void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
     ApplyChunkSlotStores();
     // MC12g: and with the collision models the tasks released freed
     pass.FreeDeferredModels(*this);
-    wallEnd(MAP_SECTION_CHUNK_PHASES, phasesStart);
+    // MC15b: chunk_tail runs from the end of chunk_phases to the section stats' send (ClosePass)
+    WallClock::time_point const tailStart = wallStart();
+    if (timed)
+        mapSectionStats.sectionNs[MAP_SECTION_CHUNK_PHASES] += NsOf(tailStart - phasesStart);
+    pass.OpenTail(tailStart);
     uint32 const phaseRebuilds = BIHRebuildCount - rebuildsBefore;
 
     // L1: the serial slice, transports after their passengers (MC.8)

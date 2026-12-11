@@ -102,13 +102,19 @@ public:
             { "shared",         HandleDebugReachSharedCommand,         rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "test",           HandleDebugReachTestCommand,           rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes}
         };
+        static ChatCommandTable debugChunksTaskLogCommandTable =
+        {
+            { "on",             HandleDebugChunksTaskLogOnCommand,     rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "off",            HandleDebugChunksTaskLogOffCommand,    rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes}
+        };
         static ChatCommandTable debugChunksCommandTable =
         {
             { "status",         HandleDebugChunksStatusCommand,        rbac::RBAC_PERM_COMMAND_DEBUG_INFO,     Console::Yes},
             { "tasks",          HandleDebugChunksTasksCommand,         rbac::RBAC_PERM_COMMAND_DEBUG_INFO,     Console::Yes},
             { "handover",       HandleDebugChunksHandoverCommand,      rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "slots",          HandleDebugChunksSlotsCommand,         rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
-            { "seed",           HandleDebugChunksSeedCommand,          rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes}
+            { "seed",           HandleDebugChunksSeedCommand,          rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "tasklog",        debugChunksTaskLogCommandTable }
         };
         static ChatCommandTable debugCommandTable =
         {
@@ -1302,6 +1308,23 @@ public:
 
         ChunkPass::SetHandOverAll(mode == "all");
         handler->PSendSysMessage("chunks handover: {}", mode);
+        return true;
+    }
+
+    // MC15b: while on, each continent appends the 20 chunked passes from each recheck pass on (every 30 s), one line
+    // per task, to chunk-tasks.csv in the logs folder; the process's first write makes the file anew. Off, the start,
+    // the file is not opened
+    static bool HandleDebugChunksTaskLogOnCommand(ChatHandler* handler)
+    {
+        ChunkPass::SetTaskLog(true);
+        handler->SendSysMessage("chunks tasklog: on");
+        return true;
+    }
+
+    static bool HandleDebugChunksTaskLogOffCommand(ChatHandler* handler)
+    {
+        ChunkPass::SetTaskLog(false);
+        handler->SendSysMessage("chunks tasklog: off");
         return true;
     }
 

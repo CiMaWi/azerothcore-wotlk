@@ -96,7 +96,9 @@ Map::ListGuard::ListGuard(Map const& map, std::source_location const& site) : _m
             return;
     }
 
-    map._listLock.lock();
+    // MC15b: a contended take is timed into the pass's count; a map without a chunked pass yet counts none
+    ChunkPass* const pass = map._chunkPass.get();
+    ChunkClaim::LockCounted(map._listLock, pass ? &pass->ListLockWaits() : nullptr);
     _locked = true;
     listLockHolder = &map;
 }
@@ -910,6 +912,9 @@ void ChunkPass::ClosePass(Map& map, uint32 t_diff, uint32 players, bool chunked,
                  METRIC_TAG("map_id", std::to_string(map.GetId())),
                  METRIC_TAG("map_instanceid", std::to_string(map.GetInstanceId())));
 
+    // MC15b: chunk_tail ends before the send
+    if (chunked)
+        map._chunkPass->CloseTail();
     SendMapSectionStats(map.GetId(), players, chunked);
 }
 

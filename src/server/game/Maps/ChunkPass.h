@@ -24,6 +24,7 @@
 #include "GridDefines.h"
 #include "MapSectionStats.h"
 #include "ObjectGuid.h"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -92,6 +93,12 @@ public:
         uint32 us = 0;        // the task's time, P-a to P-e
         uint32 subjects = 0;  // its slice: bot players and listed objects
         uint32 players = 0;   // of them bot players
+        // MC15b, while the pass logs its tasks: the task's start after its phase's publish, its thread CPU time (us;
+        // 0 off Windows), its phase and slot
+        uint32 startUs = 0;
+        uint32 cpuUs = 0;
+        uint8 phase = 0;
+        uint8 slot = 0;
     };
 
     // H4: the pass that rechecks the update list (every 30 s) is the perf sample, and the census rides the sample
@@ -137,8 +144,10 @@ public:
     void ChooseOffset();
 
     // The assign: each player and each listed object in the world, once; each slice's size goes into the current
-    // task table. chunks: the map's MapUpdate.Chunks, read at the start of its update, gives the pass's threads
-    void BeginAssign(uint32 chunks);
+    // task table. chunks: the map's MapUpdate.Chunks, read at the start of its update, gives the pass's threads;
+    // timed: the pass's section clock runs (OpenPass); recheck: the pass rechecks the update list, where a burst of
+    // the task log begins (MC15b)
+    void BeginAssign(uint32 chunks, bool timed, bool recheck);
     void AddPlayer(Player* player);
     void AddObject(WorldObject* object);
 
@@ -324,6 +333,13 @@ public:
     // each map reads it at its next assign. SlotsSeam is the value set, 0 for none
     static void SetSlots(uint32 slots);
     static uint32 SlotsSeam();
+    // ".debug chunks tasklog on|off" (MC15b): while on, each continent logs the 20 chunked passes from each recheck
+    // pass on, one line per task, to chunk-tasks.csv in the logs folder; off, the start, no file is opened
+    static void SetTaskLog(bool on);
+    // MC15b: the end of chunk_phases, where chunk_tail starts (ClosePass ends it)
+    void OpenTail(std::chrono::steady_clock::time_point start) { _tailStart = start; }
+    // MC15b: the contended takes of the map's list lock (Map::ListGuard)
+    ChunkClaim::WaitCount& ListLockWaits() { return _listLockWaits; }
 
     // UpdateWhole's serial sections, which the chunk order shares: defined in Map.cpp beside UpdateWhole, so an
     // upstream change to them lands in one place. As Map's friend they reach its private members without Map.h.
@@ -336,6 +352,21 @@ public:
     static void ClosePass(Map& map, uint32 t_diff, uint32 players, bool chunked, MapSectionClock& clock);
 
 private:
+    // MC15b: a wait the map's thread timed (calls = waits, total and maximum in ns)
+    struct WaitSum
+    {
+        uint32 calls = 0;
+        uint64 total = 0;
+        uint64 maximum = 0;
+
+        void Add(uint64 ns)
+        {
+            ++calls;
+            total += ns;
+            maximum = std::max(maximum, ns);
+        }
+    };
+
     // A count the tasks of a phase add to from several threads (MC15a): relaxed adds, read once the barrier passed.
     // Copied and reset with the pass's counts
     class TaskCount
@@ -401,6 +432,9 @@ private:
         uint32 tickets = 0;                                // help tickets pushed (MC15a)
         uint32 ticketsLate = 0;                            // tickets that claimed nothing, as EndPass took them
         TaskCount modelMoveQueued;                         // model moves left to the tail (DefersModelMove)
+        TaskCount ticketsClaimed;                          // tickets whose first claim took a task (MC15b)
+        WaitSum barrierWait;  // per phase with tasks and threads: the end of this thread's last task to the barrier
+        WaitSum helperWake;   // per phase a ticket claimed in: the publish to the first ticket's claim
     };
 
     // MC15a, the phase the tasks run in: its claims, its tasks in claim order, and what a helper needs to run one.
@@ -414,6 +448,14 @@ private:
         bool sectionsOn = false;  // the map's section stats count blocks (metrics on): a helper's count them too
         void (*call)(void const* task, ChunkGrid::Chunk chunk, Slice const& slice) = nullptr;
         void const* task = nullptr;
+        // MC15b: the pass logs its tasks; it reads clocks for its breakdown (timed or logging, else none); the
+        // phase's publish; whether a ticket claimed in the phase, and the wake of the first that did (written by that
+        // ticket before its task's Finish, read after the barrier)
+        bool logging = false;
+        bool clocked = false;
+        std::chrono::steady_clock::time_point published;
+        std::atomic<bool> woken{false};
+        uint64 wakeNs = 0;
     };
 
     struct GridLoad
@@ -499,6 +541,9 @@ private:
     // One claimed task: its position in the phase's claim order, in the slot of the thread that claimed it
     void RunTask(Map& map, std::size_t position, uint8 slot, bool helper);
     void FinishTask(std::size_t index, std::chrono::steady_clock::duration elapsed);
+    // MC15b, in ClosePass: chunk_tail ends; in EndPass while a burst runs: this pass's task lines to chunk-tasks.csv
+    void CloseTail();
+    void WriteTaskLog(uint32 mapId) const;
     template <class T>
     bool RelinksOutside(Map const& map, T const& obj, ChunkGrid::Chunk chunk) const;
     template <class T>
@@ -556,6 +601,13 @@ private:
     // since the last EndPass; the slots that ran a task in this pass (a bit each) and in the last one
     static constexpr uint8 MaxSlots = 16;  // Map::MaxChunkSlots, checked in ChunkPass.cpp
     PhaseState _running;
+    // MC15b: the list lock's contended takes; the pass's section clock runs; where its tail began; the passes the
+    // task log's burst has left and the Chunks it latched
+    ChunkClaim::WaitCount _listLockWaits;
+    bool _timed = false;
+    std::chrono::steady_clock::time_point _tailStart;
+    uint32 _burstLeft = 0;
+    uint32 _burstChunks = 0;
     std::array<MapSectionStats, MaxSlots> _slotSections{};
     std::atomic<uint32> _ticketsLate{0};
     std::atomic<uint32> _slotsRan{0};

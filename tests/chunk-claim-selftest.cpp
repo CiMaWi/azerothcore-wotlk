@@ -6,10 +6,12 @@
 // Offline selftest of a chunked phase's claims (src/server/game/Maps/ChunkClaim.h; map-chunks MC15a, MC.24): the
 // claim key and order, the threads and help tickets the switch gives, the sequence rule (a ticket that comes after its
 // phase claims nothing, a claim after the phase's last task returns none) and, on real threads, every task claimed
-// exactly once with the barrier released only after the last one ended. Run by the hub's tools/selftests.js
+// exactly once with the barrier released only after the last one ended; the counted lock (MC15b) times a contended
+// take only. Run by the hub's tools/selftests.js
 // (tests/selftests.json).
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <iostream>
 #include <memory>
@@ -175,6 +177,51 @@ void Threads()
     Check(!lateClaims.load(), "threads: a ticket of the previous phase claimed nothing");
     std::cout << "chunk-claim: " << Phases << " phases on " << Helpers + 1 << " threads\n";
 }
+// MC15b: a free take is not counted; a take the other thread holds for 20 ms is one wait of about that long; a drain
+// empties the count; no count given: still locked, nothing counted
+void Waits()
+{
+    std::mutex mutex;
+    ChunkClaim::WaitCount waits;
+    ChunkClaim::LockCounted(mutex, &waits);
+    mutex.unlock();
+    std::uint64_t calls = 0;
+    std::uint64_t total = 0;
+    std::uint64_t maximum = 0;
+    waits.Drain(calls, total, maximum);
+    Check(!calls && !total && !maximum, "waits: a free take is not counted");
+
+    std::atomic<bool> held{false};
+    std::thread holder([&]()
+    {
+        mutex.lock();
+        held.store(true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        mutex.unlock();
+    });
+    while (!held.load())
+        std::this_thread::yield();
+    ChunkClaim::LockCounted(mutex, &waits);
+    mutex.unlock();
+    holder.join();
+    waits.Drain(calls, total, maximum);
+    Check(calls == 1, "waits: a held take is one wait (" + std::to_string(calls) + ")");
+    Check(total >= 5000000 && maximum == total, "waits: the wait's time (" + std::to_string(total) + " ns)");
+    waits.Drain(calls, total, maximum);
+    Check(!calls && !total && !maximum, "waits: a drain empties the count");
+
+    ChunkClaim::LockCounted(mutex, nullptr);
+    bool taken = false;
+    std::thread probe([&]()
+    {
+        taken = !mutex.try_lock();
+        if (!taken)
+            mutex.unlock();
+    });
+    probe.join();
+    mutex.unlock();
+    Check(taken, "waits: without a count the mutex is still taken");
+}
 }  // namespace
 
 int main()
@@ -184,6 +231,7 @@ int main()
     Counts();
     Sequence();
     Threads();
+    Waits();
     std::cout << "chunk-claim: " << passed << " passed, " << failed << " failed\n";
     return failed ? 1 : 0;
 }
