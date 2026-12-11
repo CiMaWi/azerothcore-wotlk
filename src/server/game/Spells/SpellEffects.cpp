@@ -805,6 +805,17 @@ void Spell::EffectDummy(SpellEffIndex effIndex)
     }
 }
 
+namespace
+{
+    // Whether a trigger has a destination to give its triggered spell (map-chunks MC15f): its own, or one its explicit
+    // targets dropped (RemoveDst clears the flag only; a scripted cast at a position whose spell targets a unit relies
+    // on the kept one). A trigger that never had one holds the default, the map's origin, as in HasDstChannel
+    bool HasDstToGive(SpellCastTargets const& targets)
+    {
+        return targets.HasDst() || targets.GetDstPos()->GetExactDist(0.0f, 0.0f, 0.0f) > 0.001f;
+    }
+}
+
 void Spell::EffectTriggerSpell(SpellEffIndex effIndex)
 {
     if (effectHandleMode != SPELL_EFFECT_HANDLE_LAUNCH_TARGET
@@ -950,7 +961,7 @@ void Spell::EffectTriggerSpell(SpellEffIndex effIndex)
         {
             // A triggered spell that needs a destination its trigger lacks has nowhere to land: it is not cast. Cast
             // without one it would land on its unit target, where the trigger never aimed (map-chunks MC15f)
-            if (!m_targets.HasDst())
+            if (!HasDstToGive(m_targets))
                 return;
 
             targets.SetDst(m_targets);
@@ -1022,7 +1033,7 @@ void Spell::EffectTriggerMissileSpell(SpellEffIndex effIndex)
         {
             // A triggered spell that needs a destination its trigger lacks has nowhere to land: it is not cast. Cast
             // without one it would land on its unit target, where the trigger never aimed (map-chunks MC15f)
-            if (!m_targets.HasDst())
+            if (!HasDstToGive(m_targets))
                 return;
 
             targets.SetDst(m_targets);
