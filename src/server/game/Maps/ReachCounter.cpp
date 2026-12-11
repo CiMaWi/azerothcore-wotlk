@@ -24,6 +24,7 @@
 #include "Creature.h"
 #include "CreatureGroups.h"
 #include "DynamicObject.h"
+#include "GameTime.h"
 #include "GridDefines.h"
 #include "Group.h"
 #include "GroupReference.h"
@@ -36,7 +37,10 @@
 #include "ObjectAccessor.h"
 #include "Opcodes.h"
 #include "Player.h"
+#include "ReachTrace.h"
+#include "Spell.h"
 #include "SpellAuras.h"
+#include "SpellInfo.h"
 #include "StringFormat.h"
 #include "TemporarySummon.h"
 #include "ThreatManager.h"
@@ -245,6 +249,58 @@ struct SlotRows
 
 thread_local SlotRows slotTaskStart;
 thread_local std::array<SlotRows, Map::MaxChunkSlots> slotRows;
+
+// MC15e: each open subject scope's subject as it entered (index = the task's depth then), so an outside search names
+// where its subject started its update and the outermost subject (the task's own) whose update led to it
+struct Entered
+{
+    WorldObject const* subject = nullptr;
+    std::uint64_t guid = 0;
+    std::uint8_t type = 0;
+    std::uint32_t entry = 0;
+    float x = 0.0f;
+    float y = 0.0f;
+};
+
+constexpr std::size_t EnteredDepth = 16;
+thread_local std::array<Entered, EnteredDepth> entered;
+
+// One search or cell write outside its task's widened area, with its task, subjects, mark and a deep stack; written
+// by the caller report to logs/reach-outside.tsv
+constexpr std::size_t OutsideFrames = 32;
+constexpr std::size_t MaxOutside = 2000;
+
+struct Outside
+{
+    std::uint64_t gameMs = 0;
+    std::uint32_t mapId = 0;
+    std::size_t site = 0;
+    int column = 0;
+    int row = 0;
+    int phase = 0;
+    int slot = 0;
+    ChunkGrid::Span x{};
+    ChunkGrid::Span y{};
+    int lowX = 0;
+    int highX = 0;
+    int lowY = 0;
+    int highY = 0;
+    int beyond = 0;
+    std::uint32_t depth = 0;
+    Entered subject;
+    bool subjectEntered = false;
+    float nowX = 0.0f;
+    float nowY = 0.0f;
+    bool insideNow = false;
+    Entered outer;
+    bool hasNote = false;
+    ReachTrace::Note note{};
+    std::array<std::uintptr_t, OutsideFrames> frames{};
+};
+
+std::mutex outsideMutex;
+std::vector<Outside> outsides;
+std::uint64_t outsideLost = 0;
 
 // Module families and walkers: written at module init before the first map update, published by the counts; read
 // by the census and the snapshot
@@ -479,10 +535,77 @@ bool PhaseScope::Enter()
 
 void PhaseScope::Leave(bool previous) { phaseOpen = previous; }
 
+// MC15e: the outside record of FileOutside (the area in search cells), kept while there is room
+static void KeepOutside(Map const& map, Buffer const& task, std::size_t site, ChunkGrid::Span const& x,
+                        ChunkGrid::Span const& y, CellArea const& area, int beyond)
+{
+    Outside record;
+#ifdef _WIN32
+    void* raw[OutsideFrames] = {};
+    USHORT const captured = CaptureStackBackTrace(1, static_cast<DWORD>(OutsideFrames), raw, nullptr);
+    for (USHORT i = 0; i < captured; ++i)
+        record.frames[i] = reinterpret_cast<std::uintptr_t>(raw[i]);
+#endif
+    record.gameMs = static_cast<std::uint64_t>(GameTime::GetGameTimeMS().count());
+    record.mapId = task.mapId;
+    record.site = site;
+    if (ChunkPass::RunningTask const* running = ChunkPass::TaskOn(map))
+    {
+        record.column = running->chunk.column;
+        record.row = running->chunk.row;
+        record.phase = running->phase;
+        record.slot = running->slot;
+    }
+    record.x = x;
+    record.y = y;
+    record.lowX = std::min<int>(area.low_bound.x_coord, area.high_bound.x_coord);
+    record.highX = std::max<int>(area.low_bound.x_coord, area.high_bound.x_coord);
+    record.lowY = std::min<int>(area.low_bound.y_coord, area.high_bound.y_coord);
+    record.highY = std::max<int>(area.low_bound.y_coord, area.high_bound.y_coord);
+    record.beyond = beyond;
+    record.depth = task.depth;
+
+    std::size_t const levels = std::min<std::size_t>(task.depth, EnteredDepth);
+    if (levels)
+        record.outer = entered[0];
+    if (WorldObject const* const subject = currentSubject)
+    {
+        record.subject.subject = subject;
+        record.subject.guid = subject->GetGUID().GetRawValue();
+        record.subject.type = static_cast<std::uint8_t>(subject->GetTypeId());
+        record.subject.entry = subject->GetEntry();
+        record.nowX = subject->GetPositionX();
+        record.nowY = subject->GetPositionY();
+        CellCoord const cell = Acore::ComputeCellCoord(record.nowX, record.nowY);
+        record.insideNow = x.Contains(static_cast<int>(cell.x_coord)) && y.Contains(static_cast<int>(cell.y_coord));
+        for (std::size_t level = levels; level-- > 0;)
+        {
+            if (entered[level].subject != subject)
+                continue;
+            record.subject.x = entered[level].x;
+            record.subject.y = entered[level].y;
+            record.subjectEntered = true;
+            break;
+        }
+    }
+    if (ReachTrace::Note const* const note = ReachTrace::current)
+    {
+        record.hasNote = true;
+        record.note = *note;
+    }
+
+    std::lock_guard<std::mutex> guard(outsideMutex);
+    if (outsides.size() < MaxOutside)
+        outsides.push_back(record);
+    else
+        ++outsideLost;
+}
+
 // A cell write or search area outside the widened area: filed with its code location (the frames), not fatal;
 // beyond = the farthest cell's distance past the area. Counted only with the reach counter on, on a map thread inside
 // a task scope
-static void FileOutside(Map const& map, std::size_t site, int beyond)
+static void FileOutside(Map const& map, std::size_t site, ChunkGrid::Span const& x, ChunkGrid::Span const& y,
+                        CellArea const& area, int beyond)
 {
     Buffer* const task = currentTask;
     if (!task || task->map != &map)
@@ -499,7 +622,13 @@ static void FileOutside(Map const& map, std::size_t site, int beyond)
     hit.count = 1;
     hit.maximum = static_cast<float>(beyond);
     hit.mapId = task->mapId;
+    if (WorldObject const* const subject = currentSubject)
+    {
+        hit.subjectType = static_cast<std::uint8_t>(subject->GetTypeId());
+        hit.subjectEntry = subject->GetEntry();
+    }
     File(*task, hit);
+    KeepOutside(map, *task, site, x, y, area, beyond);
     if (site == SiteCellWrite)
         ChunkPass::NoteCellWriteOutside(map);
     else
@@ -521,7 +650,9 @@ void RecordCellWrite(Map const& map, int cellX, int cellY)
     if (!map.GetRunningChunkArea(x, y) || (x.Contains(cellX) && y.Contains(cellY)))
         return;
 
-    FileOutside(map, SiteCellWrite, std::max(Beyond(x, cellX, cellX), Beyond(y, cellY, cellY)));
+    CellCoord const cell(static_cast<uint32>(cellX), static_cast<uint32>(cellY));
+    FileOutside(map, SiteCellWrite, x, y, CellArea(cell, cell),
+                std::max(Beyond(x, cellX, cellX), Beyond(y, cellY, cellY)));
 }
 
 void RecordSearchArea(Map const& map, CellArea const& area)
@@ -541,7 +672,7 @@ void RecordSearchArea(Map const& map, CellArea const& area)
     if (lowX >= x.lo && highX <= x.hi && lowY >= y.lo && highY <= y.hi)
         return;
 
-    FileOutside(map, SiteSearchOutside, std::max(Beyond(x, lowX, highX), Beyond(y, lowY, highY)));
+    FileOutside(map, SiteSearchOutside, x, y, area, std::max(Beyond(x, lowX, highX), Beyond(y, lowY, highY)));
 }
 
 void Configure(bool on)
@@ -849,6 +980,21 @@ bool Scope::Enter(WorldObject const* subject, WorldObject const*& previous)
     currentSubject = subject;
     // While sampling, the outermost scope times its subject under the search cell it starts in; inner ones add nothing
     Buffer* const task = currentTask;
+    if (task->depth < EnteredDepth)
+    {
+        Entered& level = entered[task->depth];
+        level.subject = subject;
+        if (subject)
+        {
+            level.guid = subject->GetGUID().GetRawValue();
+            level.type = static_cast<std::uint8_t>(subject->GetTypeId());
+            level.entry = subject->GetEntry();
+            level.x = subject->GetPositionX();
+            level.y = subject->GetPositionY();
+        }
+        else
+            level = Entered();
+    }
     if (!task->depth++ && task->sampling && subject)
     {
         CellCoord const cell = Acore::ComputeCellCoord(subject->GetPositionX(), subject->GetPositionY());
@@ -1105,12 +1251,83 @@ void Reset()
     totalPacketsFar = 0;
     lostHits = 0;
 
+    {
+        std::lock_guard<std::mutex> outsideGuard(outsideMutex);
+        outsides.clear();
+        outsideLost = 0;
+    }
+
     // chunk-times.csv starts over with the next sampled pass
     std::lock_guard<std::mutex> cellsGuard(cellsMutex);
     cellsFileOpened = false;
     cellPasses.clear();
     cellPassesWritten = 0;
     cellClamps = 0;
+}
+
+// MC15e: the outside records, one line each, every frame resolved (wrappers kept), innermost first
+static std::string WriteOutside(std::string const& path)
+{
+    std::vector<Outside> records;
+    std::uint64_t lost = 0;
+    {
+        std::lock_guard<std::mutex> guard(outsideMutex);
+        records = outsides;
+        lost = outsideLost;
+    }
+
+    std::ofstream file(path, std::ios::trunc);
+    if (!file)
+        return Acore::StringFormat("reach: could not write {}", path);
+
+    file << "game_ms\tmap\tsite\tchunk\tphase\tslot\twidened_x\twidened_y\tarea_x\tarea_y\tbeyond\tdepth"
+            "\tsubject\tsubject_entered_xy\tsubject_now_xy\tinside_now\touter\touter_entered_xy"
+            "\tnote_kind\tspell\taura_spell\ttriggered\tref_type\treason\ttarget_mask\ttargets\tsrc_xy\tdst_xy"
+            "\tunit_target\toriginal_caster\tobject\tobject_xy\towner\tcentre_xy\tradius\tframes\n";
+    auto const guid = [](std::uint64_t raw) { return raw ? ObjectGuid(raw).ToString() : std::string("-"); };
+    auto const point = [](float x, float y) { return Acore::StringFormat("{:.1f},{:.1f}", x, y); };
+    Resolver resolver;
+    for (Outside const& record : records)
+    {
+        std::string frames;
+        for (std::uintptr_t address : record.frames)
+        {
+            if (!address)
+                break;
+            if (!frames.empty())
+                frames += " < ";
+            frames += resolver.Resolve(address).text;
+        }
+
+        file << record.gameMs << '\t' << record.mapId << '\t' << SiteName(record.site) << '\t' << record.column << ','
+             << record.row << '\t' << record.phase << '\t' << record.slot << '\t' << record.x.lo << '-' << record.x.hi
+             << '\t' << record.y.lo << '-' << record.y.hi << '\t' << record.lowX << '-' << record.highX << '\t'
+             << record.lowY << '-' << record.highY << '\t' << record.beyond << '\t' << record.depth << '\t'
+             << guid(record.subject.guid) << '\t'
+             << (record.subjectEntered ? point(record.subject.x, record.subject.y) : std::string("-")) << '\t'
+             << point(record.nowX, record.nowY) << '\t' << (record.insideNow ? 1 : 0) << '\t' << guid(record.outer.guid)
+             << '\t' << point(record.outer.x, record.outer.y) << '\t';
+        if (record.hasNote)
+        {
+            ReachTrace::Note const& note = record.note;
+            std::string targets;
+            for (std::uint8_t target : note.targets)
+                targets += Acore::StringFormat("{}{}", targets.empty() ? "" : "/", target);
+            file << (note.kind == ReachTrace::Kind::SpellArea ? "spell_area" : "visibility") << '\t' << note.spellId
+                 << '\t' << note.auraSpellId << '\t' << static_cast<int>(note.triggered) << '\t'
+                 << static_cast<int>(note.referenceType) << '\t' << static_cast<int>(note.searchReason) << '\t'
+                 << Acore::StringFormat("0x{:x}", note.targetMask) << '\t' << targets << '\t'
+                 << (note.hasSrc ? point(note.srcX, note.srcY) : std::string("-")) << '\t'
+                 << (note.hasDst ? point(note.dstX, note.dstY) : std::string("-")) << '\t' << guid(note.unitTarget)
+                 << '\t' << guid(note.originalCaster) << '\t' << guid(note.objectGuid) << '\t'
+                 << point(note.objectX, note.objectY) << '\t' << guid(note.owner) << '\t'
+                 << point(note.centreX, note.centreY) << '\t' << Acore::StringFormat("{:.1f}", note.radius) << '\t';
+        }
+        else
+            file << "-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t";
+        file << frames << '\n';
+    }
+    return Acore::StringFormat("reach: {} outside records written to {} ({} not kept)", records.size(), path, lost);
 }
 
 std::vector<std::string> Report(std::size_t top, std::string const& tsvPath)
@@ -1199,6 +1416,7 @@ std::vector<std::string> Report(std::size_t top, std::string const& tsvPath)
     }
     lines.push_back(tsv ? Acore::StringFormat("reach: table written to {}", tsvPath)
                         : Acore::StringFormat("reach: could not write {}", tsvPath));
+    lines.push_back(WriteOutside(tsvPath.substr(0, tsvPath.find_last_of("\\/") + 1) + "reach-outside.tsv"));
     {
         std::lock_guard<std::mutex> guard(cellsMutex);
         lines.push_back(Acore::StringFormat("reach: chunk-times.csv {} sampled passes, {} clamped, sample {}",
@@ -1208,3 +1426,82 @@ std::vector<std::string> Report(std::size_t top, std::string const& tsvPath)
     return lines;
 }
 }  // namespace ReachCounter
+
+namespace ReachTrace
+{
+thread_local Note const* current = nullptr;
+
+namespace
+{
+void FillObject(Note& note, WorldObject const& object)
+{
+    note.objectType = static_cast<std::uint8_t>(object.GetTypeId());
+    note.objectEntry = object.GetEntry();
+    note.objectGuid = object.GetGUID().GetRawValue();
+    note.objectX = object.GetPositionX();
+    note.objectY = object.GetPositionY();
+    Unit const* const unit = object.ToUnit();
+    note.owner = unit ? unit->GetOwnerGUID().GetRawValue() : 0;
+}
+}  // namespace
+
+bool Mark::BeginSpell(Spell const& spell, Position const* centre, float radius, std::uint8_t searchReason,
+                      std::uint8_t referenceType)
+{
+    _note = Note();
+    _note.kind = Kind::SpellArea;
+    SpellInfo const* const info = spell.GetSpellInfo();
+    _note.spellId = info ? info->Id : 0;
+    SpellInfo const* const aura = spell.GetTriggeredByAuraSpellInfo();
+    _note.auraSpellId = aura ? aura->Id : 0;
+    _note.referenceType = referenceType;
+    _note.searchReason = searchReason;
+    _note.triggered = spell.IsTriggered() ? 1 : 0;
+    _note.targetMask = spell.m_targets.GetTargetMask();
+    if (info)
+        for (std::size_t effect = 0; effect < MAX_SPELL_EFFECTS; ++effect)
+        {
+            _note.targets[effect * 2] = static_cast<std::uint8_t>(info->Effects[effect].TargetA.GetTarget());
+            _note.targets[effect * 2 + 1] = static_cast<std::uint8_t>(info->Effects[effect].TargetB.GetTarget());
+        }
+    _note.hasSrc = spell.m_targets.HasSrc();
+    _note.hasDst = spell.m_targets.HasDst();
+    if (_note.hasSrc)
+    {
+        _note.srcX = spell.m_targets.GetSrcPos()->GetPositionX();
+        _note.srcY = spell.m_targets.GetSrcPos()->GetPositionY();
+    }
+    if (_note.hasDst)
+    {
+        _note.dstX = spell.m_targets.GetDstPos()->GetPositionX();
+        _note.dstY = spell.m_targets.GetDstPos()->GetPositionY();
+    }
+    _note.unitTarget = spell.m_targets.GetUnitTargetGUID().GetRawValue();
+    Unit const* const original = spell.GetOriginalCaster();
+    _note.originalCaster = original ? original->GetGUID().GetRawValue() : 0;
+    if (WorldObject const* const caster = spell.GetCaster())
+        FillObject(_note, *caster);
+    if (centre)
+    {
+        _note.centreX = centre->GetPositionX();
+        _note.centreY = centre->GetPositionY();
+    }
+    _note.radius = radius;
+    _previous = current;
+    current = &_note;
+    return true;
+}
+
+bool Mark::BeginObject(WorldObject const& object, float radius)
+{
+    _note = Note();
+    _note.kind = Kind::Visibility;
+    FillObject(_note, object);
+    _note.centreX = object.GetPositionX();
+    _note.centreY = object.GetPositionY();
+    _note.radius = radius;
+    _previous = current;
+    current = &_note;
+    return true;
+}
+}  // namespace ReachTrace

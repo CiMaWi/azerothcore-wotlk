@@ -37,6 +37,7 @@
 #include "OutdoorPvPMgr.h"
 #include "Physics.h"
 #include "Player.h"
+#include "ReachTrace.h"
 #include "ReputationMgr.h"
 #include "ScriptMgr.h"
 #include "SharedDefines.h"
@@ -3122,6 +3123,8 @@ void WorldObject::DestroyForVisiblePlayers()
 void WorldObject::UpdateObjectVisibility(bool /*forced*/, bool /*fromUpdate*/)
 {
     //updates object's visibility for nearby players
+    // Map-chunks MC15e: names this object at a search outside its chunk task's area
+    ReachTrace::Mark mark(*this, GetVisibilityRange());
     Acore::VisibleChangesNotifier notifier(*this);
     Cell::VisitObjects(this, notifier, GetVisibilityRange());
 }
