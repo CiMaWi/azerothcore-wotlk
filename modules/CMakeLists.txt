@@ -304,10 +304,46 @@ target_link_libraries(modules
   PUBLIC
     game-interface)
 
-target_include_directories(modules
-  PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}
-    ${PUBLIC_INCLUDES})
+if (MSVC AND CMAKE_GENERATOR MATCHES "Ninja")
+  # Ninja recompiles every object whose command line changed, so a new or removed source folder of one module would
+  # recompile all modules. The folders therefore go into a response file, which is no dependency: the objects that use
+  # a folder's headers are rebuilt through their recorded headers. Only a header name that two folders hold could
+  # resolve differently without a rebuild, so those names (with their folders, in order) stay on the command line as a
+  # hash.
+  set(MODULE_INCLUDES_FILE "${CMAKE_CURRENT_BINARY_DIR}/module_includes.rsp")
+  set(MODULE_INCLUDES_TEXT "")
+  set(MODULE_SHARED_HEADERS "")
+  set(MODULE_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR} ${PUBLIC_INCLUDES})
+  list(FILTER MODULE_INCLUDE_DIRS EXCLUDE REGEX "\\$<")
+  foreach(INCLUDE_DIR ${MODULE_INCLUDE_DIRS})
+    string(APPEND MODULE_INCLUDES_TEXT "-I\"${INCLUDE_DIR}\"\n")
+    file(GLOB INCLUDE_DIR_HEADERS RELATIVE ${INCLUDE_DIR} ${INCLUDE_DIR}/*.h ${INCLUDE_DIR}/*.hh ${INCLUDE_DIR}/*.hpp)
+    foreach(HEADER ${INCLUDE_DIR_HEADERS})
+      string(TOLOWER ${HEADER} HEADER)
+      if (DEFINED MODULE_HEADER_DIR_${HEADER})
+        string(APPEND MODULE_SHARED_HEADERS "${HEADER}:${MODULE_HEADER_DIR_${HEADER}}:${INCLUDE_DIR};")
+      else()
+        set(MODULE_HEADER_DIR_${HEADER} ${INCLUDE_DIR})
+      endif()
+    endforeach()
+  endforeach()
+  file(WRITE ${MODULE_INCLUDES_FILE} "${MODULE_INCLUDES_TEXT}")
+  string(MD5 MODULE_SHARED_HEADERS_HASH "${MODULE_SHARED_HEADERS}")
+
+  target_compile_options(modules
+    PUBLIC
+      $<$<COMPILE_LANGUAGE:C,CXX>:@${MODULE_INCLUDES_FILE}>
+      $<$<COMPILE_LANGUAGE:C,CXX>:-DAC_MODULE_SHARED_HEADERS=${MODULE_SHARED_HEADERS_HASH}>)
+
+  if (LUALIB_INCLUDE_DIRS)
+    target_include_directories(modules PUBLIC ${LUALIB_INCLUDE_DIRS})
+  endif()
+else()
+  target_include_directories(modules
+    PUBLIC
+      ${CMAKE_CURRENT_SOURCE_DIR}
+      ${PUBLIC_INCLUDES})
+endif()
 
 # Enables Devs to Include a cmake file in their module that will get run inline with the config.
 foreach(SOURCE_MODULE ${MODULES_MODULE_LIST})
