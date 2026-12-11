@@ -106,6 +106,8 @@ namespace Trainer
             return;
         }
 
+        npc->PauseMovementForInteraction(player);
+
         sScriptMgr->OnPlayerBeforeTrainSpell(player, npc, spellId, moneyCost);
         player->ModifyMoney(-moneyCost);
 

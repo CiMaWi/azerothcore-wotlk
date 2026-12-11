@@ -109,7 +109,7 @@ void WorldSession::SendTrainerList(Creature* npc)
         return;
     }
 
-    npc->PauseMovementForInteraction();
+    npc->PauseMovementForInteraction(_player);
 
     trainer->SendSpells(npc, _player, GetSessionDbLocaleIndex());
 }
@@ -166,7 +166,7 @@ void WorldSession::HandleGossipHelloOpcode(WorldPacket& recvData)
     //if (GetPlayer()->HasUnitState(UNIT_STATE_DIED))
     //    GetPlayer()->RemoveAurasByType(SPELL_AURA_FEIGN_DEATH);
 
-    unit->PauseMovementForInteraction();
+    unit->PauseMovementForInteraction(_player);
 
     // Update home position for patrolling NPCs only (prevents drift for stationary NPCs)
     if (unit->GetDefaultMovementType() == WAYPOINT_MOTION_TYPE ||
@@ -775,6 +775,8 @@ void WorldSession::HandleRepairItemOpcode(WorldPacket& recvData)
     // remove fake death
     if (GetPlayer()->HasUnitState(UNIT_STATE_DIED))
         GetPlayer()->RemoveAurasByType(SPELL_AURA_FEIGN_DEATH);
+
+    unit->PauseMovementForInteraction(_player);
 
     // reputation discount
     float discountMod = _player->GetReputationPriceDiscount(unit);
