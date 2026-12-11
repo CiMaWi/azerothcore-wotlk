@@ -947,7 +947,14 @@ void Spell::EffectTriggerSpell(SpellEffIndex effIndex)
             return;
 
         if (spellInfo->GetExplicitTargetMask() & TARGET_FLAG_DEST_LOCATION)
+        {
+            // A triggered spell that needs a destination its trigger lacks has nowhere to land: it is not cast. Cast
+            // without one it would land on its unit target, where the trigger never aimed (map-chunks MC15f)
+            if (!m_targets.HasDst())
+                return;
+
             targets.SetDst(m_targets);
+        }
 
         if (Unit* target = m_targets.GetUnitTarget())
             targets.SetUnitTarget(target);
@@ -1012,7 +1019,14 @@ void Spell::EffectTriggerMissileSpell(SpellEffIndex effIndex)
             return;
 
         if (spellInfo->GetExplicitTargetMask() & TARGET_FLAG_DEST_LOCATION)
+        {
+            // A triggered spell that needs a destination its trigger lacks has nowhere to land: it is not cast. Cast
+            // without one it would land on its unit target, where the trigger never aimed (map-chunks MC15f)
+            if (!m_targets.HasDst())
+                return;
+
             targets.SetDst(m_targets);
+        }
 
         if (Unit* unit = m_caster->ToUnit())
             targets.SetUnitTarget(unit);

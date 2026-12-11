@@ -467,6 +467,10 @@ void SpellCastTargets::SetDst(SpellDestination const& spellDest)
 
 void SpellCastTargets::SetDst(SpellCastTargets const& spellTargets)
 {
+    // A source without a destination has none to give: its empty one is the map's origin (map-chunks MC15f)
+    if (!spellTargets.HasDst())
+        return;
+
     m_dst = spellTargets.m_dst;
     m_targetMask |= TARGET_FLAG_DEST_LOCATION;
 }
