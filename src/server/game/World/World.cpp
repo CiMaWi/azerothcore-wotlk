@@ -81,6 +81,7 @@
 #include "ServerMailMgr.h"
 #include "SkillDiscovery.h"
 #include "SkillExtraItems.h"
+#include "SlowPart.h"
 #include "SmartAI.h"
 #include "SpellMgr.h"
 #include "TaskScheduler.h"
@@ -1244,6 +1245,7 @@ void World::Update(uint32 diff)
     if (_timers[WUPDATE_WHO_LIST].Passed())
     {
         METRIC_TIMER("world_update_time", METRIC_TAG("type", "Update who list"));
+        SlowPart slowPart("Update who list");
         _timers[WUPDATE_WHO_LIST].Reset();
         sWhoListCacheMgr->Update();
     }
@@ -1254,18 +1256,21 @@ void World::Update(uint32 diff)
         /// Handle daily quests reset time
         if (currentGameTime > _nextDailyQuestReset)
         {
+            SlowPart slowPart("Reset daily quests");
             ResetDailyQuests();
         }
 
         /// Handle weekly quests reset time
         if (currentGameTime > _nextWeeklyQuestReset)
         {
+            SlowPart slowPart("Reset weekly quests");
             ResetWeeklyQuests();
         }
 
         /// Handle monthly quests reset time
         if (currentGameTime > _nextMonthlyQuestReset)
         {
+            SlowPart slowPart("Reset monthly quests");
             ResetMonthlyQuests();
         }
     }
@@ -1273,35 +1278,41 @@ void World::Update(uint32 diff)
     if (currentGameTime > _nextRandomBGReset)
     {
         METRIC_TIMER("world_update_time", METRIC_TAG("type", "Reset random BG"));
+        SlowPart slowPart("Reset random BG");
         ResetRandomBG();
     }
 
     if (currentGameTime > _nextCalendarOldEventsDeletionTime)
     {
         METRIC_TIMER("world_update_time", METRIC_TAG("type", "Delete old calendar events"));
+        SlowPart slowPart("Delete old calendar events");
         CalendarDeleteOldEvents();
     }
 
     if (currentGameTime > _nextGuildReset)
     {
         METRIC_TIMER("world_update_time", METRIC_TAG("type", "Reset guild cap"));
+        SlowPart slowPart("Reset guild cap");
         ResetGuildCap();
     }
 
     {
         // pussywizard: handle expired auctions, auctions expired when realm was offline are also handled here (not during loading when many required things aren't loaded yet)
         METRIC_TIMER("world_update_time", METRIC_TAG("type", "Update expired auctions"));
+        SlowPart slowPart("Update expired auctions");
         sAuctionMgr->Update(diff);
     }
 
     if (currentGameTime > _mail_expire_check_timer)
     {
+        SlowPart slowPart("Return old mails");
         sMailMgr->ReturnOrDeleteOldMails(true);
         _mail_expire_check_timer = currentGameTime + 6h;
     }
 
     {
         METRIC_TIMER("world_update_time", METRIC_TAG("type", "Update sessions"));
+        SlowPart slowPart("Update sessions");
         LightweightPerf::WorldPhaseScope perf(LightweightPerf::Sessions);
         sWorldSessionMgr->UpdateSessions(diff);
     }
@@ -1312,6 +1323,7 @@ void World::Update(uint32 diff)
         if (_timers[WUPDATE_CLEANDB].Passed())
         {
             METRIC_TIMER("world_update_time", METRIC_TAG("type", "Clean logs table"));
+            SlowPart slowPart("Clean logs table");
 
             _timers[WUPDATE_CLEANDB].Reset();
 
@@ -1324,6 +1336,7 @@ void World::Update(uint32 diff)
 
     {
         METRIC_TIMER("world_update_time", METRIC_TAG("type", "Update LFG 0"));
+        SlowPart slowPart("Update LFG 0");
         sLFGMgr->Update(diff, 0); // pussywizard: remove obsolete stuff before finding compatibility during map update
     }
 
@@ -1339,6 +1352,7 @@ void World::Update(uint32 diff)
         if (_timers[WUPDATE_AUTOBROADCAST].Passed())
         {
             METRIC_TIMER("world_update_time", METRIC_TAG("type", "Send autobroadcast"));
+            SlowPart slowPart("Send autobroadcast");
             _timers[WUPDATE_AUTOBROADCAST].Reset();
             sAutobroadcastMgr->SendAutobroadcasts();
         }
@@ -1346,31 +1360,37 @@ void World::Update(uint32 diff)
 
     {
         METRIC_TIMER("world_update_time", METRIC_TAG("type", "Update battlegrounds"));
+        SlowPart slowPart("Update battlegrounds");
         sBattlegroundMgr->Update(diff);
     }
 
     {
         METRIC_TIMER("world_update_time", METRIC_TAG("type", "Update outdoor pvp"));
+        SlowPart slowPart("Update outdoor pvp");
         sOutdoorPvPMgr->Update(diff);
     }
 
     {
         METRIC_TIMER("world_update_time", METRIC_TAG("type", "Update worldstate"));
+        SlowPart slowPart("Update worldstate");
         sWorldState->Update(diff);
     }
 
     {
         METRIC_TIMER("world_update_time", METRIC_TAG("type", "Update battlefields"));
+        SlowPart slowPart("Update battlefields");
         sBattlefieldMgr->Update(diff);
     }
 
     {
         METRIC_TIMER("world_update_time", METRIC_TAG("type", "Update LFG 2"));
+        SlowPart slowPart("Update LFG 2");
         sLFGMgr->Update(diff, 2); // pussywizard: handle created proposals
     }
 
     {
         METRIC_TIMER("world_update_time", METRIC_TAG("type", "Process query callbacks"));
+        SlowPart slowPart("Process query callbacks");
         // execute callbacks from sql queries that were queued recently
         ProcessQueryCallbacks();
     }
@@ -1379,6 +1399,7 @@ void World::Update(uint32 diff)
     if (_timers[WUPDATE_UPTIME].Passed())
     {
         METRIC_TIMER("world_update_time", METRIC_TAG("type", "Update uptime"));
+        SlowPart slowPart("Update uptime");
 
         _timers[WUPDATE_UPTIME].Reset();
 
@@ -1400,6 +1421,7 @@ void World::Update(uint32 diff)
     if (_timers[WUPDATE_EVENTS].Passed())
     {
         METRIC_TIMER("world_update_time", METRIC_TAG("type", "Update game events"));
+        SlowPart slowPart("Update game events");
         _timers[WUPDATE_EVENTS].Reset();                   // to give time for Update() to be processed
         uint32 nextGameEvent = sGameEventMgr->Update();
         _timers[WUPDATE_EVENTS].SetInterval(nextGameEvent);
@@ -1410,6 +1432,7 @@ void World::Update(uint32 diff)
     if (_timers[WUPDATE_PINGDB].Passed())
     {
         METRIC_TIMER("world_update_time", METRIC_TAG("type", "Ping MySQL"));
+        SlowPart slowPart("Ping MySQL");
         _timers[WUPDATE_PINGDB].Reset();
         LOG_DEBUG("sql.driver", "Ping MySQL to keep connection alive");
         CharacterDatabase.KeepAlive();
@@ -1420,12 +1443,14 @@ void World::Update(uint32 diff)
 
     {
         METRIC_TIMER("world_update_time", METRIC_TAG("type", "Update instance reset times"));
+        SlowPart slowPart("Update instance reset times");
         // update the instance reset times
         sInstanceSaveMgr->Update();
     }
 
     {
         METRIC_TIMER("world_update_time", METRIC_TAG("type", "Process cli commands"));
+        SlowPart slowPart("Process cli commands");
         // And last, but not least handle the issued cli commands
         ProcessCliCommands();
     }
@@ -1440,22 +1465,26 @@ void World::Update(uint32 diff)
     {
         {
             METRIC_TIMER("world_update_time", METRIC_TAG("type", "Process TC9 async tasks"));
+            SlowPart slowPart("Process TC9 async tasks");
             sToCloud9Sidecar->ProcessAsyncTasks();
         }
 
         {
             METRIC_TIMER("world_update_time", METRIC_TAG("type", "Process TC9 hooks"));
+            SlowPart slowPart("Process TC9 hooks");
             sToCloud9Sidecar->ProcessHooks();
         }
 
         {
             METRIC_TIMER("world_update_time", METRIC_TAG("type", "Process TC9 gRPC and HTTP requests"));
+            SlowPart slowPart("Process TC9 gRPC and HTTP requests");
             sToCloud9Sidecar->ProcessGrpcOrHttpRequests();
         }
     }
 
     {
         METRIC_TIMER("world_update_time", METRIC_TAG("type", "Update metrics"));
+        SlowPart slowPart("Update metrics");
         // Stats logger update
         sMetric->Update();
         METRIC_VALUE("update_time_diff", diff);
