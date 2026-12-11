@@ -202,7 +202,6 @@ Player::Player(WorldSession* session): Unit(), m_mover(this), _cinematicMgr(*thi
 
     m_additionalSaveTimer = 0;
     m_additionalSaveMask = 0;
-    m_hostileReferenceCheckTimer = 15000;
 
     clearResurrectRequestData();
 

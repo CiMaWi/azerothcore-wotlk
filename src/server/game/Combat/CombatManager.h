@@ -167,7 +167,6 @@ public:
     bool IsInCombatWith(ObjectGuid const& who) const;
     bool IsInCombatWith(Unit const* who) const;
     void InheritCombatStatesFrom(Unit const* who);
-    void EndCombatBeyondRange(float range, bool includingPvP = false);
     // flags any pvp refs for suppression on owner's side - these refs will not generate combat until refreshed
     void SuppressPvPCombat();
     // gives every unit in pvp combat with the owner a full PVP_COMBAT_TIMEOUT from now (used when the owner dies)

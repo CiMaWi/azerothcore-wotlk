@@ -395,38 +395,6 @@ void CombatManager::InheritCombatStatesFrom(Unit const* who)
     }
 }
 
-void CombatManager::EndCombatBeyondRange(float range, bool includingPvP)
-{
-    auto it = _pveRefs.begin(), end = _pveRefs.end();
-    while (it != end)
-    {
-        CombatReference* const ref = it->second;
-        if (!ref->first->IsWithinDistInMap(ref->second, range))
-        {
-            it = _pveRefs.erase(it), end = _pveRefs.end(); // erase manually here to avoid iterator invalidation
-            ref->EndCombat();
-        }
-        else
-            ++it;
-    }
-
-    if (!includingPvP)
-        return;
-
-    auto it2 = _pvpRefs.begin(), end2 = _pvpRefs.end();
-    while (it2 != end2)
-    {
-        CombatReference* const ref = it2->second;
-        if (!ref->first->IsWithinDistInMap(ref->second, range))
-        {
-            it2 = _pvpRefs.erase(it2), end2 = _pvpRefs.end(); // erase manually here to avoid iterator invalidation
-            ref->EndCombat();
-        }
-        else
-            ++it2;
-    }
-}
-
 void CombatManager::SuppressPvPCombat()
 {
     for (auto const& pair : _pvpRefs)
