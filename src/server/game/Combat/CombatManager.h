@@ -18,9 +18,11 @@
 #ifndef ACORE_COMBATMANAGER_H
 #define ACORE_COMBATMANAGER_H
 
+#include "CombatReferenceClock.h"
 #include "Common.h"
 #include "ObjectGuid.h"
 #include "Position.h"
+#include <optional>
 #include <unordered_map>
 
 class Unit;
@@ -57,6 +59,13 @@ enum EvadeState : uint8
  *    (e.g. a non-hunter pet is removed right after dying), since references never outlive a unit in the world.                                         *
  *  - SetInCombatWith never refreshes a PvP reference while either unit is dead.                                                                        *
  *                                                                                                                                                      *
+ * A PvE reference between a unit controlled by a player and a creature, outside dungeons and raids, ends PVE_COMBAT_TIMEOUT after the                  *
+ * later of the last SetInCombatWith on the pair and the last read that found it held: the creature has a threat list and is within the                 *
+ * visibility range, its victim is on the unit's side (or it has none while polymorphed), and the unit's threat entry is available or                   *
+ * the creature's evade timer runs (CombatReferenceClock.h; read at most once a second, always when the clock has run out).                             *
+ *  - Only the unit controlled by a player walks these clocks, in its CombatManager::Update; a creature never walks its references.                     *
+ *  - GetClockEnd keeps the end by this clock that made the owner's combat flag fall, until the flag rises again.                                       *
+ *                                                                                                                                                      *
  * Note that (threat => combat) is a strong guarantee provided in conjunction with ThreatManager. Thus:                                                 *
  *  - Ending combat between two units will also delete any threat references that may exist between them.                                               *
  *  - Adding threat will also create a combat reference between the units if one doesn't exist yet.                                                     *
@@ -80,13 +89,16 @@ struct AC_GAME_API CombatReference
     CombatReference& operator=(CombatReference const&) = delete;
 
 protected:
-    CombatReference(Unit* a, Unit* b, bool pvp = false) : first(a), second(b), _isPvP(pvp) { }
+    CombatReference(Unit* a, Unit* b, bool pvp = false);
 
     void Refresh();
     void Suppress(Unit* who) { (who == first ? _suppressFirst : _suppressSecond) = true; }
 
     bool _suppressFirst = false;
     bool _suppressSecond = false;
+    uint32 _start; // game time (ms) the reference began
+    // ends a PvE reference between a unit controlled by a player and a creature once the fight is over
+    Acore::CombatClock::ReferenceClock _clock;
 
     friend class CombatManager;
 };
@@ -139,6 +151,17 @@ public:
     // If the Unit is in combat, returns an arbitrary Unit that it's in combat with. Otherwise, returns nullptr.
     Unit* GetAnyTarget() const;
 
+    // The end of a PvE reference by its clock that made the owner's combat flag fall; cleared when the flag rises
+    struct ClockEnd
+    {
+        // the first term of the hold that failed
+        Acore::CombatClock::EndReason Reason = Acore::CombatClock::EndReason::None;
+        uint32 Entry = 0; // the creature's entry
+        uint32 AgeMs = 0; // how long the reference had lasted
+        uint32 GameTimeMs = 0;
+    };
+    std::optional<ClockEnd> const& GetClockEnd() const { return _clockEnd; }
+
     // return value is the same as calling IsInCombatWith immediately after this returns
     bool SetInCombatWith(Unit* who, bool addSecondUnitSuppressed = false);
     bool IsInCombatWith(ObjectGuid const& who) const;
@@ -161,12 +184,14 @@ private:
     static void NotifyAICombat(Unit* me, Unit* other);
     void PutReference(ObjectGuid const& guid, CombatReference* ref);
     void PurgeReference(ObjectGuid const& guid, bool pvp);
-    bool UpdateOwnerCombatState() const;
+    bool UpdateOwnerCombatState();
+    void UpdateCreatureClocks();
     Unit* const _owner;
     EvadeState _evadeState;
     uint32 _evadeTimer;
     std::unordered_map<ObjectGuid, CombatReference*> _pveRefs;
     std::unordered_map<ObjectGuid, PvPCombatReference*> _pvpRefs;
+    std::optional<ClockEnd> _clockEnd;
 
     friend struct CombatReference;
     friend struct PvPCombatReference;
