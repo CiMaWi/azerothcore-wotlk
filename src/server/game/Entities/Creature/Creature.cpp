@@ -3190,7 +3190,18 @@ CreatureMovementData const& Creature::GetMovementTemplate() const
     return GetCreatureTemplate()->Movement;
 }
 
-void Creature::PauseMovementForInteraction()
+namespace
+{
+    // The creature stands where and how an interaction turn left it: nothing (a script, its own movement, a fight)
+    // has moved or turned it since.
+    bool StandsAsTurned(Creature const* creature, Position const& pose)
+    {
+        float const turnedBy = Position::NormalizeOrientation(creature->GetOrientation() - pose.GetOrientation());
+        return creature->GetExactDist2dSq(pose) < 0.01f && std::min(turnedBy, 2.0f * float(M_PI) - turnedBy) < 0.01f;
+    }
+}
+
+void Creature::PauseMovementForInteraction(Player const* player)
 {
     if (uint32 pause = GetMovementTemplate().GetInteractionPauseTimer())
     {
@@ -3202,6 +3213,30 @@ void Creature::PauseMovementForInteraction()
             pauseSlot = MOTION_SLOT_CONTROLLED;
 
         PauseMovement(pause, pauseSlot);
+
+        // The creature faces the player for the pause, then turns back to the facing it had. One that fights, cannot
+        // turn, casts, does not stand or rides a transport keeps its facing.
+        if (!IsAlive() || IsInCombat() || !IsStopped() || HasUnitState(UNIT_STATE_CANNOT_TURN | UNIT_STATE_CASTING) ||
+            HasUnitFlag2(UNIT_FLAG2_CANNOT_TURN) || getStandState() != UNIT_STAND_STATE_STAND ||
+            HasUnitMovementFlag(MOVEMENTFLAG_ONTRANSPORT))
+            return;
+
+        if (!_interactionTurns || !StandsAsTurned(this, _interactionPose))
+            _interactionFacing = GetOrientation();
+
+        float const facing = GetAngle(player);
+        SetFacingTo(facing);
+        _interactionPose.Relocate(GetPositionX(), GetPositionY(), GetPositionZ(), facing);
+        uint32 const turn = ++_interactionTurns;
+
+        // Only the latest turn turns back, and only a creature still standing as it left it: a walk that resumed,
+        // a fight or a script's own turn since then wins.
+        m_Events.AddEventAtOffset([this, turn]()
+        {
+            if (turn == _interactionTurns && IsAlive() && !IsInCombat() && IsStopped() && movespline->Finalized() &&
+                StandsAsTurned(this, _interactionPose))
+                SetFacingTo(_interactionFacing);
+        }, Milliseconds(pause));
     }
 }
 
