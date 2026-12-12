@@ -79,7 +79,7 @@ public:
     [[nodiscard]] bool IsTrigger() const { return HasFlagsExtra(CREATURE_FLAG_EXTRA_TRIGGER); }
     [[nodiscard]] bool IsGuard() const { return HasFlagsExtra(CREATURE_FLAG_EXTRA_GUARD); }
     CreatureMovementData const& GetMovementTemplate() const;
-    void PauseMovementForInteraction();
+    void PauseMovementForInteraction(Player const* player);
     [[nodiscard]] bool CanWalk() const { return GetMovementTemplate().IsGroundAllowed(); }
     [[nodiscard]] bool CanSwim() const override;
     [[nodiscard]] bool CanEnterWater() const override;
@@ -570,6 +570,12 @@ private:
     uint8 _highestPlayerAttackerLevel;
     bool _isCombatMovementAllowed;
     float _nativeObjectScale = 1.0f; ///< DisplayScale of the native model, set in InitEntry
+
+    // PauseMovementForInteraction's turn: the latest turn's number, the facing it turns back to, and where and how it
+    // left the creature (a talk while the creature still stands so keeps the facing to turn back to).
+    uint32 _interactionTurns = 0;
+    float _interactionFacing = 0.0f;
+    Position _interactionPose;
 };
 
 class AssistDelayEvent : public BasicEvent

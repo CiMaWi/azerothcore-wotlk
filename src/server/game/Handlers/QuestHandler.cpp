@@ -94,7 +94,7 @@ void WorldSession::HandleQuestgiverHelloOpcode(WorldPacket& recvData)
     if (GetPlayer()->HasUnitState(UNIT_STATE_DIED))
         GetPlayer()->RemoveAurasByType(SPELL_AURA_FEIGN_DEATH);
 
-    creature->PauseMovementForInteraction();
+    creature->PauseMovementForInteraction(_player);
 
     // Update home position for patrolling NPCs only (prevents drift for stationary NPCs)
     if (creature->GetDefaultMovementType() == WAYPOINT_MOTION_TYPE ||
@@ -133,6 +133,10 @@ void WorldSession::HandleQuestgiverAcceptQuestOpcode(WorldPacket& recvData)
     // some kind of WPE protection
     if (!_player->CanInteractWithQuestGiver(object))
         return;
+
+    // A quest taken or handed in without a hello first (a bot's) still turns the giver
+    if (Creature* creature = object->ToCreature())
+        creature->PauseMovementForInteraction(_player);
 
     if (Quest const* quest = sObjectMgr->GetQuestTemplate(questId))
     {
@@ -269,6 +273,10 @@ void WorldSession::HandleQuestgiverChooseRewardOpcode(WorldPacket& recvData)
     // some kind of WPE protection
     if (!_player->CanInteractWithQuestGiver(object))
         return;
+
+    // A quest taken or handed in without a hello first (a bot's) still turns the giver
+    if (Creature* creature = object->ToCreature())
+        creature->PauseMovementForInteraction(_player);
 
     if (Quest const* quest = sObjectMgr->GetQuestTemplate(questId))
     {
