@@ -485,6 +485,20 @@ namespace MMAP
                 if (!ttriangles.size())
                     useTerrain = false;
 
+                // a quad has liquid only when its own (top-left) vertex has a height: the server reads only that
+                // vertex (GridTerrainData::GetLiquidStatus), and the map extractor leaves heights of earlier ADTs
+                // in vertex row and column 128, which the repair below would otherwise turn into liquid quads.
+                // ltris[2] is the quad's own vertex in both triangles (indices are appended in reverse order).
+                if (useLiquid)
+                {
+                    float h = lverts_copy[ltris[2] * 3 + 1];
+                    if (h == INVALID_MAP_LIQ_HEIGHT || h >= INVALID_MAP_LIQ_HEIGHT_MAX)
+                    {
+                        useLiquid = false;
+                        liquidNoHeight = true;
+                    }
+                }
+
                 // while extracting ADT data we are losing right-bottom vertices
                 // this code adds fair approximation of lost data
                 if (useLiquid)

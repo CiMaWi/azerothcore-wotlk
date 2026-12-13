@@ -3487,18 +3487,48 @@ double HeightPrice(Region const& region, double h)
     return region.heightPrice * std::fabs(h - static_cast<double>(region.centre[1]));
 }
 
-// Whether a floor point of the polygon lies in the region: annulus, band, occupants; within `slack` yards.
-bool InRegion(BuiltMesh const& mesh, Region const& region, dtPolyRef ref, XZ at, double slack)
+// Which condition a floor point of the polygon misses in the region (annulus, band, occupants; within `slack`
+// yards), with its numbers; empty when it lies in the region (pathing PA197: the judge names the condition)
+std::string RegionMiss(BuiltMesh const& mesh, Region const& region, dtPolyRef ref, XZ at, double slack)
 {
     double const d = Dist(at, mesh.MapOf(region.centre));
     double const h = GroundAt(mesh, ref, at);
-    if (d < region.least - slack || d > region.greatest + slack || h < region.centre[1] - region.below - slack ||
-        h > region.centre[1] + region.above + slack)
-        return false;
+    double const low = region.centre[1] - region.below;
+    double const high = region.centre[1] + region.above;
+    // the band in height: a float position `slack` yards off moves the ground by the slope's rise over it (PA197:
+    // mesh 2307's end on its band's low edge read 0.004 yd under it on a steep triangle); each axis's rise from the
+    // nearer of its two sides, so a side off the polygon does not count
+    auto const rise = [&](double dx, double dz)
+    {
+        double const plus = std::fabs(GroundAt(mesh, ref, {at.x + dx, at.z + dz}) - h);
+        double const minus = std::fabs(GroundAt(mesh, ref, {at.x - dx, at.z - dz}) - h);
+        return std::min(plus, minus) / 0.01;
+    };
+    double const steep = std::hypot(rise(0.01, 0.0), rise(0.0, 0.01));
+    double const heightSlack = slack * (1.0 + steep);
+    if (d < region.least - slack)
+        return "nearer than the least: " + std::to_string(d) + " < " + std::to_string(region.least);
+    if (d > region.greatest + slack)
+        return "beyond the greatest: " + std::to_string(d) + " > " + std::to_string(region.greatest);
+    if (h < low - heightSlack)
+        return "below the band: ground " + std::to_string(h) + " < " + std::to_string(low) + ", rise " +
+               std::to_string(steep) + " yd per yd";
+    if (h > high + heightSlack)
+        return "above the band: ground " + std::to_string(h) + " > " + std::to_string(high) + ", rise " +
+               std::to_string(steep) + " yd per yd";
     for (Region::Occupant const& occupant : region.occupants)
-        if (Dist(at, mesh.MapOf(occupant.pos)) < occupant.apart - slack)
-            return false;
-    return true;
+    {
+        double const apart = Dist(at, mesh.MapOf(occupant.pos));
+        if (apart < occupant.apart - slack)
+            return "too near an occupant: " + std::to_string(apart) + " < " + std::to_string(occupant.apart);
+    }
+    return "";
+}
+
+// Whether a floor point of the polygon lies in the region: annulus, band, occupants; within `slack` yards.
+bool InRegion(BuiltMesh const& mesh, Region const& region, dtPolyRef ref, XZ at, double slack)
+{
+    return RegionMiss(mesh, region, ref, at, slack).empty();
 }
 
 Place PlaceOf(BuiltMesh const& mesh, dtPolyRef ref, XZ at)
@@ -3670,8 +3700,9 @@ std::string JudgeRegion(RegionQuestion const& q, Reference& reference, Answer co
     double const own = way.status == Status::FOUND ? way.cost + got.endPrice : std::numeric_limits<double>::infinity();
     if (got.status == Status::FOUND)
     {
-        if (!InRegion(*q.mesh, q.region, endPoly, end, slack))
-            return "the end lies outside the region: " + told;
+        std::string const miss = RegionMiss(*q.mesh, q.region, endPoly, end, slack);
+        if (!miss.empty())
+            return "the end lies outside the region (" + miss + "): " + told;
         // the height's price at the end's ground, as the search worked its height out (within a thousandth of a yard)
         double const height = HeightPrice(q.region, GroundAt(*q.mesh, endPoly, end));
         double const heightSlack = 1e-6 + q.region.heightPrice * 1e-3;
@@ -4063,12 +4094,11 @@ void AskRandom(Options const& options, int index, RandomTally& tally)
             region.beside = rng.Unit() * 6.0;
             region.behind = 4.0 + rng.Unit() * 11.0;
             // the sectors' bounds (pathing PA167): the header's 45 and 135, or any others a caller sets; drawn from
-            // a generator of their own, so the questions keep the draws they had before
-            Rng sectors(rng.state ^ 0x2545f4914f6cdd1dull);
-            if (sectors.Chance(50))
+            // the questions' own generator (PA197: the separate one hid PA187 (c)'s question)
+            if (rng.Chance(50))
             {
-                region.frontDegrees = 10.0 + sectors.Unit() * 75.0;
-                region.behindDegrees = 95.0 + sectors.Unit() * 75.0;
+                region.frontDegrees = 10.0 + rng.Unit() * 75.0;
+                region.behindDegrees = 95.0 + rng.Unit() * 75.0;
             }
         }
         Answer const got = AskRegion(question);
