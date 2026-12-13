@@ -27,6 +27,9 @@
 #include "Containers.h"
 #include "Creature.h"
 #include "CreatureAI.h"
+#include "GameTime.h"
+#include "LightweightPerf.h"
+#include "Map.h"
 #include "Player.h"
 #include "ScriptMgr.h"
 #include "ThreatManager.h"
@@ -69,6 +72,49 @@
         return false;
     return true;
 }
+
+namespace
+{
+    uint32 GameTimeMs()
+    {
+        return uint32(GameTime::GetGameTimeMS().count());
+    }
+
+    // Whom a creature attacks, seen from a unit controlled by a player: the unit itself, a unit of the same player or
+    // of a member of that player's group or raid counts as the unit's side
+    Acore::CombatClock::Victim VictimSide(Unit const* owner, Unit const* victim)
+    {
+        if (!victim)
+            return Acore::CombatClock::Victim::None;
+
+        if (victim == owner)
+            return Acore::CombatClock::Victim::OwnSide;
+
+        Player const* ownerPlayer = owner->GetCharmerOrOwnerPlayerOrPlayerItself();
+        Player const* victimPlayer = victim->GetCharmerOrOwnerPlayerOrPlayerItself();
+        if (ownerPlayer && victimPlayer && ownerPlayer->IsInSameRaidWith(victimPlayer))
+            return Acore::CombatClock::Victim::OwnSide;
+
+        return Acore::CombatClock::Victim::Other;
+    }
+
+    // The hold's terms between a unit controlled by a player and the creature of one of its references
+    Acore::CombatClock::HoldInputs ReadHold(Unit* owner, Unit* creature)
+    {
+        ThreatManager const& threat = creature->GetThreatMgr();
+        Acore::CombatClock::HoldInputs hold;
+        hold.InRange = owner->IsWithinDistInMap(creature, owner->GetMap()->GetVisibilityRange());
+        hold.HasThreatList = threat.CanHaveThreatList();
+        hold.CreatureVictim = VictimSide(owner, creature->GetVictim());
+        hold.Polymorphed = creature->IsPolymorphed();
+        hold.EntryAvailable = threat.IsThreatenedBy(owner, false);
+        hold.Evading = creature->GetCombatManager().IsInEvadeMode();
+        return hold;
+    }
+}
+
+CombatReference::CombatReference(Unit* a, Unit* b, bool pvp) :
+    first(a), second(b), _isPvP(pvp), _start(GameTimeMs()), _clock(_start) { }
 
 void CombatReference::EndCombat()
 {
@@ -173,6 +219,60 @@ void CombatManager::Update(uint32 tdiff)
         else
             ++it;
     }
+
+    UpdateCreatureClocks();
+}
+
+void CombatManager::UpdateCreatureClocks()
+{
+    // a creature can be in combat with many units, so only the unit controlled by a player walks the pair's clock
+    if (_pveRefs.empty() || !_owner->IsControlledByPlayer())
+        return;
+
+    bool const dungeonOrRaid = _owner->GetMap()->IsDungeon();
+    if (dungeonOrRaid)
+        return;
+
+    LightweightPerf::UnitLap(LightweightPerf::PhaseCombat);
+    uint32 const now = GameTimeMs();
+    std::vector<ObjectGuid> ended; // allocates only when a clock ends a reference
+    for (auto const& [guid, ref] : _pveRefs)
+    {
+        if (!ref->_clock.IsReadDue(now))
+            continue;
+
+        // a charm can leave a reference between two units controlled by players here; the PvP timer is theirs
+        Unit* const other = ref->GetOther(_owner);
+        if (!Acore::CombatClock::Covers(true, other->IsControlledByPlayer(), dungeonOrRaid))
+            continue;
+
+        if (ref->_clock.Read(now, ReadHold(_owner, other)).Outcome == Acore::CombatClock::Verdict::End)
+            ended.push_back(guid);
+    }
+
+    // EndCombat's combat-exit handling (AI, scripts) can end, refresh or create more of our refs, so no iterator or
+    // pointer is held across it: look each one up again and read it again (a refreshed one is no longer due)
+    for (ObjectGuid const& guid : ended)
+    {
+        CombatReference* const ref = Acore::Containers::MapGetValuePtr(_pveRefs, guid);
+        if (!ref || !ref->_clock.IsReadDue(now))
+            continue;
+
+        Unit* const other = ref->GetOther(_owner);
+        Acore::CombatClock::Judgement const judgement = ref->_clock.Read(now, ReadHold(_owner, other));
+        if (judgement.Outcome != Acore::CombatClock::Verdict::End)
+            continue;
+
+        // set before EndCombat: the owner's leave-combat hooks run inside it and may read the record
+        if (_owner->IsInCombat())
+            _clockEnd = ClockEnd{judgement.Reason, other->GetEntry(), now - ref->_start, now};
+
+        ref->EndCombat();
+        if (_owner->IsInCombat())
+            _clockEnd.reset();
+    }
+
+    LightweightPerf::UnitLap(LightweightPerf::PhaseCombatClock);
 }
 
 bool CombatManager::HasPvECombat() const
@@ -225,6 +325,7 @@ bool CombatManager::SetInCombatWith(Unit* who, bool addSecondUnitSuppressed)
     }
     if (CombatReference* existingPveRef = Acore::Containers::MapGetValuePtr(_pveRefs, who->GetGUID()))
     {
+        existingPveRef->_clock.Act(GameTimeMs());
         existingPveRef->Refresh();
         return true;
     }
@@ -291,38 +392,6 @@ void CombatManager::InheritCombatStatesFrom(Unit const* who)
             (_owner->IsImmuneToNPC() && !target->HasUnitFlag(UNIT_FLAG_PLAYER_CONTROLLED)))
             continue;
         SetInCombatWith(target);
-    }
-}
-
-void CombatManager::EndCombatBeyondRange(float range, bool includingPvP)
-{
-    auto it = _pveRefs.begin(), end = _pveRefs.end();
-    while (it != end)
-    {
-        CombatReference* const ref = it->second;
-        if (!ref->first->IsWithinDistInMap(ref->second, range))
-        {
-            it = _pveRefs.erase(it), end = _pveRefs.end(); // erase manually here to avoid iterator invalidation
-            ref->EndCombat();
-        }
-        else
-            ++it;
-    }
-
-    if (!includingPvP)
-        return;
-
-    auto it2 = _pvpRefs.begin(), end2 = _pvpRefs.end();
-    while (it2 != end2)
-    {
-        CombatReference* const ref = it2->second;
-        if (!ref->first->IsWithinDistInMap(ref->second, range))
-        {
-            it2 = _pvpRefs.erase(it2), end2 = _pvpRefs.end(); // erase manually here to avoid iterator invalidation
-            ref->EndCombat();
-        }
-        else
-            ++it2;
     }
 }
 
@@ -407,7 +476,7 @@ void CombatManager::PurgeReference(ObjectGuid const& guid, bool pvp)
         _pveRefs.erase(guid);
 }
 
-bool CombatManager::UpdateOwnerCombatState() const
+bool CombatManager::UpdateOwnerCombatState()
 {
     bool const combatState = HasCombat();
     if (combatState == _owner->IsInCombat())
@@ -415,6 +484,7 @@ bool CombatManager::UpdateOwnerCombatState() const
 
     if (combatState)
     {
+        _clockEnd.reset();
         _owner->SetUnitFlag(UNIT_FLAG_IN_COMBAT);
         _owner->AtEnterCombat();
         if (!_owner->IsCreature())

@@ -25,6 +25,7 @@
 #include "MoveSplineInitArgs.h"
 #include "SearchBound.h"
 #include "SharedDefines.h"
+#include "StraightStep.h"
 #include <G3D/Vector3.h>
 #include <vector>
 
@@ -255,6 +256,22 @@ class PathGenerator
         };
         [[nodiscard]] static Piece SamePiece(WorldObject const* unit, G3D::Vector3 const& first,
                                              G3D::Vector3 const& second);
+
+        // The straight line from a unit's place (awareness-2 AS.18, AS5a; StraightStep.h): how far a walk from `from`
+        // toward the game angle `angle` stays on the floor of the unit's own filter (the one its path search walks),
+        // for at most `yards` on the map, and where it ends, at the mesh's height. No search; walls, cliffs, polygons
+        // the filter refuses and the mesh's border end it. FLOOR: yards and end tell how far; NO_FLOOR: the unit
+        // stands on no polygon of its floor within Acore::Straight::PLACE_YARDS (also aboard a vessel or a lift);
+        // UNKNOWN: a map without the corner search's mesh, or a line over more polygons than one call lists. Moving
+        // floors as the ray's (IslandOf). Only on the unit's map thread: it uses the map's query.
+        struct StraightLine
+        {
+            Acore::Straight::Ground ground = Acore::Straight::Ground::UNKNOWN;
+            float yards = 0.0f;
+            G3D::Vector3 end;  // FLOOR: where the line ends; else `from`
+        };
+        [[nodiscard]] static StraightLine StraightStep(WorldObject const* unit, G3D::Vector3 const& from, float angle,
+                                                       float yards);
 
         // The ends a bot's walk from one point reaches first (pathing PA115b; PA.23 item 4: a route's end node is
         // picked by walked distance): one Acore::CornerPath::FindNearestEnds outward from `from` over the bots' floor

@@ -941,56 +941,6 @@ TEST_F(CombatManagerIntegrationTest, InheritCombatStatesFrom_SkipsImmuneTargets)
 }
 
 // ============================================================================
-// GAP COVERAGE: EndCombatBeyondRange
-// ============================================================================
-
-TEST_F(CombatManagerIntegrationTest, EndCombatBeyondRange_InRange_KeepsCombat)
-{
-    // Both creatures at origin (0,0,0) — distance is 0
-    _creatureA->TestGetCombatMgr().SetInCombatWith(_creatureB);
-    EXPECT_TRUE(_creatureA->TestGetCombatMgr().IsInCombatWith(_creatureB));
-
-    // Range of 50 — creatures are well within range
-    _creatureA->TestGetCombatMgr().EndCombatBeyondRange(50.0f);
-    EXPECT_TRUE(_creatureA->TestGetCombatMgr().IsInCombatWith(_creatureB));
-}
-
-TEST_F(CombatManagerIntegrationTest, EndCombatBeyondRange_OutOfRange_EndsCombat)
-{
-    // Place B far away
-    _creatureB->Relocate(200.0f, 200.0f, 0.0f);
-
-    _creatureA->TestGetCombatMgr().SetInCombatWith(_creatureB);
-    EXPECT_TRUE(_creatureA->TestGetCombatMgr().IsInCombatWith(_creatureB));
-
-    // Range of 50 — B is ~283 units away
-    _creatureA->TestGetCombatMgr().EndCombatBeyondRange(50.0f);
-    EXPECT_FALSE(_creatureA->TestGetCombatMgr().IsInCombatWith(_creatureB));
-}
-
-TEST_F(CombatManagerIntegrationTest, EndCombatBeyondRange_MixedDistances_EndsOnlyFar)
-{
-    TestCreature* creatureC = new TestCreature();
-    creatureC->SetupForCombatTest(_map, 3, 12347);
-    creatureC->SetFaction(90002);
-
-    // B at origin (close), C far away
-    creatureC->Relocate(200.0f, 200.0f, 0.0f);
-
-    _creatureA->TestGetCombatMgr().SetInCombatWith(_creatureB);
-    _creatureA->TestGetCombatMgr().SetInCombatWith(creatureC);
-
-    _creatureA->TestGetCombatMgr().EndCombatBeyondRange(50.0f);
-
-    // B should remain, C should be gone
-    EXPECT_TRUE(_creatureA->TestGetCombatMgr().IsInCombatWith(_creatureB));
-    EXPECT_FALSE(_creatureA->TestGetCombatMgr().IsInCombatWith(creatureC));
-
-    creatureC->CleanupCombatState();
-    delete creatureC;
-}
-
-// ============================================================================
 // GAP COVERAGE: RevalidateCombat
 // ============================================================================
 

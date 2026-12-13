@@ -1575,6 +1575,49 @@ PathGenerator::Piece PathGenerator::SamePiece(WorldObject const* unit, G3D::Vect
     return pieces.Same(one.ref, other.ref) ? Piece::SAME : Piece::UNKNOWN;
 }
 
+PathGenerator::StraightLine PathGenerator::StraightStep(WorldObject const* unit, G3D::Vector3 const& from, float angle,
+                                                        float yards)
+{
+    StraightLine answer;
+    answer.end = from;
+    // aboard, the unit's world place may lie over a dock's polygons; it stands on none of them
+    if (unit->GetTransport())
+    {
+        answer.ground = Acore::Straight::Ground::NO_FLOOR;
+        return answer;
+    }
+
+    PathGenerator path(unit);
+    if (!path._cornerTables || !path._navMesh || !path._navMeshQuery)
+        return answer;
+
+    float const point[VERTEX_SIZE] = { from.y, from.z, from.x };
+    // the moving floors as BuildRayPath's ray: a start on a top that moved walks that top alone, at its resting
+    // height, and every other start walks round the tops that are away
+    uint16 const kinds = path._cornerTables->floors.KindsOf(path._filter);
+    Island const island = IslandOf(unit->GetMap(), *path._navMeshQuery, point, kinds);
+    dtQueryFilterExt filter = path._filter;
+    filter.setExcludeFlags(uint16(path._filter.getExcludeFlags() | (kinds & ~island.kinds)));
+    Acore::CornerPath::Place start = island.start;
+    if (start.ref == INVALID_POLYREF && !Acore::Straight::PlaceOf(*path._navMeshQuery, filter, point, start))
+    {
+        answer.ground = Acore::Straight::Ground::NO_FLOOR;
+        return answer;
+    }
+
+    // the game's angle on Detour's axes: game x is Detour's z, game y Detour's x
+    Acore::Straight::Step const step =
+        Acore::Straight::Walk(*path._navMeshQuery, filter, start, std::sin(angle), std::cos(angle), yards);
+    answer.ground = step.ground;
+    if (step.ground == Acore::Straight::Ground::FLOOR)
+    {
+        answer.yards = step.yards;
+        answer.end = G3D::Vector3(step.end[2], step.end[0], step.end[1] + island.rise);
+    }
+
+    return answer;
+}
+
 PathGenerator::WalkEnds PathGenerator::NearestByWalk(Map const* map, G3D::Vector3 const& from,
                                                      std::vector<G3D::Vector3> const& ends, std::size_t most,
                                                      float reachYards, bool steepStart)

@@ -87,6 +87,7 @@ enum UnitPhase : std::size_t
     PhaseNotify,
     PhaseSpells,
     PhaseCombat,
+    PhaseCombatClock, // the clocks of a player-side unit's references with creatures (CombatManager)
     PhaseMovement,
     PhaseAi,
     PhaseRegen,

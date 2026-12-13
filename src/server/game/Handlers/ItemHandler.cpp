@@ -600,6 +600,8 @@ void WorldSession::HandleSellItemOpcode(WorldPackets::Item::SellItem& packet)
     if (GetPlayer()->HasUnitState(UNIT_STATE_DIED))
         GetPlayer()->RemoveAurasByType(SPELL_AURA_FEIGN_DEATH);
 
+    creature->PauseMovementForInteraction(_player);
+
     Item* pItem = _player->GetItemByGuid(packet.ItemGuid);
     if (pItem)
     {
@@ -765,6 +767,8 @@ void WorldSession::HandleBuybackItem(WorldPackets::Item::BuybackItem& packet)
     if (GetPlayer()->HasUnitState(UNIT_STATE_DIED))
         GetPlayer()->RemoveAurasByType(SPELL_AURA_FEIGN_DEATH);
 
+    creature->PauseMovementForInteraction(_player);
+
     Item* pItem = _player->GetItemFromBuyBackSlot(packet.Slot);
     if (pItem)
     {
@@ -879,7 +883,7 @@ void WorldSession::SendListInventory(ObjectGuid vendorGuid, uint32 vendorEntry)
         GetPlayer()->RemoveAurasByType(SPELL_AURA_FEIGN_DEATH);
     }
 
-    vendor->PauseMovementForInteraction();
+    vendor->PauseMovementForInteraction(_player);
 
     // Update home position for patrolling NPCs only (prevents drift for stationary NPCs)
     if (vendor->GetDefaultMovementType() == WAYPOINT_MOTION_TYPE ||
