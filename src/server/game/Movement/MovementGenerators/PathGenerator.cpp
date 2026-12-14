@@ -1796,7 +1796,8 @@ std::vector<PathRegion::Point> PathGenerator::FloorPoints(Map const* map, PathRe
     if (!map)
         return points;
 
-    dtNavMesh const* mesh = map->GetMapCollisionData().GetMMapData().GetNavMesh();
+    MMapData const& data = map->GetMapCollisionData().GetMMapData();
+    dtNavMesh const* mesh = data.GetNavMesh();
     if (!mesh)
         return points;
 
@@ -1807,10 +1808,25 @@ std::vector<PathRegion::Point> PathGenerator::FloorPoints(Map const* map, PathRe
     dtQueryFilter floor;
     floor.setIncludeFlags(MMAP::CORNER_FLOOR_INCLUDE);
     floor.setExcludeFlags(MMAP::CORNER_FLOOR_EXCLUDE);
+    // the moving floors (IslandOf), with the centre as the start: a centre on a top that moved (it stands on the same
+    // top as the region's ends) takes that top's points, found at its resting height and raised by its rise to where
+    // it stands now, so a ray from them starts at the live height and CornerRegionOf lowers them once; a centre
+    // elsewhere walks round the tops that moved. Rise 0 and the same kinds on every other map: the points unchanged
+    float rise = 0.0f;
+    if (MMAP::MeshTables const* tables = data.GetMeshTables())
+    {
+        float const centre[VERTEX_SIZE] = {region.centre.y, region.centre.z, region.centre.x};
+        uint16 const kinds = tables->floors.KindsOf(floor);
+        Island const island = IslandOf(map, *query, centre, kinds);
+        if (island.kinds != kinds)
+            tables->floors.SetFlags(island.kinds, floor);
+        rise = island.rise;
+    }
+
     // Detour's axes: the map's first is world y, its second world x
     Acore::FloorGrid::Grid grid;
     grid.centre[0] = region.centre.y;
-    grid.centre[1] = region.centre.z;
+    grid.centre[1] = region.centre.z - rise;
     grid.centre[2] = region.centre.x;
     grid.least = region.least;
     grid.greatest = region.greatest;
@@ -1825,7 +1841,7 @@ std::vector<PathRegion::Point> PathGenerator::FloorPoints(Map const* map, PathRe
 
     points.reserve(found.size());
     for (Acore::FloorGrid::Point const& point : found)
-        points.push_back({G3D::Vector3(point.pos[2], point.pos[0], point.pos[1]), point.ref});
+        points.push_back({G3D::Vector3(point.pos[2], point.pos[0], point.pos[1] + rise), point.ref});
 
     return points;
 }

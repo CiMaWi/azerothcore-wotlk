@@ -325,9 +325,11 @@ class PathGenerator
         // The region's floor as points `step` yards apart for PathRegion::points (pathing PA.55, Acore::FloorGrid):
         // the bots' floor (MMAP::CORNER_FLOOR_*) in the region's annulus and band, one point per cell and storey, on
         // its polygon's ground. offsetX, offsetY: the lattice's shift from the centre in world x and y, each in
-        // [0, step); the same offset gives the same points. Built per call, nothing kept, a query of its own: any
-        // thread while the map lives. Empty without a map or a mesh, or for a bad grid (FloorGrid::Points). The mesh as
-        // it lies: a moving floor's points stand where the mesh holds it.
+        // [0, step); the same offset gives the same points. Built per call, nothing kept, a query of its own; on the
+        // map's thread (the moving floors are read from its battleground). Empty without a map or a mesh, or for a bad
+        // grid (FloorGrid::Points). Moving floors (IslandOf, the centre as the start): a centre on a top that moved
+        // takes that top's points at its live height (the mesh's resting height plus the top's rise, which a region
+        // search lowers again); a centre elsewhere leaves the tops that moved out.
         [[nodiscard]] static std::vector<PathRegion::Point> FloorPoints(Map const* map, PathRegion const& region,
                                                                        float step, float offsetX, float offsetY);
 
