@@ -112,8 +112,13 @@ void GroupMgr::LoadGroups()
         // Delete all groups with less than 2 members
         CharacterDatabase.DirectExecute("DELETE FROM `groups` WHERE guid NOT IN (SELECT guid FROM group_member GROUP BY guid HAVING COUNT(guid) > 1)");
 
-        // Delete invalid lfg_data
-        CharacterDatabase.DirectExecute("DELETE lfg_data FROM lfg_data LEFT JOIN `groups` ON lfg_data.guid = groups.guid WHERE groups.guid IS NULL OR groups.groupType <> 12");
+        // Delete invalid lfg_data: rows of groups that are gone or no dungeon finder group. A finder group is any group
+        // with GROUPTYPE_LFG: a premade one joins unrestricted (LFGMgr::MakeNewGroup, ConvertToLFG(false): type 8),
+        // and dropping its row loses its dungeon, so after a restart its members cannot log in inside it
+        // (MapMgr::PlayerCannotEnter, inLfgDungeonMap) nor take the finder's teleport out (dungeons WD9d)
+        CharacterDatabase.DirectExecute("DELETE lfg_data FROM lfg_data LEFT JOIN `groups` "
+                                        "ON lfg_data.guid = groups.guid "
+                                        "WHERE groups.guid IS NULL OR (groups.groupType & 8) = 0");
         // CharacterDatabase.DirectExecute("DELETE `groups` FROM `groups` LEFT JOIN lfg_data ON groups.guid = lfg_data.guid WHERE groups.groupType=12 AND lfg_data.guid IS NULL"); // group should be left so binds are cleared when disbanded
 
         InitGroupIds();
