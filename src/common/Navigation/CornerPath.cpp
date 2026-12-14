@@ -105,9 +105,9 @@
 //   - The pieces are flooded over every link between two floor polygons, both ways, also over a link the search does
 //     not walk. So two polygons of different pieces are joined by no way, whichever way the links lead.
 //   - A region (FindRegion) is a goal of many points. Opening a node, the search takes the cheapest point of the region
-//     its root sees in the polygon (RegionEnds) and puts it in the list as an end with its full cost, the side price
+//     its root sees in the polygon (RegionEnds) and puts it in the list as an end with its full cost, the height price
 //     included; the estimate aims at the region's rim (the distance to the centre less the greatest radius), or, when
-//     occupants or sides cut the region, at the region itself (RegionNear, RegionThrough: the exact least over its
+//     occupants cut the region, at the region itself (RegionNear, RegionThrough: the exact least over its
 //     points, so it holds along a way as the rim's does). Every
 //     floor point a way reaches is seen from the root of a node that is opened before the way's end leaves the list,
 //     as for a single end, so the first region end taken is the cheapest of all. The cheapest point of a piece (a
@@ -815,10 +815,6 @@ constexpr double REGION_SLACK = 1e-6;
 
 Vec Plus(Vec l, Vec r) { return {l.x + r.x, l.z + r.z}; }
 Vec Times(Vec v, double k) { return {v.x * k, v.z * k}; }
-Vec Turned(Vec v, double angle)
-{
-    return {v.x * std::cos(angle) - v.z * std::sin(angle), v.x * std::sin(angle) + v.z * std::cos(angle)};
-}
 
 // A half plane: the points p with Dot(normal, p - at) >= 0.
 struct Half
@@ -1044,16 +1040,6 @@ bool NearestIn(std::vector<Vec> const& piece, Vec from, double least, double gre
     return found;
 }
 
-// A sector of the directions from a region's centre, with its price (Region::front): from `right` counter-clockwise
-// to `left`, less than a half turn (Region::frontDegrees, behindDegrees), so it is convex.
-struct Face
-{
-    Vec right;
-    Vec left;
-    double price = 0.0;
-    std::vector<Vec> area;  // the sector met with a square round the region's rim: convex, it holds the sector's part
-};
-
 class Search
 {
 public:
@@ -1074,11 +1060,8 @@ public:
         for (Region::Occupant const& occupant : region.occupants)
             good = good && finite(occupant.apart) && occupant.apart >= 0.0 && finite(occupant.pos[0]) &&
                    finite(occupant.pos[2]);
-        if (region.front)
-            good = good && finite(region.facing) && finite(region.beside) && finite(region.behind) &&
-                   region.beside >= 0.0 && region.behind >= 0.0 && finite(region.frontDegrees) &&
-                   finite(region.behindDegrees) && region.frontDegrees > 0.0 && region.frontDegrees < 90.0 &&
-                   region.behindDegrees > 90.0 && region.behindDegrees < 180.0;
+        for (Place const& point : region.points)
+            good = good && finite(point.pos[0]) && finite(point.pos[1]) && finite(point.pos[2]);
         if (!good)
             return false;
         _region = &region;
@@ -1088,22 +1071,6 @@ public:
         _holes.clear();
         for (Region::Occupant const& occupant : region.occupants)
             _holes.push_back({MapOf(occupant.pos) - _centre, occupant.apart});
-        _faces.clear();
-        if (region.front && (region.beside > 0.0 || region.behind > 0.0))
-        {
-            // the facing on the map: the world's x is Detour's z, its y Detour's x
-            double const turn = static_cast<double>(region.facing);
-            Vec const facing = {std::sin(turn), std::cos(turn)};
-            double const prices[4] = {0.0, region.beside, region.behind, region.beside};
-            // front, beside on the left, behind, beside on the right: each from its right bound to its left one
-            double const front = region.frontDegrees * HALF_TURN / 180.0;
-            double const back = region.behindDegrees * HALF_TURN / 180.0;
-            double const bounds[5] = {-front, front, back, 2.0 * HALF_TURN - back, 2.0 * HALF_TURN - front};
-            for (int i = 0; i < 4; ++i)
-                _faces.push_back({Turned(facing, bounds[i]), Turned(facing, bounds[i + 1]), prices[i], {}});
-        }
-        else
-            _faces.push_back({Vec(), Vec(), 0.0, {}});
         _circles.clear();
         _circles.push_back({Vec(), region.greatest});
         if (region.least > 0.0)
@@ -1112,26 +1079,31 @@ public:
             if (hole.radius > 0.0)
                 _circles.push_back(hole);
         double const square = region.greatest + 1.0;
-        for (Face& face : _faces)
+        _square = {{-square, -square}, {square, -square}, {square, square}, {-square, square}};
+        // Occupants cut the region: the estimate aims at what is left of it (RegionNear), when anything is. Where
+        // nothing is, the search runs dry on the rim's estimate and answers short.
+        Vec point;
+        double length = 0.0;
+        _tight = !_holes.empty() &&
+                 NearestIn(_square, Vec(), region.least, region.greatest, _holes, _circles, point, length);
+        // The listed ends (Region::points): those that are good places and lie in the region, by polygon. The one
+        // rule for them: the end push (ListedEnd) and the pieces' look-up (RegionApart) read this list alone.
+        _listing = !region.points.empty();
+        _listed.clear();
+        if (_listing && _settings.filter)
         {
-            face.area = {{-square, -square}, {square, -square}, {square, square}, {-square, square}};
-            if (_faces.size() > 1)
+            for (std::size_t i = 0; i < region.points.size(); ++i)
             {
-                Keep(face.area, {Vec(), {-face.right.z, face.right.x}}, _scratch);
-                Keep(face.area, {Vec(), {face.left.z, -face.left.x}}, _scratch);
+                Place const& point = region.points[i];
+                View view;
+                double price = 0.0;
+                if (Good(point, view, false) && ListedHolds(point.pos, price))
+                    _listed.push_back(
+                        {point.ref, Into(view, MapOf(point.pos)), price, static_cast<std::uint32_t>(i)});
             }
+            std::sort(_listed.begin(), _listed.end(), [](Listed const& l, Listed const& r)
+                      { return l.ref < r.ref || (l.ref == r.ref && l.index < r.index); });
         }
-        // Occupants and sides cut the region: the estimate aims at what is left of it (RegionNear), when anything is.
-        // Where nothing is, the search runs dry on the rim's estimate and answers short.
-        _tight = false;
-        if (!_holes.empty() || _faces.size() > 1)
-            for (Face const& face : _faces)
-            {
-                Vec point;
-                double length = 0.0;
-                _tight = _tight || NearestIn(face.area, Vec(), region.least, region.greatest, _holes, _circles, point,
-                                             length);
-            }
         return true;
     }
 
@@ -2049,10 +2021,9 @@ private:
                Toll(wet, layer);
     }
 
-    // The estimate of a region that occupants or sides cut (_tight), from a point in the region's frame: the distance
-    // on the map to the nearest point of the annulus outside the occupants' discs, plus its side's price; the least
-    // over the sides. The band and the height price are not asked: the estimate stays below every end's cost. A side
-    // whose price alone reaches the best so far is not worked out (the rim's distance is a bound below each side's).
+    // The estimate of a region that occupants cut (_tight), from a point in the region's frame: the distance on the
+    // map to the nearest point of the annulus outside the occupants' discs. The band and the height price are not
+    // asked: the estimate stays below every end's cost.
     double RegionNear(Vec p) const
     {
         double const rim = std::max(0.0, Length(p) - _region->greatest);
@@ -2063,30 +2034,15 @@ private:
         return NearestRegion(p, point, value) ? value : rim;
     }
 
-    // The point of the region whose distance from p plus its side's price is least, and that value; false when the
-    // region has no point outside the occupants' discs.
+    // The point of the region nearest p, and its distance; false when the region has no point outside the occupants'
+    // discs.
     bool NearestRegion(Vec p, Vec& point, double& value) const
     {
-        double const rim = std::max(0.0, Length(p) - _region->greatest);
-        bool found = false;
-        for (Face const& face : _faces)
-        {
-            Vec at;
-            double length = 0.0;
-            if ((!found || face.price + rim < value) &&
-                NearestIn(face.area, p, _region->least, _region->greatest, _holes, _circles, at, length) &&
-                (!found || length + face.price < value))
-            {
-                found = true;
-                value = length + face.price;
-                point = at;
-            }
-        }
-        return found;
+        return NearestIn(_square, p, _region->least, _region->greatest, _holes, _circles, point, value);
     }
 
     // Whether the rim's estimate from p (in the region's frame) is the region's: the point it aims at (the rim's point
-    // that faces p, or p itself inside the rim) lies in the annulus, outside every occupant's disc, and in front.
+    // that faces p, or p itself inside the rim) lies in the annulus and outside every occupant's disc.
     bool RimFree(Vec p) const
     {
         double const out = Length(p);
@@ -2096,7 +2052,7 @@ private:
         for (Circle const& hole : _holes)
             if (Dist(aim, hole.at) < hole.radius)
                 return false;
-        return _faces.size() == 1 || InConvex(_faces.front().area, aim, 0.0);
+        return true;
     }
 
     // The same estimate through a node's interval (a .. b, on the map) from its root: the least over the region's
@@ -2104,7 +2060,7 @@ private:
     // interval's line and in the wedge the root sees through it is reached straight; one on the root's side is
     // reached as straight from the root mirrored in that line; every other way passes an end of the interval. So the
     // least is the least of an end's distance plus the region's from that end, and of the nearest region point in
-    // each of the two wedges (cut to the side's square). With the root on the interval's line no wedge has room: the
+    // each of the two wedges (cut to the region's square). With the root on the interval's line no wedge has room: the
     // region's distance from the root itself stands in for them (it is below every way).
     double RegionThrough(std::uint32_t rootIndex, Vec root, Vec a, Vec b)
     {
@@ -2114,7 +2070,7 @@ private:
         Vec passed;
         double const rim = std::max(0.0, ThroughAt(r, pa, pb, Vec(), passed) - _region->greatest);
         // the rim's way passes the interval at `passed` and goes straight on to the centre: where it meets the rim
-        // beyond the interval, at a free point in front, the region's estimate is the rim's
+        // beyond the interval, at a free point, the region's estimate is the rim's
         if (Length(passed) >= _region->greatest && RimFree(passed))
             return rim;
         Vec const e = pb - pa;
@@ -2146,29 +2102,26 @@ private:
             best = std::min(best, toB + RegionNear(pb));
         if (flat)
             return sq > 0.0 && nearest.found ? std::min(best, nearest.value) : best;
-        for (Face const& face : _faces)
+        if (rim >= best)
+            return best;
+        for (Vec const apex : {r, mirror})
         {
-            if (face.price + rim >= best)
+            if (std::max(0.0, Length(apex) - _region->greatest) >= best)
                 continue;
-            for (Vec const apex : {r, mirror})
-            {
-                if (std::max(0.0, Length(apex) - _region->greatest) + face.price >= best)
-                    continue;
-                // beyond the line for the root, on its own side for the mirror: the far side from the apex
-                Vec const u = pa - apex;
-                Vec const w = pb - apex;
-                double const turn = Cross(u, w) < 0.0 ? -1.0 : 1.0;
-                double const away = Cross(e, apex - pa) < 0.0 ? 1.0 : -1.0;
-                _cone = face.area;
-                Keep(_cone, {pa, Times(Vec{-e.z, e.x}, away)}, _scratch);
-                Keep(_cone, {apex, Times(Vec{-u.z, u.x}, turn)}, _scratch);
-                Keep(_cone, {apex, Times(Vec{w.z, -w.x}, turn)}, _scratch);
-                Vec point;
-                double length = 0.0;
-                if (!_cone.empty() &&
-                    NearestIn(_cone, apex, _region->least, _region->greatest, _holes, _circles, point, length))
-                    best = std::min(best, length + face.price);
-            }
+            // beyond the line for the root, on its own side for the mirror: the far side from the apex
+            Vec const u = pa - apex;
+            Vec const w = pb - apex;
+            double const turn = Cross(u, w) < 0.0 ? -1.0 : 1.0;
+            double const away = Cross(e, apex - pa) < 0.0 ? 1.0 : -1.0;
+            _cone = _square;
+            Keep(_cone, {pa, Times(Vec{-e.z, e.x}, away)}, _scratch);
+            Keep(_cone, {apex, Times(Vec{-u.z, u.x}, turn)}, _scratch);
+            Keep(_cone, {apex, Times(Vec{w.z, -w.x}, turn)}, _scratch);
+            Vec point;
+            double length = 0.0;
+            if (!_cone.empty() &&
+                NearestIn(_cone, apex, _region->least, _region->greatest, _holes, _circles, point, length))
+                best = std::min(best, length);
         }
         return best;
     }
@@ -2846,8 +2799,8 @@ private:
         }
     }
 
-    // The cheapest point of the region that the node's root sees in its polygon, put in the list as an end; and the
-    // point of the polygon nearest the centre, kept for a region that no way reaches.
+    // The cheapest point of the region that the node's root sees in its polygon (with listed ends, ListedEnd's), put in
+    // the list as an end; and the point of the polygon nearest the centre, kept for a region that no way reaches.
     void RegionEnds(std::uint32_t index, Node const& node, Root const& root, View const& view, double base,
                     std::uint32_t had)
     {
@@ -2855,6 +2808,12 @@ private:
             !_settings.filter->passFilter(view.ref, view.tile, view.poly))
             return;  // a start's polygon that is no floor holds no end (rule 1)
 
+        double const dryEnd = had && !view.wet ? _dryEnd : 0.0;
+        if (_listing && _regionPushed)
+        {
+            ListedEnd(index, node, root, view, base + dryEnd);
+            return;  // the nearest point is kept only while no end is in the list
+        }
         // everything in the region's frame: the centre at the origin
         Vec const from = root.at - _centre;
         _cuts.clear();
@@ -2878,8 +2837,11 @@ private:
         for (Half const& cut : _cuts)
             Keep(_seenPart, cut, _scratch);
         if (_seenPart.empty())
+        {
+            if (_listing)
+                ListedEnd(index, node, root, view, base + dryEnd);
             return;
-        double const dryEnd = had && !view.wet ? _dryEnd : 0.0;
+        }
         Vec const nearest = NearestOf(_seenPart, Vec());
         double const nearDist = Length(nearest);
         if (!_regionPushed)
@@ -2897,6 +2859,11 @@ private:
                     NavHeights::GroundHeight(view.tile, view.poly, _centre.x, _centre.z, nearest.x, nearest.z));
                 _nearPlace.pos[2] = static_cast<float>(nearest.z + _centre.z);
             }
+        }
+        if (_listing)
+        {
+            ListedEnd(index, node, root, view, base + dryEnd);
+            return;
         }
         double farthest = 0.0;
         for (Vec const& p : _seenPart)
@@ -2926,18 +2893,68 @@ private:
         Push(last, base + spot.cost + dryEnd);
     }
 
+    // Whether a listed point lies in the region (FindRegion's contract: the annulus, the band on the point's own
+    // height, the occupants; within REGION_SLACK), and its height price
+    bool ListedHolds(float const* pos, double& price) const
+    {
+        Vec const at = MapOf(pos) - _centre;
+        double const across = Length(at);
+        double const height = pos[1];
+        if (across < _region->least - REGION_SLACK || across > _region->greatest + REGION_SLACK ||
+            height < _low - REGION_SLACK || height > _high + REGION_SLACK)
+            return false;
+        for (Circle const& hole : _holes)
+            if (Dist(at, hole.at) < hole.radius - REGION_SLACK)
+                return false;
+        price = _region->heightPrice * std::fabs(height - static_cast<double>(_region->centre[1]));
+        return true;
+    }
+
+    // The cheapest listed point of the polygon that the node's root sees (a point search's end rule, Run), put in the
+    // list as an end; `base` holds the way's cost to the root and what a dry end costs it.
+    void ListedEnd(std::uint32_t index, Node const& node, Root const& root, View const& view, double base)
+    {
+        auto const first = std::lower_bound(_listed.begin(), _listed.end(), view.ref,
+                                            [](Listed const& l, dtPolyRef ref) { return l.ref < ref; });
+        Listed const* best = nullptr;
+        double cheapest = 0.0;
+        for (auto it = first; it != _listed.end() && it->ref == view.ref; ++it)
+        {
+            if (!Holds(node.wedge, root.at, it->at))
+                continue;
+            double const cost = Dist(root.at, it->at) + it->price;
+            if (!best || cost < cheapest)
+            {
+                best = &*it;
+                cheapest = cost;
+            }
+        }
+        if (!best)
+            return;
+        _regionPushed = true;
+        _regionEnds.push_back(_region->points[best->index]);
+        _endPrice.push_back(best->price);
+        Node last;
+        last.poly = view.ref;
+        last.parent = index;
+        last.root = node.root;
+        last.pens = static_cast<std::uint32_t>(_regionEnds.size() - 1);
+        last.step = Step::END;
+        Push(last, base + cheapest);
+    }
+
     struct RegionSpot
     {
         Vec at;              // in the region's frame
         double cost = 0.0;   // the way from `from` and the price
-        double price = 0.0;  // the face's and the height's
+        double price = 0.0;  // the height's
         double height = 0.0;
         bool onPlane = false;  // `height` holds the end's height on its triangle
     };
 
     // The point of the region on the polygon's floor cheapest from `from` (the region's frame): on the band's part of
     // each of its triangles (the whole polygon when every one lies in the band and no height is priced), cut by _cuts
-    // and the faces, out of the occupants' discs (NearestIn); priced by its face and, on a triangle, by its height.
+    // out of the occupants' discs (NearestIn); priced, on a triangle, by its height.
     // False when the polygon holds no point of the region. This is the one rule for a region's ends: RegionEnds puts
     // the point in the list, RegionApart asks it with no cuts of the polygons round the centre.
     bool RegionSpotOf(View const& view, Vec from, RegionSpot& spot)
@@ -2963,34 +2980,26 @@ private:
         double const level = static_cast<double>(_region->centre[1]);
         auto const solve = [&](std::vector<Vec> const& part, bool onPlane, double h0, Vec p0, Vec slope)
         {
-            for (Face const& face : _faces)
+            _piece = part;
+            for (Half const& cut : _cuts)
+                Keep(_piece, cut, _scratch);
+            if (_piece.empty())
+                return;
+            Vec point;
+            double length = 0.0;
+            if (!NearestIn(_piece, from, _region->least, _region->greatest, _holes, _circles, point, length))
+                return;
+            double const height = h0 + Dot(slope, point - p0);
+            double const price = onPlane ? heightPrice * std::fabs(height - level) : 0.0;
+            double const cost = length + price;
+            if (!found || cost < spot.cost)
             {
-                _piece = part;
-                for (Half const& cut : _cuts)
-                    Keep(_piece, cut, _scratch);
-                if (_faces.size() > 1)
-                {
-                    Keep(_piece, {Vec(), {-face.right.z, face.right.x}}, _scratch);
-                    Keep(_piece, {Vec(), {face.left.z, -face.left.x}}, _scratch);
-                }
-                if (_piece.empty())
-                    continue;
-                Vec point;
-                double length = 0.0;
-                if (!NearestIn(_piece, from, _region->least, _region->greatest, _holes, _circles, point, length))
-                    continue;
-                double const height = h0 + Dot(slope, point - p0);
-                double const price = face.price + (onPlane ? heightPrice * std::fabs(height - level) : 0.0);
-                double const cost = length + price;
-                if (!found || cost < spot.cost)
-                {
-                    found = true;
-                    spot.at = point;
-                    spot.cost = cost;
-                    spot.price = price;
-                    spot.onPlane = onPlane;
-                    spot.height = height;
-                }
+                found = true;
+                spot.at = point;
+                spot.cost = cost;
+                spot.price = price;
+                spot.onPlane = onPlane;
+                spot.height = height;
             }
         };
         if (whole && heightPrice <= 0.0)
@@ -3088,6 +3097,28 @@ private:
     {
         bool apart = true;
         bool dry = false;  // a dry polygon holds an end: both answers are known
+        if (_listing)
+        {
+            // the polygons that hold a point of the region are those of the listed points that pass (Aim)
+            for (std::size_t i = 0; i < _listed.size() && !dry; ++i)
+            {
+                dtPolyRef const ref = _listed[i].ref;
+                if (i && _listed[i - 1].ref == ref)
+                    continue;
+                bool joined = false;
+                for (dtPolyRef const from : starts)
+                    joined = joined || !pieces.Apart(from, ref);
+                if (!joined)
+                    continue;
+                dtMeshTile const* tile = nullptr;
+                dtPoly const* poly = nullptr;
+                _mesh.getTileAndPolyByRefUnsafe(ref, &tile, &poly);
+                apart = false;
+                dry = !Wet(poly);
+            }
+            wet = !apart && !dry;
+            return apart;
+        }
         _cuts.clear();
         FloorAround(_centre, _region->greatest + NavHeights::SLACK,
                     [&](dtPolyRef ref, dtMeshTile const* tile, dtPoly const* poly)
@@ -3200,13 +3231,13 @@ private:
     std::vector<Spoke> _spokes;
     std::vector<Sector> _sectors;
     std::vector<Seat> _seats;
-    // a region search (FindRegion): the region, its centre on the map, its band, holes and sides
+    // a region search (FindRegion): the region, its centre on the map, its band and holes
     Region const* _region = nullptr;
     Vec _centre;
     double _low = 0.0;
     double _high = 0.0;
     std::vector<Circle> _holes;  // the occupants, in the region's frame
-    std::vector<Face> _faces;
+    std::vector<Vec> _square;    // a square round the region's rim, in the region's frame
     std::vector<Circle> _circles;  // the annulus's and the holes' (NearestIn)
     bool _tight = false;           // the estimate aims at the region itself, not its rim (RegionNear)
     std::vector<Vec> _cone;
@@ -3218,6 +3249,17 @@ private:
         double value = 0.0;
     };
     std::vector<RootNear> _rootNear;  // by root: the region's nearest point from it (RegionThrough)
+    // the listed ends (Region::points) that are good places in the region, by polygon (Aim): the position the search
+    // walks to, its height price, its index in the list
+    struct Listed
+    {
+        dtPolyRef ref = 0;
+        Vec at;
+        double price = 0.0;
+        std::uint32_t index = 0;
+    };
+    bool _listing = false;  // the region lists its ends
+    std::vector<Listed> _listed;
     std::vector<Place> _regionEnds;  // the ends put in the list (RegionEnds), by Node::pens
     std::vector<double> _endPrice;
     bool _regionPushed = false;  // an end of the region is in the list: the search does not run dry
