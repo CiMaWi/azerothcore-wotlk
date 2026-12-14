@@ -58,6 +58,7 @@ public:
                     {
                         HandleGameObject(_akumaiPortalGUID, true);
                         _encounters[TYPE_AKU_MAI_EVENT] = DONE;
+                        SaveToDB();
                     }
                 }
             }
@@ -110,6 +111,11 @@ public:
 
             if (data == DONE)
                 SaveToDB();
+        }
+
+        uint32 GetData(uint32 type) const override
+        {
+            return type < MAX_ENCOUNTERS ? _encounters[type] : 0;
         }
 
         void ReadSaveDataMore(std::istringstream& data) override
