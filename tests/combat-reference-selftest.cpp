@@ -55,6 +55,8 @@ char const* Name(EndReason reason)
             return "no_victim";
         case EndReason::OtherSide:
             return "other_side";
+        case EndReason::Unreachable:
+            return "unreachable";
         case EndReason::Unavailable:
             return "unavailable";
     }
@@ -101,11 +103,12 @@ HoldInputs Held()
 }
 
 // The oracle, from the rule's text: held while in range, with a threat list, the victim on the unit's side or none
-// because the creature is polymorphed, and the unit's entry available or the creature evading
+// because the creature is polymorphed, its reach mark not on the unit (CF.101), and the unit's entry available or the
+// creature evading
 bool OracleHeld(HoldInputs const& h)
 {
     bool const victim = h.CreatureVictim == Victim::OwnSide || (h.CreatureVictim == Victim::None && h.Polymorphed);
-    return h.InRange && h.HasThreatList && victim && (h.EntryAvailable || h.Evading);
+    return h.InRange && h.HasThreatList && victim && !h.MarkOnUnit && (h.EntryAvailable || h.Evading);
 }
 
 EndReason OracleReason(HoldInputs const& h)
@@ -121,6 +124,9 @@ EndReason OracleReason(HoldInputs const& h)
 
     if (h.CreatureVictim == Victim::None && !h.Polymorphed)
         return EndReason::NoVictim;
+
+    if (h.MarkOnUnit)
+        return EndReason::Unreachable;
 
     if (!h.EntryAvailable && !h.Evading)
         return EndReason::Unavailable;
@@ -236,19 +242,61 @@ void HoldFlicker()
     Check(!once.Ended, "hold-flicker: held until 4.9 s, not held at 5.0 s, not ended");
 }
 
-// R5: while the creature evades with its victim on the unit's side, held with the unit's entry offline
+// R5 (narrowed by CF.101): while the creature evades with its victim on the unit's side and its reach mark on another
+// unit of that side, held with the unit's entry offline
 void Reach()
 {
     HoldInputs reach = Held();
     reach.EntryAvailable = false;
     reach.Evading = true;
+    reach.MarkOnUnit = false;
     Reference ref(Start, Covers(true, false, false));
     Passes(ref, Start, Start + 30 * Minute, 100, [&](uint32_t) { return reach; });
-    Check(!ref.Ended, "reach: evading, entry offline, victim on the unit's side, not ended");
+    Check(!ref.Ended, "reach: evading, entry offline, mark on another unit of the unit's side, not ended");
 
     HoldInputs reachOther = reach;
     reachOther.CreatureVictim = Victim::Other;
     EndsAtClock("reach, victim on another side", reachOther, EndReason::OtherSide);
+
+    HoldInputs reachUnit = reach;
+    reachUnit.MarkOnUnit = true;
+    EndsAtClock("reach, mark on the unit", reachUnit, EndReason::Unreachable);
+}
+
+// R8 (CF.101): a creature whose reach mark names the unit holds it only by acts: ended 5.000 s after the last act,
+// kept by acts every 4 s (R2), the mark tested after the victim terms
+void Unreachable()
+{
+    HoldInputs marked = Held();
+    marked.MarkOnUnit = true;
+    EndsAtClock("unreachable", marked, EndReason::Unreachable);
+
+    HoldInputs markedEvading = marked;
+    markedEvading.Evading = true;
+    EndsAtClock("unreachable, evading", markedEvading, EndReason::Unreachable);
+
+    Reference ref(Start, Covers(true, false, false));
+    uint32_t act = Start;
+    for (int i = 0; i < 10; ++i)
+    {
+        Passes(ref, act, act + 4000, 100, [&](uint32_t) { return marked; });
+        act += 4000;
+        ref.Clock.Act(act);
+    }
+    Check(!ref.Ended, "unreachable: acts every 4 s keep it");
+    Passes(ref, act, act + 4900, 100, [&](uint32_t) { return marked; });
+    Check(!ref.Ended, "unreachable: not ended 4.9 s after the last act");
+    ref.Pass(act + 5000, marked);
+    Check(ref.Ended && ref.EndedAt == act + 5000 && ref.Reason == EndReason::Unreachable,
+          "unreachable: ended 5.000 s after the last act");
+
+    HoldInputs markedOther = marked;
+    markedOther.CreatureVictim = Victim::Other;
+    EndsAtClock("order: victim before mark", markedOther, EndReason::OtherSide);
+
+    HoldInputs markedUnavailable = marked;
+    markedUnavailable.EntryAvailable = false;
+    EndsAtClock("order: mark before entry", markedUnavailable, EndReason::Unreachable);
 }
 
 // R6: nothing ended on a dungeon or raid map, between two creatures or between two units controlled by players
@@ -341,7 +389,7 @@ void Search(uint32_t seed)
 
             if (chance(flipChance))
             {
-                switch (uniform(0, 7))
+                switch (uniform(0, 8))
                 {
                     case 0:
                         hold.InRange = !hold.InRange;
@@ -360,6 +408,9 @@ void Search(uint32_t seed)
                         break;
                     case 5:
                         hold.Evading = !hold.Evading;
+                        break;
+                    case 6:
+                        hold.MarkOnUnit = !hold.MarkOnUnit;
                         break;
                     default:
                         hold = Held();
@@ -441,6 +492,7 @@ int main(int argc, char* argv[])
     NotHeld();
     HoldFlicker();
     Reach();
+    Unreachable();
     Uncovered();
     Search(seed);
     std::cout << "combat-reference: " << passed << " passed, " << failed << " failed\n";

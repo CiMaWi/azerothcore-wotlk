@@ -109,6 +109,8 @@ namespace
         hold.Polymorphed = creature->IsPolymorphed();
         hold.EntryAvailable = threat.IsThreatenedBy(owner, false);
         hold.Evading = creature->GetCombatManager().IsInEvadeMode();
+        Creature const* reacher = creature->ToCreature();
+        hold.MarkOnUnit = reacher && reacher->GetCannotReachTarget() == owner->GetGUID();
         return hold;
     }
 }
