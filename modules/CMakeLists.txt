@@ -283,7 +283,11 @@ if (MOD_ALE_FOUND)
   list(REMOVE_ITEM PRIVATE_SOURCES_MODULES ${MOD_ALE_PATH}/lualib/luac.c)
 endif()
 
-add_library(modules STATIC
+# An object library, not a static one: the worldserver links the objects directly. MSVC's archive format caps a
+# static library at 4 GB, which the modules' objects reached on 2026-12-17 (LNK1248); the linker has no such cap on
+# its inputs. Every module object registers its scripts through the loader, so the archive's pick of only the
+# referenced objects never dropped anything.
+add_library(modules OBJECT
     ModulesScriptLoader.h
     ${SCRIPT_MODULE_PRIVATE_SCRIPTLOADER}
     ${PRIVATE_SOURCES_MODULES})
@@ -433,8 +437,8 @@ if (MOD_ALE_FOUND)
       set(MSVC_CONFIGURATION_NAME $(ConfigurationName)/)
     endif()
 
-    add_custom_command(TARGET modules
-    POST_BUILD
+    # A target of its own (an object library has no POST_BUILD step); the folder is small, so it is copied every build.
+    add_custom_target(modules-lua-extensions ALL
     COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/bin/${MSVC_CONFIGURATION_NAME}lua_scripts/extensions/"
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${MOD_ALE_PATH}/LuaEngine/extensions" "${CMAKE_BINARY_DIR}/bin/${MSVC_CONFIGURATION_NAME}lua_scripts/extensions/")
   endif()
