@@ -122,7 +122,8 @@ foreach(TOOL_NAME ${TOOLS_BUILD_LIST})
       PUBLIC
         database
       PRIVATE
-        modules
+        # Only the modules' compile flags (their list for the updates): their objects need the game library.
+        $<COMPILE_ONLY:modules>
         scripts
         acore-core-interface)
 
