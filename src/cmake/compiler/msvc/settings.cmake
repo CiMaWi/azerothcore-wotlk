@@ -41,6 +41,12 @@ target_compile_options(acore-compile-option-interface
       /Zc:preprocessor)
 message(STATUS "MSVC: Enabled standard conforming preprocessor")
 
+# Drop unreferenced inline functions and data from each object (Visual Studio projects set it by default, CMake
+# does not): smaller objects, the same program.
+target_compile_options(acore-compile-option-interface
+    INTERFACE
+      /Zc:inline)
+
 if(PLATFORM EQUAL 64)
   # This definition is necessary to work around a bug with Intellisense described
   # here: http://tinyurl.com/2cb428.  Syntax highlighting is important for proper
