@@ -707,7 +707,17 @@ void Pet::Update(uint32 diff)
                 if (!owner || (!IsWithinDistInMap(owner, GetMap()->GetVisibilityRange()) && !isPossessed()) || (isControlled() && !owner->GetPetGUID()))
                     //if (!owner || (!IsWithinDistInMap(owner, GetMap()->GetVisibilityDistance()) && (owner->GetCharmGUID() && (owner->GetCharmGUID() != GetGUID()))) || (isControlled() && !owner->GetPetGUID()))
                 {
-                    Remove(PET_SAVE_NOT_IN_SLOT, true);
+                    // The removal writes the owner (its pet slot, its group, the save), who may stand in another chunk
+                    // task's area: inside a task it waits for the pass's serial part, where the pet is looked up
+                    // again (map-chunks MC17b, as Totem::Update's distance rule, MC.33)
+                    Map* map = GetMap();
+                    ObjectGuid const guid = GetGUID();
+                    map->RunSerial([map, guid]()
+                    {
+                        if (Pet* pet = map->GetPet(guid))
+                            if (pet->IsInWorld())
+                                pet->Remove(PET_SAVE_NOT_IN_SLOT, true);
+                    });
                     return;
                 }
 

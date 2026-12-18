@@ -1588,14 +1588,18 @@ public:
 
     // MC17a, a test's check of the cut: the player's far links of the families the cut ends (the census) and the
     // cuts naming it since the start. cut: ok when none is far and a cut names it; kept: ok when none is far and no
-    // cut names it; far: ok when none is far (a follower's own trip may end its follow before a cut). Reply
-    // "FIXTURE check <name>: ok|gap, far <n>[ [<family> <n>, ..]], cuts <n>[ (<family> <yd> yd, ..)]"
+    // cut names it; far: ok when none is far (a follower's own trip may end its follow before a cut). MC17b: held is
+    // the player's controlled units near or far (pet, totems, guardians, charm); gone: ok when none is far and it
+    // holds none (a pet beyond sight or a totem left behind may go by their own rules before a cut); holds: ok when
+    // none is far, it holds one and no cut names it. Reply "FIXTURE check <name>: ok|gap, far <n>[ [<family> <n>,
+    // ..]], held <n>[ [<family> <n>, ..]], cuts <n>[ (<family> <yd> yd, ..)]"
     static bool HandleDebugReachCutCheckCommand(ChatHandler* handler, PlayerIdentifier id, std::string mode)
     {
         Player* player = id.GetConnectedPlayer();
-        if (!player || !player->IsInWorld() || (mode != "cut" && mode != "kept" && mode != "far"))
+        if (!player || !player->IsInWorld() ||
+            (mode != "cut" && mode != "kept" && mode != "far" && mode != "gone" && mode != "holds"))
         {
-            handler->SendErrorMessage("reach cutcheck: an online player in the world, then cut, kept or far");
+            handler->SendErrorMessage("reach cutcheck: an online player, then cut, kept, far, gone or holds");
             return false;
         }
 
@@ -1604,9 +1608,24 @@ public:
         std::uint32_t farLinks = 0;
         for (std::size_t family :
              {ReachCounter::LinkVictim, ReachCounter::LinkAttacker, ReachCounter::LinkCombatPvE,
-              ReachCounter::LinkCombatPvP, ReachCounter::LinkThreat, ReachCounter::LinkFollow, ReachCounter::LinkCombo})
+              ReachCounter::LinkCombatPvP, ReachCounter::LinkThreat, ReachCounter::LinkFollow, ReachCounter::LinkCombo,
+              ReachCounter::LinkPet, ReachCounter::LinkTotem, ReachCounter::LinkGuardian, ReachCounter::LinkControlled,
+              ReachCounter::LinkCharmed, ReachCounter::LinkCharmer})
             farLinks += tally.distant[family];
-        // Every family with a far end, these and the others (pets, auras: later steps), for the diagnosis
+        std::uint32_t held = 0;
+        std::string heldNamed;
+        for (std::size_t family : {ReachCounter::LinkPet, ReachCounter::LinkTotem, ReachCounter::LinkGuardian,
+                                   ReachCounter::LinkControlled, ReachCounter::LinkCharmed})
+            if (tally.seen[family])
+            {
+                held += tally.seen[family];
+                char const* name = ReachCounter::LinkFamilyName(family);
+                heldNamed += Acore::StringFormat("{}{} {}", heldNamed.empty() ? " [" : ", ", name ? name : "?",
+                                                 tally.seen[family]);
+            }
+        if (!heldNamed.empty())
+            heldNamed += "]";
+        // Every family with a far end, these and the others (auras, objects: later steps), for the diagnosis
         std::string farNamed;
         for (std::size_t family = 0; family < ReachCounter::LinkFamilyMax; ++family)
             if (tally.distant[family])
@@ -1629,9 +1648,17 @@ public:
         if (!named.empty())
             named += ")";
 
-        bool const ok = !farLinks && (mode == "far" || (mode == "cut" ? !cuts.empty() : cuts.empty()));
-        handler->PSendSysMessage("FIXTURE check {}: {}, far {}{}, cuts {}{}", player->GetName(), ok ? "ok" : "gap",
-                                 farLinks, farNamed, cuts.size(), named);
+        bool ok = !farLinks;
+        if (mode == "cut")
+            ok = ok && !cuts.empty();
+        else if (mode == "kept")
+            ok = ok && cuts.empty();
+        else if (mode == "gone")
+            ok = ok && !held;
+        else if (mode == "holds")
+            ok = ok && held && cuts.empty();
+        handler->PSendSysMessage("FIXTURE check {}: {}, far {}{}, held {}{}, cuts {}{}", player->GetName(),
+                                 ok ? "ok" : "gap", farLinks, farNamed, held, heldNamed, cuts.size(), named);
         return true;
     }
 

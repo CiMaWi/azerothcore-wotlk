@@ -1758,6 +1758,17 @@ void ChunkPass::SlotBarrier(Map& map)
         ReachCounter::MergeSlot(slot);
     }
 
+    // MC17b (MC17a review NOTE 1): slot 0's notes made after its task's drain too, so they are cut in the tail and
+    // never by the next phase's slot-0 task of another chunk
+    if (!map._cellChanges.empty())
+    {
+        {
+            Map::ListGuard const guard(map);
+            _cutsTail.insert(_cutsTail.end(), map._cellChanges.begin(), map._cellChanges.end());
+        }
+        map._cellChanges.clear();
+    }
+
     // MC12d: the phase's object store changes, slot 0's included, reach the store; the next phase's tasks see them
     map.ApplyChunkSlotStores();
 }

@@ -23,6 +23,7 @@
 #include "CombatManager.h"
 #include "Creature.h"
 #include "CreatureGroups.h"
+#include "DBCStructure.h"
 #include "DynamicObject.h"
 #include "GameTime.h"
 #include "GridDefines.h"
@@ -46,6 +47,7 @@
 #include "ThreatManager.h"
 #include "Unit.h"
 #include "Vehicle.h"
+#include "WorldSession.h"
 
 #include <algorithm>
 #include <array>
@@ -1152,6 +1154,76 @@ void LogCut(Unit const& unit, Unit const& other, std::size_t family)
     ++cutLogCount;
 }
 
+// MC17b: the controlled units the cut leaves with their far controller, each with its follow (MC17a review NOTE 2):
+// (1) a unit a real player looks through or steers (possessed, or the player's far sight): the client moves it, so its
+// link stays until MC21 moves its update into the serial part; a bot's session is headless, its charm is cut. (2) a
+// companion (SummonProperties type MINIPET): harmless, held as the owner's critter, and the one summon at a fixed far
+// point (spell 46233, a calf 544 yd off) has to follow its owner over that distance. A temporary summon that only
+// names its summoner (no owner, not in m_Controlled) is no controlled unit: it keeps its life, the summoner is absent
+bool KeptControlled(Unit const& controller, Unit const& controlled)
+{
+    ObjectGuid const guid = controller.GetGUID();
+    if (controlled.GetCharmerGUID() != guid && controlled.GetOwnerGUID() != guid)
+        return false;
+
+    if (Player const* player = controller.ToPlayer())
+        if (!player->GetSession()->IsHeadless() &&
+            (controlled.isPossessed() || player->GetGuidValue(PLAYER_FARSIGHT) == controlled.GetGUID()))
+            return true;
+
+    TempSummon const* summon = controlled.ToTempSummon();
+    return summon && summon->m_Properties && summon->m_Properties->Type == SUMMON_TYPE_MINIPET;
+}
+
+bool KeptPair(Unit const& unit, Unit const* other)
+{
+    return other && (KeptControlled(unit, *other) || KeptControlled(*other, unit));
+}
+
+LinkFamily ControlledFamily(Unit const& controller, Unit const& controlled)
+{
+    if (controlled.GetCharmerGUID() == controller.GetGUID())
+        return LinkCharmed;
+    if (controlled.IsPet())
+        return LinkPet;
+    if (controlled.IsTotem())
+        return LinkTotem;
+    return controlled.HasUnitTypeMask(UNIT_MASK_GUARDIAN | UNIT_MASK_MINION) ? LinkGuardian : LinkControlled;
+}
+
+// One controlled unit's end, as Unit::RemoveAllControlled makes it at a map change: a charm by its auras (the set
+// entry goes first, unless the controller also owns the unit), then an owned summon: a player's pet by
+// Player::RemovePet as Player::Update's rule for a pet beyond sight (saved out of the slot: it can be called again),
+// any other pet, guardian or totem by its unsummon
+void EndControlled(Unit& controller, Unit& controlled)
+{
+    bool const owned = controlled.GetOwnerGUID() == controller.GetGUID() && controlled.IsSummon();
+    if (controlled.GetCharmerGUID() == controller.GetGUID())
+    {
+        if (!owned)
+            controller.m_Controlled.erase(&controlled);
+        controlled.RemoveCharmAuras();
+    }
+
+    if (!owned)
+    {
+        controller.m_Controlled.erase(&controlled);
+        return;
+    }
+
+    if (!controlled.IsInWorld())
+        return;
+
+    if (Pet* pet = controlled.ToPet())
+        if (Player* player = controller.ToPlayer())
+        {
+            player->RemovePet(pet, PET_SAVE_NOT_IN_SLOT, true);
+            return;
+        }
+
+    controlled.ToTempSummon()->UnSummon();
+}
+
 // Census with LinkAction::Cut. The far ends are collected first, then ended with the calls a map change makes
 // (Unit::CleanupBeforeRemoveFromMap: CombatStop's AttackStop, attackers, combat references and threat;
 // RemoveAllFollowers' SetTarget(nullptr); ClearComboPoints). The follows and chases end first: they only drop a
@@ -1179,18 +1251,20 @@ void Cut(Unit& unit, Map const* map, LinkTally& tally)
         return true;
     };
 
-    // The own follow or chase whose target is far, and the follows and chases of this unit whose owner is
+    // The own follow or chase whose target is far, and the follows and chases of this unit whose owner is; a pair the
+    // controlled cut keeps (KeptControlled) keeps its follow too
+    auto const farFollow = [&](Unit const* other) { return !KeptPair(unit, other) && farEnd(LinkFollow, other); };
     AbstractFollower* own = nullptr;
     MotionMaster* const motion = unit.GetMotionMaster();
     MovementGeneratorType const type = motion->GetCurrentMovementGeneratorType();
     if (type == FOLLOW_MOTION_TYPE || type == CHASE_MOTION_TYPE)
         if (auto* const follower = dynamic_cast<AbstractFollower*>(motion->top()))
-            if (farEnd(LinkFollow, follower->GetTarget()))
+            if (farFollow(follower->GetTarget()))
                 own = follower;
 
     std::vector<AbstractFollower*> followers;
     for (AbstractFollower* follower : unit.GetFollowers())
-        if (farEnd(LinkFollow, follower->GetFollower()))
+        if (farFollow(follower->GetFollower()))
             followers.push_back(follower);
 
     bool const comboTarget = farEnd(LinkCombo, unit.GetComboTarget());
@@ -1263,6 +1337,44 @@ void Cut(Unit& unit, Map const* map, LinkTally& tally)
         threat.ClearThreat(threatVictim);
     for (Unit* owner : threatOwners)
         owner->GetThreatMgr().ClearThreat(&unit);
+
+    // MC17b: the controlled units, from both ends (the unit's set, then the unit's own charmer or owner), ended by
+    // EndControlled. Those ends write beyond the two units (a pet's save and its owner's group, a totem's auras on
+    // group members anywhere on the map, a charm's AI and client control), so they are made outside the tasks only:
+    // inside one a far end is kept and the unit is cut again in the pass's tail (R3, R6), as Totem::Update's own
+    // distance rule waits for it (MC.33). Stored links first (MC.34): the set is read before any end, each entry is
+    // checked again before its end, and the controller is looked up by guid last
+    bool const inTask = ChunkPass::TaskOn(*map) != nullptr;
+    auto const farControlled = [&](LinkFamily family, Unit const* other)
+    {
+        if (!inTask)
+            return farEnd(family, other);
+
+        if (other && other != &unit && other->FindMap() == map)
+        {
+            ++tally.seen[family];
+            if (Far(unit, *other))
+                ++tally.kept;
+        }
+        return false;
+    };
+
+    std::vector<Unit*> controlled;
+    for (Unit* member : unit.m_Controlled)
+        if (!KeptControlled(unit, *member) && farControlled(ControlledFamily(unit, *member), member))
+            controlled.push_back(member);
+    for (Unit* member : controlled)
+        if (unit.m_Controlled.contains(member))
+            EndControlled(unit, *member);
+
+    // Inside a task the far controller's set is not read: a charmed unit or a minion stands in it
+    ObjectGuid const controllerGuid = unit.GetCharmerOrOwnerGUID();
+    Unit* const controller = controllerGuid ? ObjectAccessor::GetUnit(unit, controllerGuid) : nullptr;
+    bool const linked = controller && (inTask ? unit.GetCharmerGUID() || unit.HasUnitTypeMask(UNIT_MASK_MINION)
+                                              : controller->m_Controlled.contains(&unit));
+    if (linked && !KeptControlled(*controller, unit) &&
+        farControlled(unit.GetCharmerGUID() ? LinkCharmer : LinkOwner, controller))
+        EndControlled(*controller, unit);
 }
 }  // namespace
 

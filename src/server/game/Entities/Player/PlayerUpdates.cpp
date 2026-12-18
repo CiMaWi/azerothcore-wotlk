@@ -399,11 +399,20 @@ void Player::Update(uint32 p_time)
     Pet* pet = GetPet();
     if (pet && !pet->IsWithinDistInMap(this, GetMap()->GetVisibilityRange()) &&
         !pet->isPossessed())
-        // if (pet && !pet->IsWithinDistInMap(this,
-        // GetMap()->GetVisibilityDistance()) && (GetCharmGUID() &&
-        // (pet->GetGUID()
-        // != GetCharmGUID())))
-        RemovePet(pet, PET_SAVE_NOT_IN_SLOT, true);
+    {
+        // The removal writes the pet, which may stand in another chunk task's area: inside a task it waits for the
+        // pass's serial part, where both are looked up again (map-chunks MC17b, as Totem::Update's rule, MC.33)
+        Map* map = GetMap();
+        ObjectGuid const owner = GetGUID();
+        ObjectGuid const guid = pet->GetGUID();
+        map->RunSerial([map, owner, guid]()
+        {
+            Player* player = ObjectAccessor::GetPlayer(map, owner);
+            Pet* current = player ? player->GetPet() : nullptr;
+            if (current && current->GetGUID() == guid && current->IsInWorld())
+                player->RemovePet(current, PET_SAVE_NOT_IN_SLOT, true);
+        });
+    }
 
     // we should execute delayed teleports only for alive(!) players
     // because we don't want player's ghost teleported from graveyard
