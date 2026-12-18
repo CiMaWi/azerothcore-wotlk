@@ -25,6 +25,7 @@
 #include "MoveSplineInitArgs.h"
 #include "SearchBound.h"
 #include "SharedDefines.h"
+#include "StraightStep.h"
 #include <G3D/Vector3.h>
 #include <vector>
 
@@ -80,13 +81,17 @@ struct PathRegion
     float below = 0.0f;   // the band: the end's floor height within centre.z - below .. centre.z + above
     float above = 0.0f;
     std::vector<Occupant> occupants;
-    bool front = false;   // a target with a front (a creature): an end beside it costs `beside` yards more, one
-    float facing = 0.0f;  // behind it `behind` more; facing is the game's orientation
-    float beside = 0.0f;
-    float behind = 0.0f;
-    float frontDegrees = 45.0f;  // the sectors' bounds off the facing (Region::frontDegrees, behindDegrees)
-    float behindDegrees = 135.0f;
     float heightPrice = 0.0f;  // yards an end costs per yard of height off the centre: the target's floor (PA155)
+    // The ends a caller lists (pathing PA.55; Region::points): points on their polygon's ground, e.g.
+    // PathGenerator::FloorPoints's. Empty: every floor point of the region, so an empty list cannot say that no point
+    // serves: the caller decides that case itself. A point with ref 0 (a unit's own place) takes the floor polygon
+    // under it by CalculatePath's place rule, and is left out where there is none.
+    struct Point
+    {
+        G3D::Vector3 at;
+        dtPolyRef ref = 0;
+    };
+    std::vector<Point> points;
 };
 
 class PathGenerator
@@ -107,7 +112,9 @@ class PathGenerator
         // - no point of it reachable: PATHFIND_NORMAL | PATHFIND_SHORT_OF_REGION, the way to the reachable floor point
         //   nearest the centre on the map, whatever its height: the caller decides (a crowd: ask again without the
         //   occupants; an end outside the band: the target is not reachable from here);
-        // - a start in the region: its own place, PATHFIND_NORMAL, two points;
+        // - a start in the region: its own place, PATHFIND_NORMAL, two points (with points listed: a start that is
+        //   one of them);
+        // - points listed: the way to the cheapest of those that lie in the region, never to another point;
         // - no forced end, no vessel's deck (aboard there is no world floor to search), no ray; a map without tables
         //   gives the line to the region's point nearest the start, as CalculatePath gives its line.
         bool CalculateRegionPath(float x, float y, float z, PathRegion const& region);
@@ -260,6 +267,22 @@ class PathGenerator
         [[nodiscard]] static Piece SamePiece(WorldObject const* unit, G3D::Vector3 const& first,
                                              G3D::Vector3 const& second);
 
+        // The straight line from a unit's place (awareness-2 AS.18, AS5a; StraightStep.h): how far a walk from `from`
+        // toward the game angle `angle` stays on the floor of the unit's own filter (the one its path search walks),
+        // for at most `yards` on the map, and where it ends, at the mesh's height. No search; walls, cliffs, polygons
+        // the filter refuses and the mesh's border end it. FLOOR: yards and end tell how far; NO_FLOOR: the unit
+        // stands on no polygon of its floor within Acore::Straight::PLACE_YARDS (also aboard a vessel or a lift);
+        // UNKNOWN: a map without the corner search's mesh, or a line over more polygons than one call lists. Moving
+        // floors as the ray's (IslandOf). Only on the unit's map thread: it uses the map's query.
+        struct StraightLine
+        {
+            Acore::Straight::Ground ground = Acore::Straight::Ground::UNKNOWN;
+            float yards = 0.0f;
+            G3D::Vector3 end;  // FLOOR: where the line ends; else `from`
+        };
+        [[nodiscard]] static StraightLine StraightStep(WorldObject const* unit, G3D::Vector3 const& from, float angle,
+                                                       float yards);
+
         // The ends a bot's walk from one point reaches first (pathing PA115b; PA.23 item 4: a route's end node is
         // picked by walked distance): one Acore::CornerPath::FindNearestEnds outward from `from` over the bots' floor
         // (MMAP::CORNER_FLOOR_*) of the map's whole mesh, to at most `most` of `ends`, the nearest first by the
@@ -303,6 +326,16 @@ class PathGenerator
         };
         [[nodiscard]] static RegionWay FindRegionWay(Map const* map, G3D::Vector3 const& from, PathRegion const& region,
                                                      bool steepStart);
+        // The region's floor as points `step` yards apart for PathRegion::points (pathing PA.55, Acore::FloorGrid):
+        // the bots' floor (MMAP::CORNER_FLOOR_*) in the region's annulus and band, one point per cell and storey, on
+        // its polygon's ground. offsetX, offsetY: the lattice's shift from the centre in world x and y, each in
+        // [0, step); the same offset gives the same points. Built per call, nothing kept, a query of its own; on the
+        // map's thread (the moving floors are read from its battleground). Empty without a map or a mesh, or for a bad
+        // grid (FloorGrid::Points). Moving floors (IslandOf, the centre as the start): a centre on a top that moved
+        // takes that top's points at its live height (the mesh's resting height plus the top's rise, which a region
+        // search lowers again); a centre elsewhere leaves the tops that moved out.
+        [[nodiscard]] static std::vector<PathRegion::Point> FloorPoints(Map const* map, PathRegion const& region,
+                                                                       float step, float offsetX, float offsetY);
 
         // result getters
         [[nodiscard]] G3D::Vector3 const& GetStartPosition() const { return _startPosition; }

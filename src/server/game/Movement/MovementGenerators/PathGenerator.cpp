@@ -20,6 +20,7 @@
 #include "CornerPath.h"
 #include "Creature.h"
 #include "DetourCommon.h"
+#include "FloorGrid.h"
 #include "GameTime.h"
 #include "Geometry.h"
 #include "Log.h"
@@ -376,38 +377,6 @@ static bool IslandPlace(dtNavMeshQuery const& query, Island const& island, float
     place.ref = moved.top;
     dtVcopy(place.pos, moved.onTop);
     return moved.top != 0;
-}
-
-// The corner search's region (Acore::CornerPath::Region) of a PathRegion: Detour's positions, rise yards lower (a
-// search from a top that moved runs at the top's resting height, IslandOf)
-static Acore::CornerPath::Region CornerRegionOf(PathRegion const& region, float rise = 0.0f)
-{
-    Acore::CornerPath::Region out;
-    out.centre[0] = region.centre.y;
-    out.centre[1] = region.centre.z - rise;
-    out.centre[2] = region.centre.x;
-    out.least = region.least;
-    out.greatest = region.greatest;
-    out.below = region.below;
-    out.above = region.above;
-    out.occupants.reserve(region.occupants.size());
-    for (PathRegion::Occupant const& occupant : region.occupants)
-    {
-        Acore::CornerPath::Region::Occupant& added = out.occupants.emplace_back();
-        added.pos[0] = occupant.at.y;
-        added.pos[1] = occupant.at.z - rise;
-        added.pos[2] = occupant.at.x;
-        added.apart = occupant.apart;
-    }
-
-    out.front = region.front;
-    out.facing = region.facing;
-    out.beside = region.beside;
-    out.behind = region.behind;
-    out.frontDegrees = region.frontDegrees;
-    out.behindDegrees = region.behindDegrees;
-    out.heightPrice = region.heightPrice;
-    return out;
 }
 
 bool PathGenerator::CalculateRegionPath(float x, float y, float z, PathRegion const& region)
@@ -1074,6 +1043,51 @@ static bool CornerPlaceOf(dtNavMeshQuery const* query, float const* point, dtQue
     return false;
 }
 
+// The corner search's region (Acore::CornerPath::Region) of a PathRegion: Detour's positions, rise yards lower (a
+// search from a top that moved runs at the top's resting height, IslandOf). A listed point of ref 0 takes its place
+// by the query and the filter (CornerPlaceOf); without one it stays at ref 0, which the search leaves out, so the
+// list keeps saying that the ends are listed.
+static Acore::CornerPath::Region CornerRegionOf(PathRegion const& region, float rise, dtNavMeshQuery const* query,
+                                                dtQueryFilter const& filter)
+{
+    Acore::CornerPath::Region out;
+    out.centre[0] = region.centre.y;
+    out.centre[1] = region.centre.z - rise;
+    out.centre[2] = region.centre.x;
+    out.least = region.least;
+    out.greatest = region.greatest;
+    out.below = region.below;
+    out.above = region.above;
+    out.occupants.reserve(region.occupants.size());
+    for (PathRegion::Occupant const& occupant : region.occupants)
+    {
+        Acore::CornerPath::Region::Occupant& added = out.occupants.emplace_back();
+        added.pos[0] = occupant.at.y;
+        added.pos[1] = occupant.at.z - rise;
+        added.pos[2] = occupant.at.x;
+        added.apart = occupant.apart;
+    }
+
+    out.heightPrice = region.heightPrice;
+    out.points.reserve(region.points.size());
+    for (PathRegion::Point const& point : region.points)
+    {
+        Acore::CornerPath::Place& added = out.points.emplace_back();
+        added.ref = point.ref;
+        added.pos[0] = point.at.y;
+        added.pos[1] = point.at.z - rise;
+        added.pos[2] = point.at.x;
+        if (added.ref == INVALID_POLYREF)
+        {
+            float const at[VERTEX_SIZE] = { added.pos[0], added.pos[1], added.pos[2] };
+            if (!CornerPlaceOf(query, at, filter, added.ref, added.pos))
+                added.ref = INVALID_POLYREF;
+        }
+    }
+
+    return out;
+}
+
 // The place of a point in liquid that has none within the bound (BuildCornerPath): the liquid polygon of the floor
 // that the same boxes find under it, however deep the water
 static bool LiquidPlaceOf(dtNavMesh const* mesh, dtNavMeshQuery const* query, float const* point,
@@ -1333,7 +1347,7 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
         began = std::chrono::steady_clock::now();
 
     CP::Answer const answer =
-        region ? CP::FindRegion(*_navMesh, settings, start, CornerRegionOf(*region, island.rise),
+        region ? CP::FindRegion(*_navMesh, settings, start, CornerRegionOf(*region, island.rise, _navMeshQuery, floor),
                                 &_cornerTables->Floor(kinds), &_cornerTables->rims)
                : CP::FindPath(*_navMesh, settings, start, goal, &_cornerTables->Floor(kinds), &_cornerTables->rims);
 
@@ -1595,6 +1609,49 @@ PathGenerator::Piece PathGenerator::SamePiece(WorldObject const* unit, G3D::Vect
     return pieces.Same(one.ref, other.ref) ? Piece::SAME : Piece::UNKNOWN;
 }
 
+PathGenerator::StraightLine PathGenerator::StraightStep(WorldObject const* unit, G3D::Vector3 const& from, float angle,
+                                                        float yards)
+{
+    StraightLine answer;
+    answer.end = from;
+    // aboard, the unit's world place may lie over a dock's polygons; it stands on none of them
+    if (unit->GetTransport())
+    {
+        answer.ground = Acore::Straight::Ground::NO_FLOOR;
+        return answer;
+    }
+
+    PathGenerator path(unit);
+    if (!path._cornerTables || !path._navMesh || !path._navMeshQuery)
+        return answer;
+
+    float const point[VERTEX_SIZE] = { from.y, from.z, from.x };
+    // the moving floors as BuildRayPath's ray: a start on a top that moved walks that top alone, at its resting
+    // height, and every other start walks round the tops that are away
+    uint16 const kinds = path._cornerTables->floors.KindsOf(path._filter);
+    Island const island = IslandOf(unit->GetMap(), *path._navMeshQuery, point, kinds);
+    dtQueryFilterExt filter = path._filter;
+    filter.setExcludeFlags(uint16(path._filter.getExcludeFlags() | (kinds & ~island.kinds)));
+    Acore::CornerPath::Place start = island.start;
+    if (start.ref == INVALID_POLYREF && !Acore::Straight::PlaceOf(*path._navMeshQuery, filter, point, start))
+    {
+        answer.ground = Acore::Straight::Ground::NO_FLOOR;
+        return answer;
+    }
+
+    // the game's angle on Detour's axes: game x is Detour's z, game y Detour's x
+    Acore::Straight::Step const step =
+        Acore::Straight::Walk(*path._navMeshQuery, filter, start, std::sin(angle), std::cos(angle), yards);
+    answer.ground = step.ground;
+    if (step.ground == Acore::Straight::Ground::FLOOR)
+    {
+        answer.yards = step.yards;
+        answer.end = G3D::Vector3(step.end[2], step.end[0], step.end[1] + island.rise);
+    }
+
+    return answer;
+}
+
 PathGenerator::WalkEnds PathGenerator::NearestByWalk(Map const* map, G3D::Vector3 const& from,
                                                      std::vector<G3D::Vector3> const& ends, std::size_t most,
                                                      float reachYards, bool steepStart)
@@ -1737,8 +1794,9 @@ PathGenerator::RegionWay PathGenerator::FindRegionWay(Map const* map, G3D::Vecto
     settings.waterEntryPenalty = CORNER_PATH_WATER_ENTRY_YARDS;
     settings.waterRule = CP::WaterRule::FLAT;
     settings.maxNodes = CORNER_PATH_MAX_NODES;
-    CP::Answer const way = CP::FindRegion(*mesh, settings, start, CornerRegionOf(region, island.rise),
-                                          &tables->Floor(island.kinds), &tables->rims);
+    CP::Answer const way =
+        CP::FindRegion(*mesh, settings, start, CornerRegionOf(region, island.rise, query.get(), floor),
+                       &tables->Floor(island.kinds), &tables->rims);
     answer.nodes = way.counters.nodesMade;
     if ((way.status != CP::Status::FOUND && way.status != CP::Status::SHORT) || way.points.empty())
         return answer;
@@ -1749,6 +1807,63 @@ PathGenerator::RegionWay PathGenerator::FindRegionWay(Map const* map, G3D::Vecto
     answer.end = G3D::Vector3(end[2], end[0], end[1] + island.rise);
     answer.mapYards = float(way.mapLength);
     return answer;
+}
+
+std::vector<PathRegion::Point> PathGenerator::FloorPoints(Map const* map, PathRegion const& region, float step,
+                                                          float offsetX, float offsetY)
+{
+    std::vector<PathRegion::Point> points;
+    if (!map)
+        return points;
+
+    MMapData const& data = map->GetMapCollisionData().GetMMapData();
+    dtNavMesh const* mesh = data.GetNavMesh();
+    if (!mesh)
+        return points;
+
+    MMAP::ManagedNavMeshQuery query(dtAllocNavMeshQuery());
+    if (!query || dtStatusFailed(query->init(mesh, 16)))
+        return points;
+
+    dtQueryFilter floor;
+    floor.setIncludeFlags(MMAP::CORNER_FLOOR_INCLUDE);
+    floor.setExcludeFlags(MMAP::CORNER_FLOOR_EXCLUDE);
+    // the moving floors (IslandOf), with the centre as the start: a centre on a top that moved (it stands on the same
+    // top as the region's ends) takes that top's points, found at its resting height and raised by its rise to where
+    // it stands now, so a ray from them starts at the live height and CornerRegionOf lowers them once; a centre
+    // elsewhere walks round the tops that moved. Rise 0 and the same kinds on every other map: the points unchanged
+    float rise = 0.0f;
+    if (MMAP::MeshTables const* tables = data.GetMeshTables())
+    {
+        float const centre[VERTEX_SIZE] = {region.centre.y, region.centre.z, region.centre.x};
+        uint16 const kinds = tables->floors.KindsOf(floor);
+        Island const island = IslandOf(map, *query, centre, kinds);
+        if (island.kinds != kinds)
+            tables->floors.SetFlags(island.kinds, floor);
+        rise = island.rise;
+    }
+
+    // Detour's axes: the map's first is world y, its second world x
+    Acore::FloorGrid::Grid grid;
+    grid.centre[0] = region.centre.y;
+    grid.centre[1] = region.centre.z - rise;
+    grid.centre[2] = region.centre.x;
+    grid.least = region.least;
+    grid.greatest = region.greatest;
+    grid.below = region.below;
+    grid.above = region.above;
+    grid.step = step;
+    grid.offset[0] = offsetY;
+    grid.offset[1] = offsetX;
+    std::vector<Acore::FloorGrid::Point> found;
+    if (!Acore::FloorGrid::Points(*query, floor, grid, found))
+        return points;
+
+    points.reserve(found.size());
+    for (Acore::FloorGrid::Point const& point : found)
+        points.push_back({G3D::Vector3(point.pos[2], point.pos[0], point.pos[1] + rise), point.ref});
+
+    return points;
 }
 
 void PathGenerator::NormalizePath()

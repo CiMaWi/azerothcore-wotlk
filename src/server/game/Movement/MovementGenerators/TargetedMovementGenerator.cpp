@@ -723,6 +723,7 @@ bool FollowMovementGenerator<T>::DoUpdate(T* owner, uint32 time_diff)
         else
             i_path->Clear();
 
+        Position const targetPlace = targetPosition;
         target->MovePositionToFirstCollision(targetPosition, owner->GetCombatReach() + _range, target->ToAbsoluteAngle(_angle.RelativeAngle) - target->GetOrientation());
 
         float x, y, z;
@@ -738,6 +739,27 @@ bool FollowMovementGenerator<T>::DoUpdate(T* owner, uint32 time_diff)
         // then ends as a search without a way (pathing PA158)
         i_path->SetCaller(Acore::CornerPath::Caller::Follow);
         bool success = i_path->CalculatePath(x, y, z, stated);
+        // A player bot's follow point is a point the corner search reaches beside its target (pathing PA170, the
+        // place rule): the offset's point when the way ends there, else the way to the target itself, ended the
+        // follow range before it. An offset point over a shaft or below a ledge lies on another floor, whose way would
+        // lead the follower the long way round and away from its target.
+        if (owner->IsPlayer() && i_path->IsCornerSearch())
+        {
+            float const besideYards = owner->GetCombatReach() + _range + 1.0f;
+            G3D::Vector3 const& end = i_path->GetActualEndPosition();
+            bool const beside = success && !(i_path->GetPathType() & PATHFIND_NOPATH) &&
+                targetPlace.GetExactDistSq(end.x, end.y, end.z) <= besideYards * besideYards;
+            if (!beside)
+            {
+                i_path->Clear();
+                i_path->SetCaller(Acore::CornerPath::Caller::Follow);
+                success = i_path->CalculatePath(targetPlace.GetPositionX(), targetPlace.GetPositionY(),
+                    targetPlace.GetPositionZ(), false);
+                if (success && !(i_path->GetPathType() & PATHFIND_NOPATH))
+                    i_path->ShortenPathUntilDist(G3D::Vector3(targetPlace.GetPositionX(), targetPlace.GetPositionY(),
+                        targetPlace.GetPositionZ()), _range);
+            }
+        }
         if (!success || (i_path->GetPathType() & PATHFIND_NOPATH && (!followingMaster || i_path->IsCornerSearch())))
         {
             if (!owner->IsStopped())

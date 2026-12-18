@@ -165,6 +165,7 @@ public:
             {
                 case DATA_STATUES:
                     ++_statuePhase;
+                    SaveToDB();
                     if (_statuePhase == MAX_STATUE_PHASE)
                         instance->SummonGameObject(GO_IDOL_OF_HAKKAR, -476.269317626953125f, 94.4119873046875f, -189.729660034179687f, 1.588248729705810546f, 0.0f, 0.0f, 0.713250160217285156f, 0.700909554958343505f, 0); // VerifiedBuild 50250
 

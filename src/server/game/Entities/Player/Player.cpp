@@ -203,7 +203,6 @@ Player::Player(WorldSession* session): Unit(), m_mover(this), _cinematicMgr(*thi
 
     m_additionalSaveTimer = 0;
     m_additionalSaveMask = 0;
-    m_hostileReferenceCheckTimer = 15000;
 
     clearResurrectRequestData();
 
@@ -11018,6 +11017,9 @@ bool Player::BuyItemFromVendorSlot(ObjectGuid vendorguid, uint32 vendorslot, uin
         SendBuyError(BUY_ERR_CANT_FIND_ITEM, creature, item, 0);
         return false;
     }
+
+    // A purchase without the vendor's list opened first (a bot's) still turns the vendor
+    creature->PauseMovementForInteraction(this);
 
     VendorItemData const* vItems = GetSession()->GetCurrentVendor() ? sObjectMgr->GetNpcVendorItemList(GetSession()->GetCurrentVendor()) : creature->GetVendorItems();
     if (!vItems || vItems->Empty())

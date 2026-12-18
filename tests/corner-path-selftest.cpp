@@ -58,6 +58,7 @@
 #include "DetourNavMesh.h"
 #include "DetourNavMeshBuilder.h"
 #include "DetourNavMeshQuery.h"
+#include "FloorGrid.h"
 #include "MapHeights.h"
 
 namespace
@@ -3453,52 +3454,54 @@ double GroundAt(BuiltMesh const& mesh, dtPolyRef ref, XZ at)
     return poly ? Acore::NavHeights::GroundHeight(tile, poly, mesh.origin[0], mesh.origin[2], at.x, at.z) : 0.0;
 }
 
-// The side price of an end in the header's words: within frontDegrees of the facing nothing, beyond behindDegrees
-// `behind`, between them `beside`; on a bound the cheaper side. The centre itself is in front. With `dearer`: the
-// dearest of the sides within `slack` yards of the end instead (an answer's end is a float).
-double SidePrice(BuiltMesh const& mesh, Region const& region, XZ at, bool dearer = false, double slackYards = 0.0)
-{
-    if (!region.front)
-        return 0.0;
-    XZ const centre = mesh.MapOf(region.centre);
-    double const dx = at.x - centre.x;
-    double const dz = at.z - centre.z;
-    if (std::hypot(dx, dz) <= 1e-9)
-        return 0.0;
-    double const fx = std::sin(static_cast<double>(region.facing));
-    double const fz = std::cos(static_cast<double>(region.facing));
-    double const degrees =
-        std::atan2(std::fabs(fx * dz - fz * dx), fx * dx + fz * dz) * 180.0 / 3.141592653589793;
-    double const slack = 1e-6 + slackYards / std::hypot(dx, dz) * 180.0 / 3.141592653589793;
-    double price = dearer ? -1.0 : std::numeric_limits<double>::infinity();
-    auto const take = [&](double one) { price = dearer ? std::max(price, one) : std::min(price, one); };
-    if (degrees <= region.frontDegrees + slack)
-        take(0.0);
-    if (degrees >= region.frontDegrees - slack && degrees <= region.behindDegrees + slack)
-        take(region.beside);
-    if (degrees >= region.behindDegrees - slack)
-        take(region.behind);
-    return price;
-}
-
 // The height price of an end whose ground lies at h (Region::heightPrice, pathing PA155).
 double HeightPrice(Region const& region, double h)
 {
     return region.heightPrice * std::fabs(h - static_cast<double>(region.centre[1]));
 }
 
-// Whether a floor point of the polygon lies in the region: annulus, band, occupants; within `slack` yards.
-bool InRegion(BuiltMesh const& mesh, Region const& region, dtPolyRef ref, XZ at, double slack)
+// Which condition a floor point of the polygon misses in the region (annulus, band, occupants; within `slack`
+// yards), with its numbers; empty when it lies in the region (pathing PA197: the judge names the condition)
+std::string RegionMiss(BuiltMesh const& mesh, Region const& region, dtPolyRef ref, XZ at, double slack)
 {
     double const d = Dist(at, mesh.MapOf(region.centre));
     double const h = GroundAt(mesh, ref, at);
-    if (d < region.least - slack || d > region.greatest + slack || h < region.centre[1] - region.below - slack ||
-        h > region.centre[1] + region.above + slack)
-        return false;
+    double const low = region.centre[1] - region.below;
+    double const high = region.centre[1] + region.above;
+    // the band in height: a float position `slack` yards off moves the ground by the slope's rise over it (PA197:
+    // mesh 2307's end on its band's low edge read 0.004 yd under it on a steep triangle); each axis's rise from the
+    // nearer of its two sides, so a side off the polygon does not count
+    auto const rise = [&](double dx, double dz)
+    {
+        double const plus = std::fabs(GroundAt(mesh, ref, {at.x + dx, at.z + dz}) - h);
+        double const minus = std::fabs(GroundAt(mesh, ref, {at.x - dx, at.z - dz}) - h);
+        return std::min(plus, minus) / 0.01;
+    };
+    double const steep = std::hypot(rise(0.01, 0.0), rise(0.0, 0.01));
+    double const heightSlack = slack * (1.0 + steep);
+    if (d < region.least - slack)
+        return "nearer than the least: " + std::to_string(d) + " < " + std::to_string(region.least);
+    if (d > region.greatest + slack)
+        return "beyond the greatest: " + std::to_string(d) + " > " + std::to_string(region.greatest);
+    if (h < low - heightSlack)
+        return "below the band: ground " + std::to_string(h) + " < " + std::to_string(low) + ", rise " +
+               std::to_string(steep) + " yd per yd";
+    if (h > high + heightSlack)
+        return "above the band: ground " + std::to_string(h) + " > " + std::to_string(high) + ", rise " +
+               std::to_string(steep) + " yd per yd";
     for (Region::Occupant const& occupant : region.occupants)
-        if (Dist(at, mesh.MapOf(occupant.pos)) < occupant.apart - slack)
-            return false;
-    return true;
+    {
+        double const apart = Dist(at, mesh.MapOf(occupant.pos));
+        if (apart < occupant.apart - slack)
+            return "too near an occupant: " + std::to_string(apart) + " < " + std::to_string(occupant.apart);
+    }
+    return "";
+}
+
+// Whether a floor point of the polygon lies in the region: annulus, band, occupants; within `slack` yards.
+bool InRegion(BuiltMesh const& mesh, Region const& region, dtPolyRef ref, XZ at, double slack)
+{
+    return RegionMiss(mesh, region, ref, at, slack).empty();
 }
 
 Place PlaceOf(BuiltMesh const& mesh, dtPolyRef ref, XZ at)
@@ -3567,13 +3570,13 @@ std::vector<Place> RegionSamples(BuiltMesh const& mesh, FilterKind kind, Region 
     return samples;
 }
 
-// The reference's cheapest way to any of the places with its side price: one question per price.
-double RegionBest(BuiltMesh const& mesh, Reference& reference, Region const& region, Place const& start,
-                  std::vector<Place> const& places, double penalty, WaterRule rule, std::uint32_t counted)
+// The reference's cheapest way to any of the places with its height price: one question per price.
+double RegionBest(Reference& reference, Region const& region, Place const& start, std::vector<Place> const& places,
+                  double penalty, WaterRule rule, std::uint32_t counted)
 {
     std::map<double, std::vector<Place>> byPrice;
     for (Place const& place : places)
-        byPrice[SidePrice(mesh, region, mesh.MapOf(place.pos)) + HeightPrice(region, place.pos[1])].push_back(place);
+        byPrice[HeightPrice(region, place.pos[1])].push_back(place);
     double best = std::numeric_limits<double>::infinity();
     for (auto const& group : byPrice)
     {
@@ -3652,7 +3655,7 @@ Answer AskRegion(RegionQuestion const& q)
 std::string JudgeRegion(RegionQuestion const& q, Reference& reference, Answer const& got)
 {
     std::vector<Place> samples = RegionSamples(*q.mesh, q.filter, q.region, 400);
-    double const sampled = RegionBest(*q.mesh, reference, q.region, q.start, samples, q.penalty, q.rule, q.counted);
+    double const sampled = RegionBest(reference, q.region, q.start, samples, q.penalty, q.rule, q.counted);
     std::string const told = std::string(Name(got.status)) + ", cost " + Num(got.cost) + ", the samples' best " +
                              Num(sampled) + " of " + std::to_string(samples.size());
     if (got.status != Status::FOUND && got.status != Status::SHORT)
@@ -3670,14 +3673,14 @@ std::string JudgeRegion(RegionQuestion const& q, Reference& reference, Answer co
     double const own = way.status == Status::FOUND ? way.cost + got.endPrice : std::numeric_limits<double>::infinity();
     if (got.status == Status::FOUND)
     {
-        if (!InRegion(*q.mesh, q.region, endPoly, end, slack))
-            return "the end lies outside the region: " + told;
+        std::string const miss = RegionMiss(*q.mesh, q.region, endPoly, end, slack);
+        if (!miss.empty())
+            return "the end lies outside the region (" + miss + "): " + told;
         // the height's price at the end's ground, as the search worked its height out (within a thousandth of a yard)
         double const height = HeightPrice(q.region, GroundAt(*q.mesh, endPoly, end));
         double const heightSlack = 1e-6 + q.region.heightPrice * 1e-3;
-        if (got.endPrice < SidePrice(*q.mesh, q.region, end, false, slack) + height - heightSlack ||
-            got.endPrice > SidePrice(*q.mesh, q.region, end, true, slack) + height + heightSlack)
-            return "the end's price is not its side's and its height's: " + told;
+        if (got.endPrice < height - heightSlack || got.endPrice > height + heightSlack)
+            return "the end's price is not its height's: " + told;
         if (!(std::fabs(own - got.cost) <= 0.01))
             return "the reference's way to the end costs " + Num(own) + ": " + told;
         if (got.cost > sampled + 0.01)
@@ -3692,6 +3695,248 @@ std::string JudgeRegion(RegionQuestion const& q, Reference& reference, Answer co
         return "short at " + Num(d) + " yd from the centre, the reference's nearest " + Num(nearest) + ": " + told;
     if (!(std::fabs(own - got.cost) <= 0.01) || got.endPrice != 0.0)
         return "short, the reference's way to the end costs " + Num(own) + ": " + told;
+    return "";
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Listed ends (Region::points, pathing PA.55) and the floor grid that gives them (FloorGrid.h)
+// ---------------------------------------------------------------------------------------------------------------
+
+using Query = std::unique_ptr<dtNavMeshQuery, decltype(&dtFreeNavMeshQuery)>;
+
+Query QueryOf(BuiltMesh const& mesh)
+{
+    Query query(dtAllocNavMeshQuery(), dtFreeNavMeshQuery);
+    if (query && dtStatusFailed(query->init(mesh.nav, 16)))
+        query.reset();
+    return query;
+}
+
+// The floor grid of a region's ring and band
+Acore::FloorGrid::Grid GridOf(Region const& region, double step, double offsetX, double offsetZ)
+{
+    Acore::FloorGrid::Grid grid;
+    std::copy(region.centre, region.centre + 3, grid.centre);
+    grid.least = region.least;
+    grid.greatest = region.greatest;
+    grid.below = region.below;
+    grid.above = region.above;
+    grid.step = step;
+    grid.offset[0] = offsetX;
+    grid.offset[1] = offsetZ;
+    return grid;
+}
+
+double Area(std::vector<XZ> const& corners)
+{
+    double twice = 0.0;
+    for (std::size_t i = 0; i < corners.size(); ++i)
+    {
+        XZ const a = corners[i];
+        XZ const b = corners[(i + 1) % corners.size()];
+        twice += a.x * b.z - b.x * a.z;
+    }
+    return twice / 2.0;
+}
+
+bool SamePoints(std::vector<Acore::FloorGrid::Point> const& l, std::vector<Acore::FloorGrid::Point> const& r)
+{
+    if (l.size() != r.size())
+        return false;
+    for (std::size_t i = 0; i < l.size(); ++i)
+        if (l[i].ref != r[i].ref || std::memcmp(l[i].pos, r[i].pos, sizeof(l[i].pos)) != 0)
+            return false;
+    return true;
+}
+
+// The floor grid against the test's own reading of its contract: every point a lattice point in the ring and the band
+// (on its stored floats), on a polygon the filter passes that has area, on that polygon's ground; one per cell and
+// storey; and every lattice point of the ring that such a polygon holds clearly (a millionth of a yard inside its
+// sides, its ground a thousandth inside the band) has a point of its cell at most a storey's gap under that ground.
+// Empty: green.
+std::string JudgeGrid(BuiltMesh const& mesh, FilterKind kind, Acore::FloorGrid::Grid const& grid,
+                      std::vector<Acore::FloorGrid::Point> const& got)
+{
+    double const cx = grid.centre[0];
+    double const cz = grid.centre[2];
+    double const low = static_cast<double>(grid.centre[1]) - grid.below;
+    double const high = static_cast<double>(grid.centre[1]) + grid.above;
+    auto const lattice = [&](long long i, long long j, float& x, float& z)
+    {
+        x = static_cast<float>(cx + grid.offset[0] + static_cast<double>(i) * grid.step);
+        z = static_cast<float>(cz + grid.offset[1] + static_cast<double>(j) * grid.step);
+    };
+    auto const across = [&](float x, float z)
+    {
+        double const dx = static_cast<double>(x) - cx;
+        double const dz = static_cast<double>(z) - cz;
+        return std::sqrt(dx * dx + dz * dz);
+    };
+    std::map<std::pair<long long, long long>, std::vector<double>> cells;
+    for (std::size_t k = 0; k < got.size(); ++k)
+    {
+        Acore::FloorGrid::Point const& p = got[k];
+        XZ const at = mesh.MapOf(p.pos);
+        std::string const which = "point " + std::to_string(k) + " (" + Num(at.x) + ", " + Num(at.z) + ", h " +
+                                  Num(p.pos[1] - mesh.origin[1]) + ")";
+        long long const i = std::llround((p.pos[0] - cx - grid.offset[0]) / grid.step);
+        long long const j = std::llround((p.pos[2] - cz - grid.offset[1]) / grid.step);
+        float x = 0.0f;
+        float z = 0.0f;
+        lattice(i, j, x, z);
+        if (p.pos[0] != x || p.pos[2] != z)
+            return which + " is no lattice point";
+        double const d = across(x, z);
+        if (d < grid.least || d > grid.greatest)
+            return which + " lies off the ring, " + Num(d) + " yd from the centre";
+        if (p.pos[1] < low || p.pos[1] > high)
+            return which + " lies off the band";
+        if (!Passes(mesh, kind, p.ref) || IsConnection(mesh, p.ref))
+            return which + " lies on a polygon the filter leaves out";
+        std::vector<XZ> const corners = Corners(mesh, p.ref);
+        if (corners.size() < 3 || std::fabs(Area(corners)) <= 1e-9 || !OnPoly(mesh, p.ref, at, 1e-6))
+            return which + " lies off its polygon";
+        if (std::fabs(GroundAt(mesh, p.ref, at) - p.pos[1]) > 1e-3)
+            return which + " does not lie on its polygon's ground (" + Num(GroundAt(mesh, p.ref, at)) + ")";
+        cells[{i, j}].push_back(p.pos[1]);
+    }
+    for (auto& cell : cells)
+    {
+        std::sort(cell.second.begin(), cell.second.end());
+        for (std::size_t k = 1; k < cell.second.size(); ++k)
+            if (cell.second[k] - cell.second[k - 1] < Acore::FloorGrid::STOREY_APART)
+                return "two points of one storey in cell (" + std::to_string(cell.first.first) + ", " +
+                       std::to_string(cell.first.second) + ")";
+    }
+    struct Floor
+    {
+        dtPolyRef ref;
+        std::vector<XZ> corners;
+        XZ low;
+        XZ high;
+    };
+    std::vector<Floor> floors;
+    for (dtPolyRef ref : mesh.polys)
+    {
+        if (!Passes(mesh, kind, ref) || IsConnection(mesh, ref))
+            continue;
+        Floor floor{ref, Corners(mesh, ref), {0.0, 0.0}, {0.0, 0.0}};
+        if (floor.corners.size() < 3 || std::fabs(Area(floor.corners)) <= 1e-9)
+            continue;
+        floor.low = floor.high = floor.corners[0];
+        for (XZ const& c : floor.corners)
+        {
+            floor.low = {std::min(floor.low.x, c.x), std::min(floor.low.z, c.z)};
+            floor.high = {std::max(floor.high.x, c.x), std::max(floor.high.z, c.z)};
+        }
+        floors.push_back(floor);
+    }
+    long long const n = static_cast<long long>(std::ceil(grid.greatest / grid.step)) + 1;
+    for (long long i = -n; i <= n; ++i)
+        for (long long j = -n; j <= n; ++j)
+        {
+            float x = 0.0f;
+            float z = 0.0f;
+            lattice(i, j, x, z);
+            double const d = across(x, z);
+            if (d < grid.least || d > grid.greatest)
+                continue;
+            XZ const at = {static_cast<double>(x) - mesh.origin[0], static_cast<double>(z) - mesh.origin[2]};
+            for (Floor const& floor : floors)
+            {
+                if (at.x < floor.low.x || at.x > floor.high.x || at.z < floor.low.z || at.z > floor.high.z ||
+                    !OnPoly(mesh, floor.ref, at, 0.0))
+                    continue;
+                bool clear = true;
+                for (std::size_t c = 0; c < floor.corners.size(); ++c)
+                    clear = clear &&
+                            DistToSegment(at, floor.corners[c], floor.corners[(c + 1) % floor.corners.size()]) > 1e-6;
+                double const h = GroundAt(mesh, floor.ref, at);
+                if (!clear || h < low + 1e-3 || h > high - 1e-3)
+                    continue;
+                auto const found = cells.find({i, j});
+                bool covered = false;
+                if (found != cells.end())
+                    for (double g : found->second)
+                        covered = covered || (g <= h + 1e-3 && h - g < Acore::FloorGrid::STOREY_APART + 1e-3);
+                if (!covered)
+                    return "the lattice point (" + Num(at.x) + ", " + Num(at.z) + ") on a floor at h " +
+                           Num(h - mesh.origin[1]) + " has no point";
+            }
+        }
+    return "";
+}
+
+// How a listed point lies in the region by the test's reading, on its own height: in (the annulus and the band
+// within `slack`, the occupants exactly), and its least distance to an occupant's circle and, with `edges`, to the
+// annulus's and the band's edges, so a question keeps no point whose reading a float could turn
+bool ListedIn(BuiltMesh const& mesh, Region const& region, Place const& point, double slack, bool edges, double& gap)
+{
+    double const d = Dist(mesh.MapOf(point.pos), mesh.MapOf(region.centre));
+    double const h = point.pos[1];
+    double const low = static_cast<double>(region.centre[1]) - region.below;
+    double const high = static_cast<double>(region.centre[1]) + region.above;
+    bool in = d >= region.least - slack && d <= region.greatest + slack && h >= low - slack && h <= high + slack;
+    gap = std::numeric_limits<double>::infinity();
+    if (edges)
+        gap = std::min({std::fabs(d - region.least), std::fabs(d - region.greatest), std::fabs(h - low),
+                        std::fabs(h - high)});
+    for (Region::Occupant const& occupant : region.occupants)
+    {
+        double const apart = Dist(mesh.MapOf(point.pos), mesh.MapOf(occupant.pos));
+        in = in && apart >= occupant.apart;
+        gap = std::min(gap, std::fabs(apart - occupant.apart));
+    }
+    return in;
+}
+
+// The listed-ends invariant: the end is a listed point that lies in the region, at the cost of the reference's
+// cheapest way to any of those, never below the region's own answer `exact` (no height price in these questions);
+// SHORT only when the reference reaches none of them, then as the region's own SHORT. Empty: green.
+std::string JudgeListed(RegionQuestion const& q, Reference& reference, Answer const& got, Answer const& exact)
+{
+    std::vector<Place> passing;
+    for (Place const& point : q.region.points)
+    {
+        double gap = 0.0;
+        if (ListedIn(*q.mesh, q.region, point, 1e-9, false, gap))
+            passing.push_back(point);
+    }
+    double const best = passing.empty()
+                            ? std::numeric_limits<double>::infinity()
+                            : RegionBest(reference, q.region, q.start, passing, q.penalty, q.rule, q.counted);
+    std::string const told = std::string(Name(got.status)) + ", cost " + Num(got.cost) + ", the listed points' best " +
+                             Num(best) + " of " + std::to_string(passing.size()) + " in the region, " +
+                             std::to_string(q.region.points.size()) + " listed; the region's own " +
+                             Name(exact.status) + ", cost " + Num(exact.cost);
+    if (got.status != Status::FOUND && got.status != Status::SHORT)
+        return std::isfinite(best) ? "no end, but the reference reaches a listed point: " + told : "";
+    if (got.points.size() < 2 || got.polys.empty())
+        return "an answer without points: " + told;
+    PathPoint const& last = got.points.back();
+    if (got.status == Status::FOUND)
+    {
+        if (!std::isfinite(best))
+            return "found, but the reference reaches no listed point of the region: " + told;
+        bool listed = false;
+        for (Place const& point : passing)
+            listed = listed || (point.ref == got.polys.back() && std::fabs(point.pos[0] - last.pos[0]) <= 1e-4 &&
+                                std::fabs(point.pos[1] - last.pos[1]) <= 1e-4 &&
+                                std::fabs(point.pos[2] - last.pos[2]) <= 1e-4);
+        if (!listed)
+            return "the end is no listed point of the region: " + told;
+        if (std::fabs(got.cost - best) > 0.01)
+            return "not the cheapest listed point: " + told;
+        if (exact.status != Status::FOUND || got.cost < exact.cost - 0.01)
+            return "cheaper than the region's own answer: " + told;
+        return "";
+    }
+    if (std::isfinite(best))
+        return "short, but the reference reaches a listed point: " + told;
+    double const nearest = ShortReference(*q.mesh, q.filter, reference, q.region, q.start, q.penalty);
+    double const d = Dist(q.mesh->MapOf(last.pos), q.mesh->MapOf(q.region.centre));
+    if (std::fabs(d - nearest) > 0.01)
+        return "short at " + Num(d) + " yd from the centre, the reference's nearest " + Num(nearest) + ": " + told;
     return "";
 }
 
@@ -3723,9 +3968,6 @@ void TellRegion(RegionQuestion const& q, Reference& reference, Answer const& got
               << " below, " << Num(r.above) << " above\n";
     for (Region::Occupant const& one : r.occupants)
         std::cout << "  occupant " << at(one.pos) << ", apart " << Num(one.apart) << "\n";
-    if (r.front)
-        std::cout << "  front " << Num(r.facing) << ", beside " << Num(r.beside) << ", behind " << Num(r.behind)
-                  << ", bounds " << Num(r.frontDegrees) << " and " << Num(r.behindDegrees) << " degrees\n";
     std::cout << "  search: " << way(got) << ", end price " << Num(got.endPrice) << "\n";
     if (!got.points.empty() && !got.polys.empty())
     {
@@ -3812,6 +4054,21 @@ struct RandomTally
     int regionRed = 0;
     int regionFound = 0;
     int regionShort = 0;
+    // the floor grids of those questions (JudgeGrid), and the questions again with listed ends (JudgeListed): green,
+    // red, the answers, the nodes made beside the region's own, and how often more than four times as many
+    int grids = 0;
+    int gridGreen = 0;
+    int gridRed = 0;
+    int listed = 0;
+    int listedGreen = 0;
+    int listedRed = 0;
+    int listedFound = 0;
+    int listedShort = 0;
+    std::uint64_t listedNodes = 0;
+    std::uint64_t exactNodes = 0;
+    int listedHeavy = 0;
+    int listedHeavyShort = 0;   // of those: SHORT where the region's own answer is FOUND
+    int listedHeavyDearer = 0;  // FOUND more than a yard dearer than the region's own
 };
 
 constexpr int RANDOM_QUESTIONS = 8;  // per mesh; the last two outward
@@ -3857,6 +4114,7 @@ void AskRandom(Options const& options, int index, RandomTally& tally)
             if (Passes(mesh, kinds[k], ref))
                 floorPolys[k].push_back(ref);
     }
+    Query const query = QueryOf(mesh);  // the floor grids'
     int part = 0;
     int strangers = 0;
     int oneWay = 0;
@@ -4011,7 +4269,7 @@ void AskRandom(Options const& options, int index, RandomTally& tally)
         }
     }
     // Region questions (FindRegion, PA.40): a centre near a floor place, pushed off it at times, with a ring at
-    // times, occupants, a front, the pieces; the second under the mesh's water rule
+    // times, occupants, the pieces; the second under the mesh's water rule
     for (int q = 0; q < RANDOM_REGIONS; ++q)
     {
         int const k = rng.Chance(80) ? 0 : 1;
@@ -4056,21 +4314,6 @@ void AskRandom(Options const& options, int index, RandomTally& tally)
             one.apart = 0.5 + rng.Unit() * 1.5;
             region.occupants.push_back(one);
         }
-        if (rng.Chance(40))
-        {
-            region.front = true;
-            region.facing = static_cast<float>(rng.Unit() * 6.283185307179586);
-            region.beside = rng.Unit() * 6.0;
-            region.behind = 4.0 + rng.Unit() * 11.0;
-            // the sectors' bounds (pathing PA167): the header's 45 and 135, or any others a caller sets; drawn from
-            // a generator of their own, so the questions keep the draws they had before
-            Rng sectors(rng.state ^ 0x2545f4914f6cdd1dull);
-            if (sectors.Chance(50))
-            {
-                region.frontDegrees = 10.0 + sectors.Unit() * 75.0;
-                region.behindDegrees = 95.0 + sectors.Unit() * 75.0;
-            }
-        }
         Answer const got = AskRegion(question);
         std::string const why = JudgeRegion(question, *references[k], got);
         ++tally.regions;
@@ -4085,6 +4328,109 @@ void AskRandom(Options const& options, int index, RandomTally& tally)
             ++tally.regionGreen;
         else if (++tally.regionRed <= options.reds)
             tally.reds.push_back(question.name + ": " + why);
+        if (!query)
+            continue;
+
+        Rng more(rng.state ^ 0x2545f4914f6cdd1dull);  // its own draws: the region questions stay as they were
+        // The region's floor grid (FloorGrid.h, pathing PA.55) at a drawn step and offset, held against the test's
+        // reading, and asked twice with the same offset
+        double const step = 0.5 + more.Unit();
+        Acore::FloorGrid::Grid const grid =
+            GridOf(region, step, more.Unit() * step * 0.999, more.Unit() * step * 0.999);
+        std::vector<Acore::FloorGrid::Point> floor;
+        std::vector<Acore::FloorGrid::Point> again;
+        std::string whyGrid = "the grid refuses a good question";
+        if (Acore::FloorGrid::Points(*query, FilterOf(kinds[k]), grid, floor))
+            whyGrid = JudgeGrid(mesh, kinds[k], grid, floor);
+        Acore::FloorGrid::Points(*query, FilterOf(kinds[k]), grid, again);
+        if (whyGrid.empty() && !SamePoints(floor, again))
+            whyGrid = "the same offset gives other points";
+        if (whyGrid.empty() && !floor.empty())
+        {
+            // the region never refuses a grid point: the one nearest an edge of the ring or the band, as the start,
+            // is its own end at no length
+            std::size_t edge = 0;
+            double nearest = std::numeric_limits<double>::infinity();
+            RegionQuestion own = question;
+            own.region.occupants.clear();
+            own.pieces = false;
+            for (std::size_t i = 0; i < floor.size(); ++i)
+            {
+                Place point;
+                point.ref = floor[i].ref;
+                std::copy(floor[i].pos, floor[i].pos + 3, point.pos);
+                own.region.points.push_back(point);
+                double gap = 0.0;
+                ListedIn(mesh, own.region, point, 0.0, true, gap);
+                if (gap < nearest)
+                {
+                    nearest = gap;
+                    edge = i;
+                }
+            }
+            own.start = own.region.points[edge];
+            Answer const a = AskRegion(own);
+            if (a.status != Status::FOUND || a.mapLength > 1e-6)
+                whyGrid = "the grid point " + Num(nearest) + " yd from an edge, as the start, is not its own end: " +
+                          Name(a.status) + ", " + Num(a.mapLength) + " yd";
+        }
+        ++tally.grids;
+        if (whyGrid.empty())
+            ++tally.gridGreen;
+        else if (++tally.gridRed <= options.reds)
+            tally.reds.push_back(question.name + ", the floor grid: " + whyGrid);
+
+        // The same question with listed ends (Region::points): about two thirds of the grid and a few places
+        // anywhere, none whose reading a float could turn; the same pieces, so the nodes compare
+        RegionQuestion listed = question;
+        listed.name += ", listed ends";
+        for (Acore::FloorGrid::Point const& one : floor)
+        {
+            Place point;
+            point.ref = one.ref;
+            std::copy(one.pos, one.pos + 3, point.pos);
+            double gap = 0.0;
+            ListedIn(mesh, region, point, 0.0, false, gap);
+            if (more.Chance(70) && gap > 1e-3)
+                listed.region.points.push_back(point);
+        }
+        for (int s = more.Below(4); s > 0; --s)
+        {
+            Place point = RandomPlace(more, mesh, floorPolys[k][more.Below(Size(floorPolys[k]))]);
+            point.pos[1] = static_cast<float>(GroundAt(mesh, point.ref, mesh.MapOf(point.pos)));
+            double gap = 0.0;
+            ListedIn(mesh, region, point, 0.0, true, gap);
+            if (!IsConnection(mesh, point.ref) && gap > 1e-3)
+                listed.region.points.push_back(point);
+        }
+        if (listed.region.points.empty())
+            continue;
+        Answer const gotListed = AskRegion(listed);
+        std::string const whyListed = JudgeListed(listed, *references[k], gotListed, got);
+        ++tally.listed;
+        tally.listedFound += gotListed.status == Status::FOUND ? 1 : 0;
+        tally.listedShort += gotListed.status == Status::SHORT ? 1 : 0;
+        tally.listedNodes += gotListed.counters.nodesMade;
+        tally.exactNodes += got.counters.nodesMade;
+        if (gotListed.counters.nodesMade > 4 * got.counters.nodesMade + 50)
+        {
+            // why: no listed point reached where the region's own end is (the search runs dry), a listed end
+            // dearer than the region's own (the search opens all that lies as near), or neither
+            ++tally.listedHeavy;
+            if (gotListed.status == Status::SHORT && got.status == Status::FOUND)
+                ++tally.listedHeavyShort;
+            else if (gotListed.status == Status::FOUND && got.status == Status::FOUND &&
+                     gotListed.cost > got.cost + 1.0)
+                ++tally.listedHeavyDearer;
+        }
+        if (tell)
+            std::cout << listed.name << ": " << Name(gotListed.status) << ", cost " << Num(gotListed.cost) << ", "
+                      << gotListed.counters.nodesMade << " nodes (the region's own " << got.counters.nodesMade
+                      << ")" << (whyListed.empty() ? "" : ": " + whyListed) << "\n";
+        if (whyListed.empty())
+            ++tally.listedGreen;
+        else if (++tally.listedRed <= options.reds)
+            tally.reds.push_back(listed.name + ": " + whyListed);
     }
     for (int k = 0; k < 2; ++k)
         if (!references[k]->Faults().empty())
@@ -6191,7 +6537,7 @@ int Run(Options const& options)
                                              c == 1 && r == 1 ? WATER : GROUND);
         plan.Poly({{10, 30, 6}, {10, 40, 6}, {20, 40, 0}, {20, 30, 0}});
         int const deck = plan.Rect(0, 30, 10, 40, 6);
-        plan.Rect(60, 0, 64, 4);
+        int const isle = plan.Rect(60, 0, 64, 4);
         std::unique_ptr<BuiltMesh> const built = plan.Build();
         Check(built != nullptr, "regions: the mesh is built");
         if (built)
@@ -6243,19 +6589,6 @@ int Run(Options const& options)
             pushed.occupants = {occupant(20, 25, 1.5)};
             Region crowded = counter;
             crowded.occupants = {occupant(20, 25, 1.5), occupant(19.125f, 26.25f, 1.0), occupant(19, 23, 1.0)};
-            // a target at (15, 5) that faces east, away from the start: its front end is longer than its back one
-            Region faced = around(15, 5, 0, 1, 2);
-            faced.front = true;
-            faced.facing = 1.5707963267948966f;  // the world's y, Detour's x: the plan's east
-            faced.beside = 4.0;
-            faced.behind = 10.0;
-            Region unfaced = faced;
-            unfaced.front = false;
-            // the front narrowed to 35 degrees (pathing PA167): the end from behind moves round to the narrower bound
-            Region narrowed = faced;
-            narrowed.frontDegrees = 35.0;
-            narrowed.behindDegrees = 125.0;
-            double const bound = 35.0 * 3.141592653589793 / 180.0;
             Region band = around(35, 5, 20, 0, 3);
             // one occupant fills the whole region: the reachable point nearest the centre is the centre
             Region taken = around(35, 5, 1, 0, 3);
@@ -6279,11 +6612,6 @@ int Run(Options const& options)
                 {"an occupant at the counter", west, pushed, Status::FOUND,
                  std::hypot(meetX - 5.0, meetZ), meetX, nan},
                 {"three occupants at the counter", west, crowded, Status::FOUND, -1.0, nan, nan},
-                {"a front", sw, faced, Status::FOUND, std::sqrt(101.0 + 10.0 * std::sqrt(2.0)), 15.0 + std::sqrt(0.5),
-                 nan},
-                {"a front narrowed to 35 degrees", sw, narrowed, Status::FOUND,
-                 std::hypot(10.0 + std::cos(bound), std::sin(bound)), 15.0 + std::cos(bound), nan},
-                {"no front", sw, unfaced, Status::FOUND, 8.0, 13.0, 5.0},
                 {"the floor under the deck", sw, around(5, 35, 0.5f, 0, 2), Status::FOUND, 28.0, 5.0, 33.0,
                  WaterRule::FLAT, mesh.polys[static_cast<std::size_t>(cell[0][3])]},
                 {"the deck", sw, around(5, 35, 6.5f, 0, 2), Status::FOUND, -1.0, nan, nan, WaterRule::FLAT,
@@ -6348,6 +6676,120 @@ int Run(Options const& options)
                       "regions/every point taken: with the pieces " + std::to_string(looked.counters.nodesMade) +
                           " nodes, without " + std::to_string(searched.counters.nodesMade));
             }
+            {
+                // listed ends (Region::points, pathing PA.55): only the listed points that lie in the region end the
+                // way. "open floor" ends at (32, 5) for 27 yd; listed are (33, 5) for 28 yd, (34, 7) for 29.07 yd
+                // and (32, 6.5), cheaper but 3.35 yd from the centre, outside the region
+                Region listed = around(35, 5, 1, 0, 3);
+                listed.points = {At(mesh, cell[3][0], 33, 5), At(mesh, cell[3][0], 34, 7),
+                                 At(mesh, cell[3][0], 32, 6.5f)};
+                Region outside = listed;
+                outside.points = {At(mesh, cell[3][0], 32, 6.5f)};
+                RegionQuestion own;
+                own.mesh = &mesh;
+                own.start = sw;
+                own.region = around(35, 5, 1, 0, 3);
+                Answer const exact = AskRegion(own);
+                auto const told = [&mesh](Answer const& a)
+                {
+                    XZ const end = a.points.empty() ? XZ{0.0, 0.0} : mesh.MapOf(a.points.back().pos);
+                    return std::string(Name(a.status)) + ", cost " + Num(a.cost) + ", end (" + Num(end.x) + ", " +
+                           Num(end.z) + "), " + std::to_string(a.counters.nodesMade) + " nodes";
+                };
+                auto const endsAt = [&mesh](Answer const& a, double x, double z)
+                {
+                    return !a.points.empty() && Dist(mesh.MapOf(a.points.back().pos), {x, z}) <= 0.01;
+                };
+                for (bool withPieces : {false, true})
+                {
+                    std::string const with = withPieces ? ", with the pieces" : "";
+                    RegionQuestion q = own;
+                    q.pieces = withPieces;
+                    q.region = listed;
+                    Answer const a = AskRegion(q);
+                    std::string const why = JudgeListed(q, reference, a, exact);
+                    if (!withPieces)
+                        std::cout << "corner-path: regions/listed ends: " << told(a) << "; the region's own "
+                                  << told(exact) << "\n";
+                    Check(why.empty() && a.status == Status::FOUND && std::fabs(a.cost - 28.0) <= 0.01 &&
+                              endsAt(a, 33, 5),
+                          "regions/listed ends: the cheapest listed point of the region, (33, 5) for 28 yd" + with +
+                              ": " + told(a) + " (the region's own " + told(exact) + ")" +
+                              (why.empty() ? "" : ": " + why));
+                    q.region = outside;
+                    Answer const b = AskRegion(q);
+                    Check(b.status == Status::SHORT && endsAt(b, 35, 5) && JudgeListed(q, reference, b, exact).empty(),
+                          "regions/listed ends, none in the region: short, at the centre" + with + ": " + told(b));
+                }
+                // with the pieces a region whose listed points all lie apart from the start is not searched; without
+                // them the search runs dry
+                RegionQuestion q = own;
+                q.region = around(35, 5, 1, 0, 30);
+                q.region.points = {At(mesh, isle, 62, 2)};
+                Answer const searched = AskRegion(q);
+                q.pieces = true;
+                Answer const looked = AskRegion(q);
+                Check(searched.status == Status::SHORT && looked.status == Status::SHORT && endsAt(searched, 35, 5) &&
+                          endsAt(looked, 35, 5) && looked.counters.nodesMade < searched.counters.nodesMade,
+                      "regions/listed ends apart from the start: short at the centre, with the pieces " +
+                          told(looked) + ", without " + told(searched));
+            }
+            {
+                // the floor grid (FloorGrid.h): a ring round (5, 35), under the deck and on it
+                Query const query = QueryOf(mesh);
+                Region both = around(5, 35, 3, 0, 3);
+                both.below = 4.0;
+                both.above = 4.0;
+                int lattice = 0;
+                for (int i = -4; i <= 4; ++i)
+                    for (int j = -4; j <= 4; ++j)
+                        lattice += std::hypot(0.5 + i, 0.5 + j) <= 3.0 ? 1 : 0;
+                std::vector<Acore::FloorGrid::Point> got;
+                std::vector<Acore::FloorGrid::Point> again;
+                Acore::FloorGrid::Grid grid = GridOf(both, 1.0, 0.5, 0.5);
+                bool const made = query && Acore::FloorGrid::Points(*query, FilterOf(FilterKind::BOTS), grid, got);
+                int heights[2] = {0, 0};
+                for (Acore::FloorGrid::Point const& p : got)
+                    for (int s = 0; s < 2; ++s)
+                        heights[s] += std::fabs(p.pos[1] - mesh.origin[1] - 6.0 * s) <= 1e-3 ? 1 : 0;
+                std::string why = made ? JudgeGrid(mesh, FilterKind::BOTS, grid, got) : "refused";
+                Check(why.empty() && Size(got) == 2 * lattice && heights[0] == lattice && heights[1] == lattice,
+                      "regions/the floor grid under and on the deck: one point per cell and storey, " +
+                          std::to_string(got.size()) + " points of " + std::to_string(lattice) + " cells (" +
+                          std::to_string(heights[0]) + " under, " + std::to_string(heights[1]) + " on)" +
+                          (why.empty() ? "" : ": " + why));
+                Check(query && Acore::FloorGrid::Points(*query, FilterOf(FilterKind::BOTS), grid, again) &&
+                          SamePoints(got, again),
+                      "regions/the floor grid: the same offset gives the same points");
+                grid.offset[0] = 0.25;
+                Check(query && Acore::FloorGrid::Points(*query, FilterOf(FilterKind::BOTS), grid, again) &&
+                          !SamePoints(got, again) && JudgeGrid(mesh, FilterKind::BOTS, grid, again).empty(),
+                      "regions/the floor grid: another offset, other points");
+                // the band round the floor under the deck takes that floor alone
+                Acore::FloorGrid::Grid under = GridOf(around(5, 35, 1, 0, 3), 1.0, 0.5, 0.5);
+                bool const low = query && Acore::FloorGrid::Points(*query, FilterOf(FilterKind::BOTS), under, got);
+                bool level = true;
+                for (Acore::FloorGrid::Point const& p : got)
+                    level = level && std::fabs(p.pos[1] - mesh.origin[1]) <= 1e-3;
+                Check(low && level && Size(got) == lattice && JudgeGrid(mesh, FilterKind::BOTS, under, got).empty(),
+                      "regions/the floor grid in the band of the floor under the deck: that floor alone, " +
+                          std::to_string(got.size()) + " points");
+                // a step of 0, an offset of a whole step, a ring beyond the most: refused, and nothing given
+                bool refused = true;
+                for (int bad = 0; bad < 3 && query; ++bad)
+                {
+                    Acore::FloorGrid::Grid wrong = GridOf(both, 1.0, 0.5, 0.5);
+                    if (bad == 0)
+                        wrong.step = 0.0;
+                    else if (bad == 1)
+                        wrong.offset[1] = 1.0;
+                    else
+                        wrong.greatest = REGION_GREATEST_MOST * 1.01;
+                    refused = refused && !Acore::FloorGrid::Points(*query, FilterOf(FilterKind::BOTS), wrong, got) &&
+                              got.empty();
+                }
+                Check(query && refused, "regions/the floor grid: a bad step, offset or ring is refused");
+            }
             RegionQuestion bad;
             bad.mesh = &mesh;
             bad.start = sw;
@@ -6369,7 +6811,9 @@ int Run(Options const& options)
     // polygon's edge, between it and the floor below; the start stands on its corner. The cheapest way to the region
     // goes straight on through that corner and pays the one entry at its dry end (GOAL_FREE); the dry way round the
     // sliver's far end is longer. The windows of both ways stand at the start, one seeing every way on, the other
-    // only along the sliver: the second must not close the doorway to the first (Search::Reached, Covers).
+    // only along the sliver: the second must not close the doorway to the first (Search::Reached, Covers). A second
+    // occupant takes the rim's part nearest the start (the front's price did before PA205), so the end stays where the
+    // way needs that doorway (with StepKey keyed by the polygon alone it costs 35.3239).
     {
         MeshPlan plan("region sliver", RANDOM_TILE, -1024.0f, 40.0f, -3072.0f);
         plan.Poly({{0, 0, 0}, {0, 16, 0}, {12, 16, 0}, {12, 4, 0}, {12, 0, 0}}, WATER);
@@ -6410,19 +6854,19 @@ int Run(Options const& options)
             one.pos[1] = region.centre[1];
             one.pos[2] = mesh.origin[2] + 20.0911f;
             one.apart = 0.9225;
-            region.occupants = {one};
-            region.front = true;
-            region.facing = 2.5129f;
-            region.beside = 2.0490;
-            region.behind = 5.4319;
+            Region::Occupant two = one;
+            two.pos[0] = mesh.origin[0] + 9.0f;
+            two.pos[2] = mesh.origin[2] + 24.5f;
+            two.apart = 3.0;
+            region.occupants = {one, two};
             for (bool withPieces : {false, true})
             {
                 q.pieces = withPieces;
                 Answer const a = AskRegion(q);
                 std::string why = JudgeRegion(q, reference, a);
-                // straight through the start's corner: 12.3936 yd, and the entry paid at the dry end
-                if (why.empty() && (a.status != Status::FOUND || std::fabs(a.cost - 32.3936) > 0.01))
-                    why = "wants FOUND at the cost 32.3936";
+                // straight through the start's corner to the rim: 12.2478 yd, and the entry paid at the dry end
+                if (why.empty() && (a.status != Status::FOUND || std::fabs(a.cost - 32.2478) > 0.01))
+                    why = "wants FOUND at the cost 32.2478";
                 Check(why.empty(), q.name + (withPieces ? ", with the pieces" : "") + ": " + Name(a.status) +
                                        ", cost " + Num(a.cost) + (why.empty() ? "" : ": " + why));
             }
@@ -6554,8 +6998,17 @@ int Run(Options const& options)
     std::cout << "corner-path: random region questions: " << tally.regionGreen << " green, " << tally.regionRed
               << " red of " << tally.regions << " (the search answered FOUND " << tally.regionFound << ", SHORT "
               << tally.regionShort << ")\n";
-    passed += green + tally.green + tally.nudgedGreen + tally.regionGreen;
-    failed += red + tally.red + (movedOver ? tally.nudgedRed : 0) + tally.regionRed;
+    std::cout << "corner-path: random floor grids: " << tally.gridGreen << " green, " << tally.gridRed << " red of "
+              << tally.grids << "\n";
+    std::cout << "corner-path: random region questions with listed ends: " << tally.listedGreen << " green, "
+              << tally.listedRed << " red of " << tally.listed << " (FOUND " << tally.listedFound << ", SHORT "
+              << tally.listedShort << "); nodes " << tally.listedNodes << " against the region's own "
+              << tally.exactNodes << ", more than four times as many on " << tally.listedHeavy << " (short where the "
+              << "region's end is found " << tally.listedHeavyShort << ", a yard or more dearer "
+              << tally.listedHeavyDearer << ", other "
+              << (tally.listedHeavy - tally.listedHeavyShort - tally.listedHeavyDearer) << ")\n";
+    passed += green + tally.green + tally.nudgedGreen + tally.regionGreen + tally.gridGreen + tally.listedGreen;
+    failed += red + tally.red + (movedOver ? tally.nudgedRed : 0) + tally.regionRed + tally.gridRed + tally.listedRed;
     std::cout << "corner-path: " << passed << " passed, " << failed << " failed\n";
     return failed || harnessFailed ? 1 : 0;
 }
