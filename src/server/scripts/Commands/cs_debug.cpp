@@ -39,6 +39,7 @@
 #include "MapMgr.h"
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
+#include "Pet.h"
 #include "PoolMgr.h"
 #include "RBAC.h"
 #include "RaceMgr.h"
@@ -55,10 +56,31 @@
 #include <cmath>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <set>
 #include <unordered_map>
 
 using namespace Acore::ChatCommands;
+
+namespace
+{
+// MC19: what `debug reach creaturetele` started, by the player's raw guid, for `debug reach creaturecheck`. The
+// creature's event fills it in on a map thread, so it is locked
+struct CreatureTeleRecord
+{
+    ObjectGuid creature;
+    float x = 0.0f;
+    float y = 0.0f;
+    std::array<uint32, 3> before{};  // ChunkPass::OutsideTotals before the event's call
+    bool ran = false;                // the event ran
+    bool inTask = false;             // ... inside a chunk task of the creature's map
+    bool movedInTask = false;        // ... and the creature stood at the point when its call returned
+    float arrived = -1.0f;           // its distance to the point at its next update (the serial step ran between)
+};
+
+std::mutex creatureTeleLock;
+std::unordered_map<std::uint64_t, CreatureTeleRecord> creatureTeles;
+}  // namespace
 
 class debug_commandscript : public CommandScript
 {
@@ -105,6 +127,8 @@ public:
             { "callers",        HandleDebugReachCallersCommand,        rbac::RBAC_PERM_COMMAND_DEBUG_INFO,     Console::Yes},
             { "cells",          debugReachCellsCommandTable },
             { "census",         debugReachCensusCommandTable },
+            { "creaturecheck",  HandleDebugReachCreatureCheckCommand,  rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "creaturetele",   HandleDebugReachCreatureTeleCommand,   rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "cutcheck",       HandleDebugReachCutCheckCommand,       rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "dot",            HandleDebugReachDotCommand,            rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "duel",           HandleDebugReachDuelCommand,           rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
@@ -1575,26 +1599,150 @@ public:
     }
 
     // MC17a, a test's move for the cut of far links: a near teleport of the player on its map that keeps its fights
-    // (TELE_TO_NOT_LEAVE_COMBAT, as a spell's teleport does) and its pet
-    static bool HandleDebugReachShiftCommand(ChatHandler* handler, PlayerIdentifier id, float x, float y, float z)
+    // (TELE_TO_NOT_LEAVE_COMBAT, as a spell's teleport does) and its pet. MC19: with "leave" it leaves its fights as
+    // a teleport without that flag does (Player::TeleportTo's CombatStop, its staying pet's too) and keeps its pet
+    static bool HandleDebugReachShiftCommand(ChatHandler* handler, PlayerIdentifier id, float x, float y, float z,
+                                             Optional<std::string> leave)
     {
         Player* player = id.GetConnectedPlayer();
-        if (!player || !player->IsInWorld())
+        if (!player || !player->IsInWorld() || (leave && *leave != "leave"))
         {
-            handler->SendErrorMessage("reach shift: the player must be online and in the world");
+            handler->SendErrorMessage("reach shift: an online player, x y z, then optionally leave");
             return false;
         }
 
         float const yards = player->GetExactDist2d(x, y);
         if (!player->TeleportTo(player->GetMapId(), x, y, z, player->GetOrientation(),
-                                TELE_TO_NOT_LEAVE_COMBAT | TELE_TO_NOT_UNSUMMON_PET))
+                                (leave ? 0 : TELE_TO_NOT_LEAVE_COMBAT) | TELE_TO_NOT_UNSUMMON_PET))
         {
             handler->SendErrorMessage("REACH shift {}: error, refused", player->GetName());
             return false;
         }
 
-        handler->PSendSysMessage("REACH shift {}: ok, {:.0f} yd on map {}", player->GetName(), yards,
-                                 player->GetMapId());
+        handler->PSendSysMessage("REACH shift {}: ok, {:.0f} yd on map {}{}", player->GetName(), yards,
+                                 player->GetMapId(), leave ? ", fights left" : "");
+        return true;
+    }
+
+    // MC19, a test's teleport of a creature from inside a chunk task: the creature the player fights (its victim, else
+    // a creature attacking it) gets an event in its own queue, which Creature::Update runs inside the creature's task,
+    // calling NearTeleportTo to the point (a far point moves it in the pass's serial step). The event keeps the outside
+    // totals before its call (ChunkPass::OutsideTotals) and whether it ran in a task and the creature moved there; a
+    // second event at the creature's next update keeps its distance to the point then. The reach counter is switched
+    // on for the outside counts. Reply "REACH creaturetele <name>: ok, <guid low>, <yd> yd"
+    static bool HandleDebugReachCreatureTeleCommand(ChatHandler* handler, PlayerIdentifier id, float x, float y,
+                                                    float z)
+    {
+        Player* player = id.GetConnectedPlayer();
+        if (!player || !player->IsInWorld())
+        {
+            handler->SendErrorMessage("reach creaturetele: an online player, then x y z");
+            return false;
+        }
+
+        Creature* creature = player->GetVictim() ? player->GetVictim()->ToCreature() : nullptr;
+        if (!creature)
+            for (Unit* const attacker : player->getAttackers())
+                if (Creature* const attacking = attacker->ToCreature())
+                {
+                    creature = attacking;
+                    break;
+                }
+        if (!creature || !creature->IsInWorld() || creature->GetMap() != player->GetMap())
+        {
+            handler->SendErrorMessage("REACH creaturetele {}: error, no creature fights it", player->GetName());
+            return false;
+        }
+
+        if (!ReachCounter::Enabled())
+            ReachCounter::Configure(true);
+
+        std::uint64_t const raw = player->GetGUID().GetRawValue();
+        ObjectGuid const creatureGuid = creature->GetGUID();
+        {
+            std::lock_guard<std::mutex> const guard(creatureTeleLock);
+            CreatureTeleRecord& record = creatureTeles[raw];
+            record = CreatureTeleRecord();
+            record.creature = creatureGuid;
+            record.x = x;
+            record.y = y;
+        }
+
+        // The event belongs to the creature and goes with it, so it may hold the creature
+        creature->m_Events.AddEventAtOffset(
+            [creature, creatureGuid, raw, x, y, z]()
+            {
+                std::array<uint32, 3> const before = ChunkPass::OutsideTotals();
+                bool const inTask = ChunkPass::TaskOn(*creature->GetMap()) != nullptr;
+                creature->NearTeleportTo(x, y, z, creature->GetOrientation());
+                bool const moved = creature->GetExactDist2d(x, y) < 1.0f;
+                {
+                    std::lock_guard<std::mutex> const guard(creatureTeleLock);
+                    auto const found = creatureTeles.find(raw);
+                    if (found == creatureTeles.end() || found->second.creature != creatureGuid)
+                        return;
+
+                    found->second.before = before;
+                    found->second.ran = true;
+                    found->second.inTask = inTask;
+                    found->second.movedInTask = moved;
+                }
+                creature->m_Events.AddEventAtOffset(
+                    [creature, creatureGuid, raw, x, y]()
+                    {
+                        std::lock_guard<std::mutex> const guard(creatureTeleLock);
+                        auto const found = creatureTeles.find(raw);
+                        if (found != creatureTeles.end() && found->second.creature == creatureGuid)
+                            found->second.arrived = creature->GetExactDist2d(x, y);
+                    },
+                    Milliseconds(1));
+            },
+            Milliseconds(100));
+
+        handler->PSendSysMessage("REACH creaturetele {}: ok, {}, {:.0f} yd", player->GetName(),
+                                 creatureGuid.GetCounter(), creature->GetExactDist2d(x, y));
+        return true;
+    }
+
+    // MC19, the check of creaturetele: ok when its event ran, the creature stood within 5 yd of the point at its next
+    // update (it walks home once the cut ends its fight, so its place now tells little) and no far relocation, cell
+    // write or grid search outside a task's widened area was counted since the event's call. Reply "FIXTURE check
+    // <name>: ok|gap, arrived <yd> yd, in task <0|1>, moved in task <0|1>, far reloc <n>, search_outside <n>,
+    // cell_write_outside <n>, now <yd> yd" (arrived -1: not updated since)
+    static bool HandleDebugReachCreatureCheckCommand(ChatHandler* handler, PlayerIdentifier id)
+    {
+        Player* player = id.GetConnectedPlayer();
+        if (!player || !player->IsInWorld())
+        {
+            handler->SendErrorMessage("reach creaturecheck: an online player");
+            return false;
+        }
+
+        CreatureTeleRecord record;
+        {
+            std::lock_guard<std::mutex> const guard(creatureTeleLock);
+            auto const found = creatureTeles.find(player->GetGUID().GetRawValue());
+            if (found == creatureTeles.end())
+            {
+                handler->SendErrorMessage("REACH creaturecheck {}: error, no creaturetele", player->GetName());
+                return false;
+            }
+            record = found->second;
+        }
+
+        std::array<uint32, 3> const now = ChunkPass::OutsideTotals();
+        uint32 const writes = record.ran ? now[0] - record.before[0] : 0;
+        uint32 const searches = record.ran ? now[1] - record.before[1] : 0;
+        uint32 const farMoves = record.ran ? now[2] - record.before[2] : 0;
+        Creature const* const creature = player->GetMap()->GetCreature(record.creature);
+        float const yards = creature ? creature->GetExactDist2d(record.x, record.y) : -1.0f;
+        bool const arrived = record.arrived >= 0.0f && record.arrived <= 5.0f;
+        bool const ok = record.ran && arrived && !farMoves && !searches && !writes;
+        handler->PSendSysMessage(
+            "FIXTURE check {}: {}, arrived {:.1f} yd, in task {}, moved in task {}, far reloc {}, "
+            "search_outside {}, cell_write_outside {}, now {:.1f} yd",
+            player->GetName(), ok ? "ok" : "gap", record.arrived, record.inTask ? 1 : 0, record.movedInTask ? 1 : 0,
+            farMoves, searches, writes, yards);
         return true;
     }
 
@@ -1608,16 +1756,34 @@ public:
     // dynobj, duel, trade, ..) needs a cut of that family. Reply "FIXTURE check <name>: ok|gap, far <n>[ [<family>
     // <n>, ..]], held <n>[ [<family> <n>, ..]], cuts <n>[ (<family> <yd> yd, ..)]". clear sets the cuts naming the
     // player so far aside for the later checks (a case's start teleport cuts what the bot left behind), reply
-    // "REACH cutcheck <name>: ok, <n> earlier cuts set aside"
+    // "REACH cutcheck <name>: ok, <n> earlier cuts set aside". MC19: petidle is ok when the player has a pet with no
+    // victim, no attacker and no fight, petfights when its pet has one of them, reply "FIXTURE check <name>: ok|gap,
+    // <mode> pet <0|1>, victim <0|1>, attackers <n>, in combat <0|1>"
     static bool HandleDebugReachCutCheckCommand(ChatHandler* handler, PlayerIdentifier id, std::string mode,
                                                 Optional<std::string> family)
     {
         Player* player = id.GetConnectedPlayer();
         if (!player || !player->IsInWorld() ||
-            (mode != "cut" && mode != "kept" && mode != "far" && mode != "gone" && mode != "holds" && mode != "clear"))
+            (mode != "cut" && mode != "kept" && mode != "far" && mode != "gone" && mode != "holds" && mode != "clear" &&
+             mode != "petidle" && mode != "petfights"))
         {
-            handler->SendErrorMessage("reach cutcheck: an online player, then cut, kept, far, gone, holds or clear");
+            handler->SendErrorMessage(
+                "reach cutcheck: an online player, then cut, kept, far, gone, holds, petidle, petfights or clear");
             return false;
+        }
+
+        if (mode == "petidle" || mode == "petfights")
+        {
+            Pet const* const pet = player->GetPet();
+            bool const victim = pet && pet->GetVictim();
+            std::size_t const attackers = pet ? pet->getAttackers().size() : 0;
+            bool const fighting = pet && pet->IsInCombat();
+            bool const idle = !victim && !attackers && !fighting;
+            bool const ok = pet && (mode == "petidle" ? idle : !idle);
+            handler->PSendSysMessage("FIXTURE check {}: {}, {} pet {}, victim {}, attackers {}, in combat {}",
+                                     player->GetName(), ok ? "ok" : "gap", mode, pet ? 1 : 0, victim ? 1 : 0, attackers,
+                                     fighting ? 1 : 0);
+            return true;
         }
 
         // The command runs on the world thread only, so the cuts set aside need no lock

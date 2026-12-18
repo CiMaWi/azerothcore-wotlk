@@ -1531,7 +1531,13 @@ bool Player::TeleportTo(uint32 mapid, float x, float y, float z, float orientati
 
         // a dead player releasing spirit on the same map must not end its killer's pvp timeout (#27967)
         if (!(options & TELE_TO_NOT_LEAVE_COMBAT))
+        {
             CombatStop(false, /*mutualPvP*/ true, /*keepPvPForOthers*/ !IsAlive());
+            // map-chunks MC19: the pet that stays leaves its fights with its owner, or creatures keep chasing it
+            // (the pathing plan's finding); found again, as the check above may have unsummoned it
+            if (Pet* stayingPet = GetPet())
+                stayingPet->CombatStop(false, /*mutualPvP*/ true, /*keepPvPForOthers*/ !IsAlive());
+        }
 
         // this will be used instead of the current location in SaveToDB
         teleportStore_dest = WorldLocation(mapid, x, y, z, orientation);

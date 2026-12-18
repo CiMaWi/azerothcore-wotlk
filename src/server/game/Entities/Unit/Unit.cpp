@@ -28,6 +28,7 @@
 #include "Chat.h"
 #include "ChatPackets.h"
 #include "ChatTextBuilder.h"
+#include "ChunkPass.h"
 #include "CombatPackets.h"
 #include "Common.h"
 #include "ConditionMgr.h"
@@ -15704,6 +15705,22 @@ void Unit::NearTeleportTo(float x, float y, float z, float orientation, bool cas
         ToPlayer()->TeleportTo(GetMapId(), x, y, z, orientation, TELE_TO_NOT_LEAVE_COMBAT | (removeTransport ? 0 : TELE_TO_NOT_LEAVE_TRANSPORT) | TELE_TO_NOT_UNSUMMON_PET | (casting ? TELE_TO_SPELL : 0) | (vehicleTeleport ? TELE_TO_NOT_LEAVE_VEHICLE : 0) | (withPet ? TELE_TO_WITH_PET : 0));
     else
     {
+        // map-chunks MC19: a creature's teleport beyond the reach from inside a chunk task moves whole in the pass's
+        // serial step, the creature found again by its guid (it may be gone by then); near, or outside a task, here
+        if (ChunkPass::MovesFarInTask(*this, x, y))
+        {
+            Map* const map = GetMap();
+            ObjectGuid const guid = GetGUID();
+            map->RunSerial(
+                [map, guid, x, y, z, orientation]()
+                {
+                    Unit* const unit = guid.IsPet() ? static_cast<Unit*>(map->GetPet(guid)) : map->GetCreature(guid);
+                    if (unit && unit->IsInWorld())
+                        unit->NearTeleportTo(x, y, z, orientation);
+                });
+            return;
+        }
+
         Position pos = {x, y, z, orientation};
         SendTeleportPacket(pos);
         UpdatePosition(x, y, z, orientation, true);

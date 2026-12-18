@@ -1426,6 +1426,8 @@ void Map::PlayerRelocation(Player* player, float x, float y, float z, float o)
     if (old_cell.DiffGrid(new_cell) || old_cell.DiffCell(new_cell))
     {
         CheckCell(*this, old_cell);
+        // map-chunks MC19: a move beyond the reach inside a task (count_chunk_far_relocation, expected 0)
+        ChunkPass::NoteRelocation(*player, x, y);
         player->RemoveFromGrid();
 
         if (old_cell.DiffGrid(new_cell))
@@ -1451,6 +1453,8 @@ void Map::CreatureRelocation(Creature* creature, float x, float y, float z, floa
 
     if (cellChanged)
     {
+        // map-chunks MC19: a move beyond the reach inside a task (count_chunk_far_relocation, expected 0)
+        ChunkPass::NoteRelocation(*creature, x, y);
         if (old_cell.DiffGrid(new_cell))
             EnsureGridLoaded(new_cell);
 

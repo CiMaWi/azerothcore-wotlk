@@ -247,6 +247,9 @@ SearchCell CellOf(WorldObject const& subject)
 
 // The area tests take cells unclipped: a position off the map's cells lies outside every area near it
 SearchCell CellOf(CellCoord const& cell) { return {static_cast<int>(cell.x_coord), static_cast<int>(cell.y_coord)}; }
+
+// ChunkPass::OutsideTotals: the cell writes, grid searches and far relocations outside the widened area, every map
+std::array<std::atomic<uint32>, 3> outsideTotals{};
 }  // namespace
 
 ChunkPass::RunningTask::RunningTask(ChunkPass& pass, Map const& map, ChunkGrid::Chunk chunk, int phase, uint8 slot)
@@ -404,13 +407,46 @@ void ChunkPass::NoteSharedNavQuery()
 void ChunkPass::NoteCellWriteOutside(Map const& map)
 {
     if (RunningTask const* task = TaskOn(map))
+    {
         ++task->pass._counts.cellWriteOutside;
+        outsideTotals[0].fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 void ChunkPass::NoteSearchOutside(Map const& map)
 {
     if (RunningTask const* task = TaskOn(map))
+    {
         ++task->pass._counts.searchOutside;
+        outsideTotals[1].fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+bool ChunkPass::MovesFarInTask(WorldObject const& object, float x, float y)
+{
+    Map const* const map = object.FindMap();
+    RunningTask const* const task = map ? TaskOn(*map) : nullptr;
+    if (!task)
+        return false;
+
+    SearchCell const from = CellOf(object);
+    SearchCell const to = CellOf(Acore::ComputeCellCoord(x, y));
+    return Grid::Far(from.x, from.y, to.x, to.y) || !Grid::InWidened(to.x, to.y, task->chunk, task->pass._offset);
+}
+
+void ChunkPass::NoteRelocation(WorldObject const& object, float x, float y)
+{
+    if (!MovesFarInTask(object, x, y))
+        return;
+
+    ++TaskOn(*object.FindMap())->pass._counts.farRelocation;
+    outsideTotals[2].fetch_add(1, std::memory_order_relaxed);
+}
+
+std::array<uint32, 3> ChunkPass::OutsideTotals()
+{
+    return {outsideTotals[0].load(std::memory_order_relaxed), outsideTotals[1].load(std::memory_order_relaxed),
+            outsideTotals[2].load(std::memory_order_relaxed)};
 }
 
 void ChunkPass::FreeDeferredModels(Map& map)
@@ -1819,8 +1855,8 @@ void ChunkPass::EndPass(Map const& map)
                   _gridLoads.size(), _work.size());
 
     // A call on every chunked pass in each row, so "0" is told apart from "no chunked pass"
-    static_assert(LightweightPerf::ChunkModelMoveQueued == LightweightPerf::ChunkMismatch + 33);
-    std::array<LightweightPerf::Row, 34> rows{};
+    static_assert(LightweightPerf::ChunkModelMoveQueued == LightweightPerf::ChunkMismatch + 34);
+    std::array<LightweightPerf::Row, 35> rows{};
     rows[0].Add(mismatch ? 1 : 0);
     rows[1].Add(_counts.playersLeft);
     rows[2].Add(_counts.relinkTail);
@@ -1838,7 +1874,7 @@ void ChunkPass::EndPass(Map const& map)
     // The nests since the last chunked pass, on any thread (MC12a); the slots left at a barrier (MC12c); the store
     // entries the slots' tables gave (MC12d); the grids created in a task (MC12f); the raw spawn-id store reads in a
     // task (MC12e); the models freed in the tail (MC12g); the reach counter's two checks (MC12h); the Detour queries
-    // made for a task's thread and the map's own handed out in a task (MC32)
+    // made for a task's thread and the map's own handed out in a task (MC32); the far relocations in a task (MC19)
     rows[14].Add(map._listLockNested.exchange(0, std::memory_order_relaxed));
     rows[15].Add(_counts.slotsLeft);
     rows[16].Add(_counts.storeSlot);
@@ -1847,6 +1883,7 @@ void ChunkPass::EndPass(Map const& map)
     constexpr std::size_t modelDeferred = LightweightPerf::ChunkModelDeferred - LightweightPerf::ChunkMismatch;
     constexpr std::size_t cellWrite = LightweightPerf::ChunkCellWriteOutside - LightweightPerf::ChunkMismatch;
     constexpr std::size_t searchOutside = LightweightPerf::ChunkSearchOutside - LightweightPerf::ChunkMismatch;
+    constexpr std::size_t farRelocation = LightweightPerf::ChunkFarRelocation - LightweightPerf::ChunkMismatch;
     constexpr std::size_t sharedNavQuery = LightweightPerf::ChunkPhaseSharedNavQuery - LightweightPerf::ChunkMismatch;
     constexpr std::size_t navQueryMade = LightweightPerf::ChunkNavQueryMade - LightweightPerf::ChunkMismatch;
     // MC14: the bot module's structures written in a task, one row each from ChunkBotSharedAiMap on
@@ -1858,6 +1895,7 @@ void ChunkPass::EndPass(Map const& map)
     rows[modelDeferred].Add(_counts.modelDeferred);
     rows[cellWrite].Add(_counts.cellWriteOutside);
     rows[searchOutside].Add(_counts.searchOutside);
+    rows[farRelocation].Add(_counts.farRelocation);
     rows[sharedNavQuery].Add(_counts.phaseSharedNavQuery);
     rows[navQueryMade].Add(_counts.navQueryMade);
     for (std::size_t member = 0; member < BotSharedRows; ++member)

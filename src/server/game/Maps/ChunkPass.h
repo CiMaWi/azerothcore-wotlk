@@ -213,6 +213,15 @@ public:
     // count_chunk_search_outside); counted when the hit is filed (reach counter on), never fatal
     static void NoteCellWriteOutside(Map const& map);
     static void NoteSearchOutside(Map const& map);
+    // MC19, a move beyond the reach inside a task: a task of the object's map runs on this thread and (x, y) lies more
+    // than Reach search cells from the object (ReachCounter::Far's rule) or outside the task's widened area (R6).
+    // Unit::NearTeleportTo moves such a creature in Map::RunSerial; Map's player and creature relocations count one
+    // made in the task (NoteRelocation before the move, count_chunk_far_relocation, expected 0)
+    static bool MovesFarInTask(WorldObject const& object, float x, float y);
+    static void NoteRelocation(WorldObject const& object, float x, float y);
+    // The cell writes and grid searches outside the widened area and the far relocations counted since the start,
+    // on every map, in this order (a test verb reads them before and after its move)
+    static std::array<uint32, 3> OutsideTotals();
     // The farlink seed's write, defined in Map.cpp beside the checked AddToGrid it calls
     static void LinkSeedFar(Map& map, Creature* creature, int cellX, int cellY);
     // MC12g, the tail's start: the models the tasks released are freed (no task runs, so no ray holds one)
@@ -437,6 +446,7 @@ private:
         TaskCount modelDeferred;                 // collision models released inside a task, freed in the tail (MC12g)
         TaskCount cellWriteOutside;              // cells written outside the task's widened area (MC12h)
         TaskCount searchOutside;                 // grid searches reading cells outside it (MC12h)
+        TaskCount farRelocation;                 // relocations in a task beyond the reach (MC19, expected 0)
         TaskCount navQueryMade;                  // Detour queries made for a thread in a task (MC32)
         TaskCount phaseSharedNavQuery;           // the map's own query handed out in a task (MC32, expected 0)
         std::array<TaskCount, BotSharedRows> botShared{};  // the bot module's structures written in a task (MC14)
