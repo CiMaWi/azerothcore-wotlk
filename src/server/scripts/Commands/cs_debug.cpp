@@ -26,6 +26,7 @@
 #include "Chat.h"
 #include "ChunkPass.h"
 #include "CommandScript.h"
+#include "DynamicObject.h"
 #include "GameTime.h"
 #include "GridNotifiersImpl.h"
 #include "GuildMgr.h"
@@ -43,13 +44,19 @@
 #include "RaceMgr.h"
 #include "ReachCounter.h"
 #include "ScriptMgr.h"
+#include "SpellAuraEffects.h"
+#include "SpellAuras.h"
+#include "SpellMgr.h"
 #include "Transport.h"
 #include "Warden.h"
+#include "WorldPacket.h"
+#include "WorldSession.h"
 #include <algorithm>
 #include <cmath>
 #include <fstream>
 #include <map>
 #include <set>
+#include <unordered_map>
 
 using namespace Acore::ChatCommands;
 
@@ -99,10 +106,15 @@ public:
             { "cells",          debugReachCellsCommandTable },
             { "census",         debugReachCensusCommandTable },
             { "cutcheck",       HandleDebugReachCutCheckCommand,       rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "dot",            HandleDebugReachDotCommand,            rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "duel",           HandleDebugReachDuelCommand,           rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "ground",         HandleDebugReachGroundCommand,         rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "reset",          HandleDebugReachResetCommand,          rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "shared",         HandleDebugReachSharedCommand,         rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "shift",          HandleDebugReachShiftCommand,          rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
-            { "test",           HandleDebugReachTestCommand,           rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes}
+            { "test",           HandleDebugReachTestCommand,           rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "ticks",          HandleDebugReachTicksCommand,          rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "trade",          HandleDebugReachTradeCommand,          rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes}
         };
         static ChatCommandTable debugChunksTaskLogCommandTable =
         {
@@ -1591,17 +1603,46 @@ public:
     // cut names it; far: ok when none is far (a follower's own trip may end its follow before a cut). MC17b: held is
     // the player's controlled units near or far (pet, totems, guardians, charm); gone: ok when none is far and it
     // holds none (a pet beyond sight or a totem left behind may go by their own rules before a cut); holds: ok when
-    // none is far, it holds one and no cut names it. Reply "FIXTURE check <name>: ok|gap, far <n>[ [<family> <n>,
-    // ..]], held <n>[ [<family> <n>, ..]], cuts <n>[ (<family> <yd> yd, ..)]"
-    static bool HandleDebugReachCutCheckCommand(ChatHandler* handler, PlayerIdentifier id, std::string mode)
+    // none is far, it holds one and no cut names it. MC18: held and far also count the single-target and area auras,
+    // the dynamic objects, the duel and the trade (far: and the formation); cut with a family (single_aura, area_aura,
+    // dynobj, duel, trade, ..) needs a cut of that family. Reply "FIXTURE check <name>: ok|gap, far <n>[ [<family>
+    // <n>, ..]], held <n>[ [<family> <n>, ..]], cuts <n>[ (<family> <yd> yd, ..)]". clear sets the cuts naming the
+    // player so far aside for the later checks (a case's start teleport cuts what the bot left behind), reply
+    // "REACH cutcheck <name>: ok, <n> earlier cuts set aside"
+    static bool HandleDebugReachCutCheckCommand(ChatHandler* handler, PlayerIdentifier id, std::string mode,
+                                                Optional<std::string> family)
     {
         Player* player = id.GetConnectedPlayer();
         if (!player || !player->IsInWorld() ||
-            (mode != "cut" && mode != "kept" && mode != "far" && mode != "gone" && mode != "holds"))
+            (mode != "cut" && mode != "kept" && mode != "far" && mode != "gone" && mode != "holds" && mode != "clear"))
         {
-            handler->SendErrorMessage("reach cutcheck: an online player, then cut, kept, far, gone or holds");
+            handler->SendErrorMessage("reach cutcheck: an online player, then cut, kept, far, gone, holds or clear");
             return false;
         }
+
+        // The command runs on the world thread only, so the cuts set aside need no lock
+        static std::unordered_map<std::uint64_t, std::vector<ReachCounter::CutRecord>> setAside;
+        std::uint64_t const raw = player->GetGUID().GetRawValue();
+        std::vector<ReachCounter::CutRecord> cuts = ReachCounter::CutsNaming(raw);
+        if (mode == "clear")
+        {
+            setAside[raw] = cuts;
+            handler->PSendSysMessage("REACH cutcheck {}: ok, {} earlier cuts set aside", player->GetName(),
+                                     cuts.size());
+            return true;
+        }
+        if (auto const found = setAside.find(raw); found != setAside.end())
+            for (ReachCounter::CutRecord const& earlier : found->second)
+            {
+                auto const same = std::find_if(cuts.begin(), cuts.end(),
+                                               [&earlier](ReachCounter::CutRecord const& cut)
+                                               {
+                                                   return cut.unit == earlier.unit && cut.other == earlier.other &&
+                                                          cut.family == earlier.family && cut.yards == earlier.yards;
+                                               });
+                if (same != cuts.end())
+                    cuts.erase(same);
+            }
 
         ReachCounter::LinkTally tally;
         ReachCounter::Census(*player, ReachCounter::LinkAction::Count, tally);
@@ -1610,12 +1651,16 @@ public:
              {ReachCounter::LinkVictim, ReachCounter::LinkAttacker, ReachCounter::LinkCombatPvE,
               ReachCounter::LinkCombatPvP, ReachCounter::LinkThreat, ReachCounter::LinkFollow, ReachCounter::LinkCombo,
               ReachCounter::LinkPet, ReachCounter::LinkTotem, ReachCounter::LinkGuardian, ReachCounter::LinkControlled,
-              ReachCounter::LinkCharmed, ReachCounter::LinkCharmer})
+              ReachCounter::LinkCharmed, ReachCounter::LinkCharmer, ReachCounter::LinkSingleAura,
+              ReachCounter::LinkAreaAura, ReachCounter::LinkDynObj, ReachCounter::LinkDuel, ReachCounter::LinkTrade,
+              ReachCounter::LinkFormation})
             farLinks += tally.distant[family];
         std::uint32_t held = 0;
         std::string heldNamed;
-        for (std::size_t family : {ReachCounter::LinkPet, ReachCounter::LinkTotem, ReachCounter::LinkGuardian,
-                                   ReachCounter::LinkControlled, ReachCounter::LinkCharmed})
+        for (std::size_t family :
+             {ReachCounter::LinkPet, ReachCounter::LinkTotem, ReachCounter::LinkGuardian, ReachCounter::LinkControlled,
+              ReachCounter::LinkCharmed, ReachCounter::LinkSingleAura, ReachCounter::LinkAreaAura,
+              ReachCounter::LinkDynObj, ReachCounter::LinkDuel, ReachCounter::LinkTrade})
             if (tally.seen[family])
             {
                 held += tally.seen[family];
@@ -1637,20 +1682,21 @@ public:
         if (!farNamed.empty())
             farNamed += "]";
 
-        std::vector<ReachCounter::CutRecord> const cuts = ReachCounter::CutsNaming(player->GetGUID().GetRawValue());
         std::string named;
+        bool familyCut = !family;
         for (ReachCounter::CutRecord const& cut : cuts)
         {
-            char const* family = ReachCounter::LinkFamilyName(cut.family);
-            named +=
-                Acore::StringFormat("{}{} {:.0f} yd", named.empty() ? " (" : ", ", family ? family : "?", cut.yards);
+            char const* name = ReachCounter::LinkFamilyName(cut.family);
+            named += Acore::StringFormat("{}{} {:.0f} yd", named.empty() ? " (" : ", ", name ? name : "?", cut.yards);
+            if (family && name && (*family == name || "link_" + *family == name))
+                familyCut = true;
         }
         if (!named.empty())
             named += ")";
 
         bool ok = !farLinks;
         if (mode == "cut")
-            ok = ok && !cuts.empty();
+            ok = ok && !cuts.empty() && familyCut;
         else if (mode == "kept")
             ok = ok && cuts.empty();
         else if (mode == "gone")
@@ -1659,6 +1705,174 @@ public:
             ok = ok && held && cuts.empty();
         handler->PSendSysMessage("FIXTURE check {}: {}, far {}{}, held {}{}, cuts {}{}", player->GetName(),
                                  ok ? "ok" : "gap", farLinks, farNamed, held, heldNamed, cuts.size(), named);
+        return true;
+    }
+
+    // MC18, a test's duel for the cut: the two players in a duel as the duel spell leaves it once both have accepted
+    // (DuelInfo on both, in progress), without the arbiter's flag and the duel team: no out-of-bounds rule ends it
+    // (Player::CheckDuelDistance needs the flag) and no fight follows. Reply "REACH duel <a>: ok, with <b>, <yd> yd"
+    static bool HandleDebugReachDuelCommand(ChatHandler* handler, PlayerIdentifier firstId, PlayerIdentifier secondId)
+    {
+        Player* first = firstId.GetConnectedPlayer();
+        Player* second = secondId.GetConnectedPlayer();
+        if (!first || !second || first == second || !first->IsInWorld() || !second->IsInWorld() ||
+            first->GetMap() != second->GetMap())
+        {
+            handler->SendErrorMessage("reach duel: two online players on one map");
+            return false;
+        }
+
+        if (first->duel || second->duel)
+        {
+            handler->SendErrorMessage("REACH duel {}: error, a duel is open already", first->GetName());
+            return false;
+        }
+
+        time_t const now = GameTime::GetGameTime().count();
+        first->duel = std::make_unique<DuelInfo>(second, first, false);
+        second->duel = std::make_unique<DuelInfo>(first, first, false);
+        for (Player* player : {first, second})
+        {
+            player->duel->State = DUEL_STATE_IN_PROGRESS;
+            player->duel->StartTime = now;
+        }
+
+        handler->PSendSysMessage("REACH duel {}: ok, with {}, {:.0f} yd", first->GetName(), second->GetName(),
+                                 first->GetExactDist2d(second));
+        return true;
+    }
+
+    // MC18, a test's open trade for the cut: the first player asks the second to trade as a client does
+    // (WorldSession::HandleInitiateTradeOpcode with its checks: same side, 11 yd, both free), so both hold their trade
+    // data. Reply "REACH trade <a>: ok, with <b>, <yd> yd"
+    static bool HandleDebugReachTradeCommand(ChatHandler* handler, PlayerIdentifier firstId, PlayerIdentifier secondId)
+    {
+        Player* first = firstId.GetConnectedPlayer();
+        Player* second = secondId.GetConnectedPlayer();
+        if (!first || !second || first == second || !first->IsInWorld() || !second->IsInWorld())
+        {
+            handler->SendErrorMessage("reach trade: two online players");
+            return false;
+        }
+
+        if (first->GetTrader() || second->GetTrader())
+        {
+            handler->SendErrorMessage("REACH trade {}: error, a trade is open already", first->GetName());
+            return false;
+        }
+
+        WorldPacket request(CMSG_INITIATE_TRADE, 8);
+        request << second->GetGUID();
+        first->GetSession()->HandleInitiateTradeOpcode(request);
+        if (first->GetTrader() != second || second->GetTrader() != first)
+        {
+            handler->SendErrorMessage("REACH trade {}: error, refused with {} at {:.0f} yd", first->GetName(),
+                                      second->GetName(), first->GetExactDist2d(second));
+            return false;
+        }
+
+        handler->PSendSysMessage("REACH trade {}: ok, with {}, {:.0f} yd", first->GetName(), second->GetName(),
+                                 first->GetExactDist2d(second));
+        return true;
+    }
+
+    // MC18, a test's ground effect for the cut: the player casts the spell (triggered) where it stands, and the dynamic
+    // objects it made last the seconds given, so only the cut or that time ends them. Reply "REACH ground <name>: ok,
+    // <n> dynamic objects of <spell> for <s> s"
+    static bool HandleDebugReachGroundCommand(ChatHandler* handler, PlayerIdentifier id, uint32 spellId, uint32 seconds)
+    {
+        Player* player = id.GetConnectedPlayer();
+        if (!player || !player->IsInWorld() || !sSpellMgr->GetSpellInfo(spellId) || !seconds)
+        {
+            handler->SendErrorMessage("reach ground: an online player, a spell id and seconds");
+            return false;
+        }
+
+        std::list<DynamicObject*> const before = player->GetDynObjects();
+        player->CastSpell(player, spellId, true);
+        uint32 made = 0;
+        for (DynamicObject* dynObject : player->GetDynObjects())
+            if (std::ranges::find(before, dynObject) == before.end())
+            {
+                dynObject->SetDuration(int32(seconds * IN_MILLISECONDS));
+                ++made;
+            }
+
+        if (!made)
+        {
+            handler->SendErrorMessage("REACH ground {}: error, {} made no dynamic object", player->GetName(), spellId);
+            return false;
+        }
+
+        handler->PSendSysMessage("REACH ground {}: ok, {} dynamic objects of {} for {} s", player->GetName(), made,
+                                 spellId, seconds);
+        return true;
+    }
+
+    // MC18, a test's damage over time: the caster's aura of the spell on the target (Unit::AddAura), lasting the
+    // seconds given. The target owns it; its caster is a link by id (MC16), which the cut leaves. Reply "REACH dot
+    // <caster>: ok, <spell> on <target> for <s> s"
+    static bool HandleDebugReachDotCommand(ChatHandler* handler, PlayerIdentifier casterId, PlayerIdentifier targetId,
+                                           uint32 spellId, uint32 seconds)
+    {
+        Player* caster = casterId.GetConnectedPlayer();
+        Player* target = targetId.GetConnectedPlayer();
+        if (!caster || !target || caster == target || !caster->IsInWorld() || !target->IsInWorld() || !seconds)
+        {
+            handler->SendErrorMessage("reach dot: two online players, a spell id and seconds");
+            return false;
+        }
+
+        Aura* aura = caster->AddAura(spellId, target);
+        if (!aura)
+        {
+            handler->SendErrorMessage("REACH dot {}: error, {} not put on {}", caster->GetName(), spellId,
+                                      target->GetName());
+            return false;
+        }
+
+        aura->SetMaxDuration(int32(seconds * IN_MILLISECONDS));
+        aura->SetDuration(int32(seconds * IN_MILLISECONDS));
+        handler->PSendSysMessage("REACH dot {}: ok, {} on {} for {} s", caster->GetName(), spellId, target->GetName(),
+                                 seconds);
+        return true;
+    }
+
+    // MC18, a test's check that a damage over time on a far target still ticks: ok when the player holds the spell's
+    // aura of another caster, that caster is out of reach (ReachCounter::Far) and a periodic effect of it has ticked at
+    // least min times. Reply "FIXTURE check <name>: ok|gap, aura <spell> 0|1, ticks <n>, caster <name|none> <yd> yd,
+    // far 0|1, hp <hp>/<max>"
+    static bool HandleDebugReachTicksCommand(ChatHandler* handler, PlayerIdentifier id, uint32 spellId, uint32 min)
+    {
+        Player* player = id.GetConnectedPlayer();
+        if (!player || !player->IsInWorld())
+        {
+            handler->SendErrorMessage("reach ticks: an online player, a spell id and a tick count");
+            return false;
+        }
+
+        Aura* found = nullptr;
+        auto const [first, last] = player->GetOwnedAuras().equal_range(spellId);
+        for (auto owned = first; owned != last && !found; ++owned)
+            if (owned->second->GetCasterGUID() != player->GetGUID())
+                found = owned->second;
+
+        uint32 ticks = 0;
+        Unit* caster = nullptr;
+        if (found)
+        {
+            for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
+                if (AuraEffect const* effect = found->GetEffect(i); effect && effect->IsPeriodic())
+                    ticks = std::max(ticks, effect->GetTickNumber());
+            caster = found->GetCaster();
+        }
+
+        bool const isFar = caster && ReachCounter::Far(*player, *caster);
+        bool const ok = found && isFar && ticks >= min;
+        handler->PSendSysMessage("FIXTURE check {}: {}, aura {} {}, ticks {}, caster {} {:.0f} yd, far {}, hp {}/{}",
+                                 player->GetName(), ok ? "ok" : "gap", spellId, found ? 1 : 0, ticks,
+                                 caster ? caster->GetName() : "none", caster ? player->GetExactDist2d(caster) : 0.0f,
+                                 isFar ? 1 : 0, player->GetHealth(), player->GetMaxHealth());
         return true;
     }
 

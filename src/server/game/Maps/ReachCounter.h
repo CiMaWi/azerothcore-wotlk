@@ -271,43 +271,47 @@ enum class LinkAction : std::uint8_t
 {
     Count,
     // MC17a: ends the far links of the fights (victim, attackers, combat references, threat), of the chases and
-    // follows and of the combo points; the other families are only walked (MC17b, MC18), the modules' walkers
-    // count into a tally of their own
+    // follows and of the combo points; MC17b the controlled units; MC18 the duel, the trade, the single-target and
+    // area auras and the dynamic objects. The other families are only walked; the modules' walkers count into a
+    // tally of their own
     Cut
 };
 
 // Core families; the printed row is count_link_<name> (LinkFamilyName)
 enum LinkFamily : std::size_t
 {
-    LinkVictim,      // Unit::GetVictim
-    LinkAttacker,    // Unit::getAttackers
-    LinkCombatPvE,   // CombatManager PvE references
-    LinkCombatPvP,   // CombatManager PvP references
-    LinkThreat,      // own threat list victims and the threat lists this unit is on
-    LinkOwner,       // UNIT_FIELD_SUMMONEDBY
-    LinkCharmer,     // UNIT_FIELD_CHARMEDBY
-    LinkCharmed,     // UNIT_FIELD_CHARM
-    LinkControlled,  // m_Controlled entries that are neither pet, totem nor guardian (charmed units)
-    LinkPet,         // summon slot pet
-    LinkTotem,       // the other summon slots (totems, mini-pet, quest summon)
-    LinkGuardian,    // m_Controlled guardians and minions other than pets and totems
-    LinkVehicle,     // the vehicle base ridden and the passengers of the own vehicle kit
-    LinkSingleAura,  // single-target auras this unit cast: the unit the aura is on
-    LinkAuraCaster,  // the caster of each aura applied to this unit
-    LinkDynObj,      // own dynamic objects
-    LinkGameObj,     // own game objects
-    LinkFollow,      // the target of the current follow movement
-    LinkFormation,   // the other members of the creature's formation
-    LinkCombo,       // combo target and the units holding combo points on this one
-    LinkSummoner,    // TempSummon summoner
-    LinkGroupMember, // player: every other member of the group
-    LinkSelection,   // player: the selected unit
-    LinkViewpoint,   // player: the seer when it is not the player
+    LinkVictim,       // Unit::GetVictim
+    LinkAttacker,     // Unit::getAttackers
+    LinkCombatPvE,    // CombatManager PvE references
+    LinkCombatPvP,    // CombatManager PvP references
+    LinkThreat,       // own threat list victims and the threat lists this unit is on
+    LinkOwner,        // UNIT_FIELD_SUMMONEDBY
+    LinkCharmer,      // UNIT_FIELD_CHARMEDBY
+    LinkCharmed,      // UNIT_FIELD_CHARM
+    LinkControlled,   // m_Controlled entries that are neither pet, totem nor guardian (charmed units)
+    LinkPet,          // summon slot pet
+    LinkTotem,        // the other summon slots (totems, mini-pet, quest summon)
+    LinkGuardian,     // m_Controlled guardians and minions other than pets and totems
+    LinkVehicle,      // the vehicle base ridden and the passengers of the own vehicle kit
+    LinkSingleAura,   // single-target auras this unit cast (the unit the aura is on) and those on it (their caster)
+    LinkAuraCaster,   // the caster of each other aura this unit owns (an aura's ordinary caster, kept by id)
+    LinkDynObj,       // own dynamic objects
+    LinkGameObj,      // own game objects
+    LinkFollow,       // the target of the current follow movement
+    LinkFormation,    // the other members of the creature's formation
+    LinkCombo,        // combo target and the units holding combo points on this one
+    LinkSummoner,     // TempSummon summoner
+    LinkGroupMember,  // player: every other member of the group
+    LinkSelection,    // player: the selected unit
+    LinkViewpoint,    // player: the seer when it is not the player
+    LinkAreaAura,     // the units holding an application of an aura this unit owns, the owners of those it holds
+    LinkDuel,         // player: the duel opponent
+    LinkTrade,        // player: the trader
     LinkFamilyCoreCount
 };
 
 // Core families and those modules register; LightweightPerf::LinkFamilyCount rows
-constexpr std::size_t LinkFamilyMax = 32;
+constexpr std::size_t LinkFamilyMax = 40;
 
 struct LinkTally
 {

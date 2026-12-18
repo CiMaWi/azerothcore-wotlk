@@ -132,30 +132,13 @@ static_assert(std::size(SharedNames) == SharedCount);
 static_assert(SharedCount == LightweightPerf::SharedMemberCount);
 static_assert(LightweightPerf::PacketFar == LightweightPerf::SharedRows + SharedCount);
 
-constexpr char const* CoreLinkNames[] = {"link_victim",
-                                         "link_attacker",
-                                         "link_combat_pve",
-                                         "link_combat_pvp",
-                                         "link_threat",
-                                         "link_owner",
-                                         "link_charmer",
-                                         "link_charmed",
-                                         "link_controlled",
-                                         "link_pet",
-                                         "link_totem",
-                                         "link_guardian",
-                                         "link_vehicle",
-                                         "link_single_aura",
-                                         "link_aura_caster",
-                                         "link_dynobj",
-                                         "link_gameobj",
-                                         "link_follow",
-                                         "link_formation",
-                                         "link_combo",
-                                         "link_summoner",
-                                         "link_group_member",
-                                         "link_selection",
-                                         "link_viewpoint"};
+constexpr char const* CoreLinkNames[] = {
+    "link_victim",    "link_attacker",    "link_combat_pve",  "link_combat_pvp",   "link_threat",    "link_owner",
+    "link_charmer",   "link_charmed",     "link_controlled",  "link_pet",          "link_totem",     "link_guardian",
+    "link_vehicle",   "link_single_aura", "link_aura_caster", "link_dynobj",       "link_gameobj",   "link_follow",
+    "link_formation", "link_combo",       "link_summoner",    "link_group_member", "link_selection", "link_viewpoint",
+    "link_area_aura", "link_duel",        "link_trade",
+};
 static_assert(std::size(CoreLinkNames) == LinkFamilyCoreCount);
 static_assert(LinkFamilyCoreCount <= LinkFamilyMax);
 
@@ -1144,7 +1127,7 @@ std::mutex cutLogMutex;
 std::array<CutRecord, 256> cutLog{};
 std::size_t cutLogCount = 0;  // cuts logged since the start; the ring holds the last cutLog.size()
 
-void LogCut(Unit const& unit, Unit const& other, std::size_t family)
+void LogCut(Unit const& unit, WorldObject const& other, std::size_t family)
 {
     float const dx = other.GetPositionX() - unit.GetPositionX();
     float const dy = other.GetPositionY() - unit.GetPositionY();
@@ -1231,7 +1214,7 @@ void EndControlled(Unit& controller, Unit& controlled)
 // write is left (tally.kept)
 void Cut(Unit& unit, Map const* map, LinkTally& tally)
 {
-    auto const farEnd = [&](LinkFamily family, Unit const* other)
+    auto const farEnd = [&](LinkFamily family, WorldObject const* other)
     {
         if (!other || other == &unit || other->FindMap() != map)
             return false;
@@ -1345,7 +1328,7 @@ void Cut(Unit& unit, Map const* map, LinkTally& tally)
     // distance rule waits for it (MC.33). Stored links first (MC.34): the set is read before any end, each entry is
     // checked again before its end, and the controller is looked up by guid last
     bool const inTask = ChunkPass::TaskOn(*map) != nullptr;
-    auto const farControlled = [&](LinkFamily family, Unit const* other)
+    auto const farControlled = [&](LinkFamily family, WorldObject const* other)
     {
         if (!inTask)
             return farEnd(family, other);
@@ -1375,6 +1358,86 @@ void Cut(Unit& unit, Map const* map, LinkTally& tally)
     if (linked && !KeptControlled(*controller, unit) &&
         farControlled(unit.GetCharmerGUID() ? LinkCharmer : LinkOwner, controller))
         EndControlled(*controller, unit);
+
+    // MC18: the duel, the trade, the single-target auras, the area auras' applications and the dynamic objects, from
+    // both ends, ended as a map change ends them (Player::DuelComplete as CheckDuelDistance's flight, TradeCancel,
+    // Unit::RemoveNotOwnSingleTargetAuras, RemoveAreaAurasDueToLeaveWorld for the far ones only, the dynamic object's
+    // Remove, whose Update asserts on its caster). Their ends run aura handlers and send packets beyond the two ends,
+    // so they are made outside the tasks only, as the controlled units' (farControlled). Stored pointers first, each
+    // checked again before its end (an end's handlers may end another: review NOTE 5); the caster of a single-target
+    // aura on this unit is looked up by guid last (MC.34). An aura's ordinary caster (a damage over time on a far
+    // target) is a link by id: its aura stays and ticks (MC16)
+    if (Player* const player = unit.ToPlayer())
+    {
+        if (player->duel && farControlled(LinkDuel, player->duel->Opponent))
+            player->DuelComplete(DUEL_FLED);
+        if (farControlled(LinkTrade, player->GetTrader()))
+            player->TradeCancel(true);
+    }
+
+    std::vector<Aura*> singleCast;
+    for (Aura* aura : unit.GetSingleCastAuras())
+        if (aura->GetType() == UNIT_AURA_TYPE && farControlled(LinkSingleAura, aura->GetOwner()))
+            singleCast.push_back(aura);
+    for (Aura* aura : singleCast)
+        if (std::ranges::find(unit.GetSingleCastAuras(), aura) != unit.GetSingleCastAuras().end())
+            aura->Remove();
+
+    // An aura this unit owns, found again by its spell id (a removed aura is deleted only by the owner's update)
+    auto const owns = [&](std::uint32_t spellId, Aura const* aura)
+    {
+        auto const [first, last] = unit.GetOwnedAuras().equal_range(spellId);
+        return std::any_of(first, last, [aura](auto const& owned) { return owned.second == aura; }) &&
+               !aura->IsRemoved();
+    };
+
+    struct FarApplication
+    {
+        std::uint32_t spellId;
+        Aura* aura;
+        ObjectGuid target;
+    };
+    std::vector<FarApplication> applications;
+    for (auto const& [spellId, aura] : unit.GetOwnedAuras())
+        for (auto const& [guid, application] : aura->GetApplicationMap())
+            if (application->GetTarget() != &unit && farControlled(LinkAreaAura, application->GetTarget()))
+                applications.push_back({spellId, aura, guid});
+    for (FarApplication const& entry : applications)
+        if (owns(entry.spellId, entry.aura))
+            if (AuraApplication* const application = entry.aura->GetApplicationOfTarget(entry.target))
+                application->GetTarget()->RemoveAura(application);
+
+    std::vector<std::pair<std::uint32_t, AuraApplication*>> held;
+    for (auto const& [spellId, application] : unit.GetAppliedAuras())
+        if (application->GetBase()->GetOwner() != &unit &&
+            farControlled(LinkAreaAura, application->GetBase()->GetOwner()))
+            held.emplace_back(spellId, application);
+    for (auto const& [spellId, application] : held)
+    {
+        auto const [first, last] = unit.GetAppliedAuras().equal_range(spellId);
+        if (std::any_of(first, last, [application](auto const& applied) { return applied.second == application; }))
+            unit.RemoveAura(application);
+    }
+
+    // A real player's far sight stays with its far player until MC21 moves its update into the serial part
+    Player const* const looker = unit.ToPlayer();
+    std::vector<DynamicObject*> dynObjects;
+    for (DynamicObject* dynObject : unit.GetDynObjects())
+        if (!(looker && !looker->GetSession()->IsHeadless() &&
+              looker->GetGuidValue(PLAYER_FARSIGHT) == dynObject->GetGUID()) &&
+            farControlled(LinkDynObj, dynObject))
+            dynObjects.push_back(dynObject);
+    for (DynamicObject* dynObject : dynObjects)
+        if (std::ranges::find(unit.GetDynObjects(), dynObject) != unit.GetDynObjects().end())
+            dynObject->Remove();
+
+    std::vector<std::pair<std::uint32_t, Aura*>> singleHeld;
+    for (auto const& [spellId, aura] : unit.GetOwnedAuras())
+        if (aura->IsSingleTarget() && aura->GetCasterGUID() != unit.GetGUID())
+            singleHeld.emplace_back(spellId, aura);
+    for (auto const& [spellId, aura] : singleHeld)
+        if (owns(spellId, aura) && farControlled(LinkSingleAura, ObjectAccessor::GetUnit(unit, aura->GetCasterGUID())))
+            unit.RemoveOwnedAura(aura);
 }
 }  // namespace
 
@@ -1463,13 +1526,20 @@ void Census(Unit& unit, LinkAction action, LinkTally& tally)
         for (auto const& [seatId, seat] : kit->Seats)
             linkUnit(LinkVehicle, seat.Passenger.Guid);
 
+    // MC18: an applied aura another object owns is an area aura's application (a unit's or a dynamic object's); one
+    // this unit owns names its caster, single-target or ordinary
     for (Aura const* aura : unit.GetSingleCastAuras())
         link(LinkSingleAura, aura->GetOwner());
+    for (auto const& [spellId, aura] : unit.GetOwnedAuras())
+        for (auto const& [guid, application] : aura->GetApplicationMap())
+            link(LinkAreaAura, application->GetTarget());
     for (auto const& [spellId, application] : unit.GetAppliedAuras())
     {
-        ObjectGuid const caster = application->GetBase()->GetCasterGUID();
-        if (caster != unit.GetGUID())
-            linkObject(LinkAuraCaster, caster);
+        Aura const* const aura = application->GetBase();
+        if (aura->GetOwner() != &unit)
+            link(LinkAreaAura, aura->GetOwner());
+        else if (aura->GetCasterGUID() != unit.GetGUID())
+            linkObject(aura->IsSingleTarget() ? LinkSingleAura : LinkAuraCaster, aura->GetCasterGUID());
     }
 
     for (DynamicObject const* dynObject : unit.GetDynObjects())
@@ -1503,6 +1573,9 @@ void Census(Unit& unit, LinkAction action, LinkTally& tally)
                 link(LinkGroupMember, member->GetSource());
         linkUnit(LinkSelection, player->GetTarget());
         link(LinkViewpoint, player->GetSeer());
+        if (player->duel)
+            link(LinkDuel, player->duel->Opponent);
+        link(LinkTrade, player->GetTrader());
     }
 
     std::size_t const walkers = linkWalkerCount.load(std::memory_order_acquire);

@@ -54,7 +54,7 @@ constexpr std::size_t MapSectionCount = 19;
 // ReachCounter::SiteCount, checked there
 constexpr std::size_t ReachSiteCount = 11;
 // ReachCounter::LinkFamilyMax (core and registered families), checked there
-constexpr std::size_t LinkFamilyCount = 32;
+constexpr std::size_t LinkFamilyCount = 40;
 // ReachCounter::SharedCount, checked there
 constexpr std::size_t SharedMemberCount = 23;
 

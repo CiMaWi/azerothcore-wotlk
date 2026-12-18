@@ -377,7 +377,7 @@ private:
     };
 
     // LightweightPerf::LinkFamilyCount (the link families' rows), checked in ChunkPass.cpp
-    static constexpr std::size_t CutFamilies = 32;
+    static constexpr std::size_t CutFamilies = 40;
 
     // A count the tasks of a phase add to from several threads (MC15a): relaxed adds, read once the barrier passed.
     // Copied and reset with the pass's counts
