@@ -98,8 +98,10 @@ public:
             { "callers",        HandleDebugReachCallersCommand,        rbac::RBAC_PERM_COMMAND_DEBUG_INFO,     Console::Yes},
             { "cells",          debugReachCellsCommandTable },
             { "census",         debugReachCensusCommandTable },
+            { "cutcheck",       HandleDebugReachCutCheckCommand,       rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "reset",          HandleDebugReachResetCommand,          rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "shared",         HandleDebugReachSharedCommand,         rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "shift",          HandleDebugReachShiftCommand,          rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "test",           HandleDebugReachTestCommand,           rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes}
         };
         static ChatCommandTable debugChunksTaskLogCommandTable =
@@ -1557,6 +1559,79 @@ public:
             handler->PSendSysMessage("reach census: {} total map {} seen {} far {}", player->GetName(),
                                      player->GetMapId(), seen, distant);
         }
+        return true;
+    }
+
+    // MC17a, a test's move for the cut of far links: a near teleport of the player on its map that keeps its fights
+    // (TELE_TO_NOT_LEAVE_COMBAT, as a spell's teleport does) and its pet
+    static bool HandleDebugReachShiftCommand(ChatHandler* handler, PlayerIdentifier id, float x, float y, float z)
+    {
+        Player* player = id.GetConnectedPlayer();
+        if (!player || !player->IsInWorld())
+        {
+            handler->SendErrorMessage("reach shift: the player must be online and in the world");
+            return false;
+        }
+
+        float const yards = player->GetExactDist2d(x, y);
+        if (!player->TeleportTo(player->GetMapId(), x, y, z, player->GetOrientation(),
+                                TELE_TO_NOT_LEAVE_COMBAT | TELE_TO_NOT_UNSUMMON_PET))
+        {
+            handler->SendErrorMessage("REACH shift {}: error, refused", player->GetName());
+            return false;
+        }
+
+        handler->PSendSysMessage("REACH shift {}: ok, {:.0f} yd on map {}", player->GetName(), yards,
+                                 player->GetMapId());
+        return true;
+    }
+
+    // MC17a, a test's check of the cut: the player's far links of the families the cut ends (the census) and the
+    // cuts naming it since the start. cut: ok when none is far and a cut names it; kept: ok when none is far and no
+    // cut names it; far: ok when none is far (a follower's own trip may end its follow before a cut). Reply
+    // "FIXTURE check <name>: ok|gap, far <n>[ [<family> <n>, ..]], cuts <n>[ (<family> <yd> yd, ..)]"
+    static bool HandleDebugReachCutCheckCommand(ChatHandler* handler, PlayerIdentifier id, std::string mode)
+    {
+        Player* player = id.GetConnectedPlayer();
+        if (!player || !player->IsInWorld() || (mode != "cut" && mode != "kept" && mode != "far"))
+        {
+            handler->SendErrorMessage("reach cutcheck: an online player in the world, then cut, kept or far");
+            return false;
+        }
+
+        ReachCounter::LinkTally tally;
+        ReachCounter::Census(*player, ReachCounter::LinkAction::Count, tally);
+        std::uint32_t farLinks = 0;
+        for (std::size_t family :
+             {ReachCounter::LinkVictim, ReachCounter::LinkAttacker, ReachCounter::LinkCombatPvE,
+              ReachCounter::LinkCombatPvP, ReachCounter::LinkThreat, ReachCounter::LinkFollow, ReachCounter::LinkCombo})
+            farLinks += tally.distant[family];
+        // Every family with a far end, these and the others (pets, auras: later steps), for the diagnosis
+        std::string farNamed;
+        for (std::size_t family = 0; family < ReachCounter::LinkFamilyMax; ++family)
+            if (tally.distant[family])
+            {
+                char const* name = ReachCounter::LinkFamilyName(family);
+                farNamed += Acore::StringFormat("{}{} {}", farNamed.empty() ? " [" : ", ", name ? name : "?",
+                                                tally.distant[family]);
+            }
+        if (!farNamed.empty())
+            farNamed += "]";
+
+        std::vector<ReachCounter::CutRecord> const cuts = ReachCounter::CutsNaming(player->GetGUID().GetRawValue());
+        std::string named;
+        for (ReachCounter::CutRecord const& cut : cuts)
+        {
+            char const* family = ReachCounter::LinkFamilyName(cut.family);
+            named +=
+                Acore::StringFormat("{}{} {:.0f} yd", named.empty() ? " (" : ", ", family ? family : "?", cut.yards);
+        }
+        if (!named.empty())
+            named += ")";
+
+        bool const ok = !farLinks && (mode == "far" || (mode == "cut" ? !cuts.empty() : cuts.empty()));
+        handler->PSendSysMessage("FIXTURE check {}: {}, far {}{}, cuts {}{}", player->GetName(), ok ? "ok" : "gap",
+                                 farLinks, farNamed, cuts.size(), named);
         return true;
     }
 

@@ -199,6 +199,9 @@ enum MapRow : std::size_t
     ChunkHelperWake,
     ChunkListLockWait,
     ChunkPassMutexWait,
+    // MC17a, one call per chunked pass: total = the units whose cut of far links (Map::NoteCellChange) found a far
+    // end outside their task's widened area and cut in the tail
+    ChunkCutTail,
     // Pair counters per ReachCounter::Site (calls = lookups made while a subject updates, total = far ones)
     ReachRows,
     // Census per ReachCounter link family (calls = links seen, total = far ones, maximum = farthest far one in yd)
@@ -207,7 +210,10 @@ enum MapRow : std::size_t
     SharedRows = LinkRows + LinkFamilyCount,
     // Pair counter (calls = packets from a subject scope to another player, total = far ones)
     PacketFar = SharedRows + SharedMemberCount,
-    MapRowCount
+    // MC17a, per ReachCounter link family, one call per chunked pass: total = the far links the cut ended
+    // (count_chunk_cut_<family>)
+    CutRows,
+    MapRowCount = CutRows + LinkFamilyCount
 };
 
 bool Enabled();

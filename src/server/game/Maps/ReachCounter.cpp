@@ -1136,6 +1136,150 @@ void CountLink(LinkTally& tally, std::size_t family, WorldObject const& subject,
     tally.farthest[family] = std::max(tally.farthest[family], std::sqrt(dx * dx + dy * dy));
 }
 
+namespace
+{
+std::mutex cutLogMutex;
+std::array<CutRecord, 256> cutLog{};
+std::size_t cutLogCount = 0;  // cuts logged since the start; the ring holds the last cutLog.size()
+
+void LogCut(Unit const& unit, Unit const& other, std::size_t family)
+{
+    float const dx = other.GetPositionX() - unit.GetPositionX();
+    float const dy = other.GetPositionY() - unit.GetPositionY();
+    std::lock_guard<std::mutex> guard(cutLogMutex);
+    cutLog[cutLogCount % cutLog.size()] = {unit.GetGUID().GetRawValue(), other.GetGUID().GetRawValue(), family,
+                                           std::sqrt(dx * dx + dy * dy)};
+    ++cutLogCount;
+}
+
+// Census with LinkAction::Cut. The far ends are collected first, then ended with the calls a map change makes
+// (Unit::CleanupBeforeRemoveFromMap: CombatStop's AttackStop, attackers, combat references and threat;
+// RemoveAllFollowers' SetTarget(nullptr); ClearComboPoints). The follows and chases end first: they only drop a
+// pointer, while a fight's end may make a creature evade and replace its movement. A far end this thread may not
+// write is left (tally.kept)
+void Cut(Unit& unit, Map const* map, LinkTally& tally)
+{
+    auto const farEnd = [&](LinkFamily family, Unit const* other)
+    {
+        if (!other || other == &unit || other->FindMap() != map)
+            return false;
+
+        ++tally.seen[family];
+        if (!Far(unit, *other))
+            return false;
+
+        if (!ChunkPass::CutsInTask(*other))
+        {
+            ++tally.kept;
+            return false;
+        }
+
+        ++tally.distant[family];
+        LogCut(unit, *other, family);
+        return true;
+    };
+
+    // The own follow or chase whose target is far, and the follows and chases of this unit whose owner is
+    AbstractFollower* own = nullptr;
+    MotionMaster* const motion = unit.GetMotionMaster();
+    MovementGeneratorType const type = motion->GetCurrentMovementGeneratorType();
+    if (type == FOLLOW_MOTION_TYPE || type == CHASE_MOTION_TYPE)
+        if (auto* const follower = dynamic_cast<AbstractFollower*>(motion->top()))
+            if (farEnd(LinkFollow, follower->GetTarget()))
+                own = follower;
+
+    std::vector<AbstractFollower*> followers;
+    for (AbstractFollower* follower : unit.GetFollowers())
+        if (farEnd(LinkFollow, follower->GetFollower()))
+            followers.push_back(follower);
+
+    bool const comboTarget = farEnd(LinkCombo, unit.GetComboTarget());
+    std::vector<Unit*> comboHolders;
+    for (Unit* holder : unit.GetComboPointHolders())
+        if (farEnd(LinkCombo, holder))
+            comboHolders.push_back(holder);
+
+    Unit* const victim = unit.GetVictim();
+    bool const victimFar = farEnd(LinkVictim, victim);
+    std::vector<Unit*> attackers;
+    for (Unit* attacker : unit.getAttackers())
+        if (farEnd(LinkAttacker, attacker))
+            attackers.push_back(attacker);
+
+    CombatManager& combat = unit.GetCombatManager();
+    std::vector<ObjectGuid> pve;
+    for (auto const& [guid, reference] : combat.GetPvECombatRefs())
+        if (farEnd(LinkCombatPvE, reference->GetOther(&unit)))
+            pve.push_back(guid);
+    std::vector<ObjectGuid> pvp;
+    for (auto const& [guid, reference] : combat.GetPvPCombatRefs())
+        if (farEnd(LinkCombatPvP, reference->GetOther(&unit)))
+            pvp.push_back(guid);
+
+    ThreatManager& threat = unit.GetThreatMgr();
+    std::vector<Unit*> threatVictims;
+    if (threat.GetThreatListSize())
+        for (ThreatReference const* reference : threat.GetUnsortedThreatList())
+            if (farEnd(LinkThreat, reference->GetVictim()))
+                threatVictims.push_back(reference->GetVictim());
+    std::vector<Unit*> threatOwners;
+    for (auto const& [guid, reference] : threat.GetThreatenedByMeList())
+        if (farEnd(LinkThreat, reference->GetOwner()))
+            threatOwners.push_back(reference->GetOwner());
+
+    if (own && own->GetTarget())
+        own->SetTarget(nullptr);
+    for (AbstractFollower* follower : followers)
+        follower->SetTarget(nullptr);
+
+    if (comboTarget)
+        unit.ClearComboPoints();
+    for (Unit* holder : comboHolders)
+        if (holder->GetComboTarget() == &unit)
+            holder->ClearComboPoints();
+
+    if (victimFar && unit.GetVictim() == victim)
+        unit.AttackStop();
+    for (Unit* attacker : attackers)
+        if (attacker->GetVictim() == &unit)
+            attacker->AttackStop();
+
+    // A reference ended once is gone from the list: each is found again by the other end's guid
+    for (ObjectGuid const& guid : pve)
+    {
+        auto const& references = combat.GetPvECombatRefs();
+        if (auto const found = references.find(guid); found != references.end())
+            found->second->EndCombat();
+    }
+    for (ObjectGuid const& guid : pvp)
+    {
+        auto const& references = combat.GetPvPCombatRefs();
+        if (auto const found = references.find(guid); found != references.end())
+            found->second->EndCombat();
+    }
+
+    // ClearThreat does nothing for an entry a combat end has removed
+    for (Unit* threatVictim : threatVictims)
+        threat.ClearThreat(threatVictim);
+    for (Unit* owner : threatOwners)
+        owner->GetThreatMgr().ClearThreat(&unit);
+}
+}  // namespace
+
+std::vector<CutRecord> CutsNaming(std::uint64_t guid)
+{
+    std::vector<CutRecord> cuts;
+    std::lock_guard<std::mutex> guard(cutLogMutex);
+    std::size_t const held = std::min(cutLogCount, cutLog.size());
+    for (std::size_t i = cutLogCount - held; i < cutLogCount; ++i)
+    {
+        CutRecord const& record = cutLog[i % cutLog.size()];
+        if (record.unit == guid || record.other == guid)
+            cuts.push_back(record);
+    }
+    return cuts;
+}
+
 void Census(Unit& unit, LinkAction action, LinkTally& tally)
 {
     if (!unit.IsInWorld())
@@ -1147,6 +1291,17 @@ void Census(Unit& unit, LinkAction action, LinkTally& tally)
 
     // The census's own lookups are not the subject's: a null subject leaves them uncounted
     Scope quiet(nullptr);
+    if (action == LinkAction::Cut)
+    {
+        Cut(unit, map, tally);
+        // The modules' walkers count only (bot links: batch G), into a tally of their own
+        LinkTally walked;
+        std::size_t const cutWalkers = linkWalkerCount.load(std::memory_order_acquire);
+        for (std::size_t i = 0; i < cutWalkers; ++i)
+            linkWalkers[i](unit, action, walked);
+        return;
+    }
+
     auto const link = [&](LinkFamily family, WorldObject const* other) { CountLink(tally, family, unit, other); };
     auto const linkUnit = [&](LinkFamily family, ObjectGuid const& guid)
     {
@@ -1214,6 +1369,8 @@ void Census(Unit& unit, LinkAction action, LinkTally& tally)
     if (motion->GetCurrentMovementGeneratorType() == FOLLOW_MOTION_TYPE)
         if (auto const* follower = dynamic_cast<AbstractFollower const*>(motion->top()))
             link(LinkFollow, follower->GetTarget());
+    for (AbstractFollower const* follower : unit.GetFollowers())
+        link(LinkFollow, follower->GetFollower());
 
     if (Creature const* creature = unit.ToCreature())
         if (CreatureGroup const* formation = creature->GetFormation())

@@ -35,9 +35,11 @@
 #include "MapMgr.h"
 #include "MapSectionStats.h"
 #include "Object.h"
+#include "ObjectAccessor.h"
 #include "ObjectDefines.h"
 #include "ObjectMgr.h"
 #include "PathGenerator.h"
+#include "Pet.h"
 #include "Player.h"
 #include "PoolMgr.h"
 #include "ReachCounter.h"
@@ -1555,6 +1557,76 @@ void ChunkPass::Relink(Map& map, ChunkGrid::Chunk chunk)
     map.MoveAllDynamicObjectsInMoveList();
 }
 
+namespace
+{
+// A noted unit by its guid, on this map; gone: nullptr
+Unit* NotedUnit(Map& map, ObjectGuid const& guid)
+{
+    if (guid.IsPlayer())
+        return ObjectAccessor::GetPlayer(&map, guid);
+    if (guid.IsPet())
+        return map.GetPet(guid);
+    return map.GetCreature(guid);
+}
+}  // namespace
+
+void ChunkPass::DrainCuts(Map& map)
+{
+    RunningTask const* const task = TaskOn(map);
+    uint8 const slot = task ? task->slot : 0;
+    std::vector<ObjectGuid>& notes = slot ? (*map._chunkSlotLists)[slot - 1].cellChanges : map._cellChanges;
+    // A cut ends fights and follows, which moves nobody at once; a note it makes anyway waits for the next drain
+    static thread_local std::vector<ObjectGuid> draining;
+    draining.swap(notes);
+    if (!task)
+    {
+        draining.insert(draining.end(), _cutsTail.begin(), _cutsTail.end());
+        _cutsTail.clear();
+    }
+
+    if (draining.empty())
+        return;
+
+    std::sort(draining.begin(), draining.end());
+    draining.erase(std::unique(draining.begin(), draining.end()), draining.end());
+    ReachCounter::LinkTally tally;
+    for (ObjectGuid const& guid : draining)
+    {
+        Unit* const unit = NotedUnit(map, guid);
+        if (!unit || !unit->IsInWorld() || unit->FindMap() != &map)
+            continue;
+
+        tally.kept = 0;
+        ReachCounter::Census(*unit, ReachCounter::LinkAction::Cut, tally);
+        if (tally.kept && task)
+        {
+            Map::ListGuard const guard(map);
+            _cutsTail.push_back(guid);
+            ++_counts.cutTail;
+        }
+    }
+
+    draining.clear();
+    static_assert(CutFamilies == LightweightPerf::LinkFamilyCount && CutFamilies == ReachCounter::LinkFamilyMax);
+    for (std::size_t family = 0; family < CutFamilies; ++family)
+        if (tally.distant[family])
+            _counts.cut[family] += tally.distant[family];
+}
+
+bool ChunkPass::CutsInTask(WorldObject const& object)
+{
+    Map const* const map = object.FindMap();
+    RunningTask const* const task = map ? TaskOn(*map) : nullptr;
+    if (!task)
+        return true;
+
+    if (task->pass._handOverAll)
+        return false;
+
+    SearchCell const cell = CellOf(object);
+    return Grid::InWidened(cell.x, cell.y, task->chunk, task->pass._offset);
+}
+
 // Unit::ExecuteDelayedUnitRelocationEvent reads around the unit's own position only without shared vision and, for a
 // player, with itself as the seer, no far sight and no cinematic (MC9e review); a player's refresh also loads the
 // grids in its range (Map::LoadGridsInRange), so one with an unloaded grid there refreshes in the tail, after L2
@@ -1670,6 +1742,16 @@ void ChunkPass::SlotBarrier(Map& map)
             lists.gameObjectsToMove.clear();
             lists.dynamicObjectsToMove.clear();
             lists.objectsForDelayedVisibility.clear();
+        }
+
+        // MC17a: a note made after its task's drain is cut in the tail
+        if (!lists.cellChanges.empty())
+        {
+            {
+                Map::ListGuard const guard(map);
+                _cutsTail.insert(_cutsTail.end(), lists.cellChanges.begin(), lists.cellChanges.end());
+            }
+            lists.cellChanges.clear();
         }
 
         MergeSlotSections(_slotSections[slot - 1]);
@@ -1797,6 +1879,16 @@ void ChunkPass::EndPass(Map const& map)
     _running.claims.DrainWaits(calls, total, maximum);
     fill(waits[4], calls, total, maximum);
     LightweightPerf::MergeMapRows(mapId, LightweightPerf::ChunkTicketsClaimed, waits.data(), waits.size());
+
+    // MC17a: the far links the drains cut, per named link family, and the units cut in the tail
+    std::array<LightweightPerf::Row, CutFamilies> cuts{};
+    for (std::size_t family = 0; family < CutFamilies; ++family)
+        if (ReachCounter::LinkFamilyName(family))
+            cuts[family].Add(_counts.cut[family]);
+    LightweightPerf::MergeMapRows(mapId, LightweightPerf::CutRows, cuts.data(), cuts.size());
+    LightweightPerf::Row cutTail;
+    cutTail.Add(_counts.cutTail);
+    LightweightPerf::MergeMapRows(mapId, LightweightPerf::ChunkCutTail, &cutTail, 1);
 
     // MC15b: a burst's pass logs its tasks
     if (_burstLeft)
@@ -2145,6 +2237,8 @@ void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
                 UpdateObjectSubject(obj, t_diff, unseenInterval, census, recheck, sampledKinds);
 
         lap.Lap(MAP_SECTION_NON_PLAYER_OBJECTS);
+        // MC17a: the units of this task that entered another cell cut their far links, before the relinks
+        pass.DrainCuts(*this);
         pass.Relink(*this, chunk);
         lap.Lap(MAP_SECTION_MOVES);
         pass.RefreshVisibility(*this, chunk, sample);
@@ -2155,6 +2249,9 @@ void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
     if (timed)
         mapSectionStats.sectionNs[MAP_SECTION_CHUNK_HEAD] += NsOf(phasesStart - passStart);
     uint32 const rebuildsBefore = BIHRebuildCount;
+    // MC17a, the head's drain: the cell changes noted since the last pass's tail (the real clients' updates, the
+    // world thread's commands)
+    pass.DrainCuts(*this);
     pass.RunPhases(*this, task);
     // The tasks lapped their own clocks: the pass's starts again, so the serial slice's lap holds the slice alone
     if (threaded)
@@ -2191,6 +2288,8 @@ void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
     // L5: what the tail moved and queued, with what the tasks handed over
     pass.HandBack(*this);
     ChunkPass::MovesAndVisibility(*this, sample, clock);
+    // MC17a, the tail's drain: the cell changes noted in the tail and the units the tasks left
+    pass.DrainCuts(*this);
     pass.EndPass(*this);
 
     // L6, the recheck pass: every object in the world that no longer needs updates leaves the list (one out of the

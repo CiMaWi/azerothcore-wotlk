@@ -270,7 +270,10 @@ void SampleCells();
 enum class LinkAction : std::uint8_t
 {
     Count,
-    Cut // Counted like Count until the cut exists
+    // MC17a: ends the far links of the fights (victim, attackers, combat references, threat), of the chases and
+    // follows and of the combo points; the other families are only walked (MC17b, MC18), the modules' walkers
+    // count into a tally of their own
+    Cut
 };
 
 // Core families; the printed row is count_link_<name> (LinkFamilyName)
@@ -311,7 +314,21 @@ struct LinkTally
     std::array<std::uint32_t, LinkFamilyMax> seen{};
     std::array<std::uint32_t, LinkFamilyMax> distant{};
     std::array<float, LinkFamilyMax> farthest{}; // flat yd of the farthest far link
+    // Cut: distant holds the far links ended; kept the far ends this thread may not write (outside the running
+    // task's widened area, ChunkPass::CutsInTask), left for the tail
+    std::uint32_t kept = 0;
 };
+
+// The last cuts (a ring of 256 since the start), for a test's check (.debug reach cutcheck): raw guids
+struct CutRecord
+{
+    std::uint64_t unit = 0;
+    std::uint64_t other = 0;
+    std::size_t family = 0;
+    float yards = 0.0f;
+};
+// The cuts with this raw guid at either end, oldest first
+std::vector<CutRecord> CutsNaming(std::uint64_t guid);
 
 // Walks every stored link of the unit once. A link counts when its other end exists and is on the unit's map (one
 // to another map is no reach); it is far when out of reach (Far). Reads only; its lookups are never counted

@@ -1432,6 +1432,7 @@ void Map::PlayerRelocation(Player* player, float x, float y, float z, float o)
             EnsureGridLoaded(new_cell);
 
         AddToGrid(player, new_cell);
+        NoteCellChange(*player);
     }
 
     player->Relocate(x, y, z, o);
@@ -1454,6 +1455,7 @@ void Map::CreatureRelocation(Creature* creature, float x, float y, float z, floa
             EnsureGridLoaded(new_cell);
 
         AddCreatureToMoveList(creature);
+        NoteCellChange(*creature);
     }
     else
         RemoveCreatureFromMoveList(creature);
@@ -1483,6 +1485,17 @@ void Map::CreatureRelocation(Creature* creature, float x, float y, float z, floa
         creature->SetPositionDataUpdate();
 
     creature->UpdateObjectVisibility(false);
+}
+
+void Map::NoteCellChange(Unit const& unit)
+{
+    // Only where the chunk pass runs (the continents at MapUpdate.Chunks 1 or more, MC.13): it drains the notes
+    if (!_chunksSwitch)
+        return;
+
+    uint8 const slot = ChunkPass::SlotOn(*this);
+    std::vector<ObjectGuid>& notes = slot ? (*_chunkSlotLists)[slot - 1].cellChanges : _cellChanges;
+    notes.push_back(unit.GetGUID());
 }
 
 void Map::GameObjectRelocation(GameObject* go, float x, float y, float z, float o)

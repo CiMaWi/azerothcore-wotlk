@@ -24,6 +24,7 @@
 #include <memory>
 #include <mutex>
 #include <sstream>
+#include <string_view>
 
 #include "ReachCounter.h"
 #include "UpdateTime.h"
@@ -270,7 +271,8 @@ constexpr char const* MapNames[] = {"sessions",
                                     "chunk_barrier_wait",
                                     "chunk_helper_wake",
                                     "chunk_list_lock_wait",
-                                    "chunk_pass_mutex_wait"};
+                                    "chunk_pass_mutex_wait",
+                                    "count_chunk_cut_tail"};
 static_assert(std::size(WorldNames) == WorldPhaseCount);
 static_assert(std::size(MapNames) == ReachRows);
 
@@ -625,6 +627,17 @@ std::string Snapshot(bool reset, bool metricsEnabled)
                 name = MapNames[i];
             else if (i < LinkRows)
                 name = std::string("count_reach_") + ReachCounter::SiteName(i - ReachRows);
+            else if (i >= CutRows)
+            {
+                // count_chunk_cut_<family>: the census row's name without its "link_"
+                char const* family = ReachCounter::LinkFamilyName(i - CutRows);
+                if (!family)
+                    continue;
+                std::string_view const shortName = std::string_view(family).starts_with("link_")
+                                                       ? std::string_view(family).substr(5)
+                                                       : std::string_view(family);
+                name = std::string("count_chunk_cut_") + std::string(shortName);
+            }
             else if (i >= PacketFar)
                 name = "count_packet_far";
             else if (i >= SharedRows)

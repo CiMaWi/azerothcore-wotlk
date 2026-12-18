@@ -436,6 +436,7 @@ bool ChaseMovementGenerator<T>::DoUpdate(T* owner, uint32 time_diff)
 template<>
 void ChaseMovementGenerator<Player>::DoInitialize(Player* owner)
 {
+    SetFollower(owner);
     i_path = nullptr;
     _lastTargetPosition.reset();
     _fallbackPositioning = false;
@@ -447,6 +448,7 @@ void ChaseMovementGenerator<Player>::DoInitialize(Player* owner)
 template<>
 void ChaseMovementGenerator<Creature>::DoInitialize(Creature* owner)
 {
+    SetFollower(owner);
     i_path = nullptr;
     _lastTargetPosition.reset();
     _fallbackPositioning = false;
@@ -804,6 +806,7 @@ bool FollowMovementGenerator<T>::DoUpdate(T* owner, uint32 time_diff)
 template<class T>
 void FollowMovementGenerator<T>::DoInitialize(T* owner)
 {
+    SetFollower(owner);
     i_path = nullptr;
     _lastTargetPosition.reset();
     owner->AddUnitState(UNIT_STATE_FOLLOW);

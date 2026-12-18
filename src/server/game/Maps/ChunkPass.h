@@ -292,6 +292,15 @@ public:
     // far sight or cinematic) or would load a grid (a player with an unloaded grid in range)
     void RefreshVisibility(Map& map, ChunkGrid::Chunk chunk, bool sample);
 
+    // MC17a, the drain of the cell changes noted (Map::NoteCellChange): each noted unit still on the map cuts its far
+    // links (ReachCounter::Census, LinkAction::Cut). In a task (before its relinks) it drains the task's slot's list
+    // and a unit with a far end outside the task's widened area waits for the tail; outside a task (the head before
+    // the phases, the end of the tail) it drains the map's list and those that waited. Rows count_chunk_cut_*
+    void DrainCuts(Map& map);
+    // The cut may write that object here: no task of its map runs on this thread, or it lies in the running task's
+    // widened area (R6). Called by ReachCounter::Census with LinkAction::Cut
+    static bool CutsInTask(WorldObject const& object);
+
     // Map::RemovePlayerFromMap: a player that leaves the map while the phases run (count_chunk_player_left)
     void NotePlayerLeft()
     {
@@ -367,6 +376,9 @@ private:
         }
     };
 
+    // LightweightPerf::LinkFamilyCount (the link families' rows), checked in ChunkPass.cpp
+    static constexpr std::size_t CutFamilies = 32;
+
     // A count the tasks of a phase add to from several threads (MC15a): relaxed adds, read once the barrier passed.
     // Copied and reset with the pass's counts
     class TaskCount
@@ -435,6 +447,8 @@ private:
         TaskCount ticketsClaimed;                          // tickets whose first claim took a task (MC15b)
         WaitSum barrierWait;  // per phase with tasks and threads: the end of this thread's last task to the barrier
         WaitSum helperWake;   // per phase a ticket claimed in: the publish to the first ticket's claim
+        std::array<TaskCount, CutFamilies> cut{};  // far links the drains ended, by link family (MC17a)
+        TaskCount cutTail;  // units whose far end lay outside their task's widened area: cut in the tail (MC17a)
     };
 
     // MC15a, the phase the tasks run in: its claims, its tasks in claim order, and what a helper needs to run one.
@@ -578,6 +592,8 @@ private:
     std::vector<WorldObject*> _serial;
     std::vector<ChunkGrid::CellLoad> _playerCells;
     // What the tasks handed to the tail, in the order they did; a task appends under the map's list lock (MC12c)
+    // MC17a: the units a task's drain left for the tail (a far end outside its widened area); under the list lock
+    std::vector<ObjectGuid> _cutsTail;
     std::vector<Creature*> _creaturesTail;
     std::vector<GameObject*> _gameObjectsTail;
     std::vector<DynamicObject*> _dynamicObjectsTail;

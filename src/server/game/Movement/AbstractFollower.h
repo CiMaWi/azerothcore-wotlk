@@ -28,9 +28,14 @@ public:
 
     void SetTarget(Unit* unit);
     [[nodiscard]] Unit* GetTarget() const { return _target; }
+    // The unit whose chase or follow movement this is, set when that movement initializes (a formation's stays
+    // nullptr); the cut of far links (ReachCounter::Census) reads where it stands
+    void SetFollower(Unit* unit) { _follower = unit; }
+    [[nodiscard]] Unit* GetFollower() const { return _follower; }
 
 private:
     Unit* _target = nullptr;
+    Unit* _follower = nullptr;
 };
 
 #endif

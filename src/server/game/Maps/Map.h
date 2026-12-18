@@ -647,6 +647,10 @@ private:
     void ForEachPlayer(Fn&& fn) const;
 
     template<class T> void InitializeObject(T* obj);
+    // MC17a: a unit that entered another cell is noted while the chunk pass runs on this map; inside a task in its
+    // slot's list, elsewhere in the map's. The pass drains the notes (ChunkPass::DrainCuts): each noted unit cuts its
+    // far links (ReachCounter::Census, LinkAction::Cut)
+    void NoteCellChange(Unit const& unit);
     void AddCreatureToMoveList(Creature* c);
     void RemoveCreatureFromMoveList(Creature* c);
     void AddGameObjectToMoveList(GameObject* go);
@@ -657,6 +661,8 @@ private:
     std::vector<Creature*> _creaturesToMove;
     std::vector<GameObject*> _gameObjectsToMove;
     std::vector<DynamicObject*> _dynamicObjectsToMove;
+    // MC17a: the cell changes noted outside a task and in slot 0's tasks (NoteCellChange)
+    std::vector<ObjectGuid> _cellChanges;
 
     bool EnsureGridLoaded(Cell const& cell);
     MapGridType* GetMapGrid(uint16 const x, uint16 const y);
@@ -686,6 +692,7 @@ protected:
         std::vector<DynamicObject*> dynamicObjectsToMove;
         std::unordered_set<Unit*> objectsForDelayedVisibility;
         MapStoredObjectTypesContainer store;
+        std::vector<ObjectGuid> cellChanges;  // MC17a, NoteCellChange
     };
     std::unique_ptr<std::array<ChunkSlotLists, MaxChunkSlots>> _chunkSlotLists;
     // MC12g: the collision models whose free waits for the tail
