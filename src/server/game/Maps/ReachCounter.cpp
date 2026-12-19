@@ -2117,12 +2117,15 @@ void RecheckLinks(Map& map)
 std::vector<std::string> CheckReport(std::string const& tsvPath)
 {
     std::vector<Hit> hits;
+    // Far hits a full task buffer (TaskHits) or the full table (MaxHits) dropped: the list may then miss a place
+    std::uint64_t unfiled = 0;
     {
         std::lock_guard<std::mutex> guard(tableMutex);
         for (auto const& [key, hit] : table)
             if ((hit.flags & HitInPhase) &&
                 (hit.site < SiteCount || hit.site == SiteCellWrite || hit.site == SiteSearchOutside))
                 hits.push_back(hit);
+        unfiled = lostHits;
     }
 
     std::map<std::pair<std::size_t, std::uint8_t>, LinkFind> links;
@@ -2225,8 +2228,8 @@ std::vector<std::string> CheckReport(std::string const& tsvPath)
     std::vector<std::string> lines;
     lines.push_back(
         Acore::StringFormat("reach check: {} unlisted, {} allowed, {} unused of {} entries; far links "
-                            "rechecked {}, not rechecked {}",
-                            unlisted, keys.size() - unlisted, unused, places.size(), rechecked, notRechecked));
+                            "rechecked {}, not rechecked {}; far hits not filed {}",
+                            unlisted, keys.size() - unlisted, unused, places.size(), rechecked, notRechecked, unfiled));
     LOG_INFO("maps", "{}", lines.back());
 
     std::ofstream tsv(tsvPath, std::ios::trunc);
@@ -2276,6 +2279,11 @@ std::vector<std::string> CheckReport(std::string const& tsvPath)
 
     lines.push_back(tsv ? Acore::StringFormat("reach check: written to {}", tsvPath)
                         : Acore::StringFormat("reach check: could not write {}", tsvPath));
+    if (unfiled)
+        lines.push_back(
+            Acore::StringFormat("reach check: {} far hits not filed (a task's or the table's slots full): "
+                                "the list may miss a place",
+                                unfiled));
     lines.push_back(Acore::StringFormat("reach check: unlisted {}", unlisted));
     return lines;
 }
