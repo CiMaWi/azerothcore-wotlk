@@ -146,11 +146,13 @@ struct FarOfferRecord
 std::mutex farOfferLock;
 std::unordered_map<std::uint64_t, FarOfferRecord> farOffers;
 
-// MC20, faroffer's spells: Resurrection (rank 1, SPELL_EFFECT_RESURRECT) at the target's corpse and the meeting
-// stone's summon (SPELL_EFFECT_SUMMON_PLAYER, the caster's selection). The summon reaches only a target with line of
-// sight to the caster's spot (Spell::CheckEffectTarget; hub ToDo of 2026-12-19), so far-offers has no summon case
+// MC20, faroffer's spells: Resurrection (rank 1, SPELL_EFFECT_RESURRECT) at the target's corpse and the summon a
+// summoning portal casts, Ritual of Summoning 7720 (SPELL_EFFECT_SUMMON_PLAYER, the caster's selection). The meeting
+// stone's 23598 has no summon effect: it only opens such a portal (TRIGGER_SPELL_2 to 59782, TRANS_DOOR). far-offers'
+// gating summon case uses summoneffect, a test hook: the summon's own effect handler (Spell::HandleEffects, so
+// Spell::EffectSummonPlayer and its far branch) called for the target without the spell's target selection
 constexpr uint32 FarOfferResurrect = 2006;
-constexpr uint32 FarOfferSummon = 23598;
+constexpr uint32 FarOfferSummon = 7720;
 
 void NoteFarOfferEvent(std::uint64_t target, bool inTask, int result)
 {
@@ -2257,18 +2259,21 @@ public:
     }
 
     // MC20, an offer the caster makes from its own update (inside its chunk task at MapUpdate.Chunks 1 or more) to a
-    // target on its map: res, Resurrection at the target's corpse (the target a ghost); summon, the meeting stone's
-    // summon of the caster's selection, set to the target. Reply "REACH faroffer <caster>: ok, .."
+    // target on its map: res, Resurrection at the target's corpse (the target a ghost); summon, a summoning portal's
+    // summon of the caster's selection, set to the target; summoneffect, that summon's effect handler run for the
+    // target with no target selection (see FarOfferSummon). Reply "REACH faroffer <caster>: ok, .."
     static bool HandleDebugReachFarOfferCommand(ChatHandler* handler, PlayerIdentifier casterId,
                                                 PlayerIdentifier targetId, std::string kind)
     {
         Player* caster = casterId.GetConnectedPlayer();
         Player* target = targetId.GetConnectedPlayer();
         bool const res = kind == "res";
+        bool const effect = kind == "summoneffect";
         if (!caster || !target || !caster->IsInWorld() || !target->IsInWorld() || caster == target ||
-            (!res && kind != "summon"))
+            (!res && !effect && kind != "summon"))
         {
-            handler->SendErrorMessage("reach faroffer: an online caster, an online target, then res or summon");
+            handler->SendErrorMessage(
+                "reach faroffer: an online caster, an online target, then res, summon or summoneffect");
             return false;
         }
 
@@ -2296,7 +2301,7 @@ public:
         std::uint64_t const raw = targetGuid.GetRawValue();
         // The event belongs to the caster and goes with it, so it may hold the caster
         caster->m_Events.AddEventAtOffset(
-            [caster, res, corpseGuid, targetGuid, raw]()
+            [caster, res, effect, corpseGuid, targetGuid, raw]()
             {
                 bool const inTask = ChunkPass::TaskOn(*caster->GetMap()) != nullptr;
                 SpellCastResult result = SPELL_FAILED_BAD_TARGETS;
@@ -2308,6 +2313,23 @@ public:
                         targets.SetCorpseTarget(corpse);
                         result = caster->CastSpell(targets, sSpellMgr->GetSpellInfo(FarOfferResurrect), nullptr,
                                                    TRIGGERED_FULL_MASK);
+                    }
+                }
+                else if (effect)
+                {
+                    // The target is found as the summon's own selection finds it (FindPlayer, not cut in a task)
+                    SpellInfo const* const info = sSpellMgr->GetSpellInfo(FarOfferSummon);
+                    Player* const player = ObjectAccessor::FindPlayer(targetGuid);
+                    if (info && player)
+                    {
+                        Spell spell(caster, info, TRIGGERED_FULL_MASK);
+                        for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
+                        {
+                            if (info->Effects[i].Effect != SPELL_EFFECT_SUMMON_PLAYER)
+                                continue;
+                            spell.HandleEffects(player, nullptr, nullptr, i, SPELL_EFFECT_HANDLE_HIT_TARGET);
+                            result = SPELL_CAST_OK;
+                        }
                     }
                 }
                 else
@@ -2416,7 +2438,9 @@ public:
         if (mode == "alive")
         {
             ok = serial && player->IsAlive();
-            state = player->IsAlive() ? "alive" : "dead";
+            state = player->IsAlive()                ? "alive"
+                    : player->isResurrectRequested() ? "dead, request open"
+                                                     : "dead, no request";
         }
         else if (mode == "accept")
         {
