@@ -80,8 +80,11 @@ public:
 
     void HandleDropFlag(Player* player, uint32 spellId);
 
-    // pussywizard: lock required because different functions affect _players
-    std::mutex _lock;
+    // pussywizard: lock required because different functions affect _players. map-chunks MC23: the one lock of every
+    // outdoor PvP script (OutdoorPvP::GetScriptLock), taken by every call into one; recursive, since a callback may
+    // summon or drop a flag and so call a script again. One lock for all: HandleDropFlag runs every script's handler
+    // while the caller may hold its own
+    std::recursive_mutex _lock;
 
 private:
     // contains all initiated outdoor pvp events

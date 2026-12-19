@@ -56,6 +56,8 @@
 #include "WorldPacket.h"
 #include "WorldSession.h"
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <fstream>
 #include <map>
@@ -125,6 +127,69 @@ constexpr uint32 ZoneSummonCount = 2;
 
 // MC23: ChunkPass::EventSerialTotal at the player's last `debug reach eventclear` (world thread only)
 std::unordered_map<std::uint64_t, uint32> eventSerialAtClear;
+
+// MC23: the creature fighting the player: its victim, else the first creature attacking it
+Creature* FightingCreature(Player* player)
+{
+    if (Creature* const victim = player->GetVictim() ? player->GetVictim()->ToCreature() : nullptr)
+        return victim;
+    for (Unit* const attacker : player->getAttackers())
+        if (Creature* const attacking = attacker->ToCreature())
+            return attacking;
+    return nullptr;
+}
+
+// MC23 (review findings 1 and 2): `debug reach zonelocks`. For ZoneLocksSpan each update of the player, inside its
+// task, makes ZoneLocksCalls rounds of the calls that once took two outdoor PvP locks in opposite orders: an area
+// trigger and a dropped flag under the script's lock (the hand-in, a battle standard taken: every script's
+// HandleDropFlag), then a leave and an enter of its zone (the manager's lock first). What each player's run did, by
+// raw guid, filled on map threads
+struct ZoneLocksRecord
+{
+    uint32 updates = 0;     // updates that ran rounds
+    uint32 inTask = 0;      // ... inside a chunk task of the player's map
+    uint32 overlapped = 0;  // ... while another player's update ran rounds (any map)
+    bool done = false;
+};
+
+std::mutex zoneLocksLock;
+std::unordered_map<std::uint64_t, ZoneLocksRecord> zoneLocks;
+std::atomic<uint32> zoneLocksActive{0};
+constexpr uint32 ZoneLocksCalls = 10;
+constexpr std::chrono::seconds ZoneLocksSpan{6};
+
+void ZoneLocksUpdate(Player* player, std::chrono::steady_clock::time_point end)
+{
+    OutdoorPvP* const script = player->GetOutdoorPvP();
+    uint32 const zone = player->GetZoneId();
+    bool const inTask = ChunkPass::TaskOn(*player->GetMap()) != nullptr;
+    bool overlapped = zoneLocksActive.fetch_add(1) > 0;
+    if (script)
+        for (uint32 call = 0; call < ZoneLocksCalls; ++call)
+        {
+            {
+                ZoneScriptGuard const scriptGuard(script);
+                script->HandleAreaTrigger(player, 0);
+                sOutdoorPvPMgr->HandleDropFlag(player, 0);
+            }
+            sOutdoorPvPMgr->HandlePlayerLeaveZone(player, zone);
+            sOutdoorPvPMgr->HandlePlayerEnterZone(player, zone);
+        }
+    overlapped = zoneLocksActive.fetch_sub(1) > 1 || overlapped;
+
+    bool const more = script && std::chrono::steady_clock::now() < end;
+    {
+        std::lock_guard<std::mutex> const guard(zoneLocksLock);
+        ZoneLocksRecord& record = zoneLocks[player->GetGUID().GetRawValue()];
+        ++record.updates;
+        record.inTask += inTask ? 1 : 0;
+        record.overlapped += overlapped ? 1 : 0;
+        record.done = !more;
+    }
+    // The event belongs to the player and goes with it, so it may hold the player
+    if (more)
+        player->m_Events.AddEventAtOffset([player, end]() { ZoneLocksUpdate(player, end); }, Milliseconds(1));
+}
 }  // namespace
 
 class debug_commandscript : public CommandScript
@@ -190,6 +255,7 @@ public:
             { "ticks",          HandleDebugReachTicksCommand,          rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "trade",          HandleDebugReachTradeCommand,          rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "zonecheck",      HandleDebugReachZoneCheckCommand,      rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "zonelocks",      HandleDebugReachZoneLocksCommand,      rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "zonesummon",     HandleDebugReachZoneSummonCommand,     rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes}
         };
         static ChatCommandTable debugChunksTaskLogCommandTable =
@@ -1810,14 +1876,7 @@ public:
             return false;
         }
 
-        Creature* creature = player->GetVictim() ? player->GetVictim()->ToCreature() : nullptr;
-        if (!creature)
-            for (Unit* const attacker : player->getAttackers())
-                if (Creature* const attacking = attacker->ToCreature())
-                {
-                    creature = attacking;
-                    break;
-                }
+        Creature* const creature = FightingCreature(player);
         if (!creature || !creature->IsInWorld() || creature->GetMap() != player->GetMap())
         {
             handler->SendErrorMessage("REACH zonesummon {}: error, no creature fights it", player->GetName());
@@ -1918,6 +1977,55 @@ public:
         return true;
     }
 
+    // MC23 (review findings 1 and 2), the lock order of the outdoor PvP scripts under load: starts ZoneLocksUpdate on
+    // the player, in an outdoor PvP zone, for ZoneLocksSpan. Tasks of one phase and other maps' threads make the calls
+    // at once; before the one outdoor PvP lock they could deadlock. With check: ok when the run ended and every
+    // update ran inside a task; overlapped (updates that ran while another player's did) is told. Reply "REACH
+    // zonelocks <name>: ok, ..." or "FIXTURE check <name>: ok|gap, ..."
+    static bool HandleDebugReachZoneLocksCommand(ChatHandler* handler, PlayerIdentifier id, Optional<std::string> mode)
+    {
+        Player* player = id.GetConnectedPlayer();
+        if (!player || !player->IsInWorld() || (mode && *mode != "check"))
+        {
+            handler->SendErrorMessage("reach zonelocks: an online player, then optionally check");
+            return false;
+        }
+
+        std::uint64_t const raw = player->GetGUID().GetRawValue();
+        if (mode)
+        {
+            ZoneLocksRecord record;
+            {
+                std::lock_guard<std::mutex> const guard(zoneLocksLock);
+                auto const found = zoneLocks.find(raw);
+                if (found != zoneLocks.end())
+                    record = found->second;
+            }
+            bool const ok = record.done && record.updates > 0 && record.inTask == record.updates;
+            handler->PSendSysMessage("FIXTURE check {}: {}, {}, updates {}, in task {}, overlapped {}",
+                                     player->GetName(), ok ? "ok" : "gap", record.done ? "ended" : "running",
+                                     record.updates, record.inTask, record.overlapped);
+            return true;
+        }
+
+        if (!player->GetOutdoorPvP())
+        {
+            handler->SendErrorMessage("REACH zonelocks {}: error, zone {} has no outdoor PvP script", player->GetName(),
+                                      player->GetZoneId());
+            return false;
+        }
+
+        {
+            std::lock_guard<std::mutex> const guard(zoneLocksLock);
+            zoneLocks[raw] = ZoneLocksRecord();
+        }
+        std::chrono::steady_clock::time_point const end = std::chrono::steady_clock::now() + ZoneLocksSpan;
+        player->m_Events.AddEventAtOffset([player, end]() { ZoneLocksUpdate(player, end); }, Milliseconds(1));
+        handler->PSendSysMessage("REACH zonelocks {}: ok, zone {}, {} s", player->GetName(), player->GetZoneId(),
+                                 ZoneLocksSpan.count());
+        return true;
+    }
+
     // MC23: the game event is stopped when it runs (world thread) and the count of game events tasks queued for the
     // serial step is noted, for eventcheck. Reply "REACH eventclear <name>: ok, ..."
     static bool HandleDebugReachEventClearCommand(ChatHandler* handler, PlayerIdentifier id, uint32 eventId)
@@ -1940,8 +2048,8 @@ public:
     }
 
     // MC23, the check of a SmartScript's game event start (SMART_ACTION_GAME_EVENT_START) in a task: ok when the event
-    // runs and a task queued a game event for the serial step since the player's eventclear. Reply
-    // "FIXTURE check <name>: ok|gap, ..."
+    // runs and a task queued a game event for the serial step since the player's eventclear (the count is every
+    // map's; the scenario sends it on its bot's own foe's attack). Reply "FIXTURE check <name>: ok|gap, ..."
     static bool HandleDebugReachEventCheckCommand(ChatHandler* handler, PlayerIdentifier id, uint32 eventId)
     {
         Player* player = id.GetConnectedPlayer();
@@ -1958,12 +2066,13 @@ public:
             return false;
         }
 
+        Creature* const foe = FightingCreature(player);
         bool const active = sGameEventMgr->IsActiveEvent(static_cast<uint16>(eventId));
         uint32 const queued = ChunkPass::EventSerialTotal() - found->second;
         bool const ok = active && queued > 0;
-        handler->PSendSysMessage("FIXTURE check {}: {}, event {} {}, queued for the serial step +{} since clear",
-                                 player->GetName(), ok ? "ok" : "gap", eventId, active ? "running" : "not running",
-                                 queued);
+        handler->PSendSysMessage("FIXTURE check {}: {}, foe {}, event {} {}, queued for the serial step +{} since clear",
+                                 player->GetName(), ok ? "ok" : "gap", foe ? foe->GetEntry() : 0, eventId,
+                                 active ? "running" : "not running", queued);
         return true;
     }
 

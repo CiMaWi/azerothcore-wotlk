@@ -8805,7 +8805,10 @@ void Player::SendInitWorldStates(uint32 zoneId, uint32 areaId)
             // ON EVERY ZONE LEAVE, RESET THE OLD ZONE'S WORLD STATE, BUT AT LEAST THE UI STUFF!
             case AREA_HELLFIRE_PENINSULA:
                 if (outdoorPvP && outdoorPvP->GetTypeId() == OUTDOOR_PVP_HP)
+                {
+                    ZoneScriptGuard const scriptGuard(outdoorPvP);  // map-chunks MC23
                     outdoorPvP->FillInitialWorldStates(packet);
+                }
                 else
                 {
                     packet.Worldstates.reserve(16);
@@ -8829,7 +8832,10 @@ void Player::SendInitWorldStates(uint32 zoneId, uint32 areaId)
                 break;
         case AREA_NAGRAND:
             if (outdoorPvP && outdoorPvP->GetTypeId() == OUTDOOR_PVP_NA)
+            {
+                ZoneScriptGuard const scriptGuard(outdoorPvP);  // map-chunks MC23
                 outdoorPvP->FillInitialWorldStates(packet);
+            }
             else
             {
                 packet.Worldstates.reserve(28);
@@ -8865,7 +8871,10 @@ void Player::SendInitWorldStates(uint32 zoneId, uint32 areaId)
                 break;
             case AREA_TEROKKAR_FOREST:
                 if (outdoorPvP && outdoorPvP->GetTypeId() == OUTDOOR_PVP_TF)
+                {
+                    ZoneScriptGuard const scriptGuard(outdoorPvP);  // map-chunks MC23
                     outdoorPvP->FillInitialWorldStates(packet);
+                }
                 else
                 {
                     packet.Worldstates.reserve(28);
@@ -8901,7 +8910,10 @@ void Player::SendInitWorldStates(uint32 zoneId, uint32 areaId)
                 break;
             case AREA_ZANGARMARSH:
                 if (outdoorPvP && outdoorPvP->GetTypeId() == OUTDOOR_PVP_ZM)
+                {
+                    ZoneScriptGuard const scriptGuard(outdoorPvP);  // map-chunks MC23
                     outdoorPvP->FillInitialWorldStates(packet);
+                }
                 else
                 {
                     packet.Worldstates.reserve(26);
@@ -9147,6 +9159,7 @@ void Player::SendInitWorldStates(uint32 zoneId, uint32 areaId)
             case AREA_WINTERGRASP:
                 if (battlefield && battlefield->GetTypeId() == BATTLEFIELD_WG)
                 {
+                    ZoneScriptGuard const scriptGuard(battlefield);  // map-chunks MC23
                     battlefield->FillInitialWorldStates(packet);
                     break;
                 }

@@ -92,7 +92,7 @@ void OutdoorPvPSI::HandlePlayerLeaveZone(Player* player, uint32 zone)
 
 bool OutdoorPvPSI::HandleAreaTrigger(Player* player, uint32 trigger)
 {
-    std::lock_guard<std::mutex> guard(sOutdoorPvPMgr->_lock);
+    // map-chunks MC23: the caller holds the outdoor PvP lock (WorldSession::HandleAreaTriggerOpcode, ZoneScriptGuard)
 
     switch (trigger)
     {

@@ -118,8 +118,8 @@ void OutdoorPvPMgr::HandlePlayerEnterZone(Player* player, uint32 zoneid)
     if (itr == m_OutdoorPvPMap.end())
         return;
 
-    std::lock_guard<std::mutex> guard(_lock); // pussywizard
-    ZoneScriptGuard const scriptGuard(itr->second);  // map-chunks MC23: the tasks of one map too
+    // pussywizard; map-chunks MC23: every outdoor PvP script's lock
+    std::lock_guard<std::recursive_mutex> const guard(_lock);
 
     if (itr->second->HasPlayer(player))
         return;
@@ -134,8 +134,8 @@ void OutdoorPvPMgr::HandlePlayerLeaveZone(Player* player, uint32 zoneid)
     if (itr == m_OutdoorPvPMap.end())
         return;
 
-    std::lock_guard<std::mutex> guard(_lock); // pussywizard
-    ZoneScriptGuard const scriptGuard(itr->second);  // map-chunks MC23: the tasks of one map too
+    // pussywizard; map-chunks MC23: every outdoor PvP script's lock
+    std::lock_guard<std::recursive_mutex> const guard(_lock);
 
     // teleport: remove once in removefromworld, once in updatezone
     if (!itr->second->HasPlayer(player))
@@ -174,10 +174,11 @@ void OutdoorPvPMgr::Update(uint32 diff)
 
 bool OutdoorPvPMgr::HandleCustomSpell(Player* player, uint32 spellId, GameObject* go)
 {
-    // pussywizard: no mutex because not affecting other players; map-chunks MC23: the script's lock, its stores are
+    // map-chunks MC23: under the lock, as every call into an outdoor PvP script (pussywizard had none: other
+    // players are not affected, but the scripts' stores are shared)
+    std::lock_guard<std::recursive_mutex> const guard(_lock);
     for (auto& itr : m_OutdoorPvPSet)
     {
-        ZoneScriptGuard const scriptGuard(itr.get());
         if (itr->HandleCustomSpell(player, spellId, go))
         {
             return true;
@@ -200,11 +201,10 @@ ZoneScript* OutdoorPvPMgr::GetZoneScript(uint32 zoneId)
 
 bool OutdoorPvPMgr::HandleOpenGo(Player* player, GameObject* go)
 {
-    std::lock_guard<std::mutex> guard(_lock); // pussywizard
+    std::lock_guard<std::recursive_mutex> const guard(_lock);  // pussywizard
 
     for (auto& itr : m_OutdoorPvPSet)
     {
-        ZoneScriptGuard const scriptGuard(itr.get());  // map-chunks MC23
         if (itr->HandleOpenGo(player, go))
         {
             return true;
@@ -216,11 +216,10 @@ bool OutdoorPvPMgr::HandleOpenGo(Player* player, GameObject* go)
 
 void OutdoorPvPMgr::HandleGossipOption(Player* player, Creature* creature, uint32 gossipid)
 {
-    std::lock_guard<std::mutex> guard(_lock); // pussywizard
+    std::lock_guard<std::recursive_mutex> const guard(_lock);  // pussywizard
 
     for (auto& itr : m_OutdoorPvPSet)
     {
-        ZoneScriptGuard const scriptGuard(itr.get());  // map-chunks MC23
         if (itr->HandleGossipOption(player, creature, gossipid))
         {
             return;
@@ -230,9 +229,10 @@ void OutdoorPvPMgr::HandleGossipOption(Player* player, Creature* creature, uint3
 
 bool OutdoorPvPMgr::CanTalkTo(Player* player, Creature* creature, GossipMenuItems const& gso)
 {
+    std::lock_guard<std::recursive_mutex> const guard(_lock);  // map-chunks MC23
+
     for (auto& itr : m_OutdoorPvPSet)
     {
-        ZoneScriptGuard const scriptGuard(itr.get());  // map-chunks MC23
         if (itr->CanTalkTo(player, creature, gso))
         {
             return true;
@@ -244,10 +244,11 @@ bool OutdoorPvPMgr::CanTalkTo(Player* player, Creature* creature, GossipMenuItem
 
 void OutdoorPvPMgr::HandleDropFlag(Player* player, uint32 spellId)
 {
-    // pussywizard: no mutex because not affecting other players; map-chunks MC23: the script's lock, its stores are
+    // map-chunks MC23: under the lock, as every call into an outdoor PvP script; a caller already in a script (a
+    // flag aura removed by its callback) holds it, so the one recursive lock keeps a single order
+    std::lock_guard<std::recursive_mutex> const guard(_lock);
     for (auto& itr : m_OutdoorPvPSet)
     {
-        ZoneScriptGuard const scriptGuard(itr.get());
         if (itr->HandleDropFlag(player, spellId))
         {
             return;
@@ -261,8 +262,8 @@ void OutdoorPvPMgr::HandlePlayerResurrects(Player* player, uint32 zoneid)
     if (itr == m_OutdoorPvPMap.end())
         return;
 
-    // pussywizard: no mutex because not affecting other players; map-chunks MC23: the script's lock, its sets are
-    ZoneScriptGuard const scriptGuard(itr->second);
+    // map-chunks MC23: under the lock, as every call into an outdoor PvP script
+    std::lock_guard<std::recursive_mutex> const guard(_lock);
     if (itr->second->HasPlayer(player))
     {
         itr->second->HandlePlayerResurrects(player, zoneid);

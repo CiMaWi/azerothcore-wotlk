@@ -247,8 +247,9 @@ public:
     OPvPCapturePointMap const& GetCapturePoints() const { return _capturePoints; }
     OPvPCapturePoint* GetCapturePoint(ObjectGuid::LowType spawnId) const;
 
-    // map-chunks MC23: taken by every call the core makes into the script (ZoneScriptGuard)
-    std::recursive_mutex* GetScriptLock() override { return &_scriptLock; }
+    // map-chunks MC23: taken by every call the core makes into the script (ZoneScriptGuard): OutdoorPvPMgr::_lock,
+    // one lock for every outdoor PvP script
+    std::recursive_mutex* GetScriptLock() override;
     // map-chunks MC23, `debug reach zonecheck`: the script's creature store holds this creature; the caller holds the
     // lock
     [[nodiscard]] bool HoldsScriptCreature(ObjectGuid::LowType counter) const
@@ -284,7 +285,6 @@ protected:
     Map* _map{};
     std::unordered_map<ObjectGuid::LowType, GameObject*> _goScriptStore;
     std::unordered_map<ObjectGuid::LowType, Creature*> _creatureScriptStore;
-    std::recursive_mutex _scriptLock;
 };
 
 #endif /*OUTDOOR_PVP_H_*/

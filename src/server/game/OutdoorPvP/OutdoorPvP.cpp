@@ -670,6 +670,11 @@ void OutdoorPvP::TeamApplyBuff(TeamId teamId, uint32 spellId, uint32 spellId2, P
     TeamCastSpell(teamId == TEAM_ALLIANCE ? TEAM_HORDE : TEAM_ALLIANCE, spellId2 ? -(int32)spellId2 : -(int32)spellId, sameMapPlr);
 }
 
+std::recursive_mutex* OutdoorPvP::GetScriptLock()
+{
+    return &sOutdoorPvPMgr->_lock;
+}
+
 void OutdoorPvP::OnGameObjectCreate(GameObject* go)
 {
     GoScriptPair sp(go->GetGUID().GetCounter(), go);

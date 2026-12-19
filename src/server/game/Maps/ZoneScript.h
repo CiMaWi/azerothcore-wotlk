@@ -56,8 +56,9 @@ public:
 
     // map-chunks MC23: the lock a script holds while the core calls it, so tasks of one map can call it at once
     // (outdoor PvP and the battlefield: their stores and player sets are shared); none by default. It is recursive,
-    // since a callback may summon and so call the script again. Order: OutdoorPvPMgr's lock, then this one, then
-    // the map's list lock
+    // since a callback may summon and so call the script again. Every outdoor PvP script returns one lock
+    // (OutdoorPvPMgr::_lock), the battlefield its own. Order: the battlefield's lock, then the outdoor PvP lock (a flag
+    // aura removed in the battlefield calls OutdoorPvPMgr::HandleDropFlag), then the map's list lock
     virtual std::recursive_mutex* GetScriptLock() { return nullptr; }
 };
 
