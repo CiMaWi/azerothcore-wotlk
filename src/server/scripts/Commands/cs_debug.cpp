@@ -2299,8 +2299,9 @@ public:
         return true;
     }
 
-    // MC34c: ok when the seeded roll is gone from the group's rolls before its 60 s timer, so every voter voted; gap
-    // while it is open (the votes still missing are told) or when no roll was seeded. Reply "FIXTURE check <name>: ..."
+    // MC34c: ok when the seeded roll is gone from the group's rolls before its 60 s timer, so every voter voted; open
+    // (no verdict yet, the votes still missing told) while it is open before then; gap when it is still open at that
+    // time, closed later or no roll was seeded. A case asks again until ok or gap. Reply "FIXTURE check <name>: ..."
     static bool HandleDebugReachRollCheckCommand(ChatHandler* handler, PlayerIdentifier id)
     {
         Player* player = id.GetConnectedPlayer();
@@ -2326,9 +2327,11 @@ public:
         auto const after =
             std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - record.seeded);
         bool const ok = record.item && !open && after < RollSeedTimer;
-        handler->PSendSysMessage("FIXTURE check {}: {}, {}, after {} s, votes missing {}", player->GetName(),
-                                 ok ? "ok" : "gap", !record.item ? "unseeded" : open ? "open" : "closed",
-                                 record.item ? after.count() : 0, missing);
+        bool const pending = record.item && open && after < RollSeedTimer;
+        char const* const verdict = ok ? "ok" : pending ? "open" : "gap";
+        char const* const state = !record.item ? "unseeded" : open ? "open" : "closed";
+        handler->PSendSysMessage("FIXTURE check {}: {}, {}, after {} s, votes missing {}", player->GetName(), verdict,
+                                 state, record.item ? after.count() : 0, missing);
         return true;
     }
 
