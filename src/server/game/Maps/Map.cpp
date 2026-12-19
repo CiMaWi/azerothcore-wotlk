@@ -734,6 +734,18 @@ void Map::Update(const uint32 t_diff, const uint32 s_diff, bool  /*thread*/)
         if (!wasChunked && _chunkPass)
             _chunkPass->VoidTimes();
 
+        // A switch from 0 (MC.34 checks a link only when an end changes its cell): the links made while the map ran
+        // whole were never checked, and a teleport ends fights but leaves combo points on their far holder. Every
+        // unit is noted once; the head's drain cuts what is far
+        if (!wasChunked)
+        {
+            for (auto const& reference : m_mapRefMgr)
+                if (Player const* player = reference.GetSource())
+                    _cellChanges.push_back(player->GetGUID());
+            for (auto const& [guid, creature] : TableOf<Creature>(_objectsStore))
+                _cellChanges.push_back(guid);
+        }
+
         UpdateChunked(t_diff, s_diff);
     }
     else
