@@ -195,9 +195,14 @@ void GameObject::RemoveFromOwner()
     if (!ownerGUID)
         return;
 
-    // MC16: the object signs off at its owner, near or far (ReachCounter::LookupWhole)
-    ReachCounter::LookupWhole const whole;
-    if (Unit* owner = ObjectAccessor::GetUnit(*this, ownerGUID))
+    // MC19c: the owner keeps this object's guid at most (MC16): a far owner is looked up as in play, also while an
+    // outer sign-off holds the lookups whole (ReachCounter::LookupWhole). Inside a task it is not found, so its state
+    // stays its own task's, and the object lets go of it below
+    std::uint32_t const whole = ReachCounter::lookupWhole;
+    ReachCounter::lookupWhole = 0;
+    Unit* const owner = ObjectAccessor::GetUnit(*this, ownerGUID);
+    ReachCounter::lookupWhole = whole;
+    if (owner)
     {
         owner->RemoveGameObject(this, false);
         ASSERT(!GetOwnerGUID());

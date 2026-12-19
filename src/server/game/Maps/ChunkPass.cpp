@@ -451,6 +451,13 @@ std::array<uint32, 3> ChunkPass::OutsideTotals()
             outsideTotals[2].load(std::memory_order_relaxed)};
 }
 
+// MC19c: a far find while signing off in a task, kept with its stack (ReachCounter.cpp; the caller report writes them
+// to logs/reach-cleanup-far.tsv). Declared here alone: ReachCounter.h is included widely
+namespace ReachCounter
+{
+void KeepCleanupFar(Map const& map, WorldObject const& subject, WorldObject const& found);
+}
+
 bool ChunkPass::LookupCut(Map const& map, WorldObject const* found)
 {
     // Off a subject (the world thread, the map's own timers) a lookup is whole at one flag test
@@ -473,6 +480,7 @@ bool ChunkPass::LookupCut(Map const& map, WorldObject const* found)
     {
         ++task->pass._counts.cleanupFar;
         lookupTotals[1].fetch_add(1, std::memory_order_relaxed);
+        ReachCounter::KeepCleanupFar(map, *subject, *found);
         return false;
     }
 

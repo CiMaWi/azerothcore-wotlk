@@ -287,6 +287,26 @@ std::mutex outsideMutex;
 std::vector<Outside> outsides;
 std::uint64_t outsideLost = 0;
 
+// MC19c: one far find while signing off in a task, with its stack; written by the caller report
+constexpr std::size_t CleanupFrames = 24;
+constexpr std::size_t MaxCleanupFar = 1000;
+
+struct CleanupFar
+{
+    std::uint64_t gameMs = 0;
+    std::uint32_t mapId = 0;
+    std::uint64_t subject = 0;
+    std::uint32_t subjectEntry = 0;
+    std::uint64_t found = 0;
+    std::uint32_t foundEntry = 0;
+    float distance = 0.0f;
+    std::array<std::uintptr_t, CleanupFrames> frames{};
+};
+
+std::mutex cleanupMutex;
+std::vector<CleanupFar> cleanups;
+std::uint64_t cleanupLost = 0;
+
 // Module families and walkers: written at module init before the first map update, published by the counts; read
 // by the census and the snapshot
 std::mutex registryMutex;
@@ -523,6 +543,30 @@ bool PhaseScope::Enter()
 }
 
 void PhaseScope::Leave(bool previous) { phaseOpen = previous; }
+
+void KeepCleanupFar(Map const& map, WorldObject const& subject, WorldObject const& found)
+{
+    CleanupFar record;
+#ifdef _WIN32
+    void* raw[CleanupFrames] = {};
+    USHORT const captured = CaptureStackBackTrace(1, static_cast<DWORD>(CleanupFrames), raw, nullptr);
+    for (USHORT i = 0; i < captured; ++i)
+        record.frames[i] = reinterpret_cast<std::uintptr_t>(raw[i]);
+#endif
+    record.gameMs = static_cast<std::uint64_t>(GameTime::GetGameTimeMS().count());
+    record.mapId = map.GetId();
+    record.subject = subject.GetGUID().GetRawValue();
+    record.subjectEntry = subject.GetEntry();
+    record.found = found.GetGUID().GetRawValue();
+    record.foundEntry = found.GetEntry();
+    record.distance = subject.GetExactDist2d(&found);
+
+    std::lock_guard<std::mutex> guard(cleanupMutex);
+    if (cleanups.size() < MaxCleanupFar)
+        cleanups.push_back(record);
+    else
+        ++cleanupLost;
+}
 
 // MC15e: the outside record of FileOutside (the area in search cells), kept while there is room
 static void KeepOutside(Map const& map, Buffer const& task, std::size_t site, ChunkGrid::Span const& x,
@@ -1603,6 +1647,12 @@ void Reset()
         outsideLost = 0;
     }
 
+    {
+        std::lock_guard<std::mutex> cleanupGuard(cleanupMutex);
+        cleanups.clear();
+        cleanupLost = 0;
+    }
+
     // chunk-times.csv starts over with the next sampled pass
     std::lock_guard<std::mutex> cellsGuard(cellsMutex);
     cellsFileOpened = false;
@@ -1674,6 +1724,42 @@ static std::string WriteOutside(std::string const& path)
         file << frames << '\n';
     }
     return Acore::StringFormat("reach: {} outside records written to {} ({} not kept)", records.size(), path, lost);
+}
+
+// MC19c: the far finds while signing off, one line each, every frame resolved, innermost first
+static std::string WriteCleanupFar(std::string const& path)
+{
+    std::vector<CleanupFar> records;
+    std::uint64_t lost = 0;
+    {
+        std::lock_guard<std::mutex> guard(cleanupMutex);
+        records = cleanups;
+        lost = cleanupLost;
+    }
+
+    std::ofstream file(path, std::ios::trunc);
+    if (!file)
+        return Acore::StringFormat("reach: could not write {}", path);
+
+    file << "game_ms\tmap\tsubject\tsubject_entry\tfound\tfound_entry\tdistance\tframes\n";
+    Resolver resolver;
+    for (CleanupFar const& record : records)
+    {
+        std::string frames;
+        for (std::uintptr_t address : record.frames)
+        {
+            if (!address)
+                break;
+            if (!frames.empty())
+                frames += " < ";
+            frames += resolver.Resolve(address).text;
+        }
+
+        file << record.gameMs << '\t' << record.mapId << '\t' << ObjectGuid(record.subject).ToString() << '\t'
+             << record.subjectEntry << '\t' << ObjectGuid(record.found).ToString() << '\t' << record.foundEntry << '\t'
+             << Acore::StringFormat("{:.0f}", record.distance) << '\t' << frames << '\n';
+    }
+    return Acore::StringFormat("reach: {} cleanup far records written to {} ({} not kept)", records.size(), path, lost);
 }
 
 std::vector<std::string> Report(std::size_t top, std::string const& tsvPath)
@@ -1763,6 +1849,7 @@ std::vector<std::string> Report(std::size_t top, std::string const& tsvPath)
     lines.push_back(tsv ? Acore::StringFormat("reach: table written to {}", tsvPath)
                         : Acore::StringFormat("reach: could not write {}", tsvPath));
     lines.push_back(WriteOutside(tsvPath.substr(0, tsvPath.find_last_of("\\/") + 1) + "reach-outside.tsv"));
+    lines.push_back(WriteCleanupFar(tsvPath.substr(0, tsvPath.find_last_of("\\/") + 1) + "reach-cleanup-far.tsv"));
     {
         std::lock_guard<std::mutex> guard(cellsMutex);
         lines.push_back(Acore::StringFormat("reach: chunk-times.csv {} sampled passes, {} clamped, sample {}",

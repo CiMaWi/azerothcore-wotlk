@@ -4622,6 +4622,35 @@ void Unit::_ApplyAura(AuraApplication* aurApp, uint8 effMask)
 }
 
 // removes aura application from lists and unapplies effects
+// MC19c: an aura's caster holds a link to it or its unit only for a single-target aura or a control or sight effect
+// (charm, possess, vehicle, bind sight); else it is known by id alone (MC16)
+static bool CasterHoldsLink(Aura const& aura)
+{
+    static constexpr AuraType Held[] = {SPELL_AURA_BIND_SIGHT,      SPELL_AURA_MOD_POSSESS, SPELL_AURA_MOD_CHARM,
+                                        SPELL_AURA_MOD_POSSESS_PET, SPELL_AURA_AOE_CHARM,   SPELL_AURA_CONTROL_VEHICLE};
+    return aura.IsSingleTarget() ||
+           std::any_of(std::begin(Held), std::end(Held), [&aura](AuraType type) { return aura.HasEffectType(type); });
+}
+
+// MC19c: while the unit signs off (ReachCounter::LookupWhole) a caster it knows by id alone is looked up as in play:
+// inside a task a far one is not found, so its state stays its own task's. A nested LookupWhole opens it again
+class LookupAsInPlay
+{
+public:
+    explicit LookupAsInPlay(bool asInPlay) : _whole(ReachCounter::lookupWhole)
+    {
+        if (asInPlay)
+            ReachCounter::lookupWhole = 0;
+    }
+
+    ~LookupAsInPlay() { ReachCounter::lookupWhole = _whole; }
+    LookupAsInPlay(LookupAsInPlay const&) = delete;
+    LookupAsInPlay& operator=(LookupAsInPlay const&) = delete;
+
+private:
+    std::uint32_t const _whole;
+};
+
 void Unit::_UnapplyAura(AuraApplicationMap::iterator& i, AuraRemoveMode removeMode)
 {
     AuraApplication* aurApp = i->second;
@@ -4638,6 +4667,8 @@ void Unit::_UnapplyAura(AuraApplicationMap::iterator& i, AuraRemoveMode removeMo
 
     ++m_removedAurasCount;
 
+    // MC19c: the caster, the effects and the scripts below meet a far caster known by id alone as in play
+    LookupAsInPlay const asInPlay(ReachCounter::lookupWhole && !CasterHoldsLink(*aura));
     Unit* caster = aura->GetCaster();
 
     // Remove all pointers from lists here to prevent possible pointer invalidation on spellcast/auraapply/auraremove
