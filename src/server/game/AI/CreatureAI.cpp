@@ -411,7 +411,10 @@ bool CreatureAI::_EnterEvadeMode(EvadeReason /*why*/)
     me->SetCannotReachTarget();
 
     if (ZoneScript* zoneScript = me->GetZoneScript() ? me->GetZoneScript() : (ZoneScript*)me->GetInstanceScript())
+    {
+        ZoneScriptGuard const scriptGuard(zoneScript);  // map-chunks MC23
         zoneScript->OnCreatureEvade(me);
+    }
 
     if (CreatureGroup* formation = me->GetFormation())
         formation->MemberEvaded(me);

@@ -208,6 +208,9 @@ enum MapRow : std::size_t
     // MC17a, one call per chunked pass: total = the units whose cut of far links (Map::NoteCellChange) found a far
     // end outside their task's widened area and cut in the tail
     ChunkCutTail,
+    // MC23, one call per chunked pass: total = the game events a task's SmartScript started or stopped, run in the
+    // serial step
+    ChunkEventSerial,
     // Pair counters per ReachCounter::Site (calls = lookups made while a subject updates, total = far ones)
     ReachRows,
     // Census per ReachCounter link family (calls = links seen, total = far ones, maximum = farthest far one in yd)

@@ -11297,7 +11297,10 @@ void Unit::setDeathState(DeathState s, bool despawn)
 
         // players in instance don't have ZoneScript, but they have InstanceScript
         if (ZoneScript* zoneScript = GetZoneScript() ? GetZoneScript() : (ZoneScript*)GetInstanceScript())
+        {
+            ZoneScriptGuard const scriptGuard(zoneScript);  // map-chunks MC23
             zoneScript->OnUnitDeath(this);
+        }
     }
     else if (s == DeathState::JustRespawned)
     {
@@ -13999,11 +14002,18 @@ void Unit::Kill(Unit* killer, Unit* victim, bool durabilityLoss, WeaponAttackTyp
     // handle player kill only if not suicide (spirit of redemption for example)
     if (player && killer != victim)
     {
+        // map-chunks MC23: under the script's lock, as every call into a zone script
         if (OutdoorPvP* pvp = player->GetOutdoorPvP())
+        {
+            ZoneScriptGuard const scriptGuard(pvp);
             pvp->HandleKill(player, victim);
+        }
 
         if (Battlefield* bf = sBattlefieldMgr->GetBattlefieldToZoneId(player->GetZoneId()))
+        {
+            ZoneScriptGuard const scriptGuard(bf);
             bf->HandleKill(player, victim);
+        }
     }
 
     //if (victim->IsPlayer())

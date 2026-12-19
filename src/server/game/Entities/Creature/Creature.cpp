@@ -328,9 +328,10 @@ void Creature::AddToWorld()
             GetVehicleKit()->Install();
         }
 
-        if (GetZoneScript())
+        if (ZoneScript* const zoneScript = GetZoneScript())
         {
-            GetZoneScript()->OnCreatureCreate(this);
+            ZoneScriptGuard const scriptGuard(zoneScript);  // map-chunks MC23: tasks of one map create at once
+            zoneScript->OnCreatureCreate(this);
         }
 
         loot.sourceWorldObjectGUID = GetGUID();
@@ -345,8 +346,11 @@ void Creature::RemoveFromWorld()
     {
         sScriptMgr->OnCreatureRemoveWorld(this);
 
-        if (GetZoneScript())
-            GetZoneScript()->OnCreatureRemove(this);
+        if (ZoneScript* const zoneScript = GetZoneScript())
+        {
+            ZoneScriptGuard const scriptGuard(zoneScript);  // map-chunks MC23
+            zoneScript->OnCreatureRemove(this);
+        }
 
         if (m_formation)
             sFormationMgr->RemoveCreatureFromGroup(m_formation, this);

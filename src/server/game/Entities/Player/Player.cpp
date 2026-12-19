@@ -8559,7 +8559,10 @@ void Player::SendInitWorldStates(uint32 zoneId, uint32 areaId)
                 break;
             case AREA_EASTERN_PLAGUELANDS:
                 if (outdoorPvP && outdoorPvP->GetTypeId() == OUTDOOR_PVP_EP)
+                {
+                    ZoneScriptGuard const scriptGuard(outdoorPvP);  // map-chunks MC23
                     outdoorPvP->FillInitialWorldStates(packet);
+                }
                 else
                 {
                     packet.Worldstates.reserve(32);
@@ -8600,7 +8603,10 @@ void Player::SendInitWorldStates(uint32 zoneId, uint32 areaId)
                 break;
             case AREA_SILITHUS:
                 if (outdoorPvP && outdoorPvP->GetTypeId() == OUTDOOR_PVP_SI)
+                {
+                    ZoneScriptGuard const scriptGuard(outdoorPvP);  // map-chunks MC23
                     outdoorPvP->FillInitialWorldStates(packet);
+                }
                 else
                 {
                     packet.Worldstates.reserve(3);

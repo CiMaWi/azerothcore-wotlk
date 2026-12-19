@@ -231,6 +231,10 @@ public:
     static bool LookupCut(Map const& map, WorldObject const* found);
     // The lookup cuts and the far finds while signing off counted since the start, on every map, in this order
     static std::array<uint32, 2> LookupTotals();
+    // MC23, a game event a SmartScript starts or stops inside a task of the map: Map::RunSerial runs the start in the
+    // serial step; counted per pass (count_chunk_event_serial) and since the start on every map (EventSerialTotal)
+    static void NoteEventSerial(Map const& map);
+    static uint32 EventSerialTotal();
     // The farlink seed's write, defined in Map.cpp beside the checked AddToGrid it calls
     static void LinkSeedFar(Map& map, Creature* creature, int cellX, int cellY);
     // MC12g, the tail's start: the models the tasks released are freed (no task runs, so no ray holds one)
@@ -470,6 +474,7 @@ private:
         WaitSum helperWake;   // per phase a ticket claimed in: the publish to the first ticket's claim
         std::array<TaskCount, CutFamilies> cut{};  // far links the drains ended, by link family (MC17a)
         TaskCount cutTail;  // units whose far end lay outside their task's widened area: cut in the tail (MC17a)
+        TaskCount eventSerial;  // game events a task started or stopped, run in the serial step (MC23)
     };
 
     // MC15a, the phase the tasks run in: its claims, its tasks in claim order, and what a helper needs to run one.

@@ -119,6 +119,7 @@ void OutdoorPvPMgr::HandlePlayerEnterZone(Player* player, uint32 zoneid)
         return;
 
     std::lock_guard<std::mutex> guard(_lock); // pussywizard
+    ZoneScriptGuard const scriptGuard(itr->second);  // map-chunks MC23: the tasks of one map too
 
     if (itr->second->HasPlayer(player))
         return;
@@ -134,6 +135,7 @@ void OutdoorPvPMgr::HandlePlayerLeaveZone(Player* player, uint32 zoneid)
         return;
 
     std::lock_guard<std::mutex> guard(_lock); // pussywizard
+    ZoneScriptGuard const scriptGuard(itr->second);  // map-chunks MC23: the tasks of one map too
 
     // teleport: remove once in removefromworld, once in updatezone
     if (!itr->second->HasPlayer(player))
@@ -172,9 +174,10 @@ void OutdoorPvPMgr::Update(uint32 diff)
 
 bool OutdoorPvPMgr::HandleCustomSpell(Player* player, uint32 spellId, GameObject* go)
 {
-    // pussywizard: no mutex because not affecting other players
+    // pussywizard: no mutex because not affecting other players; map-chunks MC23: the script's lock, its stores are
     for (auto& itr : m_OutdoorPvPSet)
     {
+        ZoneScriptGuard const scriptGuard(itr.get());
         if (itr->HandleCustomSpell(player, spellId, go))
         {
             return true;
@@ -201,6 +204,7 @@ bool OutdoorPvPMgr::HandleOpenGo(Player* player, GameObject* go)
 
     for (auto& itr : m_OutdoorPvPSet)
     {
+        ZoneScriptGuard const scriptGuard(itr.get());  // map-chunks MC23
         if (itr->HandleOpenGo(player, go))
         {
             return true;
@@ -216,6 +220,7 @@ void OutdoorPvPMgr::HandleGossipOption(Player* player, Creature* creature, uint3
 
     for (auto& itr : m_OutdoorPvPSet)
     {
+        ZoneScriptGuard const scriptGuard(itr.get());  // map-chunks MC23
         if (itr->HandleGossipOption(player, creature, gossipid))
         {
             return;
@@ -227,6 +232,7 @@ bool OutdoorPvPMgr::CanTalkTo(Player* player, Creature* creature, GossipMenuItem
 {
     for (auto& itr : m_OutdoorPvPSet)
     {
+        ZoneScriptGuard const scriptGuard(itr.get());  // map-chunks MC23
         if (itr->CanTalkTo(player, creature, gso))
         {
             return true;
@@ -238,9 +244,10 @@ bool OutdoorPvPMgr::CanTalkTo(Player* player, Creature* creature, GossipMenuItem
 
 void OutdoorPvPMgr::HandleDropFlag(Player* player, uint32 spellId)
 {
-    // pussywizard: no mutex because not affecting other players
+    // pussywizard: no mutex because not affecting other players; map-chunks MC23: the script's lock, its stores are
     for (auto& itr : m_OutdoorPvPSet)
     {
+        ZoneScriptGuard const scriptGuard(itr.get());
         if (itr->HandleDropFlag(player, spellId))
         {
             return;
@@ -254,8 +261,8 @@ void OutdoorPvPMgr::HandlePlayerResurrects(Player* player, uint32 zoneid)
     if (itr == m_OutdoorPvPMap.end())
         return;
 
-    // pussywizard: no mutex because not affecting other players
-
+    // pussywizard: no mutex because not affecting other players; map-chunks MC23: the script's lock, its sets are
+    ZoneScriptGuard const scriptGuard(itr->second);
     if (itr->second->HasPlayer(player))
     {
         itr->second->HandlePlayerResurrects(player, zoneid);

@@ -19,6 +19,7 @@
 #include "Cell.h"
 #include "CellImpl.h"
 #include "ChatTextBuilder.h"
+#include "ChunkPass.h"
 #include "CreatureGroups.h"
 #include "CreatureTextMgr.h"
 #include "GameEventMgr.h"
@@ -2547,25 +2548,38 @@ void SmartScript::ProcessAction(SmartScriptHolder& e, Unit* unit, uint32 var0, u
             break;
         }
         case SMART_ACTION_GAME_EVENT_STOP:
-        {
-            uint32 eventId = e.action.gameEventStop.id;
-            if (!sGameEventMgr->IsActiveEvent(eventId))
-            {
-                LOG_ERROR("scripts.ai.sai", "SmartScript::ProcessAction: At case SMART_ACTION_GAME_EVENT_STOP, inactive event (id: {})", eventId);
-                break;
-            }
-            sGameEventMgr->StopEvent(eventId, true);
-            break;
-        }
         case SMART_ACTION_GAME_EVENT_START:
         {
-            uint32 eventId = e.action.gameEventStart.id;
-            if (sGameEventMgr->IsActiveEvent(eventId))
+            // A game event spawns and removes map-wide: inside a chunk task it starts or stops in the serial step,
+            // where the event's state is read again (map-chunks MC23); outside a task at once
+            bool const start = e.GetActionType() == SMART_ACTION_GAME_EVENT_START;
+            uint32 const eventId = start ? e.action.gameEventStart.id : e.action.gameEventStop.id;
+            auto const change = [eventId, start]()
             {
-                LOG_ERROR("scripts.ai.sai", "SmartScript::ProcessAction: At case SMART_ACTION_GAME_EVENT_START, already activated event (id: {})", eventId);
+                if (sGameEventMgr->IsActiveEvent(eventId) == start)
+                {
+                    LOG_ERROR("scripts.ai.sai",
+                              "SmartScript::ProcessAction: At case SMART_ACTION_GAME_EVENT_{}, {} event (id: {})",
+                              start ? "START" : "STOP", start ? "already activated" : "inactive", eventId);
+                    return;
+                }
+
+                if (start)
+                    sGameEventMgr->StartEvent(eventId, true);
+                else
+                    sGameEventMgr->StopEvent(eventId, true);
+            };
+
+            WorldObject* obj = GetBaseObject();
+            Map* map = obj ? obj->FindMap() : nullptr;
+            if (!map)
+            {
+                change();
                 break;
             }
-            sGameEventMgr->StartEvent(eventId, true);
+
+            ChunkPass::NoteEventSerial(*map);
+            map->RunSerial(change);
             break;
         }
         case SMART_ACTION_START_CLOSEST_WAYPOINT:

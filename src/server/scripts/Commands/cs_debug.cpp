@@ -27,6 +27,7 @@
 #include "ChunkPass.h"
 #include "CommandScript.h"
 #include "DynamicObject.h"
+#include "GameEventMgr.h"
 #include "GameTime.h"
 #include "GridNotifiersImpl.h"
 #include "GuildMgr.h"
@@ -39,6 +40,8 @@
 #include "MapMgr.h"
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
+#include "OutdoorPvP.h"
+#include "OutdoorPvPMgr.h"
 #include "Pet.h"
 #include "PoolMgr.h"
 #include "RBAC.h"
@@ -100,6 +103,28 @@ std::unordered_map<std::uint64_t, std::array<uint32, 2>> lookupsAtClear;
 
 // MC16, objectown's game object: a scriptless spell focus (a forge), no encounter object
 constexpr uint32 ObjectOwnEntry = 1685;
+
+// MC23: what `debug reach zonesummon` started, by the player's raw guid, for `debug reach zonecheck`. The creature's
+// event fills it in on a map thread, so it is locked
+struct ZoneSummonRecord
+{
+    ObjectGuid creature;
+    std::vector<ObjectGuid> summons;  // the creatures the event summoned beside it
+    bool ran = false;                 // the event ran
+    bool inTask = false;              // ... inside a chunk task of the creature's map
+    int phase = -1;                   // ... of this phase
+    uint8 slot = 0;                   // ... in this slot
+};
+
+std::mutex zoneSummonLock;
+std::unordered_map<std::uint64_t, ZoneSummonRecord> zoneSummons;
+
+// MC23, zonesummon's creatures: an invisible trigger (the chunk seeds' creature), no script of its own
+constexpr uint32 ZoneSummonEntry = 12999;
+constexpr uint32 ZoneSummonCount = 2;
+
+// MC23: ChunkPass::EventSerialTotal at the player's last `debug reach eventclear` (world thread only)
+std::unordered_map<std::uint64_t, uint32> eventSerialAtClear;
 }  // namespace
 
 class debug_commandscript : public CommandScript
@@ -152,6 +177,8 @@ public:
             { "cutcheck",       HandleDebugReachCutCheckCommand,       rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "dot",            HandleDebugReachDotCommand,            rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "duel",           HandleDebugReachDuelCommand,           rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "eventcheck",     HandleDebugReachEventCheckCommand,     rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "eventclear",     HandleDebugReachEventClearCommand,     rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "ground",         HandleDebugReachGroundCommand,         rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "lookups",        HandleDebugReachLookupsCommand,        rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "objectcheck",    HandleDebugReachObjectCheckCommand,    rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
@@ -161,7 +188,9 @@ public:
             { "shift",          HandleDebugReachShiftCommand,          rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "test",           HandleDebugReachTestCommand,           rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "ticks",          HandleDebugReachTicksCommand,          rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
-            { "trade",          HandleDebugReachTradeCommand,          rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes}
+            { "trade",          HandleDebugReachTradeCommand,          rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "zonecheck",      HandleDebugReachZoneCheckCommand,      rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "zonesummon",     HandleDebugReachZoneSummonCommand,     rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes}
         };
         static ChatCommandTable debugChunksTaskLogCommandTable =
         {
@@ -1766,6 +1795,175 @@ public:
             "search_outside {}, cell_write_outside {}, now {:.1f} yd",
             player->GetName(), ok ? "ok" : "gap", record.arrived, record.inTask ? 1 : 0, record.movedInTask ? 1 : 0,
             farMoves, searches, writes, yards);
+        return true;
+    }
+
+    // MC23: an event in the queue of the creature fighting the player, run by Creature::Update inside its task, summons
+    // two creatures beside it; each enters the world through Creature::AddToWorld, which calls the zone's script
+    // (OutdoorPvP::OnCreatureCreate) under the script's lock. Reply "REACH zonesummon <name>: ok, ..."
+    static bool HandleDebugReachZoneSummonCommand(ChatHandler* handler, PlayerIdentifier id)
+    {
+        Player* player = id.GetConnectedPlayer();
+        if (!player || !player->IsInWorld())
+        {
+            handler->SendErrorMessage("reach zonesummon: an online player");
+            return false;
+        }
+
+        Creature* creature = player->GetVictim() ? player->GetVictim()->ToCreature() : nullptr;
+        if (!creature)
+            for (Unit* const attacker : player->getAttackers())
+                if (Creature* const attacking = attacker->ToCreature())
+                {
+                    creature = attacking;
+                    break;
+                }
+        if (!creature || !creature->IsInWorld() || creature->GetMap() != player->GetMap())
+        {
+            handler->SendErrorMessage("REACH zonesummon {}: error, no creature fights it", player->GetName());
+            return false;
+        }
+
+        std::uint64_t const raw = player->GetGUID().GetRawValue();
+        ObjectGuid const creatureGuid = creature->GetGUID();
+        {
+            std::lock_guard<std::mutex> const guard(zoneSummonLock);
+            ZoneSummonRecord& record = zoneSummons[raw];
+            record = ZoneSummonRecord();
+            record.creature = creatureGuid;
+        }
+
+        // The event belongs to the creature and goes with it, so it may hold the creature
+        creature->m_Events.AddEventAtOffset(
+            [creature, creatureGuid, raw]()
+            {
+                Map* const map = creature->GetMap();
+                auto const* const task = ChunkPass::TaskOn(*map);
+                std::vector<ObjectGuid> made;
+                for (uint32 index = 0; index < ZoneSummonCount; ++index)
+                {
+                    float const offset = 2.0f * (index + 1);
+                    if (TempSummon* const summon = creature->SummonCreature(
+                            ZoneSummonEntry, creature->GetPositionX() + offset, creature->GetPositionY(),
+                            creature->GetPositionZ(), 0.0f, TEMPSUMMON_TIMED_DESPAWN, 60 * IN_MILLISECONDS))
+                        made.push_back(summon->GetGUID());
+                }
+
+                std::lock_guard<std::mutex> const guard(zoneSummonLock);
+                auto const found = zoneSummons.find(raw);
+                if (found == zoneSummons.end() || found->second.creature != creatureGuid)
+                    return;
+
+                found->second.summons = std::move(made);
+                found->second.ran = true;
+                found->second.inTask = task != nullptr;
+                found->second.phase = task ? task->phase : -1;
+                found->second.slot = task ? task->slot : 0;
+            },
+            Milliseconds(100));
+
+        handler->PSendSysMessage("REACH zonesummon {}: ok, creature {}, zone {}", player->GetName(),
+                                 creatureGuid.GetCounter(), player->GetZoneId());
+        return true;
+    }
+
+    // MC23, the check of zonesummon: ok when its event ran in a task and the script of the player's zone holds each
+    // summoned creature in its store (read under the script's lock); then the creatures are despawned. With gone: ok
+    // when the store holds none of them any more (Creature::RemoveFromWorld took them out under the lock). Reply
+    // "FIXTURE check <name>: ok|gap, ..."
+    static bool HandleDebugReachZoneCheckCommand(ChatHandler* handler, PlayerIdentifier id, Optional<std::string> mode)
+    {
+        Player* player = id.GetConnectedPlayer();
+        if (!player || !player->IsInWorld() || (mode && *mode != "gone"))
+        {
+            handler->SendErrorMessage("reach zonecheck: an online player, then optionally gone");
+            return false;
+        }
+
+        ZoneSummonRecord record;
+        {
+            std::lock_guard<std::mutex> const guard(zoneSummonLock);
+            auto const found = zoneSummons.find(player->GetGUID().GetRawValue());
+            if (found == zoneSummons.end())
+            {
+                handler->SendErrorMessage("REACH zonecheck {}: error, no zonesummon", player->GetName());
+                return false;
+            }
+            record = found->second;
+        }
+
+        OutdoorPvP* const script = sOutdoorPvPMgr->GetOutdoorPvPToZoneId(player->GetZoneId());
+        uint32 held = 0;
+        if (script)
+        {
+            ZoneScriptGuard const scriptGuard(script);
+            for (ObjectGuid const& summon : record.summons)
+                if (script->HoldsScriptCreature(summon.GetCounter()))
+                    ++held;
+        }
+
+        bool const gone = mode.has_value();
+        uint32 const made = static_cast<uint32>(record.summons.size());
+        bool const ok =
+            record.ran && script && made == ZoneSummonCount && (gone ? held == 0 : (record.inTask && held == made));
+        if (!gone)
+            for (ObjectGuid const& summon : record.summons)
+                if (Creature* const creature = player->GetMap()->GetCreature(summon))
+                    creature->DespawnOrUnsummon();
+
+        handler->PSendSysMessage(
+            "FIXTURE check {}: {}, {}, zone {} script {}, summoned {}, held {}, in task {}, phase {}, slot {}",
+            player->GetName(), ok ? "ok" : "gap", gone ? "gone" : "made", player->GetZoneId(), script ? "yes" : "no",
+            made, held, record.inTask ? 1 : 0, record.phase, record.slot);
+        return true;
+    }
+
+    // MC23: the game event is stopped when it runs (world thread) and the count of game events tasks queued for the
+    // serial step is noted, for eventcheck. Reply "REACH eventclear <name>: ok, ..."
+    static bool HandleDebugReachEventClearCommand(ChatHandler* handler, PlayerIdentifier id, uint32 eventId)
+    {
+        Player* player = id.GetConnectedPlayer();
+        if (!player || !player->IsInWorld())
+        {
+            handler->SendErrorMessage("reach eventclear: an online player, then a game event id");
+            return false;
+        }
+
+        bool const wasActive = sGameEventMgr->IsActiveEvent(static_cast<uint16>(eventId));
+        if (wasActive)
+            sGameEventMgr->StopEvent(static_cast<uint16>(eventId), true);
+
+        eventSerialAtClear[player->GetGUID().GetRawValue()] = ChunkPass::EventSerialTotal();
+        handler->PSendSysMessage("REACH eventclear {}: ok, event {} {}", player->GetName(), eventId,
+                                 wasActive ? "stopped" : "not running");
+        return true;
+    }
+
+    // MC23, the check of a SmartScript's game event start (SMART_ACTION_GAME_EVENT_START) in a task: ok when the event
+    // runs and a task queued a game event for the serial step since the player's eventclear. Reply
+    // "FIXTURE check <name>: ok|gap, ..."
+    static bool HandleDebugReachEventCheckCommand(ChatHandler* handler, PlayerIdentifier id, uint32 eventId)
+    {
+        Player* player = id.GetConnectedPlayer();
+        if (!player || !player->IsInWorld())
+        {
+            handler->SendErrorMessage("reach eventcheck: an online player, then a game event id");
+            return false;
+        }
+
+        auto const found = eventSerialAtClear.find(player->GetGUID().GetRawValue());
+        if (found == eventSerialAtClear.end())
+        {
+            handler->SendErrorMessage("REACH eventcheck {}: error, no eventclear", player->GetName());
+            return false;
+        }
+
+        bool const active = sGameEventMgr->IsActiveEvent(static_cast<uint16>(eventId));
+        uint32 const queued = ChunkPass::EventSerialTotal() - found->second;
+        bool const ok = active && queued > 0;
+        handler->PSendSysMessage("FIXTURE check {}: {}, event {} {}, queued for the serial step +{} since clear",
+                                 player->GetName(), ok ? "ok" : "gap", eventId, active ? "running" : "not running",
+                                 queued);
         return true;
     }
 

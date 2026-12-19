@@ -252,6 +252,8 @@ SearchCell CellOf(CellCoord const& cell) { return {static_cast<int>(cell.x_coord
 std::array<std::atomic<uint32>, 3> outsideTotals{};
 // ChunkPass::LookupTotals: the lookups cut and the far finds while signing off, every map
 std::array<std::atomic<uint32>, 2> lookupTotals{};
+// ChunkPass::EventSerialTotal: the game events tasks queued for the serial step, every map
+std::atomic<uint32> eventSerialTotal{0};
 }  // namespace
 
 ChunkPass::RunningTask::RunningTask(ChunkPass& pass, Map const& map, ChunkGrid::Chunk chunk, int phase, uint8 slot)
@@ -444,6 +446,18 @@ void ChunkPass::NoteRelocation(WorldObject const& object, float x, float y)
     ++TaskOn(*object.FindMap())->pass._counts.farRelocation;
     outsideTotals[2].fetch_add(1, std::memory_order_relaxed);
 }
+
+void ChunkPass::NoteEventSerial(Map const& map)
+{
+    RunningTask const* const task = TaskOn(map);
+    if (!task)
+        return;
+
+    ++task->pass._counts.eventSerial;
+    eventSerialTotal.fetch_add(1, std::memory_order_relaxed);
+}
+
+uint32 ChunkPass::EventSerialTotal() { return eventSerialTotal.load(std::memory_order_relaxed); }
 
 std::array<uint32, 3> ChunkPass::OutsideTotals()
 {
@@ -2078,6 +2092,10 @@ void ChunkPass::EndPass(Map const& map)
     LightweightPerf::Row cutTail;
     cutTail.Add(_counts.cutTail);
     LightweightPerf::MergeMapRows(mapId, LightweightPerf::ChunkCutTail, &cutTail, 1);
+    // MC23: the game events the tasks queued for the serial step
+    LightweightPerf::Row eventSerial;
+    eventSerial.Add(_counts.eventSerial);
+    LightweightPerf::MergeMapRows(mapId, LightweightPerf::ChunkEventSerial, &eventSerial, 1);
 
     // MC15b: a burst's pass logs its tasks
     if (_burstLeft)

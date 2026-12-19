@@ -1519,7 +1519,10 @@ void Spell::EffectSendEvent(SpellEffIndex effIndex)
     LOG_DEBUG("spells.aura", "Spell ScriptStart {} for spellid {} in EffectSendEvent ", m_spellInfo->Effects[effIndex].MiscValue, m_spellInfo->Id);
 
     if (ZoneScript* zoneScript = m_caster->GetZoneScript())
+    {
+        ZoneScriptGuard const scriptGuard(zoneScript);  // map-chunks MC23
         zoneScript->ProcessEvent(target, m_spellInfo->Effects[effIndex].MiscValue);
+    }
     else if (InstanceScript* instanceScript = m_caster->GetInstanceScript())    // needed in case Player is the caster
         instanceScript->ProcessEvent(target, m_spellInfo->Effects[effIndex].MiscValue);
 
