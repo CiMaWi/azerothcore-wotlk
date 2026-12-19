@@ -42,6 +42,7 @@
 #include "Pet.h"
 #include "Player.h"
 #include "PoolMgr.h"
+#include "ReachAllowed.h"
 #include "ReachCounter.h"
 #include "StringFormat.h"
 #include "TemporarySummon.h"
@@ -568,35 +569,63 @@ namespace ReachCounter
 void KeepCleanupFar(Map const& map, WorldObject const& subject, WorldObject const& found);
 }
 
-bool ChunkPass::LookupCut(Map const& map, WorldObject const* found)
+namespace
+{
+enum class LookupFate : uint8
+{
+    Whole,
+    CleanupFar,
+    Cut
+};
+
+// LookupCut's decision without its counts; task is set when a task of the map runs on this thread
+LookupFate FateOf(Map const& map, WorldObject const* found, ChunkPass::RunningTask const*& task)
 {
     // Off a subject (the world thread, the map's own timers) a lookup is whole at one flag test
     WorldObject const* const subject = ReachCounter::LookupSubject();
     if (!subject || !found)
-        return false;
+        return LookupFate::Whole;
 
-    RunningTask const* const task = TaskOn(map);
+    task = ChunkPass::TaskOn(map);
     if (!task || subject->FindMap() != &map)
-        return false;
+        return LookupFate::Whole;
 
     // MC.35: a transport is never cut
     if (GameObject const* const gameObject = found->ToGameObject(); gameObject && gameObject->IsTransport())
-        return false;
+        return LookupFate::Whole;
 
     if (!ReachCounter::Far(*subject, *found))
+        return LookupFate::Whole;
+
+    return ReachCounter::lookupWhole ? LookupFate::CleanupFar : LookupFate::Cut;
+}
+}  // namespace
+
+bool ChunkPass::LookupCut(Map const& map, WorldObject const* found)
+{
+    RunningTask const* task = nullptr;
+    LookupFate const fate = FateOf(map, found, task);
+    if (fate == LookupFate::Whole)
         return false;
 
-    if (ReachCounter::lookupWhole)
+    if (fate == LookupFate::CleanupFar)
     {
         ++task->pass._counts.cleanupFar;
         lookupTotals[1].fetch_add(1, std::memory_order_relaxed);
-        ReachCounter::KeepCleanupFar(map, *subject, *found);
+        ReachCounter::KeepCleanupFar(map, *ReachCounter::LookupSubject(), *found);
         return false;
     }
 
     ++task->pass._counts.lookupCut;
     lookupTotals[0].fetch_add(1, std::memory_order_relaxed);
     return true;
+}
+
+// MC28: the checker files a far find's stack only when the lookup is not cut
+bool ReachCounter::LookupIsCut(Map const& map, WorldObject const* found)
+{
+    ChunkPass::RunningTask const* task = nullptr;
+    return FateOf(map, found, task) == LookupFate::Cut;
 }
 
 std::array<uint32, 2> ChunkPass::LookupTotals()
@@ -2658,6 +2687,8 @@ void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
     ChunkPass::MovesAndVisibility(*this, sample, clock);
     // MC17a, the tail's drain: the cell changes noted in the tail and the units the tasks left
     pass.DrainCuts(*this);
+    // MC28: what the phases met far and no drain cut is an unexplained link
+    ReachCounter::RecheckLinks(*this);
     pass.EndPass(*this);
 
     // L6, the recheck pass: every object in the world that no longer needs updates leaves the list (one out of the

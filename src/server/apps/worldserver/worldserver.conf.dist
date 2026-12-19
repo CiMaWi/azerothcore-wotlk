@@ -1387,6 +1387,8 @@ MapUpdate.UnseenCreatureInterval = 1000
 #                     (Performance.Lightweight); ".debug reach callers" lists the code locations
 #                     and writes reach-callers.tsv into the logs folder. ".debug reach cells on"
 #                     also writes the time per search cell to chunk-times.csv (off at start).
+#                     ".debug reach check" lists what a chunk phase still reached beyond the cutoff
+#                     against the table of allowed places and writes reach-check.tsv.
 #                     Reloadable.
 #        Default:     1 - (Enabled)
 #                     0 - (Disabled, a lookup tests one flag)

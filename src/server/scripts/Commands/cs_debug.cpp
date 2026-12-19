@@ -49,6 +49,7 @@
 #include "PoolMgr.h"
 #include "RBAC.h"
 #include "RaceMgr.h"
+#include "ReachAllowed.h"
 #include "ReachCounter.h"
 #include "ScriptMgr.h"
 #include "ScriptedEscortAI.h"
@@ -388,6 +389,7 @@ public:
             { "callers",        HandleDebugReachCallersCommand,        rbac::RBAC_PERM_COMMAND_DEBUG_INFO,     Console::Yes},
             { "cells",          debugReachCellsCommandTable },
             { "census",         debugReachCensusCommandTable },
+            { "check",          HandleDebugReachCheckCommand,          rbac::RBAC_PERM_COMMAND_DEBUG_INFO,     Console::Yes},
             { "creaturecheck",  HandleDebugReachCreatureCheckCommand,  rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "creaturetele",   HandleDebugReachCreatureTeleCommand,   rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "cutcheck",       HandleDebugReachCutCheckCommand,       rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
@@ -405,6 +407,7 @@ public:
             { "objectcheck",    HandleDebugReachObjectCheckCommand,    rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "objectown",      HandleDebugReachObjectOwnCommand,      rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "reset",          HandleDebugReachResetCommand,          rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "seedlink",       HandleDebugReachSeedLinkCommand,       rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "shared",         HandleDebugReachSharedCommand,         rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "shift",          HandleDebugReachShiftCommand,          rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "test",           HandleDebugReachTestCommand,           rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
@@ -1714,6 +1717,117 @@ public:
     {
         for (std::string const& line : ReachCounter::Report(30, sLog->GetLogsDir() + "reach-callers.tsv"))
             handler->SendSysMessage(line);
+        return true;
+    }
+
+    // MC28, the checker: the phases' far reaches under their keys, classified by the table of allowed places
+    // (ReachAllowed.cpp); the whole list goes to logs/reach-check.tsv, the last line counts the unlisted keys
+    static bool HandleDebugReachCheckCommand(ChatHandler* handler)
+    {
+        for (std::string const& line : ReachCounter::CheckReport(sLog->GetLogsDir() + "reach-check.tsv"))
+            handler->SendSysMessage(line);
+        return true;
+    }
+
+    // MC28's seed of an unexplained far link: two summons beside two players at least 12 search cells apart, the
+    // first holding a combo point on the second. Neither moves, so no cell change explains the far link and no drain
+    // cuts it: the next census in a phase notes it and the recheck files unexplained_link:link_combo:creature. Only
+    // at MapUpdate.Chunks 1 (one thread: the far link is a planted hazard). Called again: the link ends, the summons go
+    static bool HandleDebugReachSeedLinkCommand(ChatHandler* handler, uint32 mapId)
+    {
+        // The chunk seeds' trigger creature (ChunkPass.cpp SeedCreature)
+        static constexpr uint32 Trigger = 12999;
+        static constexpr int Cells = 12;
+        static constexpr uint32 Lasts = 10 * MINUTE * IN_MILLISECONDS;
+        static ObjectGuid holder;
+        static ObjectGuid target;
+        static uint32 seededMap = 0;
+        if (!holder.IsEmpty())
+        {
+            if (Map* const map = sMapMgr->FindBaseNonInstanceMap(seededMap))
+            {
+                if (Creature* const first = map->GetCreature(holder))
+                {
+                    first->ClearComboPoints();
+                    first->DespawnOrUnsummon();
+                }
+                if (Creature* const second = map->GetCreature(target))
+                    second->DespawnOrUnsummon();
+            }
+            handler->PSendSysMessage("reach seedlink: map {} cleared", seededMap);
+            holder.Clear();
+            target.Clear();
+            return true;
+        }
+
+        Map* const map = sMapMgr->FindBaseNonInstanceMap(mapId);
+        if (!map || !ReachCounter::CountsMap(map) || sWorld->getIntConfig(CONFIG_MAP_UPDATE_CHUNKS) != 1)
+        {
+            handler->SendErrorMessage("reach seedlink: a continent's map id, at MapUpdate.Chunks 1");
+            return false;
+        }
+
+        auto const cellOf = [](WorldObject const* object)
+        { return Acore::ComputeCellCoord(object->GetPositionX(), object->GetPositionY()); };
+        Player* here = nullptr;
+        Player* there = nullptr;
+        for (auto const& reference : map->GetPlayers())
+        {
+            Player* const player = reference.GetSource();
+            if (!player || !player->IsInWorld() || player->FindMap() != map || !player->IsAlive() ||
+                player->IsInFlight() || player->GetTransport())
+                continue;
+
+            if (!here)
+            {
+                here = player;
+                continue;
+            }
+
+            CellCoord const a = cellOf(here);
+            CellCoord const b = cellOf(player);
+            int const apart = std::max(std::abs(static_cast<int>(a.x_coord) - static_cast<int>(b.x_coord)),
+                                       std::abs(static_cast<int>(a.y_coord) - static_cast<int>(b.y_coord)));
+            if (apart >= Cells)
+            {
+                there = player;
+                break;
+            }
+        }
+
+        if (!there)
+        {
+            handler->SendErrorMessage("reach seedlink: no two players {} cells apart on map {}", Cells, mapId);
+            return false;
+        }
+
+        auto const summon = [map](Player const* player)
+        {
+            return map->SummonCreature(
+                Trigger, Position(player->GetPositionX() + 3.0f, player->GetPositionY(), player->GetPositionZ(), 0.0f),
+                nullptr, Lasts);
+        };
+        TempSummon* const first = summon(here);
+        TempSummon* const second = first ? summon(there) : nullptr;
+        if (!second)
+        {
+            if (first)
+                first->DespawnOrUnsummon();
+            handler->SendErrorMessage("reach seedlink: the summons failed");
+            return false;
+        }
+
+        first->AddComboPoints(second, 1);
+        holder = first->GetGUID();
+        target = second->GetGUID();
+        seededMap = mapId;
+        CellCoord const a = cellOf(first);
+        CellCoord const b = cellOf(second);
+        handler->PSendSysMessage(
+            "reach seedlink map {}: {} (cell {},{}) holds a combo point on {} (cell {},{}), {:.0f} "
+            "yd; expect unexplained_link:link_combo:creature after a census in a phase",
+            mapId, holder.ToString(), a.x_coord, a.y_coord, target.ToString(), b.x_coord, b.y_coord,
+            first->GetExactDist2d(second));
         return true;
     }
 

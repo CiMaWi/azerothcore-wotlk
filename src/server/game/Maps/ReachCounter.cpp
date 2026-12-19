@@ -15,6 +15,8 @@
  * with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "GameObject.h"
+#include "ReachAllowed.h"
 #include "ReachCounter.h"
 
 #include "AbstractFollower.h"
@@ -36,6 +38,7 @@
 #include "MovementGenerator.h"
 #include "Object.h"
 #include "ObjectAccessor.h"
+#include "Pet.h"
 #include "Opcodes.h"
 #include "Player.h"
 #include "ReachTrace.h"
@@ -79,8 +82,9 @@ std::atomic<bool> active{false};
 
 namespace
 {
-// The leaf lookup and the four frames above it: wrappers among them are dropped when the report resolves them
-constexpr std::size_t FrameCount = 5;
+// The leaf lookup and the seven frames above it: wrappers among them are dropped when the report resolves them (MC28:
+// eight, so that a key finds two functions above the lookup's wrappers or a search's grid frames)
+constexpr std::size_t FrameCount = 8;
 constexpr std::size_t TaskHits = 64;
 constexpr std::size_t MaxHits = 4096;
 
@@ -145,8 +149,11 @@ static_assert(LinkFamilyCoreCount <= LinkFamilyMax);
 constexpr std::size_t MaxLinkWalkers = 8;
 
 using Frames = std::array<std::uintptr_t, FrameCount>;
-// Site, frames, opcode (far packets; 0 for lookups)
-using Key = std::tuple<std::size_t, Frames, std::uint32_t>;
+// MC28, a hit's flags: made inside a chunk phase (the checker reads only those); the far find is a transport
+constexpr std::uint8_t HitInPhase = 1;
+constexpr std::uint8_t HitTransport = 2;
+// Site, frames, opcode (far packets; 0 for lookups), flags
+using Key = std::tuple<std::size_t, Frames, std::uint32_t, std::uint8_t>;
 
 // One caller's far hits, with the farthest one as the example
 struct Hit
@@ -161,13 +168,17 @@ struct Hit
     std::uint8_t foundType = 0;
     std::uint32_t subjectEntry = 0;
     std::uint32_t foundEntry = 0;
+    std::uint8_t flags = 0;
+    std::uint64_t firstMs = 0;
 
     void Merge(Hit const& other)
     {
         std::uint64_t const sum = count + other.count;
+        std::uint64_t const first = std::min(firstMs, other.firstMs);
         if (other.maximum > maximum)
             *this = other;
         count = sum;
+        firstMs = first;
     }
 };
 
@@ -182,6 +193,18 @@ struct CellTime
 // Search cells a pass usually touches: reserved once per thread, so the sampled pass rarely rehashes
 constexpr std::size_t CellsReserved = 1024;
 constexpr std::uint32_t LastCell = TOTAL_NUMBER_OF_CELLS_PER_MAP - 1;
+
+// MC28: a far link met inside a phase (the census, the cut's walk), rechecked after the pass's last drain
+struct FarLink
+{
+    std::uint64_t guid = 0;
+    std::uint32_t mapId = 0;
+    std::uint32_t family = 0;
+    std::uint8_t otherType = 0;
+    std::uint32_t otherEntry = 0;
+};
+
+constexpr std::size_t TaskLinks = 128;
 
 std::uint64_t Clock()
 {
@@ -213,6 +236,14 @@ struct Buffer
     std::uint64_t entered = 0;
     std::uint64_t start = 0;
     std::unordered_map<std::uint32_t, CellTime> cells;
+    // MC28: the far links of this task's phases, one per unit and family; the far links of the families the table
+    // allows whole, only counted
+    std::array<FarLink, TaskLinks> farLinks{};
+    std::size_t farLinkCount = 0;
+    std::uint64_t farLinksLost = 0;
+    std::array<std::uint64_t, LinkFamilyMax> allowedFar{};
+    std::array<float, LinkFamilyMax> allowedFarthest{};
+    bool allowedUsed = false;
 };
 
 thread_local Buffer taskBuffer;
@@ -307,6 +338,32 @@ std::mutex cleanupMutex;
 std::vector<CleanupFar> cleanups;
 std::uint64_t cleanupLost = 0;
 
+// MC28: the far links the phases noted, waiting for their map's recheck (the map thread's own wait in its task
+// buffer); the unexplained ones by family and subject type; the far links of the families the table allows whole
+constexpr std::size_t MaxPendingLinks = 4096;
+constexpr std::size_t MaxRecheckUnits = 512;
+
+struct LinkFind
+{
+    std::uint64_t count = 0;
+    std::uint64_t firstMs = 0;
+    float maximum = 0.0f;
+    std::uint32_t mapId = 0;
+    std::uint32_t subjectEntry = 0;
+    std::uint8_t otherType = 0;
+    std::uint32_t otherEntry = 0;
+};
+
+std::mutex linkMutex;
+std::vector<FarLink> pendingLinks;
+std::uint64_t linksLost = 0;
+std::uint64_t linksRechecked = 0;
+std::map<std::pair<std::size_t, std::uint8_t>, LinkFind> linkFinds;
+std::array<std::uint64_t, LinkFamilyMax> allowedLinks{};
+std::array<float, LinkFamilyMax> allowedLinksFarthest{};
+// Per family: 0 not known yet, 1 the table allows it whole, 2 checked
+std::array<std::atomic<std::uint8_t>, LinkFamilyMax> familyState{};
+
 // Module families and walkers: written at module init before the first map update, published by the counts; read
 // by the census and the snapshot
 std::mutex registryMutex;
@@ -356,23 +413,6 @@ struct Frame
     std::string text;
     bool wrapper = false;
 };
-
-// The lookups themselves, the send function and their wrappers: the report names the code above them
-bool IsWrapper(std::string const& function)
-{
-    static constexpr char const* Prefixes[] = {"ReachCounter::", "ObjectAccessor::Get", "ObjectAccessor::Find"};
-    static constexpr char const* Leaves[] = {"Map::GetCreature",         "Map::GetGameObject",
-                                             "Map::GetPet",              "Map::GetCorpse",
-                                             "Map::GetDynamicObject",    "Map::GetTransport",
-                                             "WorldSession::SendPacket", "Player::SendDirectMessage"};
-    for (char const* prefix : Prefixes)
-        if (function.rfind(prefix, 0) == 0)
-            return true;
-    for (char const* leaf : Leaves)
-        if (function == leaf)
-            return true;
-    return false;
-}
 
 class Resolver
 {
@@ -434,7 +474,8 @@ public:
             }
         }
 #endif
-        frame.wrapper = !function.empty() && IsWrapper(function);
+        // The lookups themselves, the send function and their wrappers: the report names the code above them
+        frame.wrapper = !function.empty() && ReachCheck::IsWrapper(function);
         if (function.empty())
             frame.text = Acore::StringFormat("0x{:x}", address);
         else if (where.empty())
@@ -469,7 +510,8 @@ void File(Buffer& task, Hit const& hit)
     for (std::size_t i = 0; i < task.hitCount; ++i)
     {
         Hit& filed = task.hits[i];
-        if (filed.site == hit.site && filed.opcode == hit.opcode && filed.frames == hit.frames)
+        if (filed.site == hit.site && filed.opcode == hit.opcode && filed.flags == hit.flags &&
+            filed.frames == hit.frames)
         {
             filed.Merge(hit);
             return;
@@ -479,6 +521,73 @@ void File(Buffer& task, Hit const& hit)
         task.hits[task.hitCount++] = hit;
     else
         ++task.lost;
+}
+
+std::uint64_t GameMs() { return static_cast<std::uint64_t>(GameTime::GetGameTimeMS().count()); }
+
+// MC28: the table allows the family whole (its far links are only counted); known from its first far link on
+bool FamilyAllowed(std::size_t family)
+{
+    std::uint8_t state = familyState[family].load(std::memory_order_relaxed);
+    if (!state)
+    {
+        char const* const name = LinkFamilyName(family);
+        state =
+            name && ReachCheck::AllowsAll(ReachCheck::Places(), std::string(ReachCheck::KindLink) + ':' + name) ? 1 : 2;
+        familyState[family].store(state, std::memory_order_relaxed);
+    }
+    return state == 1;
+}
+
+// MC28: a far link met inside a phase, by the census or by the cut's walk (one it keeps for the tail), noted for its
+// map's recheck after the pass's last drain; off a phase nothing
+void NoteFarLink(WorldObject const& subject, std::size_t family, WorldObject const& other, float yards)
+{
+    Buffer* const task = currentTask;
+    if (!task || !PhaseOpen() || family >= LinkFamilyMax)
+        return;
+
+    if (FamilyAllowed(family))
+    {
+        ++task->allowedFar[family];
+        task->allowedFarthest[family] = std::max(task->allowedFarthest[family], yards);
+        task->allowedUsed = true;
+        return;
+    }
+
+    std::uint64_t const guid = subject.GetGUID().GetRawValue();
+    for (std::size_t i = 0; i < task->farLinkCount; ++i)
+        if (task->farLinks[i].guid == guid && task->farLinks[i].family == family)
+            return;
+
+    if (task->farLinkCount == TaskLinks)
+    {
+        ++task->farLinksLost;
+        return;
+    }
+
+    task->farLinks[task->farLinkCount++] = {guid, task->mapId, static_cast<std::uint32_t>(family),
+                                            static_cast<std::uint8_t>(other.GetTypeId()), other.GetEntry()};
+}
+
+// A task buffer's far links into the pending list, its allowed families' counts into the totals
+void MergeLinks(Buffer const& buffer)
+{
+    std::lock_guard<std::mutex> guard(linkMutex);
+    linksLost += buffer.farLinksLost;
+    for (std::size_t i = 0; i < buffer.farLinkCount; ++i)
+    {
+        if (pendingLinks.size() < MaxPendingLinks)
+            pendingLinks.push_back(buffer.farLinks[i]);
+        else
+            ++linksLost;
+    }
+    if (buffer.allowedUsed)
+        for (std::size_t family = 0; family < LinkFamilyMax; ++family)
+        {
+            allowedLinks[family] += buffer.allowedFar[family];
+            allowedLinksFarthest[family] = std::max(allowedLinksFarthest[family], buffer.allowedFarthest[family]);
+        }
 }
 
 void CollisionRebuilt() { Shared(SharedCollisionRebuild); }
@@ -655,6 +764,8 @@ static void FileOutside(Map const& map, std::size_t site, ChunkGrid::Span const&
     hit.count = 1;
     hit.maximum = static_cast<float>(beyond);
     hit.mapId = task->mapId;
+    hit.flags = HitInPhase;
+    hit.firstMs = GameMs();
     if (WorldObject const* const subject = currentSubject)
     {
         hit.subjectType = static_cast<std::uint8_t>(subject->GetTypeId());
@@ -751,11 +862,22 @@ void Record(Site site, WorldObject const* found)
         return;
 
     ++task->distant[site];
+    // MC28: a far find the chunk pass cuts gives nothing: counted (count_chunk_lookup_cut), not filed. The leaves that
+    // cut call ChunkPass::LookupCut right after this check (Map.cpp; ObjectAccessor::GetPlayer for a map)
+    bool const cutting = site == SiteCreature || site == SiteGameObject || site == SitePet || site == SiteCorpse ||
+                         site == SitePlayerOnMap;
+    if (cutting && LookupIsCut(*task->map, found))
+        return;
+
     float const dx = found->GetPositionX() - subject->GetPositionX();
     float const dy = found->GetPositionY() - subject->GetPositionY();
     float const squared = dx * dx + dy * dy;
+    GameObject const* const gameObject = found->ToGameObject();
     Hit hit;
     hit.site = site;
+    hit.flags = static_cast<std::uint8_t>((PhaseOpen() ? HitInPhase : 0) |
+                                          (gameObject && gameObject->IsTransport() ? HitTransport : 0));
+    hit.firstMs = GameMs();
 #ifdef _WIN32
     void* raw[FrameCount] = {};
     USHORT const captured = CaptureStackBackTrace(1, static_cast<DWORD>(FrameCount), raw, nullptr);
@@ -837,6 +959,14 @@ bool TaskScope::Begin(Map const* map)
     buffer.linksUsed = false;
     buffer.sampling = false;
     buffer.depth = 0;
+    buffer.farLinkCount = 0;
+    buffer.farLinksLost = 0;
+    if (buffer.allowedUsed)
+    {
+        buffer.allowedFar.fill(0);
+        buffer.allowedFarthest.fill(0.0f);
+        buffer.allowedUsed = false;
+    }
     currentSubject = nullptr;
     currentTask = &buffer;
     return true;
@@ -913,6 +1043,9 @@ void TaskScope::End()
     if (anyShared)
         LightweightPerf::MergeMapRows(buffer.mapId, LightweightPerf::SharedRows, shared.data(), shared.size());
 
+    if (buffer.farLinkCount || buffer.farLinksLost || buffer.allowedUsed)
+        MergeLinks(buffer);
+
     if (!any && !buffer.packets)
         return;
 
@@ -928,7 +1061,7 @@ void TaskScope::End()
     for (std::size_t i = 0; i < buffer.hitCount; ++i)
     {
         Hit const& hit = buffer.hits[i];
-        Key const key(hit.site, hit.frames, hit.opcode);
+        Key const key(hit.site, hit.frames, hit.opcode, hit.flags);
         auto const filed = table.find(key);
         if (filed != table.end())
             filed->second.Merge(hit);
@@ -1166,7 +1299,9 @@ void CountLink(LinkTally& tally, std::size_t family, WorldObject const& subject,
     ++tally.distant[family];
     float const dx = other->GetPositionX() - subject.GetPositionX();
     float const dy = other->GetPositionY() - subject.GetPositionY();
-    tally.farthest[family] = std::max(tally.farthest[family], std::sqrt(dx * dx + dy * dy));
+    float const yards = std::sqrt(dx * dx + dy * dy);
+    tally.farthest[family] = std::max(tally.farthest[family], yards);
+    NoteFarLink(subject, family, *other, yards);
 }
 
 namespace
@@ -1274,6 +1409,7 @@ void Cut(Unit& unit, Map const* map, LinkTally& tally)
         if (!ChunkPass::CutsInTask(*other))
         {
             ++tally.kept;
+            NoteFarLink(unit, family, *other, unit.GetExactDist2d(other));
             return false;
         }
 
@@ -1653,6 +1789,16 @@ void Reset()
         cleanupLost = 0;
     }
 
+    {
+        std::lock_guard<std::mutex> linkGuard(linkMutex);
+        pendingLinks.clear();
+        linksLost = 0;
+        linksRechecked = 0;
+        linkFinds.clear();
+        allowedLinks.fill(0);
+        allowedLinksFarthest.fill(0.0f);
+    }
+
     // chunk-times.csv starts over with the next sampled pass
     std::lock_guard<std::mutex> cellsGuard(cellsMutex);
     cellsFileOpened = false;
@@ -1856,6 +2002,281 @@ std::vector<std::string> Report(std::size_t top, std::string const& tsvPath)
                                             cellPassesWritten, cellClamps,
                                             cellsOn.load(std::memory_order_relaxed) ? "on" : "off"));
     }
+    return lines;
+}
+
+// MC28: after the tail's drain every link a noted cell change made far is cut (by its task's drain, or by the tail's
+// for one kept). A far link a phase met that still stands was made far without a cell change (across the cutoff by a
+// lookup, a spell or the serial step) or the cut missed it: filed as unexplained_link with its family
+void RecheckLinks(Map& map)
+{
+    if (!Enabled() || !CountsMap(&map))
+        return;
+
+    static thread_local std::vector<FarLink> rechecking;
+    rechecking.clear();
+    // The map thread's own tasks (every task at one thread) keep theirs in its task buffer until the pass ends
+    if (Buffer* const task = currentTask; task && task->map == &map)
+    {
+        rechecking.insert(rechecking.end(), task->farLinks.begin(), task->farLinks.begin() + task->farLinkCount);
+        task->farLinkCount = 0;
+    }
+
+    std::uint32_t const mapId = map.GetId();
+    {
+        std::lock_guard<std::mutex> guard(linkMutex);
+        auto const mine = std::stable_partition(pendingLinks.begin(), pendingLinks.end(),
+                                                [mapId](FarLink const& link) { return link.mapId != mapId; });
+        rechecking.insert(rechecking.end(), mine, pendingLinks.end());
+        pendingLinks.erase(mine, pendingLinks.end());
+    }
+
+    if (rechecking.empty())
+        return;
+
+    auto const order = [](FarLink const& a, FarLink const& b)
+    { return a.guid != b.guid ? a.guid < b.guid : a.family < b.family; };
+    std::sort(rechecking.begin(), rechecking.end(), order);
+    rechecking.erase(std::unique(rechecking.begin(), rechecking.end(), [](FarLink const& a, FarLink const& b)
+                                 { return a.guid == b.guid && a.family == b.family; }),
+                     rechecking.end());
+
+    struct Found
+    {
+        FarLink link;
+        std::uint8_t type = 0;
+        std::uint32_t entry = 0;
+        float yards = 0.0f;
+    };
+    std::vector<Found> finds;
+    std::uint64_t lost = 0;
+    std::uint64_t checked = 0;
+    std::size_t units = 0;
+    {
+        // The recheck's own lookups have no subject: whole and uncounted
+        Scope const quiet(nullptr);
+        for (std::size_t first = 0; first < rechecking.size();)
+        {
+            std::size_t last = first + 1;
+            while (last < rechecking.size() && rechecking[last].guid == rechecking[first].guid)
+                ++last;
+
+            if (++units > MaxRecheckUnits)
+            {
+                lost += last - first;
+                first = last;
+                continue;
+            }
+
+            ObjectGuid const guid(rechecking[first].guid);
+            Unit* unit = nullptr;
+            if (guid.IsPlayer())
+                unit = ObjectAccessor::GetPlayer(&map, guid);
+            else if (guid.IsPet())
+                unit = map.GetPet(guid);
+            else
+                unit = map.GetCreature(guid);
+
+            if (unit && unit->IsInWorld() && unit->FindMap() == &map)
+            {
+                LinkTally tally;
+                Census(*unit, LinkAction::Count, tally);
+                checked += last - first;
+                for (std::size_t i = first; i < last; ++i)
+                    if (std::uint32_t const family = rechecking[i].family; tally.distant[family])
+                        finds.push_back({rechecking[i], static_cast<std::uint8_t>(unit->GetTypeId()), unit->GetEntry(),
+                                         tally.farthest[family]});
+            }
+            first = last;
+        }
+    }
+
+    std::uint64_t const now = GameMs();
+    std::lock_guard<std::mutex> guard(linkMutex);
+    linksLost += lost;
+    linksRechecked += checked;
+    for (Found const& found : finds)
+    {
+        LinkFind& filed = linkFinds[std::make_pair(static_cast<std::size_t>(found.link.family), found.type)];
+        if (!filed.count)
+            filed.firstMs = now;
+        if (!filed.count || found.yards > filed.maximum)
+        {
+            filed.maximum = found.yards;
+            filed.mapId = mapId;
+            filed.subjectEntry = found.entry;
+            filed.otherType = found.link.otherType;
+            filed.otherEntry = found.link.otherEntry;
+        }
+        ++filed.count;
+    }
+}
+
+// MC28, ".debug reach check": the phase's uncut far lookups, outside searches and cell writes (the hit table) and the
+// unexplained far links, each under its key, classified by the table of allowed places (ReachAllowed.cpp)
+std::vector<std::string> CheckReport(std::string const& tsvPath)
+{
+    std::vector<Hit> hits;
+    {
+        std::lock_guard<std::mutex> guard(tableMutex);
+        for (auto const& [key, hit] : table)
+            if ((hit.flags & HitInPhase) &&
+                (hit.site < SiteCount || hit.site == SiteCellWrite || hit.site == SiteSearchOutside))
+                hits.push_back(hit);
+    }
+
+    std::map<std::pair<std::size_t, std::uint8_t>, LinkFind> links;
+    std::array<std::uint64_t, LinkFamilyMax> allowed{};
+    std::array<float, LinkFamilyMax> allowedFarthest{};
+    std::uint64_t notRechecked = 0;
+    std::uint64_t rechecked = 0;
+    {
+        std::lock_guard<std::mutex> guard(linkMutex);
+        links = linkFinds;
+        allowed = allowedLinks;
+        allowedFarthest = allowedLinksFarthest;
+        notRechecked = linksLost;
+        rechecked = linksRechecked;
+    }
+
+    struct Row
+    {
+        std::string kind;
+        std::string site;
+        std::uint64_t count = 0;
+        float maximum = 0.0f;
+        std::uint32_t mapId = 0;
+        std::string subject;
+        std::string found;
+        std::uint64_t firstMs = 0;
+    };
+    std::map<std::string, Row> rows;
+    auto const who = [](std::uint8_t type, std::uint32_t entry)
+    { return Acore::StringFormat("{} {}", TypeName(type), entry); };
+    auto const add = [&rows](std::string const& key, std::string_view kind, std::string const& site,
+                             std::uint64_t count, float maximum, std::uint32_t mapId, std::string const& subject,
+                             std::string const& found, std::uint64_t firstMs)
+    {
+        Row& row = rows[key];
+        if (!row.count || maximum > row.maximum)
+        {
+            row.maximum = maximum;
+            row.mapId = mapId;
+            row.subject = subject;
+            row.found = found;
+        }
+        row.firstMs = row.count ? std::min(row.firstMs, firstMs) : firstMs;
+        row.count += count;
+        row.kind = kind;
+        row.site = site;
+    };
+
+    {
+        Resolver resolver;
+        for (Hit const& hit : hits)
+        {
+            std::vector<std::string> functions;
+            for (std::uintptr_t address : hit.frames)
+                if (address)
+                    functions.push_back(ReachCheck::FunctionOf(resolver.Resolve(address).text));
+
+            bool const lookup = hit.site < SiteCount;
+            std::string const site = (hit.flags & HitTransport) ? std::string("transport") : SiteName(hit.site);
+            std::string_view const kind = lookup ? ReachCheck::KindUncut : ReachCheck::KindOutside;
+            add(ReachCheck::Key(kind, site, functions), kind, site, hit.count, hit.maximum, hit.mapId,
+                who(hit.subjectType, hit.subjectEntry), lookup ? who(hit.foundType, hit.foundEntry) : "-", hit.firstMs);
+        }
+    }
+
+    for (auto const& [family, find] : links)
+    {
+        char const* const name = LinkFamilyName(family.first);
+        std::string const site = name ? name : "unknown";
+        add(ReachCheck::Key(ReachCheck::KindLink, site, {TypeName(family.second)}), ReachCheck::KindLink, site,
+            find.count, find.maximum, find.mapId, who(family.second, find.subjectEntry),
+            who(find.otherType, find.otherEntry), find.firstMs);
+    }
+
+    // The families the table allows whole are counted, not rechecked: their key names no subject type
+    for (std::size_t family = 0; family < LinkFamilyMax; ++family)
+        if (char const* const name = LinkFamilyName(family); name && allowed[family])
+            add(ReachCheck::Key(ReachCheck::KindLink, name, {"any"}), ReachCheck::KindLink, name, allowed[family],
+                allowedFarthest[family], 0, "-", "-", 0);
+
+    std::vector<std::pair<std::string, std::uint64_t>> keys;
+    keys.reserve(rows.size());
+    for (auto const& [key, row] : rows)
+        keys.emplace_back(key, row.count);
+    ReachCheck::Table const places = ReachCheck::Places();
+    ReachCheck::Classified const classified = ReachCheck::Classify(places, keys);
+
+    std::vector<std::size_t> ranked(keys.size());
+    for (std::size_t i = 0; i < ranked.size(); ++i)
+        ranked[i] = i;
+    std::sort(ranked.begin(), ranked.end(),
+              [&](std::size_t a, std::size_t b)
+              {
+                  return (classified.match[a] < 0) != (classified.match[b] < 0) ? classified.match[a] < 0
+                                                                                : keys[a].second > keys[b].second;
+              });
+
+    auto const unlisted = static_cast<std::size_t>(std::count(classified.match.begin(), classified.match.end(), -1));
+    auto const unused = static_cast<std::size_t>(std::count(classified.used.begin(), classified.used.end(), 0u));
+    std::vector<std::string> lines;
+    lines.push_back(
+        Acore::StringFormat("reach check: {} unlisted, {} allowed, {} unused of {} entries; far links "
+                            "rechecked {}, not rechecked {}",
+                            unlisted, keys.size() - unlisted, unused, places.size(), rechecked, notRechecked));
+    LOG_INFO("maps", "{}", lines.back());
+
+    std::ofstream tsv(tsvPath, std::ios::trunc);
+    if (tsv)
+        tsv << "count\tverdict\tkey\tkind\tsite\tmap\tmax\tsubject\tfound\tfirst_game_ms\treason\towner\n";
+    constexpr std::size_t Shown = 40;
+    std::size_t shown = 0;
+    for (std::size_t i : ranked)
+    {
+        std::string const& key = keys[i].first;
+        Row const& row = rows[key];
+        int const entry = classified.match[i];
+        // max: yards for a lookup or a link, cells beyond the widened area for an outside search or write
+        std::string const maximum = row.kind == ReachCheck::KindOutside
+                                        ? Acore::StringFormat("{:.0f} cells", row.maximum)
+                                        : Acore::StringFormat("{:.0f} yd", row.maximum);
+        if (tsv)
+            tsv << row.count << '\t' << (entry < 0 ? "UNLISTED" : "ALLOWED") << '\t' << key << '\t' << row.kind << '\t'
+                << row.site << '\t' << row.mapId << '\t' << maximum << '\t' << row.subject << '\t' << row.found << '\t'
+                << row.firstMs << '\t' << (entry < 0 ? "-" : places[entry].reason) << '\t'
+                << (entry < 0 ? "-" : places[entry].owner) << '\n';
+        if (entry < 0)
+            LOG_INFO("maps", "reach check: UNLISTED {} x {} max {} (map {}: {} -> {})", row.count, key, maximum,
+                     row.mapId, row.subject, row.found);
+        if (shown++ >= Shown)
+            continue;
+
+        if (entry < 0)
+            lines.push_back(Acore::StringFormat("UNLISTED {} x {} max {} (map {}: {} -> {})", row.count, key, maximum,
+                                                row.mapId, row.subject, row.found));
+        else
+            lines.push_back(Acore::StringFormat("ALLOWED {} x {}: {} [{}]", row.count, key, places[entry].reason,
+                                                places[entry].owner));
+    }
+
+    for (std::size_t entry = 0; entry < places.size(); ++entry)
+    {
+        if (classified.used[entry])
+            continue;
+
+        if (tsv)
+            tsv << 0 << '\t' << "unused" << '\t' << places[entry].place << ':' << places[entry].function
+                << "\t-\t-\t-\t-\t-\t-\t-\t" << places[entry].reason << '\t' << places[entry].owner << '\n';
+        lines.push_back(
+            Acore::StringFormat("unused {}:{} [{}]", places[entry].place, places[entry].function, places[entry].owner));
+    }
+
+    lines.push_back(tsv ? Acore::StringFormat("reach check: written to {}", tsvPath)
+                        : Acore::StringFormat("reach check: could not write {}", tsvPath));
+    lines.push_back(Acore::StringFormat("reach check: unlisted {}", unlisted));
     return lines;
 }
 }  // namespace ReachCounter
