@@ -347,6 +347,7 @@ public:
             { "faroffer",       HandleDebugReachFarOfferCommand,       rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "escortfail",     HandleDebugReachEscortFailCommand,     rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "offercheck",     HandleDebugReachOfferCheckCommand,     rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "release",        HandleDebugReachReleaseCommand,        rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "eventclear",     HandleDebugReachEventClearCommand,     rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "ground",         HandleDebugReachGroundCommand,         rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "lookups",        HandleDebugReachLookupsCommand,        rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
@@ -2256,6 +2257,31 @@ public:
         }
         handler->PSendSysMessage("REACH offerclear {}: ok", player->GetName());
         return true;
+    }
+
+    // MC20: a dead player releases its spirit at once, as its client's release does (CMSG_REPOP_REQUEST: the corpse
+    // where it lies, the ghost at the graveyard); a test's release in place of a bot's own, which comes at a random
+    // later tick. Reply "REACH release <name>: ok, a ghost, corpse yes|no"
+    static bool HandleDebugReachReleaseCommand(ChatHandler* handler, PlayerIdentifier id)
+    {
+        Player* player = id.GetConnectedPlayer();
+        if (!player || !player->IsInWorld() || player->IsAlive())
+        {
+            handler->SendErrorMessage("reach release: an online dead player");
+            return false;
+        }
+
+        if (!player->HasPlayerFlag(PLAYER_FLAGS_GHOST))
+        {
+            WorldPacket packet(CMSG_REPOP_REQUEST, 1);
+            packet << uint8(0);
+            player->GetSession()->HandleRepopRequestOpcode(packet);
+        }
+
+        bool const ghost = player->HasPlayerFlag(PLAYER_FLAGS_GHOST);
+        handler->PSendSysMessage("REACH release {}: {}, {}, corpse {}", player->GetName(), ghost ? "ok" : "error",
+                                 ghost ? "a ghost" : "not released", player->GetCorpse() ? "yes" : "no");
+        return ghost;
     }
 
     // MC20, an offer the caster makes from its own update (inside its chunk task at MapUpdate.Chunks 1 or more) to a
