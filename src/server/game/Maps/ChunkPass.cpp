@@ -257,6 +257,11 @@ std::array<std::atomic<uint32>, 2> lookupTotals{};
 std::atomic<uint32> eventSerialTotal{0};
 // ChunkPass::FarOfferTotals: the writes to a player out of a task queued for the serial step, and those made in it
 std::array<std::atomic<uint32>, 2> farOfferTotals{};
+// MC29, the writes a serial step found for a player on another map by then: that map may be updating beside it, so
+// the world thread writes them once every map has updated (ChunkCrossMap::RunWrites); the total since the start
+std::mutex crossMapLock;
+std::vector<std::pair<ObjectGuid, std::function<void(Player&)>>> crossMapWrites;
+std::atomic<uint32> crossMapTotal{0};
 
 // MC21, the farsight seed's object: Far Sight's (a DYNAMIC_OBJECT_FARSIGHT_FOCUS) for 30 s
 constexpr uint32 FarsightSeedSpell = 6196;
@@ -520,10 +525,22 @@ void ChunkPass::WritePlayerSerial(Map& map, ObjectGuid player, std::function<voi
     farOfferTotals[0].fetch_add(1, std::memory_order_relaxed);
 
     map.RunSerial(
-        [player, write = std::move(write)]()
+        [player, on = &map, write = std::move(write)]()
         {
-            if (Player* const found = ObjectAccessor::FindPlayer(player))
-                write(*found);
+            Player* const found = ObjectAccessor::FindPlayer(player);
+            if (!found)
+                return;
+
+            // MC29: a player on another map (a summon's target there) is written by the world thread
+            if (found->FindMap() != on)
+            {
+                std::lock_guard<std::mutex> const guard(crossMapLock);
+                crossMapWrites.emplace_back(player, write);
+                crossMapTotal.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+
+            write(*found);
         });
 }
 
@@ -555,6 +572,27 @@ std::array<uint32, 2> ChunkPass::FarOfferTotals()
 {
     return {farOfferTotals[0].load(std::memory_order_relaxed), farOfferTotals[1].load(std::memory_order_relaxed)};
 }
+
+// MC29: declared where they are used alone (MapMgr.cpp, cs_debug.cpp), so ChunkPass.h stays as it is
+namespace ChunkCrossMap
+{
+// On the world thread once every map has updated (MapMgr::Update): the writes WritePlayerSerial handed over
+void RunWrites()
+{
+    std::vector<std::pair<ObjectGuid, std::function<void(Player&)>>> writes;
+    {
+        std::lock_guard<std::mutex> const guard(crossMapLock);
+        writes.swap(crossMapWrites);
+    }
+
+    for (auto const& [guid, write] : writes)
+        if (Player* const found = ObjectAccessor::FindPlayer(guid))
+            write(*found);
+}
+
+// The writes handed over since the start
+uint32 Total() { return crossMapTotal.load(std::memory_order_relaxed); }
+}  // namespace ChunkCrossMap
 
 std::array<uint32, 3> ChunkPass::OutsideTotals()
 {

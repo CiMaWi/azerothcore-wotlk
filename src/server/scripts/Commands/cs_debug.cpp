@@ -61,6 +61,7 @@
 #include "Warden.h"
 #include "WorldPacket.h"
 #include "WorldSession.h"
+#include "WorldState.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -72,6 +73,12 @@
 #include <unordered_map>
 
 using namespace Acore::ChatCommands;
+
+// MC29: defined in ChunkPass.cpp; declared here alone so that ChunkPass.h stays as it is
+namespace ChunkCrossMap
+{
+uint32 Total();
+}
 
 namespace
 {
@@ -135,10 +142,12 @@ constexpr uint32 ZoneSummonCount = 2;
 std::unordered_map<std::uint64_t, uint32> eventSerialAtClear;
 
 // MC20: by the target's raw guid, ChunkPass::FarOfferTotals at its `debug reach offerclear` and what the event of
-// `faroffer` or `escortfail` aimed at it did. The event fills it in on a map thread, so it is locked
+// `faroffer`, `escortfail` or `worldevent` aimed at it did. The event fills it in on a map thread, so it is locked
 struct FarOfferRecord
 {
     std::array<uint32, 2> atClear{};  // the writes queued for the serial step, the far writes made in a task
+    uint32 crossMapAtClear = 0;       // MC29: the writes handed to the world thread (ChunkCrossMap::Total)
+    bool crossMap = false;            // MC29: faroffer's caster and target were on two maps
     bool ran = false;                 // the event ran
     bool inTask = false;              // ... inside a chunk task of its map
     int result = -1;                  // ... and its cast's SpellCastResult (escortfail: 0)
@@ -400,6 +409,7 @@ public:
             { "faroffer",       HandleDebugReachFarOfferCommand,       rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "escortfail",     HandleDebugReachEscortFailCommand,     rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "offercheck",     HandleDebugReachOfferCheckCommand,     rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "worldevent",     HandleDebugReachWorldEventCommand,     rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "release",        HandleDebugReachReleaseCommand,        rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "eventclear",     HandleDebugReachEventClearCommand,     rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "ground",         HandleDebugReachGroundCommand,         rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
@@ -2512,6 +2522,7 @@ public:
             FarOfferRecord& record = farOffers[player->GetGUID().GetRawValue()];
             record = FarOfferRecord();
             record.atClear = ChunkPass::FarOfferTotals();
+            record.crossMapAtClear = ChunkCrossMap::Total();
         }
         handler->PSendSysMessage("REACH offerclear {}: ok", player->GetName());
         return true;
@@ -2545,7 +2556,8 @@ public:
     // MC20, an offer the caster makes from its own update (inside its chunk task at MapUpdate.Chunks 1 or more) to a
     // target on its map: res, Resurrection at the target's corpse (the target a ghost); summon, a summoning portal's
     // summon of the caster's selection, set to the target; summoneffect, that summon's effect handler run for the
-    // target with no target selection (see FarOfferSummon). Reply "REACH faroffer <caster>: ok, .."
+    // target with no target selection (see FarOfferSummon); MC29: summoneffect may aim at a target on another map,
+    // whom the world thread writes (ChunkCrossMap). Reply "REACH faroffer <caster>: ok, .."
     static bool HandleDebugReachFarOfferCommand(ChatHandler* handler, PlayerIdentifier casterId,
                                                 PlayerIdentifier targetId, std::string kind)
     {
@@ -2561,7 +2573,8 @@ public:
             return false;
         }
 
-        if (caster->GetMap() != target->GetMap())
+        bool const crossMap = caster->GetMap() != target->GetMap();
+        if (crossMap && !effect)
         {
             handler->SendErrorMessage("REACH faroffer {}: error, {} is on another map", caster->GetName(),
                                       target->GetName());
@@ -2583,6 +2596,14 @@ public:
 
         ObjectGuid const targetGuid = target->GetGUID();
         std::uint64_t const raw = targetGuid.GetRawValue();
+        if (crossMap)
+        {
+            std::lock_guard<std::mutex> const guard(farOfferLock);
+            auto const found = farOffers.find(raw);
+            if (found != farOffers.end())
+                found->second.crossMap = true;
+        }
+
         // The event belongs to the caster and goes with it, so it may hold the caster
         caster->m_Events.AddEventAtOffset(
             [caster, res, effect, corpseGuid, targetGuid, raw]()
@@ -2625,8 +2646,44 @@ public:
             },
             Milliseconds(1));
 
-        handler->PSendSysMessage("REACH faroffer {}: ok, {} to {} {:.0f} yd away, from the caster's events",
-                                 caster->GetName(), kind, target->GetName(), caster->GetExactDist2d(target));
+        if (crossMap)
+            handler->PSendSysMessage("REACH faroffer {}: ok, {} to {} on map {}, from the caster's events",
+                                     caster->GetName(), kind, target->GetName(), target->GetMapId());
+        else
+            handler->PSendSysMessage("REACH faroffer {}: ok, {} to {} {:.0f} yd away, from the caster's events",
+                                     caster->GetName(), kind, target->GetName(), caster->GetExactDist2d(target));
+        return true;
+    }
+
+    // MC29, a world-state event from inside a chunk task: the player's own event (inside its task at
+    // MapUpdate.Chunks 1 or more) raises the Magtheridon head for the player's team, as the head's object does when a
+    // quest turn-in summons it; its buff walks the players of Outland and of its instances on the world thread. The
+    // event is noted in other's record (offerclear <other> first; offercheck <other> aura reads the buff). The head
+    // stays raised until the server stops. Reply "REACH worldevent <player>: ok, .."
+    static bool HandleDebugReachWorldEventCommand(ChatHandler* handler, PlayerIdentifier id, PlayerIdentifier otherId)
+    {
+        Player* player = id.GetConnectedPlayer();
+        Player* other = otherId.GetConnectedPlayer();
+        if (!player || !other || !player->IsInWorld() || !other->IsInWorld())
+        {
+            handler->SendErrorMessage("reach worldevent: an online player, then an online other");
+            return false;
+        }
+
+        uint32 const team = player->GetTeamId();
+        std::uint64_t const raw = other->GetGUID().GetRawValue();
+        // The event belongs to the player and goes with it, so it may hold the player
+        player->m_Events.AddEventAtOffset(
+            [player, team, raw]()
+            {
+                bool const inTask = ChunkPass::TaskOn(*player->GetMap()) != nullptr;
+                sWorldState->HandleExternalEvent(WORLD_STATE_CUSTOM_EVENT_ON_MAGTHERIDON_HEAD_SPAWN, team);
+                NoteFarOfferEvent(raw, inTask, 0);
+            },
+            Milliseconds(1));
+
+        handler->PSendSysMessage("REACH worldevent {}: ok, the head for team {}, {} {:.0f} yd away, from its events",
+                                 player->GetName(), team, other->GetName(), player->GetExactDist2d(other));
         return true;
     }
 
@@ -2692,11 +2749,13 @@ public:
         Player* player = id.GetConnectedPlayer();
         bool const nearMode = mode == "near";
         bool const failedMode = mode == "failed";
-        if (!player || !player->IsInWorld() || (mode != "alive" && mode != "accept" && !nearMode && !failedMode) ||
+        bool const auraMode = mode == "aura";
+        if (!player || !player->IsInWorld() ||
+            (mode != "alive" && mode != "accept" && !nearMode && !failedMode && !auraMode) ||
             ((nearMode || failedMode) && !first) || (nearMode && !second))
         {
             handler->SendErrorMessage(
-                "reach offercheck: an online player, then alive, accept, near <player> <yd> or failed <quest>");
+                "reach offercheck: an online player, then alive, accept, aura, near <player> <yd> or failed <quest>");
             return false;
         }
 
@@ -2729,9 +2788,20 @@ public:
         else if (mode == "accept")
         {
             bool const pending = player->GetSummonExpireTimer() > GameTime::GetGameTime().count();
-            ok = serial && pending;
-            state = pending ? "summon pending, accepted" : "no summon pending";
+            // MC29: an offer to a target on another map is written by the world thread
+            uint32 const handed = ChunkCrossMap::Total() - record.crossMapAtClear;
+            ok = serial && pending && (!record.crossMap || handed > 0);
+            state = Acore::StringFormat("{}, to the world thread +{}",
+                                        pending ? "summon pending, accepted" : "no summon pending", handed);
             player->SummonIfPossible(true, ObjectGuid::Empty);
+        }
+        else if (auraMode)
+        {
+            // MC29: the buff of the Magtheridon head worldevent raised for the player's team
+            uint32 const buff = player->GetTeamId() == TEAM_ALLIANCE ? SPELL_TROLLBANES_COMMAND : SPELL_NAZGRELS_FAVOR;
+            bool const has = player->HasAura(buff);
+            ok = record.ran && record.inTask && has;
+            state = has ? "the head's buff" : "no head's buff";
         }
         else if (nearMode)
         {
