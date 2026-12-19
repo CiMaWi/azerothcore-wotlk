@@ -2280,9 +2280,13 @@ public:
         group->GroupLoot(&rabbit->loot, rabbit);
         RollSeedRecord record;
         uint32 voters = 0;
+        auto const isNew = [&before](Group::RollSnapshot const& roll)
+        {
+            return std::none_of(before.begin(), before.end(),
+                                [&roll](Group::RollSnapshot const& old) { return old.ItemGuid == roll.ItemGuid; });
+        };
         for (Group::RollSnapshot const& roll : group->GetRollSnapshots())
-            if (roll.ItemId == itemId && std::none_of(before.begin(), before.end(), [&roll](Group::RollSnapshot const& old)
-                                                      { return old.ItemGuid == roll.ItemGuid; }))
+            if (roll.ItemId == itemId && isNew(roll))
             {
                 record.item = roll.ItemGuid;
                 voters = static_cast<uint32>(roll.PlayerVote.size());
