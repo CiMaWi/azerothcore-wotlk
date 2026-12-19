@@ -155,6 +155,19 @@ void LoadSkillDiscoveryTable()
     LOG_INFO("server.loading", " ");
 }
 
+// The skill of the discovering spell's own skill line (0 for a spell outside one, e.g. an item's)
+static uint32 GetDiscoverySkillValue(uint32 spellId, Player* player)
+{
+    SkillLineAbilityMapBounds bounds = sSpellMgr->GetSkillLineAbilityMapBounds(spellId);
+    return bounds.first != bounds.second ? player->GetSkillValue(bounds.first->second->SkillLine) : uint32(0);
+}
+
+// One rule for the check and the pick: the recipe is unknown and the caster's skill reaches it
+static bool CanDiscover(SkillDiscoveryEntry const& entry, uint32 skillValue, Player* player)
+{
+    return entry.reqSkillValue <= skillValue && !player->HasSpell(entry.spellId);
+}
+
 uint32 GetExplicitDiscoverySpell(uint32 spellId, Player* player)
 {
     // explicit discovery spell chances (always success if case exist)
@@ -163,24 +176,19 @@ uint32 GetExplicitDiscoverySpell(uint32 spellId, Player* player)
     if (tab == SkillDiscoveryStore.end())
         return 0;
 
-    SkillLineAbilityMapBounds bounds = sSpellMgr->GetSkillLineAbilityMapBounds(spellId);
-    uint32 skillvalue = bounds.first != bounds.second ? player->GetSkillValue(bounds.first->second->SkillLine) : uint32(0);
+    uint32 skillvalue = GetDiscoverySkillValue(spellId, player);
 
     float full_chance = 0;
     for (SkillDiscoveryList::const_iterator item_iter = tab->second.begin(); item_iter != tab->second.end(); ++item_iter)
-        if (item_iter->reqSkillValue <= skillvalue)
-            if (!player->HasSpell(item_iter->spellId))
-                full_chance += item_iter->chance;
+        if (CanDiscover(*item_iter, skillvalue, player))
+            full_chance += item_iter->chance;
 
     float rate = full_chance / 100.0f;
     float roll = (float)rand_chance() * rate;                      // roll now in range 0..full_chance
 
     for (SkillDiscoveryList::const_iterator item_iter = tab->second.begin(); item_iter != tab->second.end(); ++item_iter)
     {
-        if (item_iter->reqSkillValue > skillvalue)
-            continue;
-
-        if (player->HasSpell(item_iter->spellId))
+        if (!CanDiscover(*item_iter, skillvalue, player))
             continue;
 
         if (item_iter->chance > roll)
@@ -192,14 +200,17 @@ uint32 GetExplicitDiscoverySpell(uint32 spellId, Player* player)
     return 0;
 }
 
+// True when the pool holds no recipe the caster can learn now: unknown ones above its skill do not count, so a cast
+// that can teach nothing is refused before its reagents are taken
 bool HasDiscoveredAllSpells(uint32 spellId, Player* player)
 {
     SkillDiscoveryMap::const_iterator tab = SkillDiscoveryStore.find(int32(spellId));
     if (tab == SkillDiscoveryStore.end())
         return true;
 
+    uint32 skillValue = GetDiscoverySkillValue(spellId, player);
     for (SkillDiscoveryList::const_iterator item_iter = tab->second.begin(); item_iter != tab->second.end(); ++item_iter)
-        if (!player->HasSpell(item_iter->spellId))
+        if (CanDiscover(*item_iter, skillValue, player))
             return false;
 
     return true;
