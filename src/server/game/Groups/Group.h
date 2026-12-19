@@ -318,8 +318,21 @@ public:
     void EndRoll(Loot* loot);
     void RemovePlayerFromRolls(ObjectGuid guid);
 
-    // Snapshot of the active rolls, roll is deleted after a roll finishes. Do not cache the pointers across ticks.
+    // Snapshot of the active rolls. A vote on another thread can finish and delete a roll at any time, so a reader on a
+    // map thread reads GetRollSnapshots() instead of these pointers.
     [[nodiscard]] std::vector<Roll const*> GetRolls() const;
+
+    // A roll's fields copied under the roll lock: readable while another thread finishes and deletes the roll
+    struct RollSnapshot
+    {
+        ObjectGuid ItemGuid;
+        uint32 ItemId = 0;
+        int32 ItemRandomPropId = 0;
+        uint32 ItemRandomSuffix = 0;
+        uint8 RollVoteMask = 0;
+        Roll::PlayerVote PlayerVote;
+    };
+    [[nodiscard]] std::vector<RollSnapshot> GetRollSnapshots() const;
 
     // related to disenchant rolls
     void ResetMaxEnchantingLevel();

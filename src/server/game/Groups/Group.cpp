@@ -1987,6 +1987,18 @@ std::vector<Roll const*> Group::GetRolls() const
     return {RollId.begin(), RollId.end()};
 }
 
+std::vector<Group::RollSnapshot> Group::GetRollSnapshots() const
+{
+    std::lock_guard<std::mutex> const lock(_rollLock);
+    std::vector<RollSnapshot> snapshots;
+    snapshots.reserve(RollId.size());
+    for (Roll const* roll : RollId)
+        snapshots.push_back({roll->itemGUID, roll->itemid, roll->itemRandomPropId, roll->itemRandomSuffix,
+                             roll->rollVoteMask, roll->playerVote});
+
+    return snapshots;
+}
+
 void Group::SendTargetIconList(WorldSession* session)
 {
     if (!session)
