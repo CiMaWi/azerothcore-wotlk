@@ -256,6 +256,44 @@ std::array<std::atomic<uint32>, 2> lookupTotals{};
 std::atomic<uint32> eventSerialTotal{0};
 // ChunkPass::FarOfferTotals: the writes to a player out of a task queued for the serial step, and those made in it
 std::array<std::atomic<uint32>, 2> farOfferTotals{};
+
+// MC21, the farsight seed's object: Far Sight's (a DYNAMIC_OBJECT_FARSIGHT_FOCUS) for 30 s
+constexpr uint32 FarsightSeedSpell = 6196;
+constexpr int32 FarsightSeedMs = 30 * IN_MILLISECONDS;
+constexpr uint8 FarsightSeedWaits = 3;
+
+// MC21: an object whose update reads or writes a far end a task must not touch updates in the serial slice (L1), as
+// a transport does: a far-sight object (it refreshes its caster's view wherever the caster stands); a unit a real
+// client's player looks through or steers (the client moves it, its view is the player's); a companion
+// (SummonProperties MINIPET, MC17b's exempt pair: the escort calf of 46233 stands 544 yd off) beyond the reach of the
+// owner it follows. A bot takes no far viewpoint (Player::SetViewpoint, MC.9) and its far charm is cut (MC17b), so a
+// bot's are left
+bool UpdatesSerial(WorldObject& object)
+{
+    if (DynamicObject const* const dynObject = object.ToDynObject())
+        return dynObject->GetByteValue(DYNAMICOBJECT_BYTES, 0) == DYNAMIC_OBJECT_FARSIGHT_FOCUS;
+
+    Unit* const unit = object.ToUnit();
+    if (!unit)
+        return false;
+
+    if (unit->HasSharedVision())
+        for (Player const* viewer : unit->GetSharedVisionList())
+            if (!viewer->GetSession()->IsHeadless())
+                return true;
+
+    if (unit->isPossessed())
+        if (Player const* charmer = ObjectAccessor::GetPlayer(*unit, unit->GetCharmerGUID()))
+            if (!charmer->GetSession()->IsHeadless())
+                return true;
+
+    TempSummon const* const summon = unit->ToTempSummon();
+    if (!summon || !summon->m_Properties || summon->m_Properties->Type != SUMMON_TYPE_MINIPET)
+        return false;
+
+    Unit const* const owner = summon->GetSummonerUnit();
+    return owner && owner->FindMap() == unit->FindMap() && ReachCounter::Far(*unit, *owner);
+}
 }  // namespace
 
 ChunkPass::RunningTask::RunningTask(ChunkPass& pass, Map const& map, ChunkGrid::Chunk chunk, int phase, uint8 slot)
@@ -837,6 +875,8 @@ bool ChunkPass::ArmSeed(std::string const& kind, uint32 mapId, uint32 gridX, uin
         seedKind = SeedKind::NavShared;
     else if (kind == "lookup")
         seedKind = SeedKind::Lookup;
+    else if (kind == "farsight")
+        seedKind = SeedKind::Farsight;
     else
         return false;
 
@@ -973,6 +1013,11 @@ void ChunkPass::PlantSeed(Map& map, Slice const& slice)
 
         _seed.slot = task->slot;
     }
+    else if (_seed.kind == SeedKind::Farsight)
+    {
+        if (!PlantFarsight(map, slice))
+            return;
+    }
     else
     {
         _seed.queued = PlantSpawn(map, task->chunk, slice);
@@ -1063,6 +1108,50 @@ bool ChunkPass::PlantSpawn(Map& map, ChunkGrid::Chunk chunk, Slice const& slice)
 // The lookup seed (MC16): the spawn seed's creature beyond the reach of the task's first subject and one summoned
 // beside it; the task asks for both by guid as that subject, then for the far one while a sign-off holds the lookups
 // whole. False when no task could plant it
+// MC21: a far-sight object put 2 yd beside the slice's first player, its caster, from inside the task; a later
+// head lists it (AddObject) in the serial slice
+bool ChunkPass::PlantFarsight(Map& map, Slice const& slice)
+{
+    auto const caster = std::find_if(slice.players.begin(), slice.players.end(), [&map](Player* player)
+                                     { return player->IsInWorld() && player->FindMap() == &map; });
+    if (caster == slice.players.end())
+        return false;
+
+    Position const at((*caster)->GetPositionX() + 2.0f, (*caster)->GetPositionY(), (*caster)->GetPositionZ());
+    DynamicObject* const dynObject = new DynamicObject();
+    if (!dynObject->CreateDynamicObject(map.GenerateLowGuid<HighGuid::DynamicObject>(), *caster, FarsightSeedSpell, at,
+                                        0.0f, DYNAMIC_OBJECT_FARSIGHT_FOCUS))
+    {
+        delete dynObject;
+        return false;
+    }
+
+    dynObject->SetDuration(FarsightSeedMs);
+    _seed.spawn = dynObject->GetGUID();
+    return true;
+}
+
+// MC21: "ok" once a tail finds the object in the serial slice (the serial loop updated it there just before), "gap"
+// when it is gone or not there after FarsightSeedWaits tails; empty while it waits. The object is removed with the
+// result
+std::string ChunkPass::FarsightSeedResult(Map& map)
+{
+    DynamicObject* const dynObject = map.GetDynamicObject(_seed.spawn);
+    bool const serial = dynObject && std::find(_serial.begin(), _serial.end(), dynObject) != _serial.end();
+    if (dynObject && !serial && ++_seed.farsightWaits < FarsightSeedWaits)
+        return {};
+
+    if (dynObject)
+        dynObject->Remove();
+
+    return Acore::StringFormat("farsight map {}: {}, planted in phase {} (task {},{}), {} after {} tail(s)",
+                               _seed.mapId, serial ? "ok" : "gap", _seed.phase, _seed.chunk.column, _seed.chunk.row,
+                               !dynObject ? "gone"
+                               : serial   ? "in the serial slice, updated there"
+                                          : "not in the serial slice",
+                               _seed.farsightWaits + 1);
+}
+
 bool ChunkPass::PlantLookup(Map& map, ChunkGrid::Chunk chunk, Slice const& slice)
 {
     if (slice.players.empty() && slice.objects.empty())
@@ -1433,6 +1522,13 @@ void ChunkPass::ReportSeed(Map& map)
         result = ModelSeedResult();
     else if (_seed.kind == SeedKind::FarLink || _seed.kind == SeedKind::FarSearch)
         result = FarSeedResult(map);
+    else if (_seed.kind == SeedKind::Farsight)
+    {
+        // The planting pass's head ran before the object was listed: a later tail reports
+        result = FarsightSeedResult(map);
+        if (result.empty())
+            return;
+    }
     else if (_seed.kind == SeedKind::NavQuery || _seed.kind == SeedKind::NavShared)
     {
         result = NavQuerySeedResult();
@@ -1554,7 +1650,7 @@ void ChunkPass::AddObject(WorldObject* object)
 {
     ++_counts.world;
     GameObject const* gameObject = object->ToGameObject();
-    if (gameObject && gameObject->IsTransport())
+    if ((gameObject && gameObject->IsTransport()) || UpdatesSerial(*object))
     {
         _serial.push_back(object);
         return;

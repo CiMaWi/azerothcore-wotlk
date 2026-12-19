@@ -97,6 +97,7 @@
 #include "WorldState.h"
 #include "WorldStateDefines.h"
 #include "WorldStatePackets.h"
+#include <atomic>
 #include <cmath>
 #include <queue>
 
@@ -13215,7 +13216,15 @@ bool Player::IsAtGroupRewardDistance(WorldObject const* pRewardSource) const
         return false;
     }
 
-    if (pRewardSource->GetMap()->IsDungeon())
+    // MC.36: inside a chunk task a player beyond the reach of the reward source, or off its map, gets nothing, alive or
+    // a ghost whose corpse lies near (R2: it is absent there); the head and the tail reward as before
+    Map const* const rewardMap = pRewardSource->GetMap();
+    if (ChunkPass::TaskOn(*rewardMap) && (FindMap() != rewardMap || ReachCounter::Far(*pRewardSource, *this)))
+    {
+        return false;
+    }
+
+    if (rewardMap->IsDungeon())
     {
         return true;
     }
@@ -13642,6 +13651,19 @@ void Player::SetViewpoint(WorldObject* target, bool apply)
 {
     if (apply)
     {
+        // MC.9: a bot's viewpoint never leaves its reach: a far one would update beside the bot's far view
+        if (GetSession()->IsHeadless() && (target->FindMap() != FindMap() || ReachCounter::Far(*this, *target)))
+        {
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true, std::memory_order_relaxed))
+                LOG_INFO(
+                    "maps",
+                    "Player::SetViewpoint: bot {} kept its own view, a viewpoint {:.0f} yd away is beyond its reach "
+                    "(MC.9; logged once)",
+                    GetName(), GetExactDist2d(target));
+            return;
+        }
+
         LOG_DEBUG("maps", "Player::CreateViewpoint: Player {} create seer {} (TypeId: {}).", GetName(), target->GetEntry(), target->GetTypeId());
 
         if (!AddGuidValue(PLAYER_FARSIGHT, target->GetGUID()))

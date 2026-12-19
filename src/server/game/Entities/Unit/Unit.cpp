@@ -13743,7 +13743,11 @@ void Unit::Kill(Unit* killer, Unit* victim, bool durabilityLoss, WeaponAttackTyp
     if (isRewardAllowed && creature)
     {
         Player* lr = creature->GetLootRecipient();
-        if (lr && lr->IsInMap(creature))
+        // MC21: inside a chunk task a first attacker beyond the reach takes nothing: the tap and the kill go to a near
+        // member of its group (IsAtLootRewardDistance refuses the far ones), else to the killer as for one off the map
+        bool const lrFar =
+            lr && lr->IsInMap(creature) && ChunkPass::TaskOn(*creature->GetMap()) && ReachCounter::Far(*creature, *lr);
+        if (lr && lr->IsInMap(creature) && !lrFar)
             player = creature->GetLootRecipient();
         else if (Group* lrg = creature->GetLootRecipientGroup())
             for (GroupReference* itr = lrg->GetFirstMember(); itr != nullptr; itr = itr->next())
@@ -13751,6 +13755,8 @@ void Unit::Kill(Unit* killer, Unit* victim, bool durabilityLoss, WeaponAttackTyp
                     if (member->IsAtLootRewardDistance(creature))
                     {
                         player = member;
+                        if (lrFar)
+                            creature->SetLootRecipient(member);
                         break;
                     }
     }
@@ -13781,6 +13787,10 @@ void Unit::Kill(Unit* killer, Unit* victim, bool durabilityLoss, WeaponAttackTyp
                 if (group->GetLooterGuid() && group->GetLootMethod() != FREE_FOR_ALL)
                 {
                     looter = ObjectAccessor::FindPlayer(group->GetLooterGuid());
+                    // MC21: a looter beyond the reach inside a chunk task gives way to the kill's player
+                    if (looter && ChunkPass::TaskOn(*creature->GetMap()) &&
+                        (looter->FindMap() != creature->GetMap() || ReachCounter::Far(*creature, *looter)))
+                        looter = player;
                     if (looter)
                     {
                         hasLooterGuid = true;

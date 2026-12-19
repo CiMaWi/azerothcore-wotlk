@@ -163,6 +163,46 @@ void NoteFarOfferEvent(std::uint64_t target, bool inTask, int result)
     record.result = result;
 }
 
+// MC21: by the member's raw guid, what the kill of `debug reach farkill` left it. The kill's event fills it in on a
+// map thread, so it is locked; so are the rewards the hook counts per player once a farkill has run
+struct FarKillRecord
+{
+    bool ran = false;     // the event killed the creature
+    bool inTask = false;  // ... inside a chunk task of its map
+    uint32 rewards = 0;   // the KillRewarder rewards the member got from that kill (xp, reputation, kill credit)
+    bool tap = false;     // the creature's loot recipient after the kill is the member
+    float yards = -1.0f;  // the member's distance to the creature at the command (-1: off its map)
+    std::string killer;   // the killer's name
+};
+
+std::mutex farKillLock;
+std::unordered_map<std::uint64_t, FarKillRecord> farKills;
+std::unordered_map<std::uint64_t, uint32> killRewards;
+std::atomic<bool> killRewardsOn{false};
+
+// MC21, the far-sight objects of `farkill`'s companion verbs: Far Sight's (DYNAMIC_OBJECT_FARSIGHT_FOCUS)
+constexpr uint32 ViewpointSpell = 6196;
+
+// MC21: counts each KillRewarder reward per player once a farkill test has run (one flag read otherwise)
+class debug_kill_reward_playerscript : public PlayerScript
+{
+public:
+    debug_kill_reward_playerscript()
+        : PlayerScript("debug_kill_reward_playerscript", {PLAYERHOOK_ON_REWARD_KILL_REWARDER})
+    {
+    }
+
+    void OnPlayerRewardKillRewarder(Player* player, KillRewarder* /*rewarder*/, bool /*isDungeon*/,
+                                    float& /*rate*/) override
+    {
+        if (!killRewardsOn.load(std::memory_order_relaxed))
+            return;
+
+        std::lock_guard<std::mutex> const guard(farKillLock);
+        ++killRewards[player->GetGUID().GetRawValue()];
+    }
+};
+
 // MC23: the creature fighting the player: its victim, else the first creature attacking it
 Creature* FightingCreature(Player* player)
 {
@@ -362,7 +402,11 @@ public:
             { "zonecheck",      HandleDebugReachZoneCheckCommand,      rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "zonelocks",      HandleDebugReachZoneLocksCommand,      rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "chanlocks",      HandleDebugReachChanLocksCommand,      rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
-            { "zonesummon",     HandleDebugReachZoneSummonCommand,     rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes}
+            { "zonesummon",     HandleDebugReachZoneSummonCommand,     rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "farkill",        HandleDebugReachFarKillCommand,        rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "rewardcheck",    HandleDebugReachRewardCheckCommand,    rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "viewpoint",      HandleDebugReachViewpointCommand,      rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "seedcheck",      HandleDebugReachSeedCheckCommand,      rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes}
         };
         static ChatCommandTable debugChunksTaskLogCommandTable =
         {
@@ -1626,7 +1670,8 @@ public:
     // reach counter counts each once (count_chunk_cell_write_outside, count_chunk_search_outside). "navquery <map>"
     // (MC32) asks the nav query accessor twice in a task: one pointer, the thread's own, not the map's; "navshared
     // <map>" calculates a path made in the head while the accessor hands out the map's own query, which counts each
-    // ask (count_chunk_phase_shared_nav_query): the path's re-take, then one ask
+    // ask (count_chunk_phase_shared_nav_query): the path's re-take, then one ask. "farsight <map>" (MC21) puts a
+    // far-sight object beside a task's first player and reports whether a later head listed it in the serial slice
     static bool HandleDebugChunksSeedCommand(ChatHandler* handler, Optional<std::string> kind, Optional<uint32> mapId,
                                              Optional<uint32> gridX, Optional<uint32> gridY)
     {
@@ -1643,7 +1688,7 @@ public:
             handler->SendSysMessage(
                 "chunks seed: gridload <map> <gridX> <gridY> | script <map> | pool <map> | spawn <map> | "
                 "bones <map> | store <map> | model <map> | farlink <map> | farsearch <map> | navquery <map> | "
-                "navshared <map> | lookup <map> | listlock <map>");
+                "navshared <map> | lookup <map> | farsight <map> | listlock <map>");
             return false;
         }
 
@@ -2506,6 +2551,176 @@ public:
     // clear` (since the start without one). Default: ok when a lookup was cut; none: ok when none was (MapUpdate.Chunks
     // 0). The far finds while signing off are told, not judged: another case's sign-off counts here too. Reply
     // "FIXTURE check <name>: ok|gap, lookup cuts +<n> since clear, cleanup far +<n>"
+    // MC21, a kill a group member makes from its own update (inside its chunk task at MapUpdate.Chunks 1 or more): a
+    // creature of the entry 3 yd from the killer, tapped by first (default: the killer), dies by Unit::Kill in the
+    // killer's event 1 s later. Each member of the killer's group gets a record: the KillRewarder rewards it got
+    // (OnPlayerRewardKillRewarder), whether the creature's tap is its own after the kill, its distance now. Reply
+    // "REACH farkill <killer>: ok, .."
+    static bool HandleDebugReachFarKillCommand(ChatHandler* handler, PlayerIdentifier killerId, uint32 entry,
+                                               Optional<PlayerIdentifier> firstId)
+    {
+        Player* const killer = killerId.GetConnectedPlayer();
+        Player* const first = firstId ? firstId->GetConnectedPlayer() : killer;
+        Group* const group = killer ? killer->GetGroup() : nullptr;
+        if (!killer || !first || !killer->IsInWorld() || !killer->IsAlive() || !group || !first->IsInWorld() ||
+            first->GetMap() != killer->GetMap())
+        {
+            handler->SendErrorMessage(
+                "reach farkill: an online living killer in a group, a creature entry, then "
+                "optionally the first attacker on its map");
+            return false;
+        }
+
+        TempSummon* const creature =
+            killer->SummonCreature(entry, killer->GetPositionX() + 3.0f, killer->GetPositionY(), killer->GetPositionZ(),
+                                   0.0f, TEMPSUMMON_TIMED_DESPAWN, 120 * IN_MILLISECONDS);
+        if (!creature)
+        {
+            handler->SendErrorMessage("REACH farkill {}: error, no creature {}", killer->GetName(), entry);
+            return false;
+        }
+
+        creature->SetLootRecipient(first);
+        creature->LowerPlayerDamageReq(creature->GetMaxHealth());
+        std::vector<std::uint64_t> members;
+        {
+            std::lock_guard<std::mutex> const guard(farKillLock);
+            for (GroupReference* itr = group->GetFirstMember(); itr; itr = itr->next())
+                if (Player* const member = itr->GetSource())
+                {
+                    std::uint64_t const raw = member->GetGUID().GetRawValue();
+                    FarKillRecord& record = farKills[raw];
+                    record = FarKillRecord();
+                    record.killer = killer->GetName();
+                    record.yards = member->GetMap() == creature->GetMap() ? member->GetExactDist2d(creature) : -1.0f;
+                    members.push_back(raw);
+                }
+        }
+        killRewardsOn.store(true, std::memory_order_relaxed);
+
+        ObjectGuid const victimGuid = creature->GetGUID();
+        // The event belongs to the killer and goes with it, so it may hold the killer
+        killer->m_Events.AddEventAtOffset(
+            [killer, victimGuid, members]()
+            {
+                Creature* const victim = killer->GetMap()->GetCreature(victimGuid);
+                if (!victim || !victim->IsAlive() || !killer->IsAlive())
+                    return;
+
+                bool const inTask = ChunkPass::TaskOn(*killer->GetMap()) != nullptr;
+                std::vector<uint32> before;
+                {
+                    std::lock_guard<std::mutex> const guard(farKillLock);
+                    for (std::uint64_t const raw : members)
+                        before.push_back(killRewards[raw]);
+                }
+
+                Unit::Kill(killer, victim);
+                std::uint64_t const tap = victim->GetLootRecipientGUID().GetRawValue();
+                std::lock_guard<std::mutex> const guard(farKillLock);
+                for (std::size_t i = 0; i < members.size(); ++i)
+                {
+                    FarKillRecord& record = farKills[members[i]];
+                    record.ran = true;
+                    record.inTask = inTask;
+                    record.rewards = killRewards[members[i]] - before[i];
+                    record.tap = tap == members[i];
+                }
+            },
+            Milliseconds(1000));
+
+        handler->PSendSysMessage("REACH farkill {}: ok, {} tapped by {}, {} member(s)", killer->GetName(), entry,
+                                 first->GetName(), members.size());
+        return true;
+    }
+
+    // MC21, a member's share of its group's last farkill: got (KillRewarder rewarded it) or none (no reward, and the
+    // creature's tap is not its own). ok also needs the kill run inside a chunk task. Reply "FIXTURE check <name>:
+    // ok|gap, rewards +N, tap own|other, D yd from the kill, by <killer>, event ran yes|no in a task yes|no"
+    static bool HandleDebugReachRewardCheckCommand(ChatHandler* handler, PlayerIdentifier id, std::string mode)
+    {
+        Player* const player = id.GetConnectedPlayer();
+        if (!player || (mode != "got" && mode != "none"))
+        {
+            handler->SendErrorMessage("reach rewardcheck: an online player, then got or none");
+            return false;
+        }
+
+        FarKillRecord record;
+        {
+            std::lock_guard<std::mutex> const guard(farKillLock);
+            auto const found = farKills.find(player->GetGUID().GetRawValue());
+            if (found == farKills.end())
+            {
+                handler->SendErrorMessage("REACH rewardcheck {}: error, no farkill of its group", player->GetName());
+                return false;
+            }
+            record = found->second;
+        }
+
+        bool const share = mode == "got" ? record.rewards > 0 : record.rewards == 0 && !record.tap;
+        bool const ok = share && record.ran && record.inTask;
+        handler->PSendSysMessage(
+            "FIXTURE check {}: {}, rewards +{}, tap {}, {:.0f} yd from the kill, by {}, event ran {} in a task {}",
+            player->GetName(), ok ? "ok" : "gap", record.rewards, record.tap ? "own" : "other", record.yards,
+            record.killer, record.ran ? "yes" : "no", record.inTask ? "yes" : "no");
+        return true;
+    }
+
+    // MC21 (MC.9), a far-sight object yards before the player, its caster, takes the player's view as Far Sight does
+    // (DynamicObject::SetCasterViewpoint) and goes again; taken|kept is the outcome the case expects (kept: the view
+    // stays on the player; the runner fails a reply saying "refused"). A bot keeps its view from one beyond its reach
+    // (533 yd); a real client's player would take it (no client here). Reply "FIXTURE check <name>: ok|gap, viewpoint
+    // taken|kept at D yd"
+    static bool HandleDebugReachViewpointCommand(ChatHandler* handler, PlayerIdentifier id, float yards,
+                                                 std::string expect)
+    {
+        Player* const player = id.GetConnectedPlayer();
+        if (!player || !player->IsInWorld() || (expect != "taken" && expect != "kept"))
+        {
+            handler->SendErrorMessage("reach viewpoint: an online player, yards, then taken or kept");
+            return false;
+        }
+
+        Position const at(player->GetPositionX() + yards * std::cos(player->GetOrientation()),
+                          player->GetPositionY() + yards * std::sin(player->GetOrientation()), player->GetPositionZ());
+        DynamicObject* const dynObject = new DynamicObject();
+        if (!dynObject->CreateDynamicObject(player->GetMap()->GenerateLowGuid<HighGuid::DynamicObject>(), player,
+                                            ViewpointSpell, at, 0.0f, DYNAMIC_OBJECT_FARSIGHT_FOCUS))
+        {
+            delete dynObject;
+            handler->SendErrorMessage("REACH viewpoint {}: error, no far-sight object there", player->GetName());
+            return false;
+        }
+
+        dynObject->SetDuration(5 * IN_MILLISECONDS);
+        dynObject->SetCasterViewpoint(false);
+        bool const taken = player->GetGuidValue(PLAYER_FARSIGHT) == dynObject->GetGUID();
+        float const distance = player->GetExactDist2d(dynObject);
+        dynObject->Remove();
+        bool const ok = taken == (expect == "taken") && player->GetGuidValue(PLAYER_FARSIGHT).IsEmpty();
+        handler->PSendSysMessage("FIXTURE check {}: {}, viewpoint {} at {:.0f} yd", player->GetName(),
+                                 ok ? "ok" : "gap", taken ? "taken" : "kept", distance);
+        return true;
+    }
+
+    // MC21, a seed's last result as a check: ok when it is the kind's ("<kind> map ..: ok, ..") and passed. Reply
+    // "FIXTURE check <name>: ok|gap, <result>"
+    static bool HandleDebugReachSeedCheckCommand(ChatHandler* handler, PlayerIdentifier id, std::string kind)
+    {
+        Player* const player = id.GetConnectedPlayer();
+        if (!player)
+        {
+            handler->SendErrorMessage("reach seedcheck: an online player, then a seed kind");
+            return false;
+        }
+
+        std::string const result = ChunkPass::SeedResult();
+        bool const ok = result.starts_with(kind + " map ") && result.find(": ok, ") != std::string::npos;
+        handler->PSendSysMessage("FIXTURE check {}: {}, {}", player->GetName(), ok ? "ok" : "gap", result);
+        return true;
+    }
+
     static bool HandleDebugReachLookupsCommand(ChatHandler* handler, PlayerIdentifier id, Optional<std::string> mode)
     {
         Player* player = id.GetConnectedPlayer();
@@ -3711,4 +3926,5 @@ public:
 void AddSC_debug_commandscript()
 {
     new debug_commandscript();
+    new debug_kill_reward_playerscript();
 }

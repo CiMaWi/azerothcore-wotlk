@@ -149,6 +149,8 @@ public:
     // the task log begins (MC15b)
     void BeginAssign(uint32 chunks, bool timed, bool recheck);
     void AddPlayer(Player* player);
+    // A transport, and (MC21) what a task must not update beside a far end it reads: a far-sight object, a unit a
+    // real client's player looks through or steers, a companion beyond the reach of its owner, go to the serial slice
     void AddObject(WorldObject* object);
 
     // Phases 0 to 3: task(chunk, slice) runs once for each chunk with a subject, as the RunningTask of the thread that
@@ -543,7 +545,8 @@ private:
         FarSearch,
         NavQuery,
         NavShared,
-        Lookup
+        Lookup,
+        Farsight
     };
 
     // An armed ".debug chunks seed"; phase -1 until a task performs it
@@ -592,6 +595,7 @@ private:
         uint32 cleanupFar = 0;                      // lookup: the sign-off count's rise
         bool tailFound = false;                     // lookup: the tail found the far one, its subject the near one
         bool tailProbed = false;                    // lookup: the tail asked; the next head reports
+        uint8 farsightWaits = 0;                    // farsight: the tails that found the object not yet assigned
     };
 
     static std::size_t IndexOf(ChunkGrid::Chunk chunk)
@@ -643,6 +647,9 @@ private:
     bool LookupSeedFinds(Map& map) const;
     // The next head's ask; then the result is stored, both creatures unsummoned and the seed ended
     void LookupSeedHead(Map& map);
+    // MC21: a far-sight object beside the slice's first player; its result once a head assigned it
+    bool PlantFarsight(Map& map, Slice const& slice);
+    std::string FarsightSeedResult(Map& map);
 
     std::vector<Slice> _slices;
     std::vector<WorldObject*> _serial;
