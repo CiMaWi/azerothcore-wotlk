@@ -310,7 +310,7 @@ void ChanLocksUpdate(Player* player, std::chrono::steady_clock::time_point end)
                 group->SetTargetIcon(static_cast<uint8>(call % TARGETICONCOUNT), me, me);
                 group->SetLooterGuid(me);
                 wrong += group->GetLooterGuid() ? 0 : 1;
-                [[maybe_unused]] std::vector<Roll const*> const rolls = group->GetRolls();
+                [[maybe_unused]] std::vector<Group::RollSnapshot> const rolls = group->GetRollSnapshots();
             }
         }
     overlapped = chanLocksActive.fetch_sub(1) > 1 || overlapped;
@@ -330,6 +330,17 @@ void ChanLocksUpdate(Player* player, std::chrono::steady_clock::time_point end)
     if (more)
         player->m_Events.AddEventAtOffset([player, end]() { ChanLocksUpdate(player, end); }, Milliseconds(1));
 }
+
+// MC34c: `debug reach rollseed`/`rollcheck`. The roll a seed opened on its player's group, by the player's raw guid.
+// Console commands run on the world thread, the only one that reads or writes this map.
+constexpr uint32 RollSeedCreature = 721;  // Rabbit: no loot of its own
+constexpr std::chrono::seconds RollSeedTimer{55};  // a roll gone sooner was closed by votes, not by its 60 s timer
+struct RollSeedRecord
+{
+    ObjectGuid item;
+    std::chrono::steady_clock::time_point seeded;
+};
+std::unordered_map<uint64, RollSeedRecord> rollSeeds;
 }  // namespace
 
 class debug_commandscript : public CommandScript
@@ -402,6 +413,8 @@ public:
             { "zonecheck",      HandleDebugReachZoneCheckCommand,      rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "zonelocks",      HandleDebugReachZoneLocksCommand,      rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "chanlocks",      HandleDebugReachChanLocksCommand,      rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "rollseed",       HandleDebugReachRollSeedCommand,       rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "rollcheck",      HandleDebugReachRollCheckCommand,      rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "zonesummon",     HandleDebugReachZoneSummonCommand,     rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "farkill",        HandleDebugReachFarKillCommand,        rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "rewardcheck",    HandleDebugReachRewardCheckCommand,    rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
@@ -2230,6 +2243,88 @@ public:
 
         handler->PSendSysMessage("REACH chanlocks {}: ok, {} runner(s), {} s", player->GetName(), runners.size(),
                                  ChanLocksSpan.count());
+        return true;
+    }
+
+    // MC34c, a group's roll read by value: a rabbit killed by the player carries one item of the entry, and the
+    // player's group (group loot, uncommon threshold) opens a roll on it for the members at loot distance; the bots'
+    // own loot roll action votes. Reply "REACH rollseed <name>: ok, ..." or "REACH rollseed <name>: none, ..."
+    static bool HandleDebugReachRollSeedCommand(ChatHandler* handler, PlayerIdentifier id, uint32 itemId)
+    {
+        Player* player = id.GetConnectedPlayer();
+        Group* group = player ? player->GetGroup() : nullptr;
+        if (!player || !player->IsInWorld() || !group || !sObjectMgr->GetItemTemplate(itemId))
+        {
+            handler->SendErrorMessage("reach rollseed: an online grouped player, then an item entry");
+            return false;
+        }
+
+        TempSummon* const rabbit = player->SummonCreature(RollSeedCreature, player->GetPositionX() + 2.0f,
+                                                          player->GetPositionY(), player->GetPositionZ(), 0.0f,
+                                                          TEMPSUMMON_TIMED_DESPAWN, 120000);
+        if (!rabbit)
+        {
+            handler->SendErrorMessage("reach rollseed: no rabbit");
+            return false;
+        }
+
+        Unit::Kill(player, rabbit);
+        group->SetLootMethod(GROUP_LOOT);
+        group->SetLootThreshold(ITEM_QUALITY_UNCOMMON);
+        rabbit->loot.clear();
+        rabbit->loot.loot_type = LOOT_CORPSE;
+        rabbit->loot.sourceWorldObjectGUID = rabbit->GetGUID();
+        rabbit->loot.AddItem(LootStoreItem(itemId, 0, 100.0f, false, LOOT_MODE_DEFAULT, 0, 1, 1));
+
+        std::vector<Group::RollSnapshot> const before = group->GetRollSnapshots();
+        group->GroupLoot(&rabbit->loot, rabbit);
+        RollSeedRecord record;
+        uint32 voters = 0;
+        for (Group::RollSnapshot const& roll : group->GetRollSnapshots())
+            if (roll.ItemId == itemId && std::none_of(before.begin(), before.end(), [&roll](Group::RollSnapshot const& old)
+                                                      { return old.ItemGuid == roll.ItemGuid; }))
+            {
+                record.item = roll.ItemGuid;
+                voters = static_cast<uint32>(roll.PlayerVote.size());
+            }
+
+        record.seeded = std::chrono::steady_clock::now();
+        rollSeeds[player->GetGUID().GetRawValue()] = record;
+        handler->PSendSysMessage("REACH rollseed {}: {}, item {}, {} voter(s)", player->GetName(),
+                                 record.item ? "ok" : "none", itemId, voters);
+        return true;
+    }
+
+    // MC34c: ok when the seeded roll is gone from the group's rolls before its 60 s timer, so every voter voted; gap
+    // while it is open (the votes still missing are told) or when no roll was seeded. Reply "FIXTURE check <name>: ..."
+    static bool HandleDebugReachRollCheckCommand(ChatHandler* handler, PlayerIdentifier id)
+    {
+        Player* player = id.GetConnectedPlayer();
+        if (!player || !player->IsInWorld())
+        {
+            handler->SendErrorMessage("reach rollcheck: an online player");
+            return false;
+        }
+
+        auto const found = rollSeeds.find(player->GetGUID().GetRawValue());
+        RollSeedRecord const record = found != rollSeeds.end() ? found->second : RollSeedRecord();
+        bool open = false;
+        uint32 missing = 0;
+        if (Group* const group = player->GetGroup())
+            for (Group::RollSnapshot const& roll : group->GetRollSnapshots())
+                if (record.item && roll.ItemGuid == record.item)
+                {
+                    open = true;
+                    for (auto const& [voter, vote] : roll.PlayerVote)
+                        missing += vote == NOT_EMITED_YET ? 1 : 0;
+                }
+
+        auto const after =
+            std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - record.seeded);
+        bool const ok = record.item && !open && after < RollSeedTimer;
+        handler->PSendSysMessage("FIXTURE check {}: {}, {}, after {} s, votes missing {}", player->GetName(),
+                                 ok ? "ok" : "gap", !record.item ? "unseeded" : open ? "open" : "closed",
+                                 record.item ? after.count() : 0, missing);
         return true;
     }
 

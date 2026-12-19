@@ -318,11 +318,8 @@ public:
     void EndRoll(Loot* loot);
     void RemovePlayerFromRolls(ObjectGuid guid);
 
-    // Snapshot of the active rolls. A vote on another thread can finish and delete a roll at any time, so a reader on a
-    // map thread reads GetRollSnapshots() instead of these pointers.
-    [[nodiscard]] std::vector<Roll const*> GetRolls() const;
-
-    // A roll's fields copied under the roll lock: readable while another thread finishes and deletes the roll
+    // A roll's fields copied under the roll lock: readable while another thread finishes and deletes the roll. The
+    // group hands out no Roll pointers (MC34c): a vote on another thread can delete a roll at any time.
     struct RollSnapshot
     {
         ObjectGuid ItemGuid;
@@ -330,6 +327,8 @@ public:
         int32 ItemRandomPropId = 0;
         uint32 ItemRandomSuffix = 0;
         uint8 RollVoteMask = 0;
+        // CountRollVote's own test: the roll is valid and its loot, if it has one, still holds items
+        bool Countable = false;
         Roll::PlayerVote PlayerVote;
     };
     [[nodiscard]] std::vector<RollSnapshot> GetRollSnapshots() const;

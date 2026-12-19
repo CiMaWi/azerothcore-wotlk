@@ -1981,20 +1981,18 @@ ObjectGuid Group::GetTargetIcon(uint8 id) const
     return m_targetIcons[id];
 }
 
-std::vector<Roll const*> Group::GetRolls() const
-{
-    std::lock_guard<std::mutex> const lock(_rollLock);
-    return {RollId.begin(), RollId.end()};
-}
-
 std::vector<Group::RollSnapshot> Group::GetRollSnapshots() const
 {
     std::lock_guard<std::mutex> const lock(_rollLock);
     std::vector<RollSnapshot> snapshots;
     snapshots.reserve(RollId.size());
-    for (Roll const* roll : RollId)
+    for (Roll* roll : RollId)
+    {
+        Loot const* loot = roll->getLoot();
+        bool const countable = roll->isValid() && !(loot && loot->items.empty());
         snapshots.push_back({roll->itemGUID, roll->itemid, roll->itemRandomPropId, roll->itemRandomSuffix,
-                             roll->rollVoteMask, roll->playerVote});
+                             roll->rollVoteMask, countable, roll->playerVote});
+    }
 
     return snapshots;
 }
