@@ -511,6 +511,10 @@ bool Far(WorldObject const& subject, WorldObject const& other)
 // A chunk phase's task runs on this thread (PhaseScope)
 thread_local bool phaseOpen = false;
 
+// MC16: the innermost Scope's subject, and the sign-off depth (LookupWhole)
+thread_local WorldObject const* lookupSubject = nullptr;
+thread_local std::uint32_t lookupWhole = 0;
+
 bool PhaseScope::Enter()
 {
     bool const previous = phaseOpen;

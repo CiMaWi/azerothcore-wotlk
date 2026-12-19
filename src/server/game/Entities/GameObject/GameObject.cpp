@@ -30,6 +30,7 @@
 #include "ObjectMgr.h"
 #include "OutdoorPvPMgr.h"
 #include "PoolMgr.h"
+#include "ReachCounter.h"
 #include "ReputationMgr.h"
 #include "ScriptMgr.h"
 #include "Spell.h"
@@ -194,6 +195,8 @@ void GameObject::RemoveFromOwner()
     if (!ownerGUID)
         return;
 
+    // MC16: the object signs off at its owner, near or far (ReachCounter::LookupWhole)
+    ReachCounter::LookupWhole const whole;
     if (Unit* owner = ObjectAccessor::GetUnit(*this, ownerGUID))
     {
         owner->RemoveGameObject(this, false);

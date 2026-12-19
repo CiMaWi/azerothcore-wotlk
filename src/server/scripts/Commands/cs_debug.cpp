@@ -80,6 +80,26 @@ struct CreatureTeleRecord
 
 std::mutex creatureTeleLock;
 std::unordered_map<std::uint64_t, CreatureTeleRecord> creatureTeles;
+
+// MC16: what `debug reach objectown` started, by the player's raw guid, for `debug reach objectcheck`. The creature's
+// event fills it in on a map thread, so it is locked
+struct ObjectOwnRecord
+{
+    ObjectGuid creature;
+    ObjectGuid object;               // the game object the creature owns, placed beyond its reach
+    std::array<uint32, 2> before{};  // ChunkPass::LookupTotals before the despawn
+    bool ran = false;                // the event ran
+    bool inTask = false;             // ... inside a chunk task of the creature's map
+};
+
+std::mutex objectOwnLock;
+std::unordered_map<std::uint64_t, ObjectOwnRecord> objectOwns;
+
+// MC16: ChunkPass::LookupTotals at the player's last `debug reach cutcheck <player> clear` (world thread only)
+std::unordered_map<std::uint64_t, std::array<uint32, 2>> lookupsAtClear;
+
+// MC16, objectown's game object: a scriptless spell focus (a forge), no encounter object
+constexpr uint32 ObjectOwnEntry = 1685;
 }  // namespace
 
 class debug_commandscript : public CommandScript
@@ -133,6 +153,9 @@ public:
             { "dot",            HandleDebugReachDotCommand,            rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "duel",           HandleDebugReachDuelCommand,           rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "ground",         HandleDebugReachGroundCommand,         rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "lookups",        HandleDebugReachLookupsCommand,        rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "objectcheck",    HandleDebugReachObjectCheckCommand,    rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "objectown",      HandleDebugReachObjectOwnCommand,      rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "reset",          HandleDebugReachResetCommand,          rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "shared",         HandleDebugReachSharedCommand,         rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "shift",          HandleDebugReachShiftCommand,          rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
@@ -1419,7 +1442,7 @@ public:
             handler->SendSysMessage(
                 "chunks seed: gridload <map> <gridX> <gridY> | script <map> | pool <map> | spawn <map> | "
                 "bones <map> | store <map> | model <map> | farlink <map> | farsearch <map> | navquery <map> | "
-                "navshared <map> | listlock <map>");
+                "navshared <map> | lookup <map> | listlock <map>");
             return false;
         }
 
@@ -1746,6 +1769,138 @@ public:
         return true;
     }
 
+    // MC16, the lookups by id a chunk task's subject made of an object beyond its reach (cut: they found nothing) and
+    // the far finds while an object signed off (found), on every map, since the player's last `cutcheck <player>
+    // clear` (since the start without one). Default: ok when a lookup was cut; none: ok when none was (MapUpdate.Chunks
+    // 0). The far finds while signing off are told, not judged: another case's sign-off counts here too. Reply
+    // "FIXTURE check <name>: ok|gap, lookup cuts +<n> since clear, cleanup far +<n>"
+    static bool HandleDebugReachLookupsCommand(ChatHandler* handler, PlayerIdentifier id, Optional<std::string> mode)
+    {
+        Player* player = id.GetConnectedPlayer();
+        if (!player || !player->IsInWorld() || (mode && *mode != "none"))
+        {
+            handler->SendErrorMessage("reach lookups: an online player, then optionally none");
+            return false;
+        }
+
+        std::array<uint32, 2> const now = ChunkPass::LookupTotals();
+        std::array<uint32, 2> earlier{};
+        if (auto const found = lookupsAtClear.find(player->GetGUID().GetRawValue()); found != lookupsAtClear.end())
+            earlier = found->second;
+        uint32 const cuts = now[0] - earlier[0];
+        uint32 const cleanupFar = now[1] - earlier[1];
+        bool const ok = mode ? !cuts : cuts > 0;
+        handler->PSendSysMessage("FIXTURE check {}: {}, lookup cuts +{} since clear, cleanup far +{}",
+                                 player->GetName(), ok ? "ok" : "gap", cuts, cleanupFar);
+        return true;
+    }
+
+    // MC16, a test's despawn of a creature that owns a game object beyond its reach: a creature of the entry (default
+    // the chunk seeds' 12999), summoned 3 yd beside the player for 60 s, summons here (the world thread) a scriptless
+    // spell focus (ObjectOwnEntry) 650 yd away, its own (Unit::AddGameObject); an event in the creature's own queue,
+    // run by Creature::Update in its task, despawns it, and its sign-off deletes the far object it owns by guid
+    // (Unit::RemoveAllGameObjects) under the removal guard (count_chunk_cleanup_far +1 in a task). Its own creature,
+    // so bots side by side never share one. Reply "REACH objectown <name>: ok, object far <yd> yd"
+    static bool HandleDebugReachObjectOwnCommand(ChatHandler* handler, PlayerIdentifier id, Optional<uint32> entry)
+    {
+        Player* player = id.GetConnectedPlayer();
+        if (!player || !player->IsInWorld())
+        {
+            handler->SendErrorMessage("reach objectown: an online player, then optionally a creature entry");
+            return false;
+        }
+
+        Creature* const creature =
+            player->SummonCreature(entry.value_or(12999), player->GetPositionX() + 3.0f, player->GetPositionY(),
+                                   player->GetPositionZ(), 0.0f, TEMPSUMMON_TIMED_DESPAWN, 60 * IN_MILLISECONDS);
+        if (!creature)
+        {
+            handler->SendErrorMessage("REACH objectown {}: error, no creature", player->GetName());
+            return false;
+        }
+
+        // 650 yd towards the map's middle: beyond the reach (8 search cells, 533 yd)
+        float const x = creature->GetPositionX() + (creature->GetPositionX() > 0.0f ? -650.0f : 650.0f);
+        float const y = creature->GetPositionY();
+        float z = creature->GetMap()->GetHeight(creature->GetPhaseMask(), x, y, MAX_HEIGHT);
+        if (z <= INVALID_HEIGHT)
+            z = creature->GetPositionZ();
+
+        GameObject* const object =
+            creature->SummonGameObject(ObjectOwnEntry, x, y, z, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, false);
+        if (!object)
+        {
+            handler->SendErrorMessage("REACH objectown {}: error, no object", player->GetName());
+            return false;
+        }
+
+        std::uint64_t const raw = player->GetGUID().GetRawValue();
+        ObjectGuid const creatureGuid = creature->GetGUID();
+        {
+            std::lock_guard<std::mutex> const guard(objectOwnLock);
+            ObjectOwnRecord& record = objectOwns[raw];
+            record = ObjectOwnRecord();
+            record.creature = creatureGuid;
+            record.object = object->GetGUID();
+        }
+
+        // The event belongs to the creature and goes with it, so it may hold the creature
+        creature->m_Events.AddEventAtOffset(
+            [creature, creatureGuid, raw]()
+            {
+                std::array<uint32, 2> const before = ChunkPass::LookupTotals();
+                bool const inTask = ChunkPass::TaskOn(*creature->GetMap()) != nullptr;
+                {
+                    std::lock_guard<std::mutex> const guard(objectOwnLock);
+                    auto const found = objectOwns.find(raw);
+                    if (found == objectOwns.end() || found->second.creature != creatureGuid)
+                        return;
+
+                    found->second.before = before;
+                    found->second.ran = true;
+                    found->second.inTask = inTask;
+                }
+                creature->DespawnOrUnsummon();
+            },
+            Milliseconds(100));
+
+        handler->PSendSysMessage("REACH objectown {}: ok, object far {:.0f} yd", player->GetName(),
+                                 creature->GetExactDist2d(object));
+        return true;
+    }
+
+    // MC16, the check of objectown: ok when its event ran and the far object is gone from the map. Reply "FIXTURE check
+    // <name>: ok|gap, object gone <0|1>, in task <0|1>, cleanup far +<n>" (the far finds while signing off since the
+    // despawn, on every map: 1 when it ran in a task, MapUpdate.Chunks >= 1, and no other sign-off found a far one)
+    static bool HandleDebugReachObjectCheckCommand(ChatHandler* handler, PlayerIdentifier id)
+    {
+        Player* player = id.GetConnectedPlayer();
+        if (!player || !player->IsInWorld())
+        {
+            handler->SendErrorMessage("reach objectcheck: an online player");
+            return false;
+        }
+
+        ObjectOwnRecord record;
+        {
+            std::lock_guard<std::mutex> const guard(objectOwnLock);
+            auto const found = objectOwns.find(player->GetGUID().GetRawValue());
+            if (found == objectOwns.end())
+            {
+                handler->SendErrorMessage("REACH objectcheck {}: error, no objectown", player->GetName());
+                return false;
+            }
+            record = found->second;
+        }
+
+        bool const gone = !player->GetMap()->GetGameObject(record.object);
+        uint32 const cleanupFar = record.ran ? ChunkPass::LookupTotals()[1] - record.before[1] : 0;
+        bool const ok = record.ran && gone;
+        handler->PSendSysMessage("FIXTURE check {}: {}, object gone {}, in task {}, cleanup far +{}", player->GetName(),
+                                 ok ? "ok" : "gap", gone ? 1 : 0, record.inTask ? 1 : 0, cleanupFar);
+        return true;
+    }
+
     // MC17a, a test's check of the cut: the player's far links of the families the cut ends (the census) and the
     // cuts naming it since the start. cut: ok when none is far and a cut names it; kept: ok when none is far and no
     // cut names it; far: ok when none is far (a follower's own trip may end its follow before a cut). MC17b: held is
@@ -1793,6 +1948,7 @@ public:
         if (mode == "clear")
         {
             setAside[raw] = cuts;
+            lookupsAtClear[raw] = ChunkPass::LookupTotals();
             handler->PSendSysMessage("REACH cutcheck {}: ok, {} earlier cuts set aside", player->GetName(),
                                      cuts.size());
             return true;
@@ -2006,12 +2162,13 @@ public:
 
     // MC18, a test's check that a damage over time on a far target still ticks: ok when the player holds the spell's
     // aura of another caster, that caster is out of reach (ReachCounter::Far) and a periodic effect of it has ticked at
-    // least min times. Reply "FIXTURE check <name>: ok|gap, aura <spell> 0|1, ticks <n>, caster <name|none> <yd> yd,
-    // far 0|1, hp <hp>/<max>"
-    static bool HandleDebugReachTicksCommand(ChatHandler* handler, PlayerIdentifier id, uint32 spellId, uint32 min)
+    // least min times; MC16, near: the caster within reach instead (a control). Reply "FIXTURE check <name>: ok|gap,
+    // aura <spell> 0|1, ticks <n>, caster <name|none> <yd> yd, far 0|1, hp <hp>/<max>"
+    static bool HandleDebugReachTicksCommand(ChatHandler* handler, PlayerIdentifier id, uint32 spellId, uint32 min,
+                                             Optional<std::string> mode)
     {
         Player* player = id.GetConnectedPlayer();
-        if (!player || !player->IsInWorld())
+        if (!player || !player->IsInWorld() || (mode && *mode != "near"))
         {
             handler->SendErrorMessage("reach ticks: an online player, a spell id and a tick count");
             return false;
@@ -2034,7 +2191,7 @@ public:
         }
 
         bool const isFar = caster && ReachCounter::Far(*player, *caster);
-        bool const ok = found && isFar && ticks >= min;
+        bool const ok = found && (mode ? caster && !isFar : isFar) && ticks >= min;
         handler->PSendSysMessage("FIXTURE check {}: {}, aura {} {}, ticks {}, caster {} {:.0f} yd, far {}, hp {}/{}",
                                  player->GetName(), ok ? "ok" : "gap", spellId, found ? 1 : 0, ticks,
                                  caster ? caster->GetName() : "none", caster ? player->GetExactDist2d(caster) : 0.0f,

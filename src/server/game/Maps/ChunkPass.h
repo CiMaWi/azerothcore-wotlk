@@ -222,6 +222,15 @@ public:
     // The cell writes and grid searches outside the widened area and the far relocations counted since the start,
     // on every map, in this order (a test verb reads them before and after its move)
     static std::array<uint32, 3> OutsideTotals();
+    // MC16, a lookup by id (Map::GetCreature, GetGameObject, GetPet, GetCorpse, ObjectAccessor::GetPlayer on the map,
+    // the spawn-id lookups) that found found: true, so the lookup gives nothing, when a task of the map runs on this
+    // thread, its subject (ReachCounter::LookupSubject) stands on the map and found lies beyond the subject's reach
+    // (ReachCounter::Far) and is no transport (MC.35); counted (count_chunk_lookup_cut). While an object signs off
+    // (ReachCounter::LookupWhole) it is false and such a far find is counted (count_chunk_cleanup_far, expected 0).
+    // The head, the tail, the world thread and the maps updated whole find everything
+    static bool LookupCut(Map const& map, WorldObject const* found);
+    // The lookup cuts and the far finds while signing off counted since the start, on every map, in this order
+    static std::array<uint32, 2> LookupTotals();
     // The farlink seed's write, defined in Map.cpp beside the checked AddToGrid it calls
     static void LinkSeedFar(Map& map, Creature* creature, int cellX, int cellY);
     // MC12g, the tail's start: the models the tasks released are freed (no task runs, so no ray holds one)
@@ -447,6 +456,8 @@ private:
         TaskCount cellWriteOutside;              // cells written outside the task's widened area (MC12h)
         TaskCount searchOutside;                 // grid searches reading cells outside it (MC12h)
         TaskCount farRelocation;                 // relocations in a task beyond the reach (MC19, expected 0)
+        TaskCount lookupCut;                     // lookups by id in a task that found a far one: nothing (MC16)
+        TaskCount cleanupFar;                    // ... made while signing off: found (MC16, expected 0)
         TaskCount navQueryMade;                  // Detour queries made for a thread in a task (MC32)
         TaskCount phaseSharedNavQuery;           // the map's own query handed out in a task (MC32, expected 0)
         std::array<TaskCount, BotSharedRows> botShared{};  // the bot module's structures written in a task (MC14)
@@ -510,7 +521,8 @@ private:
         FarLink,
         FarSearch,
         NavQuery,
-        NavShared
+        NavShared,
+        Lookup
     };
 
     // An armed ".debug chunks seed"; phase -1 until a task performs it
@@ -551,6 +563,14 @@ private:
         bool pathRan = false;                       // navshared: the path was calculated
         uint32 sharedByPath = 0;                    // navshared: the shared count's rise in the calculation
         uint32 sharedByAsk = 0;                     // navshared: ... in the one ask
+        ObjectGuid nearSpawn;                       // lookup: the creature summoned beside the task's subject
+        bool nearFound = false;                     // lookup: the task's subject found it by guid
+        bool farFound = false;                      // lookup: ... the spawn seed's creature, beyond its reach
+        bool farWhole = false;                      // lookup: ... that one while a sign-off held the lookups whole
+        uint32 lookupCuts = 0;                      // lookup: the cut count's rise in the task's three asks
+        uint32 cleanupFar = 0;                      // lookup: the sign-off count's rise
+        bool tailFound = false;                     // lookup: the tail found the far one, its subject the near one
+        bool tailProbed = false;                    // lookup: the tail asked; the next head reports
     };
 
     static std::size_t IndexOf(ChunkGrid::Chunk chunk)
@@ -597,6 +617,11 @@ private:
     std::string FarSeedResult(Map& map) const;
     bool PlantNavQuery(Map& map, Slice const& slice);
     std::string NavQuerySeedResult() const;
+    bool PlantLookup(Map& map, ChunkGrid::Chunk chunk, Slice const& slice);
+    // The lookup seed's asks outside a task, its subject the near creature: whether the far one is found
+    bool LookupSeedFinds(Map& map) const;
+    // The next head's ask; then the result is stored, both creatures unsummoned and the seed ended
+    void LookupSeedHead(Map& map);
 
     std::vector<Slice> _slices;
     std::vector<WorldObject*> _serial;

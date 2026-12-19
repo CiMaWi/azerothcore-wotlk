@@ -56,6 +56,7 @@
 #include "PetAI.h"
 #include "PetPackets.h"
 #include "Player.h"
+#include "ReachCounter.h"
 #include "ReachTrace.h"
 #include "ReputationMgr.h"
 #include "ScriptMgr.h"
@@ -12308,6 +12309,9 @@ void Unit::CleanupBeforeRemoveFromMap(bool finalCleanup)
 {
     if (IsDuringRemoveFromWorld())
         return;
+
+    // MC16: the unit signs off at its far links by id (ReachCounter::LookupWhole)
+    ReachCounter::LookupWhole const whole;
 
     // This needs to be before RemoveFromWorld to make GetCaster() return a valid pointer on aura removal
     InterruptNonMeleeSpells(true);

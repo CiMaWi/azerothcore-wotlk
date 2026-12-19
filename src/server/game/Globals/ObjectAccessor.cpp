@@ -16,6 +16,7 @@
  */
 
 #include "ObjectAccessor.h"
+#include "ChunkPass.h"
 #include "Corpse.h"
 #include "Creature.h"
 #include "DynamicObject.h"
@@ -249,7 +250,8 @@ Player* ObjectAccessor::GetPlayer(Map const* m, ObjectGuid const& guid)
         player = nullptr;
 
     ReachCounter::Check(ReachCounter::SitePlayerOnMap, player);
-    return player;
+    // MC16: in a task of the map nothing beyond its subject's reach
+    return m && ChunkPass::LookupCut(*m, player) ? nullptr : player;
 }
 
 Player* ObjectAccessor::GetPlayer(WorldObject const& u, ObjectGuid const& guid)

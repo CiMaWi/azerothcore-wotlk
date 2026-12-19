@@ -126,6 +126,26 @@ extern thread_local bool phaseOpen;
 
 inline bool PhaseOpen() { return phaseOpen; }
 
+// MC16: the subject of this thread's innermost Scope, set whether the counter is on or off (null outside one). A
+// lookup by id in a chunk task finds nothing beyond its reach (ChunkPass::LookupCut)
+extern thread_local WorldObject const* lookupSubject;
+
+inline WorldObject const* LookupSubject() { return lookupSubject; }
+
+// MC16: open while an object signs off (its removal from the map or the world, its cleanup before delete, a game
+// object's or single-target aura's sign-off at its owner): its lookups stay whole, so the far owner is found; such a
+// far find in a task is counted (count_chunk_cleanup_far, expected 0 in play). Depths nest
+extern thread_local std::uint32_t lookupWhole;
+
+class LookupWhole
+{
+public:
+    LookupWhole() { ++lookupWhole; }
+    ~LookupWhole() { --lookupWhole; }
+    LookupWhole(LookupWhole const&) = delete;
+    LookupWhole& operator=(LookupWhole const&) = delete;
+};
+
 // Batch D2's two check sites (map-chunks MC12h fills the bodies; until then they count nothing): a write to a cell
 // and a grid search's cell area, each outside the running task's widened area (count_chunk_cell_write_outside,
 // count_chunk_search_outside). Off a phase: one flag test
@@ -149,8 +169,9 @@ inline void CheckSearchArea(Map const& map, CellArea const& area)
 class Scope
 {
 public:
-    explicit Scope(WorldObject const* subject)
+    explicit Scope(WorldObject const* subject) : _lookupPrevious(lookupSubject)
     {
+        lookupSubject = subject;
         if (Enabled())
             _on = Enter(subject, _previous);
     }
@@ -158,6 +179,7 @@ public:
     {
         if (_on)
             Leave(_previous);
+        lookupSubject = _lookupPrevious;
     }
     Scope(Scope const&) = delete;
     Scope& operator=(Scope const&) = delete;
@@ -166,6 +188,7 @@ private:
     static bool Enter(WorldObject const* subject, WorldObject const*& previous);
     static void Leave(WorldObject const* previous);
 
+    WorldObject const* _lookupPrevious;
     WorldObject const* _previous = nullptr;
     bool _on = false;
 };

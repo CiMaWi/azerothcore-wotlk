@@ -250,6 +250,8 @@ SearchCell CellOf(CellCoord const& cell) { return {static_cast<int>(cell.x_coord
 
 // ChunkPass::OutsideTotals: the cell writes, grid searches and far relocations outside the widened area, every map
 std::array<std::atomic<uint32>, 3> outsideTotals{};
+// ChunkPass::LookupTotals: the lookups cut and the far finds while signing off, every map
+std::array<std::atomic<uint32>, 2> lookupTotals{};
 }  // namespace
 
 ChunkPass::RunningTask::RunningTask(ChunkPass& pass, Map const& map, ChunkGrid::Chunk chunk, int phase, uint8 slot)
@@ -447,6 +449,41 @@ std::array<uint32, 3> ChunkPass::OutsideTotals()
 {
     return {outsideTotals[0].load(std::memory_order_relaxed), outsideTotals[1].load(std::memory_order_relaxed),
             outsideTotals[2].load(std::memory_order_relaxed)};
+}
+
+bool ChunkPass::LookupCut(Map const& map, WorldObject const* found)
+{
+    // Off a subject (the world thread, the map's own timers) a lookup is whole at one flag test
+    WorldObject const* const subject = ReachCounter::LookupSubject();
+    if (!subject || !found)
+        return false;
+
+    RunningTask const* const task = TaskOn(map);
+    if (!task || subject->FindMap() != &map)
+        return false;
+
+    // MC.35: a transport is never cut
+    if (GameObject const* const gameObject = found->ToGameObject(); gameObject && gameObject->IsTransport())
+        return false;
+
+    if (!ReachCounter::Far(*subject, *found))
+        return false;
+
+    if (ReachCounter::lookupWhole)
+    {
+        ++task->pass._counts.cleanupFar;
+        lookupTotals[1].fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+
+    ++task->pass._counts.lookupCut;
+    lookupTotals[0].fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+std::array<uint32, 2> ChunkPass::LookupTotals()
+{
+    return {lookupTotals[0].load(std::memory_order_relaxed), lookupTotals[1].load(std::memory_order_relaxed)};
 }
 
 void ChunkPass::FreeDeferredModels(Map& map)
@@ -718,6 +755,8 @@ bool ChunkPass::ArmSeed(std::string const& kind, uint32 mapId, uint32 gridX, uin
         seedKind = SeedKind::NavQuery;
     else if (kind == "navshared")
         seedKind = SeedKind::NavShared;
+    else if (kind == "lookup")
+        seedKind = SeedKind::Lookup;
     else
         return false;
 
@@ -741,6 +780,10 @@ std::string ChunkPass::SeedResult()
 
 void ChunkPass::TakeSeed(Map& map)
 {
+    // The lookup seed's tail has asked: the head asks and reports
+    if (_seed.kind == SeedKind::Lookup && _seed.tailProbed)
+        LookupSeedHead(map);
+
     // A seed's state is written by the task that plants it: a pass with threads leaves it armed (MC15a)
     if (_threads > 1 || !seedArmed.load(std::memory_order_acquire))
         return;
@@ -843,6 +886,13 @@ void ChunkPass::PlantSeed(Map& map, Slice const& slice)
         if (!PlantNavQuery(map, slice))
             return;
     }
+    else if (_seed.kind == SeedKind::Lookup)
+    {
+        if (!PlantLookup(map, task->chunk, slice))
+            return;
+
+        _seed.slot = task->slot;
+    }
     else
     {
         _seed.queued = PlantSpawn(map, task->chunk, slice);
@@ -928,6 +978,73 @@ bool ChunkPass::PlantSpawn(Map& map, ChunkGrid::Chunk chunk, Slice const& slice)
     _seed.spawn = summon->GetGUID();
     _seed.foundBefore = FoundBySearch(*summon);
     return !summon->IsInGrid();
+}
+
+// The lookup seed (MC16): the spawn seed's creature beyond the reach of the task's first subject and one summoned
+// beside it; the task asks for both by guid as that subject, then for the far one while a sign-off holds the lookups
+// whole. False when no task could plant it
+bool ChunkPass::PlantLookup(Map& map, ChunkGrid::Chunk chunk, Slice const& slice)
+{
+    if (slice.players.empty() && slice.objects.empty())
+        return false;
+
+    WorldObject* const subject =
+        slice.players.empty() ? slice.objects.front() : static_cast<WorldObject*>(slice.players.front());
+    PlantSpawn(map, chunk, slice);
+    TempSummon* const nearOne = map.SummonCreature(
+        SeedCreature, Position(subject->GetPositionX() + 2.0f, subject->GetPositionY(), subject->GetPositionZ(), 0.0f),
+        nullptr, SeedSpawnMs);
+    Creature* const farOne = _seed.spawn.IsEmpty() ? nullptr : map.GetCreature(_seed.spawn);
+    if (!nearOne || !farOne)
+    {
+        if (nearOne)
+            nearOne->DespawnOrUnsummon();
+        if (farOne)
+            farOne->DespawnOrUnsummon();
+        _seed.spawn.Clear();
+        return false;
+    }
+
+    _seed.nearSpawn = nearOne->GetGUID();
+    std::array<uint32, 2> const before = LookupTotals();
+    {
+        ReachCounter::Scope const reach(subject);
+        _seed.nearFound = map.GetCreature(_seed.nearSpawn) != nullptr;
+        _seed.farFound = map.GetCreature(_seed.spawn) != nullptr;
+        ReachCounter::LookupWhole const whole;
+        _seed.farWhole = map.GetCreature(_seed.spawn) != nullptr;
+    }
+
+    std::array<uint32, 2> const after = LookupTotals();
+    _seed.lookupCuts = after[0] - before[0];
+    _seed.cleanupFar = after[1] - before[1];
+    return true;
+}
+
+bool ChunkPass::LookupSeedFinds(Map& map) const
+{
+    Creature const* const nearOne = map.GetCreature(_seed.nearSpawn);
+    ReachCounter::Scope const reach(nearOne);
+    return map.GetCreature(_seed.spawn) != nullptr;
+}
+
+void ChunkPass::LookupSeedHead(Map& map)
+{
+    bool const headFound = LookupSeedFinds(map);
+    for (ObjectGuid const& guid : {_seed.spawn, _seed.nearSpawn})
+        if (Creature* const summon = map.GetCreature(guid))
+            summon->DespawnOrUnsummon();
+
+    std::string const result = Acore::StringFormat(
+        "lookup map {}: near {}, far {} in the task (lookup cuts +{}), far {} while signing off (cleanup far +{}); "
+        "far {} in the head, {} in the tail (phase {}, slot {} of {}, task {},{})",
+        _seed.mapId, _seed.nearFound ? "found" : "nothing", _seed.farFound ? "found" : "nothing", _seed.lookupCuts,
+        _seed.farWhole ? "found" : "nothing", _seed.cleanupFar, headFound ? "found" : "nothing",
+        _seed.tailFound ? "found" : "nothing", _seed.phase, _seed.slot, _slots, _seed.chunk.column, _seed.chunk.row);
+    LOG_INFO("maps", "Map {} chunk seed: {}", map.GetId(), result);
+    _seed = Seed();
+    std::lock_guard<std::mutex> lock(seedMutex);
+    seedResult = result;
 }
 
 // The farlink seed: the spawn seed's creature, linked at once into its cell 10 cells outside the widened area (the
@@ -1209,6 +1326,17 @@ void ChunkPass::ReportSeed(Map& map)
     // A model seed no task could plant reports so after its pass; the other kinds wait for a task that performs them
     if (_seed.kind == SeedKind::None || (_seed.phase < 0 && _seed.kind != SeedKind::Model))
         return;
+
+    // The lookup seed asks in the tail once and reports from the next head (LookupSeedHead)
+    if (_seed.kind == SeedKind::Lookup)
+    {
+        if (!_seed.tailProbed)
+        {
+            _seed.tailProbed = true;
+            _seed.tailFound = LookupSeedFinds(map);
+        }
+        return;
+    }
 
     bool const gridLoad = _seed.kind == SeedKind::GridLoad;
     std::string const what =
@@ -1855,8 +1983,8 @@ void ChunkPass::EndPass(Map const& map)
                   _gridLoads.size(), _work.size());
 
     // A call on every chunked pass in each row, so "0" is told apart from "no chunked pass"
-    static_assert(LightweightPerf::ChunkModelMoveQueued == LightweightPerf::ChunkMismatch + 34);
-    std::array<LightweightPerf::Row, 35> rows{};
+    static_assert(LightweightPerf::ChunkModelMoveQueued == LightweightPerf::ChunkMismatch + 36);
+    std::array<LightweightPerf::Row, 37> rows{};
     rows[0].Add(mismatch ? 1 : 0);
     rows[1].Add(_counts.playersLeft);
     rows[2].Add(_counts.relinkTail);
@@ -1874,7 +2002,8 @@ void ChunkPass::EndPass(Map const& map)
     // The nests since the last chunked pass, on any thread (MC12a); the slots left at a barrier (MC12c); the store
     // entries the slots' tables gave (MC12d); the grids created in a task (MC12f); the raw spawn-id store reads in a
     // task (MC12e); the models freed in the tail (MC12g); the reach counter's two checks (MC12h); the Detour queries
-    // made for a task's thread and the map's own handed out in a task (MC32); the far relocations in a task (MC19)
+    // made for a task's thread and the map's own handed out in a task (MC32); the far relocations in a task (MC19);
+    // the lookups by id a task's subject made of a far object, cut and found while signing off (MC16)
     rows[14].Add(map._listLockNested.exchange(0, std::memory_order_relaxed));
     rows[15].Add(_counts.slotsLeft);
     rows[16].Add(_counts.storeSlot);
@@ -1884,6 +2013,7 @@ void ChunkPass::EndPass(Map const& map)
     constexpr std::size_t cellWrite = LightweightPerf::ChunkCellWriteOutside - LightweightPerf::ChunkMismatch;
     constexpr std::size_t searchOutside = LightweightPerf::ChunkSearchOutside - LightweightPerf::ChunkMismatch;
     constexpr std::size_t farRelocation = LightweightPerf::ChunkFarRelocation - LightweightPerf::ChunkMismatch;
+    constexpr std::size_t lookupCut = LightweightPerf::ChunkLookupCut - LightweightPerf::ChunkMismatch;
     constexpr std::size_t sharedNavQuery = LightweightPerf::ChunkPhaseSharedNavQuery - LightweightPerf::ChunkMismatch;
     constexpr std::size_t navQueryMade = LightweightPerf::ChunkNavQueryMade - LightweightPerf::ChunkMismatch;
     // MC14: the bot module's structures written in a task, one row each from ChunkBotSharedAiMap on
@@ -1896,6 +2026,8 @@ void ChunkPass::EndPass(Map const& map)
     rows[cellWrite].Add(_counts.cellWriteOutside);
     rows[searchOutside].Add(_counts.searchOutside);
     rows[farRelocation].Add(_counts.farRelocation);
+    rows[lookupCut].Add(_counts.lookupCut);
+    rows[lookupCut + 1].Add(_counts.cleanupFar);
     rows[sharedNavQuery].Add(_counts.phaseSharedNavQuery);
     rows[navQueryMade].Add(_counts.navQueryMade);
     for (std::size_t member = 0; member < BotSharedRows; ++member)

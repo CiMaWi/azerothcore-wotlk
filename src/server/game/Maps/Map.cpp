@@ -1327,7 +1327,11 @@ void Map::RemovePlayerFromMap(Player* player, bool remove)
 
     player->GetThreatMgr().RemoveMeFromThreatLists(); // pussywizard: multithreading crashfix
 
-    player->RemoveFromWorld();
+    {
+        // MC16: the player signs off at its far links by id (ReachCounter::LookupWhole)
+        ReachCounter::LookupWhole const whole;
+        player->RemoveFromWorld();
+    }
     SendRemoveTransports(player);
 
     if (player->IsInGrid())
@@ -1352,7 +1356,11 @@ void Map::AfterPlayerUnlinkFromMap()
 template<class T>
 void Map::RemoveFromMap(T* obj, bool remove)
 {
-    obj->RemoveFromWorld();
+    {
+        // MC16: the object signs off at its far owners and links by id (ReachCounter::LookupWhole)
+        ReachCounter::LookupWhole const whole;
+        obj->RemoveFromWorld();
+    }
 
     // A spawn whose cell link waits for the chunk order's tail (map-chunks MC10b) is in no cell: the link is dropped
     if (obj->IsInGrid() || !ChunkPass::CancelSpawn(*this, obj))
@@ -2502,7 +2510,11 @@ void Map::AddObjectToRemoveList(WorldObject* obj)
 {
     ASSERT(obj->GetMapId() == GetId() && obj->GetInstanceId() == GetInstanceId());
 
-    obj->CleanupsBeforeDelete(false);                            // remove or simplify at least cross referenced links
+    {
+        // MC16: the object signs off at its far owners and links by id (ReachCounter::LookupWhole)
+        ReachCounter::LookupWhole const whole;
+        obj->CleanupsBeforeDelete(false);  // remove or simplify at least cross referenced links
+    }
 
     ReachCounter::Shared(ReachCounter::SharedRemoveList);
     ListGuard const guard(*this);
@@ -3142,22 +3154,35 @@ void Map::GetCreaturesBySpawnId(ObjectGuid::LowType spawnId, std::vector<Creatur
 {
     ReachCounter::Shared(ReachCounter::SharedSpawnIdLookup);
     creatures.clear();
-    ListGuard const guard(*this);
-    auto const bounds = _creatureBySpawnIdStore.equal_range(spawnId);
-    creatures.reserve(std::distance(bounds.first, bounds.second));
-    for (auto itr = bounds.first; itr != bounds.second; ++itr)
-        creatures.push_back(itr->second);
+    {
+        ListGuard const guard(*this);
+        auto const bounds = _creatureBySpawnIdStore.equal_range(spawnId);
+        creatures.reserve(std::distance(bounds.first, bounds.second));
+        for (auto itr = bounds.first; itr != bounds.second; ++itr)
+            creatures.push_back(itr->second);
+    }
+
+    // MC16: in a task the ones beyond its subject's reach are left out, so a near one is preferred to a far one
+    if (ReachCounter::LookupSubject())
+        std::erase_if(creatures, [this](Creature const* creature) { return ChunkPass::LookupCut(*this, creature); });
 }
 
 void Map::GetGameObjectsBySpawnId(ObjectGuid::LowType spawnId, std::vector<GameObject*>& gameObjects) const
 {
     ReachCounter::Shared(ReachCounter::SharedSpawnIdLookup);
     gameObjects.clear();
-    ListGuard const guard(*this);
-    auto const bounds = _gameobjectBySpawnIdStore.equal_range(spawnId);
-    gameObjects.reserve(std::distance(bounds.first, bounds.second));
-    for (auto itr = bounds.first; itr != bounds.second; ++itr)
-        gameObjects.push_back(itr->second);
+    {
+        ListGuard const guard(*this);
+        auto const bounds = _gameobjectBySpawnIdStore.equal_range(spawnId);
+        gameObjects.reserve(std::distance(bounds.first, bounds.second));
+        for (auto itr = bounds.first; itr != bounds.second; ++itr)
+            gameObjects.push_back(itr->second);
+    }
+
+    // MC16: as GetCreaturesBySpawnId
+    if (ReachCounter::LookupSubject())
+        std::erase_if(gameObjects,
+                      [this](GameObject const* gameObject) { return ChunkPass::LookupCut(*this, gameObject); });
 }
 
 // MC12e: an object with a spawn id enters or leaves the world, possibly inside a chunk task
@@ -3319,28 +3344,30 @@ Corpse* Map::GetCorpse(ObjectGuid const& guid)
 {
     Corpse* corpse = StoreFind<Corpse>(guid);
     ReachCounter::Check(ReachCounter::SiteCorpse, corpse);
-    return corpse;
+    // MC16: in a task nothing beyond its subject's reach
+    return ChunkPass::LookupCut(*this, corpse) ? nullptr : corpse;
 }
 
 Creature* Map::GetCreature(ObjectGuid const& guid)
 {
     Creature* creature = StoreFind<Creature>(guid);
     ReachCounter::Check(ReachCounter::SiteCreature, creature);
-    return creature;
+    return ChunkPass::LookupCut(*this, creature) ? nullptr : creature;
 }
 
 GameObject* Map::GetGameObject(ObjectGuid const& guid)
 {
     GameObject* gameObject = StoreFind<GameObject>(guid);
     ReachCounter::Check(ReachCounter::SiteGameObject, gameObject);
-    return gameObject;
+    // A transport stays whole (MC.35), so does GetTransport through here
+    return ChunkPass::LookupCut(*this, gameObject) ? nullptr : gameObject;
 }
 
 Pet* Map::GetPet(ObjectGuid const& guid)
 {
     Pet* pet = dynamic_cast<Pet*>(StoreFind<Creature>(guid));
     ReachCounter::Check(ReachCounter::SitePet, pet);
-    return pet;
+    return ChunkPass::LookupCut(*this, pet) ? nullptr : pet;
 }
 
 Transport* Map::GetTransport(ObjectGuid const& guid)
@@ -3352,6 +3379,7 @@ Transport* Map::GetTransport(ObjectGuid const& guid)
     return go ? go->ToTransport() : nullptr;
 }
 
+// Not cut (MC16): not in MC16's list; the dynamic objects' far links are cut since MC18
 DynamicObject* Map::GetDynamicObject(ObjectGuid const& guid)
 {
     DynamicObject* dynamicObject = StoreFind<DynamicObject>(guid);

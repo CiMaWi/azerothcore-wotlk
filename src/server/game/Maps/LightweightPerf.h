@@ -174,6 +174,10 @@ enum MapRow : std::size_t
     ChunkCellWriteOutside,
     ChunkSearchOutside,
     ChunkFarRelocation,
+    // MC16, one call per chunked pass each: total = the lookups by id a task's subject made of an object beyond its
+    // reach, which found nothing, and those made while an object signed off, which found it (expected 0)
+    ChunkLookupCut,
+    ChunkCleanupFar,
     // One call per chunked pass each (MC14, ReachCounter::BotShared), total = the writes inside a task to the bot
     // module's structures kept to the world thread (expected 0), and the shared value context's values built in a
     // task under its lock (a readout)
