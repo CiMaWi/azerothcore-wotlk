@@ -2258,10 +2258,19 @@ class spell_gen_profession_research : public SpellScript
         caster->UpdateCraftSkill(spellId);
     }
 
+    // A research spell without a wait on the server (SpellInfoCorrections): the server sends no cooldown packet, but
+    // the client starts the wait of its own Spell.dbc at the cast's SMSG_SPELL_GO; this runs after that and clears it
+    void ClearClientCooldown()
+    {
+        if (!GetSpellInfo()->RecoveryTime && !GetSpellInfo()->CategoryRecoveryTime)
+            GetCaster()->ToPlayer()->RemoveSpellCooldown(GetSpellInfo()->Id, true);
+    }
+
     void Register() override
     {
         OnCheckCast += SpellCheckCastFn(spell_gen_profession_research::CheckRequirement);
         OnEffectHitTarget += SpellEffectFn(spell_gen_profession_research::HandleScript, EFFECT_1, SPELL_EFFECT_SCRIPT_EFFECT);
+        AfterCast += SpellCastFn(spell_gen_profession_research::ClearClientCooldown);
     }
 };
 
