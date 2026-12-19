@@ -88,7 +88,10 @@ void ChannelMgr::LoadChannels()
 
         Channel* newChannel = new Channel(channelName, 0, channelDBId, team, fields[3].Get<uint8>(), fields[4].Get<uint8>());
         newChannel->SetPassword(password);
-        mgr->channels[channelWName] = newChannel;
+        {
+            std::lock_guard<std::mutex> const lock(_lock);
+            mgr->channels[channelWName] = newChannel;
+        }
 
         if (QueryResult banResult = CharacterDatabase.Query("SELECT playerGUID, banTime FROM channels_bans WHERE channelId = {}", channelDBId))
         {
@@ -124,6 +127,7 @@ Channel* ChannelMgr::GetJoinChannel(std::string const& name, uint32 channelId)
     Utf8toWStr(name, wname);
     wstrToLower(wname);
 
+    std::lock_guard<std::mutex> const lock(_lock);
     ChannelMap::const_iterator i = channels.find(wname);
 
     if (i == channels.end())
@@ -142,9 +146,15 @@ Channel* ChannelMgr::GetChannel(std::string const& name, Player* player, bool pk
     Utf8toWStr(name, wname);
     wstrToLower(wname);
 
-    ChannelMap::const_iterator i = channels.find(wname);
+    Channel* found = nullptr;
+    {
+        std::lock_guard<std::mutex> const lock(_lock);
+        ChannelMap::const_iterator i = channels.find(wname);
+        if (i != channels.end())
+            found = i->second;
+    }
 
-    if (i == channels.end())
+    if (!found)
     {
         if (pkt)
         {
@@ -156,9 +166,16 @@ Channel* ChannelMgr::GetChannel(std::string const& name, Player* player, bool pk
         return nullptr;
     }
 
-    return i->second;
+    return found;
 }
 
+ChannelMgr::ChannelMap ChannelMgr::GetChannels() const
+{
+    std::lock_guard<std::mutex> const lock(_lock);
+    return channels;
+}
+
+std::mutex ChannelMgr::_lock;
 uint32 ChannelMgr::_channelIdMax = 0;
 ChannelMgr::ChannelRightsMap ChannelMgr::channels_rights;
 ChannelRights ChannelMgr::channelRightsEmpty;

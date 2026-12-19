@@ -25,6 +25,9 @@
 #include "QueryResult.h"
 #include "SharedDefines.h"
 #include <functional>
+#include <mutex>
+#include <utility>
+#include <vector>
 
 class Battlefield;
 class Battleground;
@@ -271,7 +274,7 @@ public:
     void SetTargetIcon(uint8 id, ObjectGuid whoGuid, ObjectGuid targetGuid);
     void SetGroupMemberFlag(ObjectGuid guid, bool apply, GroupMemberFlags flag);
     void RemoveUniqueGroupMemberFlag(GroupMemberFlags flag);
-    [[nodiscard]] ObjectGuid GetTargetIcon(uint8 id) const { return id < TARGETICONCOUNT ? m_targetIcons[id] : ObjectGuid::Empty; }
+    [[nodiscard]] ObjectGuid GetTargetIcon(uint8 id) const;
 
     Difficulty GetDifficulty(bool isRaid) const;
     Difficulty GetDungeonDifficulty() const;
@@ -307,14 +310,16 @@ public:
     void GroupLoot(Loot* loot, WorldObject* pLootedObject);
     void NeedBeforeGreed(Loot* loot, WorldObject* pLootedObject);
     void MasterLoot(Loot* loot, WorldObject* pLootedObject);
+    // The caller holds _rollLock
     Rolls::iterator GetRoll(ObjectGuid Guid);
-    void CountTheRoll(Rolls::iterator roll);
+    // A roll taken out of RollId (DetachRoll) is settled and deleted, outside _rollLock
+    void CountTheRoll(Roll* roll);
     bool CountRollVote(ObjectGuid playerGUID, ObjectGuid Guid, uint8 Choise);
     void EndRoll(Loot* loot);
     void RemovePlayerFromRolls(ObjectGuid guid);
 
     // Snapshot of the active rolls, roll is deleted after a roll finishes. Do not cache the pointers across ticks.
-    [[nodiscard]] std::vector<Roll const*> GetRolls() const { return { RollId.begin(), RollId.end() }; }
+    [[nodiscard]] std::vector<Roll const*> GetRolls() const;
 
     // related to disenchant rolls
     void ResetMaxEnchantingLevel();
@@ -339,6 +344,16 @@ public:
     void DoForAllMembers(std::function<void(Player*)> const& worker);
 
     DataMap CustomData;
+
+private:
+    // map-chunks MC33: packets built under _rollLock and sent after its release, by guid
+    using RollPackets = std::vector<std::pair<ObjectGuid, WorldPacket>>;
+    void QueueLootRoll(RollPackets& out, ObjectGuid sourceGuid, ObjectGuid targetGuid, uint8 rollNumber, uint8 rollType,
+                       Roll const& roll, bool autoPass = false) const;
+    static void BuildLootStartRoll(WorldPacket& data, uint32 countDown, uint32 mapId, bool canNeed, Roll const& r);
+    static void SendRollPackets(RollPackets& out);
+    // The caller holds _rollLock: the roll leaves RollId, so no other thread finds it any more
+    Roll* DetachRoll(Rolls::iterator roll);
 
 protected:
     void _homebindIfInstance(Player* player);
@@ -370,6 +385,11 @@ protected:
     ObjectGuid          m_looterGuid;
     ObjectGuid          m_masterLooterGuid;
     Rolls               RollId;
+    // map-chunks MC33: RollId and its rolls' votes, m_looterGuid and m_targetIcons are written and read under it (a
+    // group's members play in tasks of several chunks and maps at once). A leaf but for the map's list lock: no packet
+    // is sent, no Player or Loot code that takes a lock or calls a hook runs under it. Membership is not under it
+    // (MC34)
+    mutable std::mutex  _rollLock;
     uint8*              m_subGroupsCounts;
     ObjectGuid          m_guid;
     uint32              m_counter;                      // used only in SMSG_GROUP_LIST

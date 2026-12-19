@@ -21,6 +21,7 @@
 #include "BattlegroundMgr.h"
 #include "CellImpl.h"
 #include "Channel.h"
+#include "ChannelMgr.h"
 #include "CharacterCache.h"
 #include "DatabaseEnv.h"
 #include "Chat.h"
@@ -30,6 +31,7 @@
 #include "GameEventMgr.h"
 #include "GameTime.h"
 #include "GridNotifiersImpl.h"
+#include "Group.h"
 #include "GuildMgr.h"
 #include "ItemTemplate.h"
 #include "LFGMgr.h"
@@ -190,6 +192,71 @@ void ZoneLocksUpdate(Player* player, std::chrono::steady_clock::time_point end)
     if (more)
         player->m_Events.AddEventAtOffset([player, end]() { ZoneLocksUpdate(player, end); }, Milliseconds(1));
 }
+
+// MC33: `debug reach chanlocks`. For ChanLocksSpan each update of the player, inside its task, makes ChanLocksCalls
+// rounds on one custom channel all runs share: join, speak, leave; a member after the join and none after the leave,
+// else the round counts wrong. A grouped player also sets a raid icon on itself, moves the group's looter to itself
+// and takes a snapshot of its rolls (the group's roll lock). Before MC33 the channel's member map and the manager's
+// channel map were written by several threads at once. What each player's run did, by raw guid, filled on map threads
+struct ChanLocksRecord
+{
+    uint32 updates = 0;     // updates that ran rounds
+    uint32 inTask = 0;      // ... inside a chunk task of the player's map
+    uint32 overlapped = 0;  // ... while another player's update ran rounds (any map)
+    uint32 wrong = 0;       // rounds whose member check failed
+    bool grouped = false;
+    bool done = false;
+};
+
+std::mutex chanLocksLock;
+std::unordered_map<std::uint64_t, ChanLocksRecord> chanLocks;
+std::atomic<uint32> chanLocksActive{0};
+constexpr uint32 ChanLocksCalls = 10;
+constexpr std::chrono::seconds ChanLocksSpan{6};
+constexpr char const* ChanLocksChannel = "mc33locks";
+
+void ChanLocksUpdate(Player* player, std::chrono::steady_clock::time_point end)
+{
+    bool const inTask = ChunkPass::TaskOn(*player->GetMap()) != nullptr;
+    bool overlapped = chanLocksActive.fetch_add(1) > 0;
+    ChannelMgr* const mgr = ChannelMgr::forTeam(player->GetTeamId());
+    Channel* const channel = mgr ? mgr->GetJoinChannel(ChanLocksChannel, 0) : nullptr;
+    Group* const group = player->GetGroup();
+    ObjectGuid const me = player->GetGUID();
+    uint32 wrong = 0;
+    if (channel)
+        for (uint32 call = 0; call < ChanLocksCalls; ++call)
+        {
+            channel->JoinChannel(player, "");
+            wrong += channel->HasMember(me) ? 0 : 1;
+            channel->Say(me, "mc33", LANG_UNIVERSAL);
+            channel->LeaveChannel(player, true);
+            wrong += channel->HasMember(me) ? 1 : 0;
+            if (group)
+            {
+                group->SetTargetIcon(static_cast<uint8>(call % TARGETICONCOUNT), me, me);
+                group->SetLooterGuid(me);
+                wrong += group->GetLooterGuid() ? 0 : 1;
+                [[maybe_unused]] std::vector<Roll const*> const rolls = group->GetRolls();
+            }
+        }
+    overlapped = chanLocksActive.fetch_sub(1) > 1 || overlapped;
+
+    bool const more = channel && std::chrono::steady_clock::now() < end;
+    {
+        std::lock_guard<std::mutex> const guard(chanLocksLock);
+        ChanLocksRecord& record = chanLocks[me.GetRawValue()];
+        ++record.updates;
+        record.inTask += inTask ? 1 : 0;
+        record.overlapped += overlapped ? 1 : 0;
+        record.wrong += wrong;
+        record.grouped = group != nullptr;
+        record.done = !more;
+    }
+    // The event belongs to the player and goes with it, so it may hold the player
+    if (more)
+        player->m_Events.AddEventAtOffset([player, end]() { ChanLocksUpdate(player, end); }, Milliseconds(1));
+}
 }  // namespace
 
 class debug_commandscript : public CommandScript
@@ -256,6 +323,7 @@ public:
             { "trade",          HandleDebugReachTradeCommand,          rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "zonecheck",      HandleDebugReachZoneCheckCommand,      rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "zonelocks",      HandleDebugReachZoneLocksCommand,      rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "chanlocks",      HandleDebugReachChanLocksCommand,      rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "zonesummon",     HandleDebugReachZoneSummonCommand,     rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes}
         };
         static ChatCommandTable debugChunksTaskLogCommandTable =
@@ -2023,6 +2091,62 @@ public:
         player->m_Events.AddEventAtOffset([player, end]() { ZoneLocksUpdate(player, end); }, Milliseconds(1));
         handler->PSendSysMessage("REACH zonelocks {}: ok, zone {}, {} s", player->GetName(), player->GetZoneId(),
                                  ZoneLocksSpan.count());
+        return true;
+    }
+
+    // MC33, the channel's and the group's locks under load: starts ChanLocksUpdate on the player and, when it is in a
+    // group, on each member in the world on its map, for ChanLocksSpan. Tasks of one phase and other maps' threads
+    // make the calls at once. With check: ok when the player's run ended, every update ran inside a task and no round
+    // was wrong; overlapped and the channel's members now are told. Reply "REACH chanlocks <name>: ok, ..." or
+    // "FIXTURE check <name>: ok|gap, ..."
+    static bool HandleDebugReachChanLocksCommand(ChatHandler* handler, PlayerIdentifier id, Optional<std::string> mode)
+    {
+        Player* player = id.GetConnectedPlayer();
+        if (!player || !player->IsInWorld() || (mode && *mode != "check"))
+        {
+            handler->SendErrorMessage("reach chanlocks: an online player, then optionally check");
+            return false;
+        }
+
+        if (mode)
+        {
+            ChanLocksRecord record;
+            {
+                std::lock_guard<std::mutex> const guard(chanLocksLock);
+                auto const found = chanLocks.find(player->GetGUID().GetRawValue());
+                if (found != chanLocks.end())
+                    record = found->second;
+            }
+            ChannelMgr* const mgr = ChannelMgr::forTeam(player->GetTeamId());
+            Channel* const channel = mgr ? mgr->GetChannel(ChanLocksChannel, player, false) : nullptr;
+            bool const ok = record.done && record.updates > 0 && record.inTask == record.updates && !record.wrong;
+            handler->PSendSysMessage("FIXTURE check {}: {}, {}, updates {}, in task {}, overlapped {}, wrong {}, "
+                                     "grouped {}, members now {}",
+                                     player->GetName(), ok ? "ok" : "gap", record.done ? "ended" : "running",
+                                     record.updates, record.inTask, record.overlapped, record.wrong,
+                                     record.grouped ? "yes" : "no", channel ? channel->GetNumPlayers() : 0);
+            return true;
+        }
+
+        std::vector<Player*> runners{player};
+        if (Group* const group = player->GetGroup())
+            for (GroupReference* ref = group->GetFirstMember(); ref; ref = ref->next())
+                if (Player* const member = ref->GetSource();
+                    member && member != player && member->IsInWorld() && member->GetMap() == player->GetMap())
+                    runners.push_back(member);
+
+        std::chrono::steady_clock::time_point const end = std::chrono::steady_clock::now() + ChanLocksSpan;
+        for (Player* const runner : runners)
+        {
+            {
+                std::lock_guard<std::mutex> const guard(chanLocksLock);
+                chanLocks[runner->GetGUID().GetRawValue()] = ChanLocksRecord();
+            }
+            runner->m_Events.AddEventAtOffset([runner, end]() { ChanLocksUpdate(runner, end); }, Milliseconds(1));
+        }
+
+        handler->PSendSysMessage("REACH chanlocks {}: ok, {} runner(s), {} s", player->GetName(), runners.size(),
+                                 ChanLocksSpan.count());
         return true;
     }
 

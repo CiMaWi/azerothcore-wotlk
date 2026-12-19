@@ -144,13 +144,11 @@ Group::~Group()
             LOG_ERROR("bg.battleground", "Group::~Group: battleground group is not linked to the correct battleground.");
     }
 
-    Rolls::iterator itr;
-    while (!RollId.empty())
     {
-        itr = RollId.begin();
-        Roll* r = *itr;
-        RollId.erase(itr);
-        delete(r);
+        std::lock_guard<std::mutex> const lock(_rollLock);
+        for (Roll* r : RollId)
+            delete r;
+        RollId.clear();
     }
 
     // Sub group counters clean up
@@ -498,6 +496,7 @@ bool Group::AddMember(Player* player, uint8 roles /* = 0 */)
 
     if (!isRaidGroup())                                      // reset targetIcons for non-raid-groups
     {
+        std::lock_guard<std::mutex> const lock(_rollLock);
         for (uint8 i = 0; i < TARGETICONCOUNT; ++i)
             m_targetIcons[i].Clear();
     }
@@ -846,8 +845,15 @@ void Group::ForcedDisband(bool hideDestroy /* = false */)
 
     // Settle open rolls: only CountTheRoll unblocks a rolled item, and the looted object's roll timer
     // can't once the group is gone, so the item would stay locked
-    while (!RollId.empty())
-        CountTheRoll(RollId.begin());
+    std::vector<Roll*> open;
+    {
+        std::lock_guard<std::mutex> const lock(_rollLock);
+        open.assign(RollId.begin(), RollId.end());
+        RollId.clear();
+    }
+
+    for (Roll* roll : open)
+        CountTheRoll(roll);
 
     Player* player;
     uint32 instanceId = 0;
@@ -910,7 +916,10 @@ void Group::ForcedDisband(bool hideDestroy /* = false */)
             player->SendDirectMessage(&data);
         }
     }
-    RollId.clear();
+    {
+        std::lock_guard<std::mutex> const lock(_rollLock);
+        RollId.clear();
+    }
     m_memberSlots.clear();
 
     RemoveAllInvites();
@@ -979,6 +988,8 @@ void Group::SendLootStartRoll(uint32 CountDown, uint32 mapid, Roll const& r)
 
 void Group::SendPendingRollsToPlayer(Player* player, Map* map)
 {
+    RollPackets out;
+    std::unique_lock<std::mutex> lock(_rollLock);
     for (Roll* roll : RollId)
     {
         auto itr = roll->playerVote.find(player->GetGUID());
@@ -1017,8 +1028,13 @@ void Group::SendPendingRollsToPlayer(Player* player, Map* map)
                 canNeed = (player->CanRollForItemInLFG(proto, lootedObject) == EQUIP_ERR_OK);
         }
 
-        SendLootStartRollToPlayer(remainingTime, map->GetId(), player, canNeed, *roll);
+        WorldPacket data;
+        BuildLootStartRoll(data, remainingTime, map->GetId(), canNeed, *roll);
+        out.emplace_back(player->GetGUID(), std::move(data));
     }
+
+    lock.unlock();
+    SendRollPackets(out);
 }
 
 void Group::SendLootStartRollToPlayer(uint32 countDown, uint32 mapId, Player* p, bool canNeed, Roll const& r)
@@ -1026,7 +1042,14 @@ void Group::SendLootStartRollToPlayer(uint32 countDown, uint32 mapId, Player* p,
     if (!p)
         return;
 
-    WorldPacket data(SMSG_LOOT_START_ROLL, (8 + 4 + 4 + 4 + 4 + 4 + 4 + 1));
+    WorldPacket data;
+    BuildLootStartRoll(data, countDown, mapId, canNeed, r);
+    p->SendDirectMessage(&data);
+}
+
+void Group::BuildLootStartRoll(WorldPacket& data, uint32 countDown, uint32 mapId, bool canNeed, Roll const& r)
+{
+    data.Initialize(SMSG_LOOT_START_ROLL, (8 + 4 + 4 + 4 + 4 + 4 + 4 + 1));
     data << r.itemGUID;                                     // guid of rolled item
     data << uint32(mapId);                                  // 3.3.3 mapid
     data << uint32(r.itemSlot);                             // itemslot
@@ -1039,11 +1062,31 @@ void Group::SendLootStartRollToPlayer(uint32 countDown, uint32 mapId, Player* p,
     if (!canNeed)
         voteMask &= ~ROLL_FLAG_TYPE_NEED;
     data << uint8(voteMask);                                // roll type mask
-
-    p->SendDirectMessage(&data);
 }
 
 void Group::SendLootRoll(ObjectGuid sourceGuid, ObjectGuid targetGuid, uint8 rollNumber, uint8 rollType, Roll const& roll, bool autoPass)
+{
+    RollPackets out;
+    QueueLootRoll(out, sourceGuid, targetGuid, rollNumber, rollType, roll, autoPass);
+    SendRollPackets(out);
+}
+
+void Group::SendRollPackets(RollPackets& out)
+{
+    for (auto& [guid, data] : out)
+        if (Player* p = ObjectAccessor::FindConnectedPlayer(guid))
+            p->SendDirectMessage(&data);
+}
+
+Roll* Group::DetachRoll(Rolls::iterator roll)
+{
+    Roll* const detached = *roll;
+    RollId.erase(roll);
+    return detached;
+}
+
+void Group::QueueLootRoll(RollPackets& out, ObjectGuid sourceGuid, ObjectGuid targetGuid, uint8 rollNumber,
+                          uint8 rollType, Roll const& roll, bool autoPass) const
 {
     WorldPacket data(SMSG_LOOT_ROLL, (8 + 4 + 8 + 4 + 4 + 4 + 1 + 1 + 1));
     data << sourceGuid;                                     // guid of the item rolled
@@ -1057,14 +1100,8 @@ void Group::SendLootRoll(ObjectGuid sourceGuid, ObjectGuid targetGuid, uint8 rol
     data << uint8(autoPass);                                // 1: "You automatically passed on: %s because you cannot loot that item."
 
     for (Roll::PlayerVote::const_iterator itr = roll.playerVote.begin(); itr != roll.playerVote.end(); ++itr)
-    {
-        Player* p = ObjectAccessor::FindConnectedPlayer(itr->first);
-        if (!p)
-            continue;
-
         if (itr->second != NOT_VALID)
-            p->SendDirectMessage(&data);
-    }
+            out.emplace_back(itr->first, data);
 }
 
 void Group::SendLootRollWon(ObjectGuid sourceGuid, ObjectGuid targetGuid, uint8 rollNumber, uint8 rollType, Roll const& roll)
@@ -1226,7 +1263,10 @@ void Group::GroupLoot(Loot* loot, WorldObject* pLootedObject)
                 {
                     SendLootStartRoll(60000, pLootedObject->GetMapId(), *r);
 
-                    RollId.push_back(r);
+                    {
+                        std::lock_guard<std::mutex> const lock(_rollLock);
+                        RollId.push_back(r);
+                    }
 
                     if (Creature* creature = pLootedObject->ToCreature())
                     {
@@ -1295,7 +1335,10 @@ void Group::GroupLoot(Loot* loot, WorldObject* pLootedObject)
 
             SendLootStartRoll(60000, pLootedObject->GetMapId(), *r);
 
-            RollId.push_back(r);
+            {
+                std::lock_guard<std::mutex> const lock(_rollLock);
+                RollId.push_back(r);
+            }
 
             if (Creature* creature = pLootedObject->ToCreature())
             {
@@ -1380,7 +1423,10 @@ void Group::NeedBeforeGreed(Loot* loot, WorldObject* lootedObject)
                         SendLootStartRollToPlayer(60000, lootedObject->GetMapId(), p, p->CanRollForItemInLFG(item, lootedObject) == EQUIP_ERR_OK, *r);
                 }
 
-                RollId.push_back(r);
+                {
+                    std::lock_guard<std::mutex> const lock(_rollLock);
+                    RollId.push_back(r);
+                }
 
                 if (Creature* creature = lootedObject->ToCreature())
                 {
@@ -1450,7 +1496,10 @@ void Group::NeedBeforeGreed(Loot* loot, WorldObject* lootedObject)
                     SendLootStartRollToPlayer(60000, lootedObject->GetMapId(), p, p->CanRollForItemInLFG(item, lootedObject) == EQUIP_ERR_OK, *r);
             }
 
-            RollId.push_back(r);
+            {
+                std::lock_guard<std::mutex> const lock(_rollLock);
+                RollId.push_back(r);
+            }
 
             if (Creature* creature = lootedObject->ToCreature())
             {
@@ -1522,63 +1571,89 @@ void Group::MasterLoot(Loot* loot, WorldObject* pLootedObject)
     }
 }
 
+// MC33: a roll ends once every voter has voted (a loot emptied meanwhile keeps it open for the timer)
+static bool RollIsComplete(Roll& roll)
+{
+    if (Loot* loot = roll.getLoot(); loot && loot->items.empty())
+        return false;
+
+    return roll.totalPass + roll.totalNeed + roll.totalGreed >= roll.totalPlayersRolling;
+}
+
 bool Group::CountRollVote(ObjectGuid playerGUID, ObjectGuid Guid, uint8 Choice)
 {
-    Rolls::iterator rollI = GetRoll(Guid);
-    if (rollI == RollId.end())
-        return false;
-    Roll* roll = *rollI;
+    // MC33: the vote is counted under _rollLock; its packets go and a finished roll is settled after the release
+    RollPackets out;
+    Roll* finished = nullptr;
+    {
+        std::lock_guard<std::mutex> const lock(_rollLock);
+        Rolls::iterator rollI = GetRoll(Guid);
+        if (rollI == RollId.end())
+            return false;
+        Roll* roll = *rollI;
 
-    Roll::PlayerVote::iterator itr = roll->playerVote.find(playerGUID);
-    // this condition means that player joins to the party after roll begins
-    // Xinef: if choice == MAX_ROLL_TYPE, player was removed from the map in removefromgroup
-    // Xinef: itr can be invalid as it is not used below
-    if (Choice < MAX_ROLL_TYPE && itr == roll->playerVote.end())
-        return false;
-
-    if (roll->getLoot())
-        if (roll->getLoot()->items.empty())
+        Roll::PlayerVote::iterator itr = roll->playerVote.find(playerGUID);
+        // this condition means that player joins to the party after roll begins
+        // Xinef: if choice == MAX_ROLL_TYPE, player was removed from the map in removefromgroup
+        // Xinef: itr can be invalid as it is not used below
+        if (Choice < MAX_ROLL_TYPE && itr == roll->playerVote.end())
             return false;
 
-    switch (Choice)
-    {
-        case ROLL_PASS:                                     // Player choose pass
-            SendLootRoll(ObjectGuid::Empty, playerGUID, 128, ROLL_PASS, *roll);
-            ++roll->totalPass;
-            itr->second = PASS;
-            break;
-        case ROLL_NEED:                                     // player choose Need
-            SendLootRoll(ObjectGuid::Empty, playerGUID, 0, 0, *roll);
-            ++roll->totalNeed;
-            itr->second = NEED;
-            break;
-        case ROLL_GREED:                                    // player choose Greed
-            SendLootRoll(ObjectGuid::Empty, playerGUID, 128, ROLL_GREED, *roll);
-            ++roll->totalGreed;
-            itr->second = GREED;
-            break;
-        case ROLL_DISENCHANT:                               // player choose Disenchant
-            SendLootRoll(ObjectGuid::Empty, playerGUID, 128, ROLL_DISENCHANT, *roll);
-            ++roll->totalGreed;
-            itr->second = DISENCHANT;
-            break;
+        if (roll->getLoot())
+            if (roll->getLoot()->items.empty())
+                return false;
+
+        switch (Choice)
+        {
+            case ROLL_PASS:                                     // Player choose pass
+                QueueLootRoll(out, ObjectGuid::Empty, playerGUID, 128, ROLL_PASS, *roll);
+                ++roll->totalPass;
+                itr->second = PASS;
+                break;
+            case ROLL_NEED:                                     // player choose Need
+                QueueLootRoll(out, ObjectGuid::Empty, playerGUID, 0, 0, *roll);
+                ++roll->totalNeed;
+                itr->second = NEED;
+                break;
+            case ROLL_GREED:                                    // player choose Greed
+                QueueLootRoll(out, ObjectGuid::Empty, playerGUID, 128, ROLL_GREED, *roll);
+                ++roll->totalGreed;
+                itr->second = GREED;
+                break;
+            case ROLL_DISENCHANT:                               // player choose Disenchant
+                QueueLootRoll(out, ObjectGuid::Empty, playerGUID, 128, ROLL_DISENCHANT, *roll);
+                ++roll->totalGreed;
+                itr->second = DISENCHANT;
+                break;
+        }
+
+        if (RollIsComplete(*roll))
+            finished = DetachRoll(rollI);
     }
 
-    if (roll->totalPass + roll->totalNeed + roll->totalGreed >= roll->totalPlayersRolling)
-    {
-        CountTheRoll(rollI);
-        return true;
-    }
-    return false;
+    SendRollPackets(out);
+    if (!finished)
+        return false;
+
+    CountTheRoll(finished);
+    return true;
 }
 
 //called when roll timer expires
 void Group::EndRoll(Loot* pLoot)
 {
-    for (Rolls::iterator itr = RollId.begin(); itr != RollId.end();)
+    RollPackets out;
+    std::vector<Roll*> finished;
     {
-        if ((*itr)->getLoot() == pLoot)
+        std::lock_guard<std::mutex> const lock(_rollLock);
+        for (Rolls::iterator itr = RollId.begin(); itr != RollId.end();)
         {
+            if ((*itr)->getLoot() != pLoot)
+            {
+                ++itr;
+                continue;
+            }
+
             Roll* roll = *itr;
             for (auto& [playerGuid, vote] : roll->playerVote)
             {
@@ -1587,54 +1662,65 @@ void Group::EndRoll(Loot* pLoot)
 
                 vote = PASS;
                 ++roll->totalPass;
-                SendLootRoll(roll->itemGUID, playerGuid, 128, ROLL_PASS, *roll);
+                QueueLootRoll(out, roll->itemGUID, playerGuid, 128, ROLL_PASS, *roll);
             }
 
-            CountTheRoll(itr);
-            itr = RollId.begin();
+            finished.push_back(roll);
+            itr = RollId.erase(itr);
         }
-        else
-            ++itr;
     }
+
+    SendRollPackets(out);
+    for (Roll* roll : finished)
+        CountTheRoll(roll);
 }
 
 void Group::RemovePlayerFromRolls(ObjectGuid guid)
 {
-    for (Rolls::iterator it = RollId.begin(); it != RollId.end();)
+    std::vector<Roll*> finished;
     {
-        Roll* roll = *it;
-        Roll::PlayerVote::iterator itr2 = roll->playerVote.find(guid);
-        if (itr2 == roll->playerVote.end())
+        std::lock_guard<std::mutex> const lock(_rollLock);
+        for (Rolls::iterator it = RollId.begin(); it != RollId.end();)
         {
-            ++it;
-            continue;
+            Roll* roll = *it;
+            Roll::PlayerVote::iterator itr2 = roll->playerVote.find(guid);
+            if (itr2 == roll->playerVote.end())
+            {
+                ++it;
+                continue;
+            }
+
+            if (itr2->second == GREED || itr2->second == DISENCHANT)
+                --roll->totalGreed;
+            else if (itr2->second == NEED)
+                --roll->totalNeed;
+            else if (itr2->second == PASS)
+                --roll->totalPass;
+
+            if (itr2->second != NOT_VALID)
+                --roll->totalPlayersRolling;
+
+            roll->playerVote.erase(itr2);
+
+            // As CountRollVote(guid, roll->itemGUID, MAX_ROLL_TYPE) did: the others may all have voted now
+            if (RollIsComplete(*roll))
+            {
+                finished.push_back(roll);
+                it = RollId.erase(it);
+            }
+            else
+                ++it;
         }
-
-        if (itr2->second == GREED || itr2->second == DISENCHANT)
-            --roll->totalGreed;
-        else if (itr2->second == NEED)
-            --roll->totalNeed;
-        else if (itr2->second == PASS)
-            --roll->totalPass;
-
-        if (itr2->second != NOT_VALID)
-            --roll->totalPlayersRolling;
-
-        roll->playerVote.erase(itr2);
-
-        if (CountRollVote(guid, roll->itemGUID, MAX_ROLL_TYPE))
-            it = RollId.begin();
-        else
-            ++it;
     }
+
+    for (Roll* roll : finished)
+        CountTheRoll(roll);
 }
 
-void Group::CountTheRoll(Rolls::iterator rollI)
+void Group::CountTheRoll(Roll* roll)
 {
-    Roll* roll = *rollI;
     if (!roll->isValid())                                   // is loot already deleted ?
     {
-        RollId.erase(rollI);
         delete roll;
         return;
     }
@@ -1846,7 +1932,6 @@ void Group::CountTheRoll(Rolls::iterator rollI)
         }
     }
 
-    RollId.erase(rollI);
     delete roll;
 }
 
@@ -1855,20 +1940,51 @@ void Group::SetTargetIcon(uint8 id, ObjectGuid whoGuid, ObjectGuid targetGuid)
     if (id >= TARGETICONCOUNT)
         return;
 
-    // clean other icons
-    if (targetGuid)
-        for (int i = 0; i < TARGETICONCOUNT; ++i)
-            if (m_targetIcons[i] == targetGuid)
-                SetTargetIcon(i, ObjectGuid::Empty, ObjectGuid::Empty);
+    // MC33: the icons change under _rollLock; the updates are broadcast after the release, the cleared ones first
+    std::vector<uint8> cleared;
+    {
+        std::lock_guard<std::mutex> const lock(_rollLock);
+        // clean other icons
+        if (targetGuid)
+            for (uint8 i = 0; i < TARGETICONCOUNT; ++i)
+                if (m_targetIcons[i] == targetGuid)
+                {
+                    m_targetIcons[i].Clear();
+                    cleared.push_back(i);
+                }
 
-    m_targetIcons[id] = targetGuid;
+        m_targetIcons[id] = targetGuid;
+    }
 
-    WorldPacket data(MSG_RAID_TARGET_UPDATE, (1 + 8 + 1 + 8));
-    data << uint8(0);                                       // set targets
-    data << whoGuid;
-    data << uint8(id);
-    data << targetGuid;
-    BroadcastPacket(&data, true);
+    auto const broadcast = [this](uint8 icon, ObjectGuid who, ObjectGuid target)
+    {
+        WorldPacket data(MSG_RAID_TARGET_UPDATE, (1 + 8 + 1 + 8));
+        data << uint8(0);                                       // set targets
+        data << who;
+        data << uint8(icon);
+        data << target;
+        BroadcastPacket(&data, true);
+    };
+
+    for (uint8 icon : cleared)
+        broadcast(icon, ObjectGuid::Empty, ObjectGuid::Empty);
+
+    broadcast(id, whoGuid, targetGuid);
+}
+
+ObjectGuid Group::GetTargetIcon(uint8 id) const
+{
+    if (id >= TARGETICONCOUNT)
+        return ObjectGuid::Empty;
+
+    std::lock_guard<std::mutex> const lock(_rollLock);
+    return m_targetIcons[id];
+}
+
+std::vector<Roll const*> Group::GetRolls() const
+{
+    std::lock_guard<std::mutex> const lock(_rollLock);
+    return {RollId.begin(), RollId.end()};
 }
 
 void Group::SendTargetIconList(WorldSession* session)
@@ -1879,13 +1995,19 @@ void Group::SendTargetIconList(WorldSession* session)
     WorldPacket data(MSG_RAID_TARGET_UPDATE, (1 + TARGETICONCOUNT * 9));
     data << uint8(1);                                       // list targets
 
+    ObjectGuid icons[TARGETICONCOUNT];
+    {
+        std::lock_guard<std::mutex> const lock(_rollLock);
+        std::copy(std::begin(m_targetIcons), std::end(m_targetIcons), std::begin(icons));
+    }
+
     for (uint8 i = 0; i < TARGETICONCOUNT; ++i)
     {
-        if (!m_targetIcons[i])
+        if (!icons[i])
             continue;
 
         data << uint8(i);
-        data << m_targetIcons[i];
+        data << icons[i];
     }
 
     session->SendPacket(&data);
@@ -2147,19 +2269,19 @@ void Group::UpdateLooterGuid(WorldObject* pLootedObject, bool ifneed)
         }
     }
 
-    if (pNewLooter)
+    if (pNewLooter && oldLooterGUID == pNewLooter->GetGUID())
+        return;
+
+    // MC33: set only if no other task moved the looter on since it was read; that task's choice stands
     {
-        if (oldLooterGUID != pNewLooter->GetGUID())
-        {
-            SetLooterGuid(pNewLooter->GetGUID());
-            SendUpdate();
-        }
+        std::lock_guard<std::mutex> const lock(_rollLock);
+        if (m_looterGuid != oldLooterGUID)
+            return;
+
+        m_looterGuid = pNewLooter ? pNewLooter->GetGUID() : ObjectGuid::Empty;
     }
-    else
-    {
-        SetLooterGuid(ObjectGuid::Empty);
-        SendUpdate();
-    }
+
+    SendUpdate();
 }
 
 GroupJoinBattlegroundResult Group::CanJoinBattlegroundQueue(Battleground const* bgTemplate, BattlegroundQueueTypeId bgQueueTypeId, uint32 MinPlayerCount, uint32 /*MaxPlayerCount*/, bool isRated, uint32 arenaSlot)
@@ -2476,6 +2598,7 @@ void Group::SetLootMethod(LootMethod method)
 
 void Group::SetLooterGuid(ObjectGuid guid)
 {
+    std::lock_guard<std::mutex> const lock(_rollLock);
     m_looterGuid = guid;
 }
 
@@ -2562,6 +2685,7 @@ LootMethod Group::GetLootMethod() const
 
 ObjectGuid Group::GetLooterGuid() const
 {
+    std::lock_guard<std::mutex> const lock(_rollLock);
     return m_looterGuid;
 }
 
@@ -2699,6 +2823,7 @@ Difficulty Group::GetRaidDifficulty() const
 
 bool Group::isRollLootActive() const
 {
+    std::lock_guard<std::mutex> const lock(_rollLock);
     return !RollId.empty();
 }
 
