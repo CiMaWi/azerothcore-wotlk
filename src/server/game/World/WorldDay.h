@@ -55,6 +55,24 @@ namespace Acore::WorldDay
         return daySeconds == RealDaySeconds;
     }
 
+    // The daily streak (COMPLETE_DAILY_QUEST_DAILY): the last progress date against the next daily reset. One
+    // world day is one reset, so the streak counts world days at any World.DayHours.
+    enum class DailyStreak
+    {
+        Keep,    // already counted this world day
+        Advance, // first progress of this world day
+        Restart  // a world day was missed
+    };
+
+    inline DailyStreak DailyStreakStep(std::int64_t progressDate, std::int64_t nextReset, std::int64_t daySeconds)
+    {
+        if (progressDate < nextReset - 2 * daySeconds)
+            return DailyStreak::Restart;
+        if (progressDate < nextReset - daySeconds)
+            return DailyStreak::Advance;
+        return DailyStreak::Keep;
+    }
+
     inline std::int64_t PeriodSeconds(std::int64_t daySeconds, std::uint32_t worldDays)
     {
         return daySeconds * std::int64_t(worldDays);
