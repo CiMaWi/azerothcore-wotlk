@@ -46,6 +46,8 @@ constexpr Allowed AllowedPlaces[] = {
      "the group list: each member's name and online flag (its session, set on the world thread) as a packet", "MC34"},
     {"uncut_lookup:find_connected_player", "AchievementMgr::SendAchievementEarned",
      "the earned packet to the guild's members: a packet only (packet_far)", "MC34b"},
+    {"uncut_lookup:find_connected_player", "Player::SendLoot",
+     "the tapper's identity only: whether it is online and whether it is the looter", "MC29"},
     {"uncut_lookup:find_connected_player", "`anonymous namespace'::SocialOf",
      "the dungeon board's roster: a member beyond the reach gives its class only (DungeonAsk::SeatSeenBy)", "MC29"},
     {"uncut_lookup:transport", Any, "MC.35: a transport is never cut, its passengers ride it at any distance", "MC16"},

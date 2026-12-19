@@ -147,6 +147,9 @@ void RealTable()
     Check(Match(table, "uncut_lookup:map_wide:CreatureTextMgr::SendChatPacket<B>|C::D") >= 0, "a zone text allowed");
     Check(Match(table, "uncut_lookup:map_wide:WorldState::BuffTeam|X") == -1, "another map-wide walk is unlisted");
     Check(Match(table, "uncut_lookup:transport:Unit::Foo|-") >= 0, "a transport allowed");
+    // MC29's run 2 (lab7-20261219-221851, Chunks 16): its one unlisted key, judged after the run
+    Check(Match(table, "uncut_lookup:find_connected_player:Player::SendLoot|Spell::EffectSkinning") >= 0,
+          "the looter's tapper test allowed");
     Check(AllowsAll(table, "unexplained_link:botlink_loot_target"), "a bot id store allowed whole");
     Check(AllowsAll(table, "unexplained_link:link_aura_caster"), "the aura caster id allowed whole");
     Check(!AllowsAll(table, "unexplained_link:link_combo"), "the combo link is checked");
