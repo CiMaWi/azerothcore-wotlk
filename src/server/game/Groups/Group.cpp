@@ -2245,8 +2245,9 @@ void Group::UpdateLooterGuid(WorldObject* pLootedObject, bool ifneed)
     {
         if (ifneed)
         {
-            // not update if only update if need and ok
-            Player* looter = ObjectAccessor::FindPlayer(guid_itr->guid);
+            // not update if only update if need and ok. map-chunks MC29: members are found on the looted object's
+            // map, within the reach inside a chunk task; IsAtLootRewardDistance refuses the others anyway (MC.36)
+            Player* looter = ObjectAccessor::GetPlayer(*pLootedObject, guid_itr->guid);
             if (looter && looter->IsAtLootRewardDistance(pLootedObject))
                 return;
         }
@@ -2257,7 +2258,7 @@ void Group::UpdateLooterGuid(WorldObject* pLootedObject, bool ifneed)
     Player* pNewLooter = nullptr;
     for (member_citerator itr = guid_itr; itr != m_memberSlots.end(); ++itr)
     {
-        if (Player* player = ObjectAccessor::FindPlayer(itr->guid))
+        if (Player* player = ObjectAccessor::GetPlayer(*pLootedObject, itr->guid))
             if (player->IsAtLootRewardDistance(pLootedObject))
             {
                 pNewLooter = player;
@@ -2270,7 +2271,7 @@ void Group::UpdateLooterGuid(WorldObject* pLootedObject, bool ifneed)
         // search from start
         for (member_citerator itr = m_memberSlots.begin(); itr != guid_itr; ++itr)
         {
-            if (Player* player = ObjectAccessor::FindPlayer(itr->guid))
+            if (Player* player = ObjectAccessor::GetPlayer(*pLootedObject, itr->guid))
                 if (player->IsAtLootRewardDistance(pLootedObject))
                 {
                     pNewLooter = player;

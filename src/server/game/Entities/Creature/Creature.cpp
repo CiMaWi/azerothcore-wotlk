@@ -18,6 +18,7 @@
 #include "Creature.h"
 #include "BattlegroundMgr.h"
 #include "CellImpl.h"
+#include "ChunkPass.h"
 #include "Common.h"
 #include "CreatureAI.h"
 #include "CreatureAISelector.h"
@@ -452,14 +453,34 @@ void Creature::RemoveCorpse(bool setSpawnTime, bool skipVisibility)
         float x, y, z, o;
         GetRespawnPosition(x, y, z, &o);
         SetHomePosition(x, y, z, o);
-        SetPosition(x, y, z, o);
+        auto const moveHome = [x, y, z, o](Creature& creature)
+        {
+            creature.SetPosition(x, y, z, o);
 
-        // xinef: relocate notifier
-        m_last_notify_position.Relocate(-5000.0f, -5000.0f, -5000.0f, 0.0f);
+            // xinef: relocate notifier
+            creature.m_last_notify_position.Relocate(-5000.0f, -5000.0f, -5000.0f, 0.0f);
 
-        // pussywizard: if corpse was removed during falling then the falling will continue after respawn, so stop falling is such case
-        if (IsFalling())
-            StopMoving();
+            // pussywizard: a corpse removed while falling would fall on after the respawn, so stop it
+            if (creature.IsFalling())
+                creature.StopMoving();
+        };
+
+        // map-chunks MC29: a home beyond the reach inside a chunk task is reached in the serial step, as
+        // Unit::NearTeleportTo does (MC19): the move would write cells another task owns
+        if (ChunkPass::MovesFarInTask(*this, x, y))
+        {
+            Map* const map = GetMap();
+            ObjectGuid const guid = GetGUID();
+            map->RunSerial(
+                [map, guid, moveHome]()
+                {
+                    Creature* const creature = map->GetCreature(guid);
+                    if (creature && creature->IsInWorld() && creature->getDeathState() == DeathState::Dead)
+                        moveHome(*creature);
+                });
+        }
+        else
+            moveHome(*this);
     }
     else
     {

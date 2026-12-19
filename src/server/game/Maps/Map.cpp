@@ -639,6 +639,12 @@ void Map::UnlinkPlayer(Player* player)
     player->GetMapRef().unlink();
 }
 
+namespace ReachCounter
+{
+// Defined in ReachCounter.cpp; declared here so the widely included ReachCounter.h stays as it is (MC29)
+void RecordMapWide(std::vector<Player*> const& players);
+}  // namespace ReachCounter
+
 template <class Fn>
 void Map::ForEachPlayer(Fn&& fn) const
 {
@@ -658,6 +664,10 @@ void Map::ForEachPlayer(Fn&& fn) const
         for (auto const& ref : m_mapRefMgr)
             players.push_back(ref.GetSource());
     }
+
+    // MC29: the reach checker files a walk that meets a player beyond the reach (uncut_lookup map_wide)
+    if (ReachCounter::Enabled())
+        ReachCounter::RecordMapWide(players);
 
     for (Player* player : players)
         if (player)
@@ -868,10 +878,9 @@ ChunkPass::Recheck ChunkPass::RecheckHead(Map& map, uint32 t_diff, MapSectionClo
     map._updatableObjectListRecheckTimer.Update(t_diff);
     head.recheck = map._updatableObjectListRecheckTimer.Passed();
     head.sample = head.recheck && LightweightPerf::MapTimed();
-    // The census of stored links rides the sample (or the console switch); off, the flag test is all it costs. Not
-    // with chunk threads (MC15a): the tally is this thread's, and the tasks of other threads would write it too
-    head.census =
-        map._chunksSwitch < 2 && ReachCounter::CensusDue(head.sample) ? ReachCounter::TaskTally() : nullptr;
+    // The census of stored links rides the sample (or the console switch); off, the flag test is all it costs. The
+    // tally is this thread's: with chunk threads each task takes the one of the thread that runs it (MC29)
+    head.census = ReachCounter::CensusDue(head.sample) ? ReachCounter::TaskTally() : nullptr;
     map.resetMarkedCells();
     clock.Lap(MAP_SECTION_MARK_CELLS);
     return head;

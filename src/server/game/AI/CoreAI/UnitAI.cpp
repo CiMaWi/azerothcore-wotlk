@@ -470,7 +470,11 @@ void PlayerAI::OnCharmed(bool apply)
 
 void SimpleCharmedAI::UpdateAI(uint32 /*diff*/)
 {
-    Creature* charmer = me->GetCharmer()->ToCreature();
+    // map-chunks MC29: inside a chunk task a charmer beyond the reach is cut (MC16); a player charmer is no creature
+    Unit* const charmerUnit = me->GetCharmer();
+    Creature* charmer = charmerUnit ? charmerUnit->ToCreature() : nullptr;
+    if (!charmer)
+        return;
 
     //kill self if charm aura has infinite duration
     if (charmer->IsInEvadeMode())

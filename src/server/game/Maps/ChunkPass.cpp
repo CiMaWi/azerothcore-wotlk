@@ -2601,7 +2601,7 @@ void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
     // flush rule runs, the removal waits for L6). Inside a task this map's grid object loads, RunSerial calls and
     // immediate script starts wait for the tail (L2, L4)
     uint32 const unseenInterval = sWorld->getIntConfig(CONFIG_MAP_UPDATE_UNSEEN_CREATURE_INTERVAL);
-    // The object-kind sample is one array on this thread: with threads it is not taken (MC15a), as the census is not
+    // The object-kind sample is one array on this thread: with threads it is not taken (MC15a)
     std::array<LightweightPerf::Row, LightweightPerf::ObjectKindCount> kinds{};
     LightweightPerf::Row* const sampledKinds = sample && !threaded ? kinds.data() : nullptr;
     auto const onMap = [this](Player const* player) { return player->IsInWorld() && player->FindMap() == this; };
@@ -2612,6 +2612,8 @@ void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
         MapSectionClock own(threaded && timed);
         MapSectionClock& lap = threaded ? own : clock;
         ReachCounter::PhaseScope const phaseScope;
+        // The census tally of the thread that runs the task (MC29); on the coordinator it is head.census itself
+        ReachCounter::LinkTally* const taskCensus = census && threaded ? ReachCounter::TaskTally() : census;
         pass.PlantSeed(*this, slice);
         for (Player* player : slice.players)
         {
@@ -2627,11 +2629,11 @@ void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
 
         for (Player* player : slice.players)
             if (onMap(player))
-                UpdatePlayerSubject(player, s_diff, sample, census, lap);
+                UpdatePlayerSubject(player, s_diff, sample, taskCensus, lap);
 
         for (WorldObject* obj : slice.objects)
             if (obj->IsInWorld())
-                UpdateObjectSubject(obj, t_diff, unseenInterval, census, recheck, sampledKinds);
+                UpdateObjectSubject(obj, t_diff, unseenInterval, taskCensus, recheck, sampledKinds);
 
         lap.Lap(MAP_SECTION_NON_PLAYER_OBJECTS);
         // MC17a: the units of this task that entered another cell cut their far links, before the relinks

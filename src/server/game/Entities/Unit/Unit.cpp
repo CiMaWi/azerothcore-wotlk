@@ -8111,7 +8111,11 @@ Unit* Unit::GetNextRandomRaidMemberOrPet(float radius)
         player = ToPlayer();
     // Should we enable this also for charmed units?
     else if (IsCreature() && IsPet())
-        player = GetOwner()->ToPlayer();
+    {
+        // map-chunks MC29: inside a chunk task an owner beyond the reach is cut (MC16): no owner, no member
+        Unit* const owner = GetOwner();
+        player = owner ? owner->ToPlayer() : nullptr;
+    }
 
     if (!player)
         return nullptr;
@@ -13759,6 +13763,11 @@ void Unit::Kill(Unit* killer, Unit* victim, bool durabilityLoss, WeaponAttackTyp
                             creature->SetLootRecipient(member);
                         break;
                     }
+
+        // MC29: a killer that is itself the far tapper (its pet or its damage over time made the kill) is rewarded
+        // by no task beyond its reach: its rewards would write to it. Off a task lrFar is false
+        if (lrFar && player == lr)
+            player = nullptr;
     }
 
     // Exploit fix

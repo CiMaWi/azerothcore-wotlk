@@ -108,6 +108,8 @@ constexpr std::size_t SitePacketFar = SiteCount;
 // Cell writes and search areas outside the running task's widened area (map-chunks MC12h), two sites after it
 constexpr std::size_t SiteCellWrite = SiteCount + 1;
 constexpr std::size_t SiteSearchOutside = SiteCount + 2;
+// MC29: a map-wide player walk inside a task that meets a player beyond the reach (Map::ForEachPlayer)
+constexpr std::size_t SiteMapWide = SiteCount + 3;
 
 constexpr char const* SharedNames[] = {"shared_object_store_insert",
                                        "shared_object_store_erase",
@@ -835,6 +837,8 @@ char const* SiteName(std::size_t site)
         return "cell_write_outside";
     if (site == SiteSearchOutside)
         return "search_outside";
+    if (site == SiteMapWide)
+        return "map_wide";
     return site == SitePacketFar ? "packet_far" : "unknown";
 }
 
@@ -937,6 +941,54 @@ void RecordPacket(Player const* target, std::uint32_t opcode)
     hit.subjectEntry = subject->GetEntry();
     hit.foundType = static_cast<std::uint8_t>(target->GetTypeId());
     hit.foundEntry = target->GetEntry();
+    File(*task, hit);
+}
+
+// MC29: Map::ForEachPlayer's copy inside a task, filed once per walk with its farthest player beyond the reach of the
+// subject. Map.cpp declares it, so ReachCounter.h (included widely) stays as it is
+void RecordMapWide(std::vector<Player*> const& players)
+{
+    Buffer* const task = currentTask;
+    WorldObject const* const subject = currentSubject;
+    if (!task || !subject)
+        return;
+
+    Player const* farthest = nullptr;
+    float farthestSquared = 0.0f;
+    for (Player const* player : players)
+    {
+        if (!player || player == subject || player->FindMap() != task->map || !Far(*subject, *player))
+            continue;
+
+        float const dx = player->GetPositionX() - subject->GetPositionX();
+        float const dy = player->GetPositionY() - subject->GetPositionY();
+        float const squared = dx * dx + dy * dy;
+        if (!farthest || squared > farthestSquared)
+        {
+            farthest = player;
+            farthestSquared = squared;
+        }
+    }
+    if (!farthest)
+        return;
+
+    Hit hit;
+    hit.site = SiteMapWide;
+    hit.flags = static_cast<std::uint8_t>(PhaseOpen() ? HitInPhase : 0);
+    hit.firstMs = GameMs();
+#ifdef _WIN32
+    void* raw[FrameCount] = {};
+    USHORT const captured = CaptureStackBackTrace(1, static_cast<DWORD>(FrameCount), raw, nullptr);
+    for (USHORT i = 0; i < captured; ++i)
+        hit.frames[i] = reinterpret_cast<std::uintptr_t>(raw[i]);
+#endif
+    hit.count = 1;
+    hit.maximum = std::sqrt(farthestSquared);
+    hit.mapId = task->mapId;
+    hit.subjectType = static_cast<std::uint8_t>(subject->GetTypeId());
+    hit.subjectEntry = subject->GetEntry();
+    hit.foundType = static_cast<std::uint8_t>(farthest->GetTypeId());
+    hit.foundEntry = farthest->GetEntry();
     File(*task, hit);
 }
 
@@ -2122,8 +2174,8 @@ std::vector<std::string> CheckReport(std::string const& tsvPath)
     {
         std::lock_guard<std::mutex> guard(tableMutex);
         for (auto const& [key, hit] : table)
-            if ((hit.flags & HitInPhase) &&
-                (hit.site < SiteCount || hit.site == SiteCellWrite || hit.site == SiteSearchOutside))
+            if ((hit.flags & HitInPhase) && (hit.site < SiteCount || hit.site == SiteCellWrite ||
+                                             hit.site == SiteSearchOutside || hit.site == SiteMapWide))
                 hits.push_back(hit);
         unfiled = lostHits;
     }
@@ -2183,7 +2235,7 @@ std::vector<std::string> CheckReport(std::string const& tsvPath)
                 if (address)
                     functions.push_back(ReachCheck::FunctionOf(resolver.Resolve(address).text));
 
-            bool const lookup = hit.site < SiteCount;
+            bool const lookup = hit.site < SiteCount || hit.site == SiteMapWide;
             std::string const site = (hit.flags & HitTransport) ? std::string("transport") : SiteName(hit.site);
             std::string_view const kind = lookup ? ReachCheck::KindUncut : ReachCheck::KindOutside;
             add(ReachCheck::Key(kind, site, functions), kind, site, hit.count, hit.maximum, hit.mapId,

@@ -5765,8 +5765,9 @@ bool Player::isAllowedToLoot(Creature const* creature)
         return creature->GetLootRecipientGUID() == GetGUID();
 
     Group* thisGroup = GetGroup();
+    // map-chunks MC29: the recipient by guid, as for skinning above: no lookup
     if (!thisGroup)
-        return this == creature->GetLootRecipient();
+        return creature->GetLootRecipientGUID() == GetGUID();
     else if (thisGroup != creature->GetLootRecipientGroup())
         return false;
 

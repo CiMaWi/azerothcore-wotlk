@@ -24,18 +24,42 @@ namespace ReachCheck
 namespace
 {
 constexpr char const* Any = "*";
-constexpr char const* GlobalPlayer = "MC.35: a player found by the global lookup stays readable at any distance";
+constexpr char const* TestedFirst = "the player found is tested against the reach before any use (MC21)";
+constexpr char const* MapWide =
+    "MC12b U5: the walk reads a copy of the list; a far player gives a word its own task "
+    "writes (zone, area, flags) and gets a packet (packet_far, MC34)";
 constexpr char const* IdStore = "an id is not a pointer: a read inside a task finds the far object absent (LookupCut)";
 constexpr char const* BotIdStore =
     "a bot's value keeps a guid, resolved inside the bot's task, where the far object "
     "is absent (LookupCut); the census resolves it after the task";
 
-// The allowed places, one line each; MC28's list (scratchpad/map-chunks/mc28/mc28-list.md) holds the reasons at length
+// The allowed places, one line each; MC28's list (scratchpad/map-chunks/mc28/mc28-list.md) holds the reasons at length.
+// A global player lookup (MC.35) is allowed per caller (MC29): a new caller prints as unlisted until it is judged
 constexpr Allowed AllowedPlaces[] = {
-    {"uncut_lookup:find_player", Any, GlobalPlayer, "MC24, MC35"},
-    {"uncut_lookup:find_connected_player", Any, GlobalPlayer, "MC24, MC35"},
-    {"uncut_lookup:find_player_by_name", Any, GlobalPlayer, "MC24, MC35"},
+    {"uncut_lookup:find_player", "ReachRule::GroupLeaderAnyReach",
+     "who the leader is (this bot, a bot, a real player); its state is read through ReachRule::InReach", "MC24"},
+    {"uncut_lookup:find_player", "ai::blessing::scanBlessingAuras",
+     "IsHumanPaladin: the aura caster's class and whether it is a bot, both fixed at login", "MC29"},
+    {"uncut_lookup:find_player", "Unit::Kill", TestedFirst, "MC21"},
+    {"uncut_lookup:find_connected_player", "Unit::Kill", TestedFirst, "MC21"},
+    {"uncut_lookup:find_connected_player", "Group::SendUpdateToPlayer",
+     "the group list: each member's name and online flag (its session, set on the world thread) as a packet", "MC34"},
+    {"uncut_lookup:find_connected_player", "AchievementMgr::SendAchievementEarned",
+     "the earned packet to the guild's members: a packet only (packet_far)", "MC34b"},
+    {"uncut_lookup:find_connected_player", "SocialOf",
+     "the dungeon board's roster: a member beyond the reach gives its class only (DungeonAsk::SeatSeenBy)", "MC29"},
     {"uncut_lookup:transport", Any, "MC.35: a transport is never cut, its passengers ride it at any distance", "MC16"},
+    {"uncut_lookup:map_wide", "CreatureTextMgr::", MapWide, "MC12b"},
+    {"uncut_lookup:map_wide", "SmartScript::ProcessAction", MapWide, "MC12b"},
+    {"uncut_lookup:map_wide", "ScriptedAI::DoPlayMusic", MapWide, "MC12b"},
+    {"uncut_lookup:map_wide", "Map::SendZoneMessage", MapWide, "MC12b"},
+    {"uncut_lookup:map_wide", "Map::PlayDirectSoundToMap", MapWide, "MC12b"},
+    {"uncut_lookup:map_wide", "Map::SendToPlayers", MapWide, "MC12b"},
+    {"uncut_lookup:map_wide", "Map::GetPlayersCountExceptGMs", MapWide, "MC12b"},
+    {"uncut_lookup:map_wide", "ScriptedAI::DoRewardPlayersInArea",
+     "the area credit: a far player's area is read, its credit written in the serial step (WritePlayerSerial)", "MC20"},
+    {"uncut_lookup:map_wide", "ScriptedAI::SelectTargetFromPlayerList",
+     "the distance is tested first: only players within maxdist are taken", "MC29"},
     {"unexplained_link:link_aura_caster", Any, IdStore, "MC18"},
     {"unexplained_link:link_selection", Any, IdStore, "MC27b"},
     {"unexplained_link:link_summoner", Any, IdStore, "MC27b"},
@@ -107,8 +131,9 @@ std::string FunctionOf(std::string_view frame)
 
 bool IsWrapper(std::string_view function)
 {
-    static constexpr std::string_view Prefixes[] = {"ReachCounter::", "ReachCheck::", "ObjectAccessor::Get",
-                                                    "ObjectAccessor::Find"};
+    static constexpr std::string_view Prefixes[] = {
+        "ReachCounter::",       "ReachCheck::",       "ObjectAccessor::Get",
+        "ObjectAccessor::Find", "Map::ForEachPlayer", "Map::DoForAllPlayers"};
     static constexpr std::string_view Leaves[] = {
         "Map::GetCreature",         "Map::GetGameObject",       "Map::GetPet",
         "Map::GetCorpse",           "Map::GetDynamicObject",    "Map::GetTransport",

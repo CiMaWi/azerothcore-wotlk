@@ -63,6 +63,10 @@ void Keys()
          "uncut_lookup:creature:ChunkPass::PlantLookup|ChunkPass::PlantSeed", "lookup wrappers dropped");
     Same(Key("uncut_lookup", "find_player", {"ReachCounter::Record", "ObjectAccessor::FindPlayer", "PlayerbotAI::A"}),
          "uncut_lookup:find_player:PlayerbotAI::A", "one function left");
+    Same(Key("uncut_lookup", "map_wide",
+             {"ReachCounter::RecordMapWide", "Map::ForEachPlayer<F>", "Map::DoForAllPlayers", "Map::SendZoneMessage",
+              "CreatureTextMgr::SendChatPacket<B>"}),
+         "uncut_lookup:map_wide:Map::SendZoneMessage|CreatureTextMgr::SendChatPacket<B>", "map-wide walk wrappers");
     Same(Key("uncut_lookup", "creature", {"Map::GetCreature"}), "uncut_lookup:creature:-", "no function left");
     Same(Key("outside", "search_outside",
              {"Cell::Visit<V>", "Cell::VisitObjects<V>", "WorldObject::FindNearestGameObject", "Condition::Meets",
@@ -135,7 +139,13 @@ void RealTable()
         Check(seen.emplace(place, entry.function).second, "no duplicate " + place);
     }
 
-    Check(Match(table, "uncut_lookup:find_player:PlayerbotAI::GetMaster|X") >= 0, "a global player lookup allowed");
+    Check(Match(table, "uncut_lookup:find_player:ReachRule::GroupLeaderAnyReach|PlayerbotAI::GetMaster") >= 0,
+          "the leader's identity allowed");
+    Check(Match(table, "uncut_lookup:find_player:PlayerbotAI::GetMaster|X") == -1,
+          "a global player lookup is allowed per caller (MC29)");
+    Check(Match(table, "uncut_lookup:find_player_by_name:A::B|C") == -1, "the unused name lookup entry is gone");
+    Check(Match(table, "uncut_lookup:map_wide:CreatureTextMgr::SendChatPacket<B>|C::D") >= 0, "a zone text allowed");
+    Check(Match(table, "uncut_lookup:map_wide:WorldState::BuffTeam|X") == -1, "another map-wide walk is unlisted");
     Check(Match(table, "uncut_lookup:transport:Unit::Foo|-") >= 0, "a transport allowed");
     Check(AllowsAll(table, "unexplained_link:botlink_loot_target"), "a bot id store allowed whole");
     Check(AllowsAll(table, "unexplained_link:link_aura_caster"), "the aura caster id allowed whole");
