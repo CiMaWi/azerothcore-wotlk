@@ -21,6 +21,7 @@
 #include "BattlegroundSA.h"
 #include "CellImpl.h"
 #include "Chat.h"
+#include "ChunkPass.h"
 #include "Common.h"
 #include "Creature.h"
 #include "DynamicObject.h"
@@ -66,6 +67,108 @@
 //  there is probably some underlying problem with imports which should properly addressed
 //  see: https://github.com/azerothcore/azerothcore-wotlk/issues/9766
 #include "GridNotifiersImpl.h"
+
+namespace
+{
+// map-chunks MC20: a resurrect or summon offer, worked out from the caster where the spell runs. Its apply half reads
+// and writes the target alone, so a target out of the running chunk task gets it in the map's serial step
+// (ChunkPass::WritePlayerSerial) and one within it at once, through the same code
+struct ResurrectOffer
+{
+    ObjectGuid caster;
+    std::string casterName;  // a creature's, in the target's locale; a player's name is looked up by guid
+    bool casterIsPlayer = false;
+    bool noResTimer = false;
+    uint32 mapId = 0;
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    uint32 health = 0;
+    uint32 mana = 0;
+    bool percent = false;  // health and mana are percents of the target's maxima
+};
+
+ResurrectOffer MakeResurrectOffer(Unit const& caster, Player const& target, SpellInfo const& spellInfo, uint32 health,
+                                  uint32 mana, bool percent)
+{
+    ResurrectOffer offer;
+    offer.caster = caster.GetGUID();
+    offer.casterIsPlayer = caster.IsPlayer();
+    // get resurrector name for creature resurrections, otherwise packet will be not accepted
+    if (!offer.casterIsPlayer)
+        offer.casterName = caster.GetNameForLocaleIdx(target.GetSession()->GetSessionDbLocaleIndex());
+    offer.noResTimer = spellInfo.HasAttribute(SPELL_ATTR3_NO_RES_TIMER);
+    offer.mapId = caster.GetMapId();
+    caster.GetPosition(offer.x, offer.y, offer.z);
+    offer.health = health;
+    offer.mana = mana;
+    offer.percent = percent;
+    return offer;
+}
+
+// True when the target took the offer: dead, in the world and with no other request open
+bool ApplyResurrectOffer(Player& target, ResurrectOffer const& offer)
+{
+    if (target.IsAlive() || !target.IsInWorld() || target.isResurrectRequested())
+        return false;
+
+    ChunkPass::NoteFarWrite(target);
+    uint32 const health = offer.percent ? target.CountPctFromMaxHealth(offer.health) : offer.health;
+    uint32 const mana = offer.percent ? CalculatePct(target.GetMaxPower(POWER_MANA), offer.mana) : offer.mana;
+    target.setResurrectRequestData(offer.caster, offer.mapId, offer.x, offer.y, offer.z, health, mana);
+
+    WorldPacket data(SMSG_RESURRECT_REQUEST, (8 + 4 + offer.casterName.size() + 1 + 1 + 1 + 4));
+    data << offer.caster;
+    data << uint32(offer.casterName.size() + 1);
+
+    data << offer.casterName;
+    data << uint8(0);  // null terminator
+
+    data << uint8(offer.casterIsPlayer ? 0 : 1);  // "you'll be afflicted with resurrection sickness"
+    // override delay sent with SMSG_CORPSE_RECLAIM_DELAY, set instant resurrection for spells with this attribute
+    if (offer.noResTimer)
+        data << uint32(0);
+    target.SendDirectMessage(&data);
+    return true;
+}
+
+struct SummonOffer
+{
+    ObjectGuid caster;
+    uint32 mapId = 0;
+    uint32 zoneId = 0;
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    bool evilTwinCheck = false;  // Evil Twin (23445) on the target ignores it (hidden from the summoner)
+};
+
+SummonOffer MakeSummonOffer(Unit const& caster, bool evilTwinCheck)
+{
+    SummonOffer offer;
+    offer.caster = caster.GetGUID();
+    offer.mapId = caster.GetMapId();
+    offer.zoneId = caster.GetZoneId();
+    caster.GetPosition(offer.x, offer.y, offer.z);
+    offer.evilTwinCheck = evilTwinCheck;
+    return offer;
+}
+
+void ApplySummonOffer(Player& target, SummonOffer const& offer)
+{
+    if (offer.evilTwinCheck && target.HasAura(23445))
+        return;
+
+    ChunkPass::NoteFarWrite(target);
+    target.SetSummonPoint(offer.mapId, offer.x, offer.y, offer.z);
+
+    WorldPacket data(SMSG_SUMMON_REQUEST, 8 + 4 + 4);
+    data << offer.caster;                                       // summoner guid
+    data << uint32(offer.zoneId);                               // summoner zone
+    data << uint32(MAX_PLAYER_SUMMON_DELAY * IN_MILLISECONDS);  // auto decline after msecs
+    target.SendDirectMessage(&data);
+}
+}  // namespace
 
 pEffect SpellEffects[TOTAL_SPELL_EFFECTS] =
 {
@@ -255,25 +358,23 @@ void Spell::EffectResurrectNew(SpellEffIndex effIndex)
     if (effectHandleMode != SPELL_EFFECT_HANDLE_HIT_TARGET)
         return;
 
-    if (!unitTarget || unitTarget->IsAlive())
+    if (!unitTarget || !unitTarget->IsPlayer())
         return;
 
-    if (!unitTarget->IsPlayer())
-        return;
-
-    if (!unitTarget->IsInWorld())
-        return;
-
+    // The target's state (alive, in the world, a request open) is read where the offer is written (MC20)
     Player* target = unitTarget->ToPlayer();
-
-    if (target->isResurrectRequested())       // already have one active request
+    uint32 const mana = m_spellInfo->Effects[effIndex].MiscValue;
+    ResurrectOffer const offer = MakeResurrectOffer(*unitCaster, *target, *m_spellInfo, damage, mana, false);
+    if (ChunkPass::PlayerOutOfTask(*unitCaster->GetMap(), *target))
+    {
+        ExecuteLogEffectResurrect(effIndex, target);
+        ChunkPass::WritePlayerSerial(*unitCaster->GetMap(), target->GetGUID(),
+                                     [offer](Player& player) { ApplyResurrectOffer(player, offer); });
         return;
+    }
 
-    uint32 health = damage;
-    uint32 mana = m_spellInfo->Effects[effIndex].MiscValue;
-    ExecuteLogEffectResurrect(effIndex, target);
-    target->setResurrectRequestData(unitCaster->GetGUID(), unitCaster->GetMapId(), unitCaster->GetPositionX(), unitCaster->GetPositionY(), unitCaster->GetPositionZ(), health, mana);
-    SendResurrectRequest(target);
+    if (ApplyResurrectOffer(*target, offer))
+        ExecuteLogEffectResurrect(effIndex, target);
 }
 
 void Spell::EffectInstaKill(SpellEffIndex /*effIndex*/)
@@ -4475,21 +4576,14 @@ void Spell::EffectSummonPlayer(SpellEffIndex /*effIndex*/)
         return;
     }
 
-    // Evil Twin (ignore player summon, but hide this for summoner)
-    // Xinef: Unit Target may be on other map!!!, Need workaround
-    if (unitTarget->HasAura(23445))
-        return;
-
-    float x, y, z;
-    unitCaster->GetPosition(x, y, z);
-
-    player->SetSummonPoint(unitCaster->GetMapId(), x, y, z);
-
-    WorldPacket data(SMSG_SUMMON_REQUEST, 8 + 4 + 4);
-    data << unitCaster->GetGUID();                                // summoner guid
-    data << uint32(unitCaster->GetZoneId());                      // summoner zone
-    data << uint32(MAX_PLAYER_SUMMON_DELAY * IN_MILLISECONDS);  // auto decline after msecs
-    player->SendDirectMessage(&data);
+    // Evil Twin (ignore player summon, but hide this for summoner): the target's auras are read where the offer is
+    // written, for a target out of the running chunk task in the map's serial step (MC20)
+    SummonOffer const offer = MakeSummonOffer(*unitCaster, true);
+    if (ChunkPass::PlayerOutOfTask(*unitCaster->GetMap(), *player))
+        ChunkPass::WritePlayerSerial(*unitCaster->GetMap(), player->GetGUID(),
+                                     [offer](Player& target) { ApplySummonOffer(target, offer); });
+    else
+        ApplySummonOffer(*player, offer);
 }
 
 void Spell::EffectActivateObject(SpellEffIndex effIndex)
@@ -4921,19 +5015,18 @@ void Spell::EffectResurrect(SpellEffIndex effIndex)
         return;
     }
 
-    if (unitTarget->IsAlive() || !unitTarget->IsInWorld())
+    // The target's state (alive, in the world, a request open, its maxima) is read where the offer is written (MC20)
+    ResurrectOffer const offer = MakeResurrectOffer(*unitCaster, *target, *m_spellInfo, damage, damage, true);
+    if (ChunkPass::PlayerOutOfTask(*unitCaster->GetMap(), *target))
+    {
+        ExecuteLogEffectResurrect(effIndex, target);
+        ChunkPass::WritePlayerSerial(*unitCaster->GetMap(), target->GetGUID(),
+                                     [offer](Player& player) { ApplyResurrectOffer(player, offer); });
         return;
+    }
 
-    if (target->isResurrectRequested())       // already have one active request
-        return;
-
-    uint32 health = target->CountPctFromMaxHealth(damage);
-    uint32 mana   = CalculatePct(target->GetMaxPower(POWER_MANA), damage);
-
-    ExecuteLogEffectResurrect(effIndex, target);
-
-    target->setResurrectRequestData(unitCaster->GetGUID(), unitCaster->GetMapId(), unitCaster->GetPositionX(), unitCaster->GetPositionY(), unitCaster->GetPositionZ(), health, mana);
-    SendResurrectRequest(target);
+    if (ApplyResurrectOffer(*target, offer))
+        ExecuteLogEffectResurrect(effIndex, target);
 }
 
 void Spell::EffectAddExtraAttacks(SpellEffIndex effIndex)
@@ -6743,12 +6836,11 @@ void Spell::EffectSummonRaFFriend(SpellEffIndex  /*effIndex*/)
         return;
     }
 
-    float x, y, z;
-    unitCaster->GetPosition(x, y, z);
-    unitTarget->ToPlayer()->SetSummonPoint(unitCaster->GetMapId(), x, y, z);
-    WorldPacket data(SMSG_SUMMON_REQUEST, 8 + 4 + 4);
-    data << unitCaster->GetGUID();
-    data << uint32(unitCaster->GetZoneId());
-    data << uint32(MAX_PLAYER_SUMMON_DELAY * IN_MILLISECONDS); // auto decline after msecs
-    player->SendDirectMessage(&data);
+    // A target out of the running chunk task gets the offer in the map's serial step (MC20)
+    SummonOffer const offer = MakeSummonOffer(*unitCaster, false);
+    if (ChunkPass::PlayerOutOfTask(*unitCaster->GetMap(), *player))
+        ChunkPass::WritePlayerSerial(*unitCaster->GetMap(), player->GetGUID(),
+                                     [offer](Player& target) { ApplySummonOffer(target, offer); });
+    else
+        ApplySummonOffer(*player, offer);
 }

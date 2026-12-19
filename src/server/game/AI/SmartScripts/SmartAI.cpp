@@ -18,6 +18,7 @@
 #include "SmartAI.h"
 #include "AreaTriggerScript.h"
 #include "CellImpl.h"
+#include "ChunkPass.h"
 #include "GridDefines.h"
 #include "GridNotifiers.h"
 #include "Group.h"
@@ -379,18 +380,19 @@ void SmartAI::EndPath(bool fail)
                     if (!groupGuy || !player->IsInMap(groupGuy))
                         continue;
 
+                    // A member beyond the reach fails it in the map's serial step (map-chunks MC20)
                     if (!fail && groupGuy->IsAtGroupRewardDistance(me) && !groupGuy->HasCorpse())
                         groupGuy->AreaExploredOrEventHappens(mEscortQuestID);
-                    else if (fail && groupGuy->GetQuestStatus(mEscortQuestID) == QUEST_STATUS_INCOMPLETE)
-                        groupGuy->FailQuest(mEscortQuestID);
+                    else if (fail)
+                        ChunkPass::FailIncompleteQuest(*me->GetMap(), *groupGuy, mEscortQuestID);
                 }
             }
             else
             {
                 if (!fail && player->IsAtGroupRewardDistance(me) && !player->HasCorpse())
                     player->GroupEventHappens(mEscortQuestID, me);
-                else if (fail && player->GetQuestStatus(mEscortQuestID) == QUEST_STATUS_INCOMPLETE)
-                    player->FailQuest(mEscortQuestID);
+                else if (fail)
+                    ChunkPass::FailIncompleteQuest(*me->GetMap(), *player, mEscortQuestID);
             }
         }
         else
@@ -402,8 +404,8 @@ void SmartAI::EndPath(bool fail)
                     Player* player = target->ToPlayer();
                     if (!fail && player->IsAtGroupRewardDistance(me) && !player->HasCorpse())
                         player->AreaExploredOrEventHappens(mEscortQuestID);
-                    else if (fail && player->GetQuestStatus(mEscortQuestID) == QUEST_STATUS_INCOMPLETE)
-                        player->FailQuest(mEscortQuestID);
+                    else if (fail)
+                        ChunkPass::FailIncompleteQuest(*me->GetMap(), *player, mEscortQuestID);
                 }
             }
         }

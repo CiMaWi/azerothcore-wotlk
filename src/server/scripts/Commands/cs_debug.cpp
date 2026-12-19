@@ -27,6 +27,7 @@
 #include "Chat.h"
 #include "ChunkPass.h"
 #include "CommandScript.h"
+#include "Corpse.h"
 #include "DynamicObject.h"
 #include "GameEventMgr.h"
 #include "GameTime.h"
@@ -50,6 +51,8 @@
 #include "RaceMgr.h"
 #include "ReachCounter.h"
 #include "ScriptMgr.h"
+#include "ScriptedEscortAI.h"
+#include "Spell.h"
 #include "SpellAuraEffects.h"
 #include "SpellAuras.h"
 #include "SpellMgr.h"
@@ -129,6 +132,34 @@ constexpr uint32 ZoneSummonCount = 2;
 
 // MC23: ChunkPass::EventSerialTotal at the player's last `debug reach eventclear` (world thread only)
 std::unordered_map<std::uint64_t, uint32> eventSerialAtClear;
+
+// MC20: by the target's raw guid, ChunkPass::FarOfferTotals at its `debug reach offerclear` and what the event of
+// `faroffer` or `escortfail` aimed at it did. The event fills it in on a map thread, so it is locked
+struct FarOfferRecord
+{
+    std::array<uint32, 2> atClear{};  // the writes queued for the serial step, the far writes made in a task
+    bool ran = false;                 // the event ran
+    bool inTask = false;              // ... inside a chunk task of its map
+    int result = -1;                  // ... and its cast's SpellCastResult (escortfail: 0)
+};
+
+std::mutex farOfferLock;
+std::unordered_map<std::uint64_t, FarOfferRecord> farOffers;
+
+// MC20, faroffer's spells: Resurrection (rank 1, SPELL_EFFECT_RESURRECT) at the target's corpse and the meeting
+// stone's summon (SPELL_EFFECT_SUMMON_PLAYER, the caster's selection). The summon reaches only a target with line of
+// sight to the caster's spot (Spell::CheckEffectTarget; hub ToDo of 2026-12-19), so far-offers has no summon case
+constexpr uint32 FarOfferResurrect = 2006;
+constexpr uint32 FarOfferSummon = 23598;
+
+void NoteFarOfferEvent(std::uint64_t target, bool inTask, int result)
+{
+    std::lock_guard<std::mutex> const guard(farOfferLock);
+    FarOfferRecord& record = farOffers[target];
+    record.ran = true;
+    record.inTask = inTask;
+    record.result = result;
+}
 
 // MC23: the creature fighting the player: its victim, else the first creature attacking it
 Creature* FightingCreature(Player* player)
@@ -310,6 +341,10 @@ public:
             { "dot",            HandleDebugReachDotCommand,            rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "duel",           HandleDebugReachDuelCommand,           rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "eventcheck",     HandleDebugReachEventCheckCommand,     rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "offerclear",     HandleDebugReachOfferClearCommand,     rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "faroffer",       HandleDebugReachFarOfferCommand,       rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "escortfail",     HandleDebugReachEscortFailCommand,     rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "offercheck",     HandleDebugReachOfferCheckCommand,     rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "eventclear",     HandleDebugReachEventClearCommand,     rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "ground",         HandleDebugReachGroundCommand,         rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "lookups",        HandleDebugReachLookupsCommand,        rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
@@ -2197,6 +2232,222 @@ public:
         handler->PSendSysMessage("FIXTURE check {}: {}, foe {}, event {} {}, queued for the serial step +{} since clear",
                                  player->GetName(), ok ? "ok" : "gap", foe ? foe->GetEntry() : 0, eventId,
                                  active ? "running" : "not running", queued);
+        return true;
+    }
+
+    // MC20: the target's FarOfferTotals are noted for offercheck, and what an earlier event did is forgotten. Reply
+    // "REACH offerclear <name>: ok"
+    static bool HandleDebugReachOfferClearCommand(ChatHandler* handler, PlayerIdentifier id)
+    {
+        Player* player = id.GetConnectedPlayer();
+        if (!player || !player->IsInWorld())
+        {
+            handler->SendErrorMessage("reach offerclear: an online player");
+            return false;
+        }
+
+        {
+            std::lock_guard<std::mutex> const guard(farOfferLock);
+            FarOfferRecord& record = farOffers[player->GetGUID().GetRawValue()];
+            record = FarOfferRecord();
+            record.atClear = ChunkPass::FarOfferTotals();
+        }
+        handler->PSendSysMessage("REACH offerclear {}: ok", player->GetName());
+        return true;
+    }
+
+    // MC20, an offer the caster makes from its own update (inside its chunk task at MapUpdate.Chunks 1 or more) to a
+    // target on its map: res, Resurrection at the target's corpse (the target a ghost); summon, the meeting stone's
+    // summon of the caster's selection, set to the target. Reply "REACH faroffer <caster>: ok, .."
+    static bool HandleDebugReachFarOfferCommand(ChatHandler* handler, PlayerIdentifier casterId,
+                                                PlayerIdentifier targetId, std::string kind)
+    {
+        Player* caster = casterId.GetConnectedPlayer();
+        Player* target = targetId.GetConnectedPlayer();
+        bool const res = kind == "res";
+        if (!caster || !target || !caster->IsInWorld() || !target->IsInWorld() || caster == target ||
+            (!res && kind != "summon"))
+        {
+            handler->SendErrorMessage("reach faroffer: an online caster, an online target, then res or summon");
+            return false;
+        }
+
+        if (caster->GetMap() != target->GetMap())
+        {
+            handler->SendErrorMessage("REACH faroffer {}: error, {} is on another map", caster->GetName(),
+                                      target->GetName());
+            return false;
+        }
+
+        ObjectGuid corpseGuid;
+        if (res)
+        {
+            Corpse* const corpse = target->GetCorpse();
+            if (target->IsAlive() || !corpse)
+            {
+                handler->SendErrorMessage("REACH faroffer {}: error, {} has no corpse", caster->GetName(),
+                                          target->GetName());
+                return false;
+            }
+            corpseGuid = corpse->GetGUID();
+        }
+
+        ObjectGuid const targetGuid = target->GetGUID();
+        std::uint64_t const raw = targetGuid.GetRawValue();
+        // The event belongs to the caster and goes with it, so it may hold the caster
+        caster->m_Events.AddEventAtOffset(
+            [caster, res, corpseGuid, targetGuid, raw]()
+            {
+                bool const inTask = ChunkPass::TaskOn(*caster->GetMap()) != nullptr;
+                SpellCastResult result = SPELL_FAILED_BAD_TARGETS;
+                if (res)
+                {
+                    if (Corpse* const corpse = ObjectAccessor::GetCorpse(*caster, corpseGuid))
+                    {
+                        SpellCastTargets targets;
+                        targets.SetCorpseTarget(corpse);
+                        result = caster->CastSpell(targets, sSpellMgr->GetSpellInfo(FarOfferResurrect), nullptr,
+                                                   TRIGGERED_FULL_MASK);
+                    }
+                }
+                else
+                {
+                    caster->SetSelection(targetGuid);
+                    result = caster->CastSpell(caster, FarOfferSummon, true);
+                }
+                NoteFarOfferEvent(raw, inTask, result);
+            },
+            Milliseconds(1));
+
+        handler->PSendSysMessage("REACH faroffer {}: ok, {} to {} {:.0f} yd away, from the caster's events",
+                                 caster->GetName(), kind, target->GetName(), caster->GetExactDist2d(target));
+        return true;
+    }
+
+    // MC20, an escort that dies for its group: a creature of the entry (an npc_escortAI script) beside the leader
+    // starts its escort for the leader with the quest, and its own event kills it inside its chunk task, so its
+    // JustDied fails the quest for the leader's group (the member out of the task in the serial step). The member's
+    // record notes the event. Reply "REACH escortfail <leader>: ok, .."
+    static bool HandleDebugReachEscortFailCommand(ChatHandler* handler, PlayerIdentifier leaderId,
+                                                  PlayerIdentifier memberId, uint32 entry, uint32 questId)
+    {
+        Player* leader = leaderId.GetConnectedPlayer();
+        Player* member = memberId.GetConnectedPlayer();
+        Quest const* quest = sObjectMgr->GetQuestTemplate(questId);
+        if (!leader || !member || !leader->IsInWorld() || !quest)
+        {
+            handler->SendErrorMessage("reach escortfail: an online leader, an online member, an escort entry, a quest");
+            return false;
+        }
+
+        Creature* const creature =
+            leader->SummonCreature(entry, leader->GetPositionX() + 3.0f, leader->GetPositionY(), leader->GetPositionZ(),
+                                   0.0f, TEMPSUMMON_TIMED_DESPAWN, 60 * IN_MILLISECONDS);
+        npc_escortAI* const escort = creature ? dynamic_cast<npc_escortAI*>(creature->AI()) : nullptr;
+        if (!escort)
+        {
+            if (creature)
+                creature->DespawnOrUnsummon();
+            handler->SendErrorMessage("REACH escortfail {}: error, {} is no escort", leader->GetName(), entry);
+            return false;
+        }
+
+        escort->Start(false, leader->GetGUID(), quest);
+        if (!escort->HasEscortState(STATE_ESCORT_ESCORTING))
+        {
+            creature->DespawnOrUnsummon();
+            handler->SendErrorMessage("REACH escortfail {}: error, the escort did not start", leader->GetName());
+            return false;
+        }
+
+        std::uint64_t const raw = member->GetGUID().GetRawValue();
+        // The event belongs to the creature and goes with it, so it may hold the creature
+        creature->m_Events.AddEventAtOffset(
+            [creature, raw]()
+            {
+                NoteFarOfferEvent(raw, ChunkPass::TaskOn(*creature->GetMap()) != nullptr, 0);
+                creature->KillSelf();
+            },
+            Milliseconds(1000));
+
+        handler->PSendSysMessage("REACH escortfail {}: ok, {} escorts for quest {}, member {} {:.0f} yd away",
+                                 leader->GetName(), entry, questId, member->GetName(), leader->GetExactDist2d(member));
+        return true;
+    }
+
+    // MC20, the check of an offer or a result for a player out of the task: alive (raised by the resurrect), accept
+    // (the summon offer is accepted, as a client's answer does; then near), near <player> <yd> (within yd of that
+    // player on its map) or failed <quest>. ok also needs, since the player's offerclear, a write queued for the
+    // serial step, none made in a task to a player out of it (every map's counts) and the event run inside a task;
+    // near reads the place only. Reply "FIXTURE check <name>: ok|gap, .."
+    static bool HandleDebugReachOfferCheckCommand(ChatHandler* handler, PlayerIdentifier id, std::string mode,
+                                                  Optional<std::string> first, Optional<std::string> second)
+    {
+        Player* player = id.GetConnectedPlayer();
+        bool const nearMode = mode == "near";
+        bool const failedMode = mode == "failed";
+        if (!player || !player->IsInWorld() || (mode != "alive" && mode != "accept" && !nearMode && !failedMode) ||
+            ((nearMode || failedMode) && !first) || (nearMode && !second))
+        {
+            handler->SendErrorMessage(
+                "reach offercheck: an online player, then alive, accept, near <player> <yd> or failed <quest>");
+            return false;
+        }
+
+        FarOfferRecord record;
+        {
+            std::lock_guard<std::mutex> const guard(farOfferLock);
+            auto const found = farOffers.find(player->GetGUID().GetRawValue());
+            if (found == farOffers.end())
+            {
+                handler->SendErrorMessage("REACH offercheck {}: error, no offerclear", player->GetName());
+                return false;
+            }
+            record = found->second;
+        }
+
+        std::array<uint32, 2> const totals = ChunkPass::FarOfferTotals();
+        uint32 const queued = totals[0] - record.atClear[0];
+        uint32 const farWrites = totals[1] - record.atClear[1];
+        bool const serial = queued > 0 && farWrites == 0 && record.ran && record.inTask;
+
+        bool ok = false;
+        std::string state;
+        if (mode == "alive")
+        {
+            ok = serial && player->IsAlive();
+            state = player->IsAlive() ? "alive" : "dead";
+        }
+        else if (mode == "accept")
+        {
+            bool const pending = player->GetSummonExpireTimer() > GameTime::GetGameTime().count();
+            ok = serial && pending;
+            state = pending ? "summon pending, accepted" : "no summon pending";
+            player->SummonIfPossible(true, ObjectGuid::Empty);
+        }
+        else if (nearMode)
+        {
+            Player* const other = ObjectAccessor::FindPlayerByName(*first);
+            float const yards = Acore::StringTo<float>(*second).value_or(0.0f);
+            float const distance = other && other->GetMap() == player->GetMap() ? player->GetExactDist2d(other) : -1.0f;
+            ok = distance >= 0.0f && distance <= yards;
+            handler->PSendSysMessage("FIXTURE check {}: {}, {:.1f} yd from {} (within {:.0f})", player->GetName(),
+                                     ok ? "ok" : "gap", distance, *first, yards);
+            return true;
+        }
+        else
+        {
+            uint32 const questId = Acore::StringTo<uint32>(*first).value_or(0);
+            QuestStatus const status = player->GetQuestStatus(questId);
+            ok = serial && status == QUEST_STATUS_FAILED;
+            state = Acore::StringFormat("quest {} status {}", questId, uint32(status));
+        }
+
+        handler->PSendSysMessage(
+            "FIXTURE check {}: {}, {}, queued for the serial step +{}, far writes in a task +{}, event ran {} in a "
+            "task {} (result {})",
+            player->GetName(), ok ? "ok" : "gap", state, queued, farWrites, record.ran ? "yes" : "no",
+            record.inTask ? "yes" : "no", record.result);
         return true;
     }
 

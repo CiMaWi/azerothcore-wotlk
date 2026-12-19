@@ -254,6 +254,8 @@ std::array<std::atomic<uint32>, 3> outsideTotals{};
 std::array<std::atomic<uint32>, 2> lookupTotals{};
 // ChunkPass::EventSerialTotal: the game events tasks queued for the serial step, every map
 std::atomic<uint32> eventSerialTotal{0};
+// ChunkPass::FarOfferTotals: the writes to a player out of a task queued for the serial step, and those made in it
+std::array<std::atomic<uint32>, 2> farOfferTotals{};
 }  // namespace
 
 ChunkPass::RunningTask::RunningTask(ChunkPass& pass, Map const& map, ChunkGrid::Chunk chunk, int phase, uint8 slot)
@@ -458,6 +460,62 @@ void ChunkPass::NoteEventSerial(Map const& map)
 }
 
 uint32 ChunkPass::EventSerialTotal() { return eventSerialTotal.load(std::memory_order_relaxed); }
+
+bool ChunkPass::PlayerOutOfTask(Map const& map, Player const& player)
+{
+    if (!TaskOn(map))
+        return false;
+
+    if (player.FindMap() != &map)
+        return true;
+
+    // The rule of MC16's lookups: off a subject a task finds everything
+    WorldObject const* const subject = ReachCounter::LookupSubject();
+    return subject && subject != &player && subject->FindMap() == &map && ReachCounter::Far(*subject, player);
+}
+
+void ChunkPass::WritePlayerSerial(Map& map, ObjectGuid player, std::function<void(Player&)> write)
+{
+    if (RunningTask const* const task = TaskOn(map))
+        ++task->pass._counts.farOfferSerial;
+    farOfferTotals[0].fetch_add(1, std::memory_order_relaxed);
+
+    map.RunSerial(
+        [player, write = std::move(write)]()
+        {
+            if (Player* const found = ObjectAccessor::FindPlayer(player))
+                write(*found);
+        });
+}
+
+void ChunkPass::NoteFarWrite(Player const& player)
+{
+    RunningTask const* const task = runningTask;
+    if (!task || !PlayerOutOfTask(task->map, player))
+        return;
+
+    ++task->pass._counts.farWrite;
+    farOfferTotals[1].fetch_add(1, std::memory_order_relaxed);
+}
+
+void ChunkPass::FailIncompleteQuest(Map& map, Player& player, uint32 questId)
+{
+    auto const fail = [on = &map, questId](Player& member)
+    {
+        if (member.FindMap() == on && member.GetQuestStatus(questId) == QUEST_STATUS_INCOMPLETE)
+            member.FailQuest(questId);
+    };
+
+    if (PlayerOutOfTask(map, player))
+        WritePlayerSerial(map, player.GetGUID(), fail);
+    else
+        fail(player);
+}
+
+std::array<uint32, 2> ChunkPass::FarOfferTotals()
+{
+    return {farOfferTotals[0].load(std::memory_order_relaxed), farOfferTotals[1].load(std::memory_order_relaxed)};
+}
 
 std::array<uint32, 3> ChunkPass::OutsideTotals()
 {
@@ -2096,6 +2154,13 @@ void ChunkPass::EndPass(Map const& map)
     LightweightPerf::Row eventSerial;
     eventSerial.Add(_counts.eventSerial);
     LightweightPerf::MergeMapRows(mapId, LightweightPerf::ChunkEventSerial, &eventSerial, 1);
+    // MC20: the writes to a player out of a task, queued for the serial step and made in the task
+    LightweightPerf::Row farOfferSerial;
+    farOfferSerial.Add(_counts.farOfferSerial);
+    LightweightPerf::MergeMapRows(mapId, LightweightPerf::ChunkFarOfferSerial, &farOfferSerial, 1);
+    LightweightPerf::Row farWrite;
+    farWrite.Add(_counts.farWrite);
+    LightweightPerf::MergeMapRows(mapId, LightweightPerf::ChunkFarWrite, &farWrite, 1);
 
     // MC15b: a burst's pass logs its tasks
     if (_burstLeft)

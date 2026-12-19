@@ -2681,8 +2681,8 @@ void Spell::DoAllEffectOnTarget(TargetInfo* target)
         if (!effectUnit)
             return;
 
-        // do far effects on the unit
-        // can't use default call because of threading, do stuff as fast as possible
+        // do far effects on the unit: the four handlers (IsFarUnitTargetEffect) work out their offer from the caster
+        // and write it to a player out of the running chunk task in the map's serial step (map-chunks MC20)
         for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
             if (farMask & (1 << i))
                 HandleEffects(effectUnit, nullptr, nullptr, i, SPELL_EFFECT_HANDLE_HIT_TARGET);
@@ -5442,6 +5442,7 @@ void Spell::SendChannelStart(uint32 duration)
     unitCaster->SetUInt32Value(UNIT_CHANNEL_SPELL, m_spellInfo->Id);
 }
 
+// Unused since map-chunks MC20 (SpellEffects.cpp's ApplyResurrectOffer sends it); goes at the next touch of Spell.h
 void Spell::SendResurrectRequest(Player* target)
 {
     Unit* unitCaster = m_caster->ToUnit();

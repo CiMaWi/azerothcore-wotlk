@@ -211,6 +211,11 @@ enum MapRow : std::size_t
     // MC23, one call per chunked pass: total = the game events a task's SmartScript started or stopped, run in the
     // serial step
     ChunkEventSerial,
+    // MC20, one call per chunked pass: total = the writes to a player out of a task (an offer, a failed escort, an
+    // area's kill credit) the task queued for the serial step
+    ChunkFarOfferSerial,
+    // MC20, one call per chunked pass: total = such writes made inside a task (expected 0)
+    ChunkFarWrite,
     // Pair counters per ReachCounter::Site (calls = lookups made while a subject updates, total = far ones)
     ReachRows,
     // Census per ReachCounter link family (calls = links seen, total = far ones, maximum = farthest far one in yd)

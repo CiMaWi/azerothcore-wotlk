@@ -235,6 +235,20 @@ public:
     // serial step; counted per pass (count_chunk_event_serial) and since the start on every map (EventSerialTotal)
     static void NoteEventSerial(Map const& map);
     static uint32 EventSerialTotal();
+    // MC20, a write to a player (a resurrect or summon offer, a failed escort, an area's kill credit) from code that
+    // runs on map: true when a task of map runs on this thread and the player stands on another map or beyond the
+    // reach of the task's subject (what MC16's lookups cut). Such a write goes through WritePlayerSerial
+    static bool PlayerOutOfTask(Map const& map, Player const& player);
+    // MC20: write runs in map's serial step on the player found again by id (gone: nothing); counted per pass
+    // (count_chunk_far_offer_serial) and since the start (FarOfferTotals()[0])
+    static void WritePlayerSerial(Map& map, ObjectGuid player, std::function<void(Player&)> write);
+    // MC20, at the offers' and results' writes: one made inside a task to a player out of it (PlayerOutOfTask of the
+    // task's map) is counted per pass (count_chunk_far_write, expected 0) and since the start (FarOfferTotals()[1])
+    static void NoteFarWrite(Player const& player);
+    // MC20, an escort's or follower's failure: the quest fails for the player of map while it is incomplete; checked
+    // and written at once, or for a player out of the task in the map's serial step (still on map)
+    static void FailIncompleteQuest(Map& map, Player& player, uint32 questId);
+    static std::array<uint32, 2> FarOfferTotals();
     // The farlink seed's write, defined in Map.cpp beside the checked AddToGrid it calls
     static void LinkSeedFar(Map& map, Creature* creature, int cellX, int cellY);
     // MC12g, the tail's start: the models the tasks released are freed (no task runs, so no ray holds one)
@@ -475,6 +489,8 @@ private:
         std::array<TaskCount, CutFamilies> cut{};  // far links the drains ended, by link family (MC17a)
         TaskCount cutTail;  // units whose far end lay outside their task's widened area: cut in the tail (MC17a)
         TaskCount eventSerial;  // game events a task started or stopped, run in the serial step (MC23)
+        TaskCount farOfferSerial;  // writes to a player out of the task, run in the serial step (MC20)
+        TaskCount farWrite;        // writes to a player out of the task made in it (MC20, expected 0)
     };
 
     // MC15a, the phase the tasks run in: its claims, its tasks in claim order, and what a helper needs to run one.

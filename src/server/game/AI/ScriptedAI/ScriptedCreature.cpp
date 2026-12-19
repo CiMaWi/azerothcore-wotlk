@@ -17,6 +17,7 @@
 
 #include "Cell.h"
 #include "CellImpl.h"
+#include "ChunkPass.h"
 #include "Containers.h"
 #include "GameTime.h"
 #include "GridNotifiers.h"
@@ -271,12 +272,27 @@ void ScriptedAI::DoStopAttack()
 
 void ScriptedAI::DoRewardPlayersInArea()
 {
-    me->GetMap()->DoForAllPlayers([&](Player* player)
+    Map* const map = me->GetMap();
+    uint32 const entry = me->GetEntry();
+    uint32 const areaId = me->GetAreaId();
+    uint32 const faction = me->GetCreatureTemplate()->faction;
+    // A player beyond the reach is credited in the map's serial step, still in the area (map-chunks MC20)
+    auto const credit = [map, entry, areaId](Player& player)
     {
-        if (player->GetFaction() != me->GetCreatureTemplate()->faction && !player->IsGameMaster())
-            if (player->GetAreaId() == me->GetAreaId())
-                player->KilledMonsterCredit(me->GetEntry());
-    });
+        if (player.FindMap() == map && player.GetAreaId() == areaId)
+            player.KilledMonsterCredit(entry);
+    };
+    map->DoForAllPlayers(
+        [&](Player* player)
+        {
+            if (player->GetFaction() == faction || player->IsGameMaster() || player->GetAreaId() != areaId)
+                return;
+
+            if (ChunkPass::PlayerOutOfTask(*map, *player))
+                ChunkPass::WritePlayerSerial(*map, player->GetGUID(), credit);
+            else
+                player->KilledMonsterCredit(entry);
+        });
 }
 
 void ScriptedAI::DoCastSpell(Unit* target, SpellInfo const* spellInfo, bool triggered)
