@@ -1105,9 +1105,6 @@ bool ChunkPass::PlantSpawn(Map& map, ChunkGrid::Chunk chunk, Slice const& slice)
     return !summon->IsInGrid();
 }
 
-// The lookup seed (MC16): the spawn seed's creature beyond the reach of the task's first subject and one summoned
-// beside it; the task asks for both by guid as that subject, then for the far one while a sign-off holds the lookups
-// whole. False when no task could plant it
 // MC21: a far-sight object put 2 yd beside the slice's first player, its caster, from inside the task; a later
 // head lists it (AddObject) in the serial slice
 bool ChunkPass::PlantFarsight(Map& map, Slice const& slice)
@@ -1152,6 +1149,9 @@ std::string ChunkPass::FarsightSeedResult(Map& map)
                                _seed.farsightWaits + 1);
 }
 
+// The lookup seed (MC16): the spawn seed's creature beyond the reach of the task's first subject and one summoned
+// beside it; the task asks for both by guid as that subject, then for the far one while a sign-off holds the lookups
+// whole. False when no task could plant it
 bool ChunkPass::PlantLookup(Map& map, ChunkGrid::Chunk chunk, Slice const& slice)
 {
     if (slice.players.empty() && slice.objects.empty())

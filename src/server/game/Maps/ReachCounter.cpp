@@ -1187,7 +1187,7 @@ void LogCut(Unit const& unit, WorldObject const& other, std::size_t family)
 
 // MC17b: the controlled units the cut leaves with their far controller, each with its follow (MC17a review NOTE 2):
 // (1) a unit a real player looks through or steers (possessed, or the player's far sight): the client moves it, so its
-// link stays until MC21 moves its update into the serial part; a bot's session is headless, its charm is cut. (2) a
+// link stays, its update runs in the serial slice (MC21); a bot's session is headless, its charm is cut. (2) a
 // companion (SummonProperties type MINIPET): harmless, held as the owner's critter, and the one summon at a fixed far
 // point (spell 46233, a calf 544 yd off) has to follow its owner over that distance. A temporary summon that only
 // names its summoner (no owner, not in m_Controlled) is no controlled unit: it keeps its life, the summoner is absent
@@ -1467,7 +1467,7 @@ void Cut(Unit& unit, Map const* map, LinkTally& tally)
             unit.RemoveAura(application);
     }
 
-    // A real player's far sight stays with its far player until MC21 moves its update into the serial part
+    // A real player's far sight stays with its far player; it updates in the serial slice (MC21)
     Player const* const looker = unit.ToPlayer();
     std::vector<DynamicObject*> dynObjects;
     for (DynamicObject* dynObject : unit.GetDynObjects())
