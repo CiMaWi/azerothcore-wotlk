@@ -19,6 +19,7 @@
 #define ZONE_SCRIPT_H_
 
 #include "Creature.h"
+#include <mutex>
 
 class GameObject;
 
@@ -52,6 +53,37 @@ public:
     virtual void SetData(uint32 /*DataId*/, uint32 /*Value*/) {}
 
     virtual void ProcessEvent(WorldObject* /*obj*/, uint32 /*eventId*/) {}
+
+    // map-chunks MC23: the lock a script holds while the core calls it, so tasks of one map can call it at once
+    // (outdoor PvP and the battlefield: their stores and player sets are shared); none by default. It is recursive,
+    // since a callback may summon and so call the script again. Every outdoor PvP script returns one lock
+    // (OutdoorPvPMgr::_lock), the battlefield its own. Order: the battlefield's lock, then the outdoor PvP lock (a flag
+    // aura removed in the battlefield calls OutdoorPvPMgr::HandleDropFlag), then the map's list lock
+    virtual std::recursive_mutex* GetScriptLock() { return nullptr; }
+};
+
+// map-chunks MC23: holds a zone script's lock (ZoneScript::GetScriptLock) for one call into it; a null script or one
+// without a lock is not locked
+class ZoneScriptGuard
+{
+public:
+    explicit ZoneScriptGuard(ZoneScript* script) : _lock(script ? script->GetScriptLock() : nullptr)
+    {
+        if (_lock)
+            _lock->lock();
+    }
+
+    ~ZoneScriptGuard()
+    {
+        if (_lock)
+            _lock->unlock();
+    }
+
+    ZoneScriptGuard(ZoneScriptGuard const&) = delete;
+    ZoneScriptGuard& operator=(ZoneScriptGuard const&) = delete;
+
+private:
+    std::recursive_mutex* _lock;
 };
 
 #endif

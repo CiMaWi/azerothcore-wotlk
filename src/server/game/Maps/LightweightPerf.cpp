@@ -21,8 +21,10 @@
 #include <atomic>
 #include <chrono>
 #include <locale>
+#include <memory>
 #include <mutex>
 #include <sstream>
+#include <string_view>
 
 #include "ReachCounter.h"
 #include "UpdateTime.h"
@@ -57,6 +59,19 @@ struct Interval
     std::array<MapRows, MaxMaps + 1> maps{};
     std::size_t mapCount = 0;
 };
+
+// An interval is about 0.6 MB: cleared in place and copied to the heap, never built on the stack (the console's
+// world thread overflowed its 1 MB stack with a copy and an `= {}` temporary in one frame, MC12a)
+void Clear(Interval& target)
+{
+    target.world.fill(Row{});
+    for (MapRows& map : target.maps)
+    {
+        map.id = 0;
+        map.rows.fill(Row{});
+    }
+    target.mapCount = 0;
+}
 
 std::atomic<bool> enabled{false};
 std::atomic<std::uint64_t> epoch{0};
@@ -137,6 +152,14 @@ constexpr char const* MapNames[] = {"sessions",
                                     "moves",
                                     "delayed_visibility",
                                     "rest",
+                                    "chunk_assign",
+                                    "chunk_phases",
+                                    "chunk_head",
+                                    "chunk_phase_0",
+                                    "chunk_phase_1",
+                                    "chunk_phase_2",
+                                    "chunk_phase_3",
+                                    "chunk_tail",
                                     "task",
                                     "queue",
                                     "cpu",
@@ -208,7 +231,56 @@ constexpr char const* MapNames[] = {"sessions",
                                     "count_cpu_invalid",
                                     "count_overflow_tasks",
                                     "count_work_mask_updates",
-                                    "count_live_ai_checks"};
+                                    "count_live_ai_checks",
+                                    "count_chunk_mismatch",
+                                    "count_chunk_player_left",
+                                    "count_chunk_relink_tail",
+                                    "count_chunk_visibility_tail",
+                                    "count_chunk_serial_queued",
+                                    "count_chunk_phase_grid_loaded",
+                                    "count_chunk_phase_script_run",
+                                    "count_chunk_phase_pool_step",
+                                    "count_chunk_phase_spawn_group",
+                                    "count_chunk_phase_zone_wide",
+                                    "count_chunk_deferred_spawn",
+                                    "count_chunk_collision_balance",
+                                    "count_chunk_phase_collision_rebuild",
+                                    "count_chunk_serial_collision_rebuild",
+                                    "count_chunk_list_lock_nested",
+                                    "count_chunk_slot_left",
+                                    "count_chunk_store_slot",
+                                    "count_chunk_phase_grid_created",
+                                    "count_chunk_model_deferred",
+                                    "count_chunk_phase_raw_spawn_store",
+                                    "count_chunk_phase_shared_nav_query",
+                                    "count_chunk_nav_query_made",
+                                    "count_chunk_cell_write_outside",
+                                    "count_chunk_search_outside",
+                                    "count_chunk_far_relocation",
+                                    "count_chunk_lookup_cut",
+                                    "count_chunk_cleanup_far",
+                                    "count_botshared_ai_map",
+                                    "count_botshared_mgr_map",
+                                    "count_botshared_holder_bots",
+                                    "count_botshared_players",
+                                    "count_botshared_travel_mgr",
+                                    "count_botshared_shared_context",
+                                    "count_chunk_helper_tasks",
+                                    "count_chunk_tickets",
+                                    "count_chunk_tickets_late",
+                                    "count_chunk_model_move_queued",
+                                    "chunk_helper_cpu",
+                                    "count_chunk_tickets_claimed",
+                                    "chunk_barrier_wait",
+                                    "chunk_helper_wake",
+                                    "chunk_list_lock_wait",
+                                    "chunk_pass_mutex_wait",
+                                    "count_chunk_cut_tail",
+                                    "count_chunk_event_serial",
+                                    "count_chunk_far_offer_serial",
+                                    "count_chunk_far_write",
+                                    "count_chunk_far_fight",
+                                    "count_chunk_far_fight_write"};
 static_assert(std::size(WorldNames) == WorldPhaseCount);
 static_assert(std::size(MapNames) == ReachRows);
 
@@ -265,7 +337,7 @@ void Configure(bool on)
 
     enabled.store(on, std::memory_order_relaxed);
     epoch.fetch_add(1, std::memory_order_relaxed);
-    interval = {};
+    Clear(interval);
     since = Now();
 }
 
@@ -273,7 +345,7 @@ std::uint64_t QueuedAt() { return Enabled() ? Now() : 0; }
 
 void SetMapQueuedAt(std::uint64_t queuedAt) { mapQueuedAt = queuedAt; }
 
-MapScope::MapScope(std::uint32_t mapId) : _on(Enabled()), _mapId(mapId)
+MapScope::MapScope(std::uint32_t mapId, bool helper) : _on(Enabled()), _helper(helper), _mapId(mapId)
 {
     std::uint64_t const queuedAt = mapQueuedAt;
     mapQueuedAt = 0;
@@ -284,7 +356,9 @@ MapScope::MapScope(std::uint32_t mapId) : _on(Enabled()), _mapId(mapId)
     _epoch = epoch.load(std::memory_order_relaxed);
     _start = Now();
     _cpuValid = ThreadCpu(_cpuStart);
-    _rows[Queue].Add(queuedAt && queuedAt <= _start ? _start - queuedAt : 0);
+    if (!_helper)
+        _rows[Queue].Add(queuedAt && queuedAt <= _start ? _start - queuedAt : 0);
+
     activeMap = this;
 }
 
@@ -295,11 +369,24 @@ MapScope::~MapScope()
 
     std::uint64_t cpuEnd = 0;
     bool const valid = ThreadCpu(cpuEnd) && _cpuValid && cpuEnd >= _cpuStart;
-    _rows[Task].Add(Now() - _start);
-    if (valid)
-        _rows[Cpu].Add(cpuEnd - _cpuStart);
-    _rows[CpuValid].Add(valid ? 1 : 0);
-    _rows[CpuInvalid].Add(valid ? 0 : 1);
+    if (_helper)
+    {
+        // The task's cpu row keeps one call per map task: the helper adds its time only
+        if (valid)
+        {
+            _rows[Cpu].total += cpuEnd - _cpuStart;
+            _rows[ChunkHelperCpu].Add(cpuEnd - _cpuStart);
+        }
+    }
+    else
+    {
+        _rows[Task].Add(Now() - _start);
+        if (valid)
+            _rows[Cpu].Add(cpuEnd - _cpuStart);
+        _rows[CpuValid].Add(valid ? 1 : 0);
+        _rows[CpuInvalid].Add(valid ? 0 : 1);
+    }
+
     activeMap = nullptr;
 
     std::lock_guard<std::mutex> guard(intervalMutex);
@@ -336,12 +423,14 @@ void MergeMapRows(std::uint32_t mapId, std::size_t first, Row const* rows, std::
         target[first + i].Merge(rows[i]);
 }
 
-void RecordMapSections(std::uint64_t const* sections, std::uint32_t players, std::uint32_t playerUpdates)
+void RecordMapSections(std::uint64_t const* sections, std::uint32_t players, std::uint32_t playerUpdates, bool chunked)
 {
     if (!activeMap)
         return;
 
-    for (std::size_t i = 0; i < MapSectionCount; ++i)
+    // The chunk sections only beside the passes that have them: their rows show where the chunk order ran
+    std::size_t const count = chunked ? MapSectionCount : MapLapSectionCount;
+    for (std::size_t i = 0; i < count; ++i)
         activeMap->Add(i, sections[i]);
     activeMap->Add(Players, players);
     activeMap->Add(PlayerUpdates, playerUpdates);
@@ -502,7 +591,8 @@ WorldPhaseScope::~WorldPhaseScope()
 
 std::string Snapshot(bool reset, bool metricsEnabled)
 {
-    Interval result;
+    std::unique_ptr<Interval> const copy = std::make_unique<Interval>();
+    Interval& result = *copy;
     std::uint64_t elapsed = 0;
     bool on;
     {
@@ -516,7 +606,7 @@ std::string Snapshot(bool reset, bool metricsEnabled)
             result = interval;
             elapsed = since && now >= since ? now - since : 0;
         }
-        interval = {};
+        Clear(interval);
         since = now;
     }
 
@@ -545,6 +635,17 @@ std::string Snapshot(bool reset, bool metricsEnabled)
                 name = MapNames[i];
             else if (i < LinkRows)
                 name = std::string("count_reach_") + ReachCounter::SiteName(i - ReachRows);
+            else if (i >= CutRows)
+            {
+                // count_chunk_cut_<family>: the census row's name without its "link_"
+                char const* family = ReachCounter::LinkFamilyName(i - CutRows);
+                if (!family)
+                    continue;
+                std::string_view const shortName = std::string_view(family).starts_with("link_")
+                                                       ? std::string_view(family).substr(5)
+                                                       : std::string_view(family);
+                name = std::string("count_chunk_cut_") + std::string(shortName);
+            }
             else if (i >= PacketFar)
                 name = "count_packet_far";
             else if (i >= SharedRows)
@@ -555,7 +656,7 @@ std::string Snapshot(bool reset, bool metricsEnabled)
                 continue;
 
             WriteRow(out, first, "map/" + id + "/full/" + name, rows[i], i >= Players,
-                     i >= WorkMaskUpdates && i < ReachRows && rows[Ai].calls);
+                     i >= WorkMaskUpdates && i <= LiveAiChecks && rows[Ai].calls);
         }
     }
     out << ']';

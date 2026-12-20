@@ -18,6 +18,7 @@
 #include "Creature.h"
 #include "BattlegroundMgr.h"
 #include "CellImpl.h"
+#include "ChunkPass.h"
 #include "Common.h"
 #include "CreatureAI.h"
 #include "CreatureAISelector.h"
@@ -314,11 +315,9 @@ void Creature::AddToWorld()
         Motion_Initialize();
 
         ReachCounter::Shared(ReachCounter::SharedObjectStoreInsert);
-        GetMap()->GetObjectsStore().Insert<Creature>(GetGUID(), this);
+        GetMap()->StoreInsert<Creature>(GetGUID(), this);
         if (m_spawnId)
-        {
-            GetMap()->GetCreatureBySpawnIdStore().insert(std::make_pair(m_spawnId, this));
-        }
+            GetMap()->AddToSpawnIdStore(this);
         Unit::AddToWorld();
 
         SearchFormation();
@@ -330,9 +329,10 @@ void Creature::AddToWorld()
             GetVehicleKit()->Install();
         }
 
-        if (GetZoneScript())
+        if (ZoneScript* const zoneScript = GetZoneScript())
         {
-            GetZoneScript()->OnCreatureCreate(this);
+            ZoneScriptGuard const scriptGuard(zoneScript);  // map-chunks MC23: tasks of one map create at once
+            zoneScript->OnCreatureCreate(this);
         }
 
         loot.sourceWorldObjectGUID = GetGUID();
@@ -347,8 +347,11 @@ void Creature::RemoveFromWorld()
     {
         sScriptMgr->OnCreatureRemoveWorld(this);
 
-        if (GetZoneScript())
-            GetZoneScript()->OnCreatureRemove(this);
+        if (ZoneScript* const zoneScript = GetZoneScript())
+        {
+            ZoneScriptGuard const scriptGuard(zoneScript);  // map-chunks MC23
+            zoneScript->OnCreatureRemove(this);
+        }
 
         if (m_formation)
             sFormationMgr->RemoveCreatureFromGroup(m_formation, this);
@@ -359,10 +362,10 @@ void Creature::RemoveFromWorld()
         Unit::RemoveFromWorld();
 
         if (m_spawnId)
-            Acore::Containers::MultimapErasePair(GetMap()->GetCreatureBySpawnIdStore(), m_spawnId, this);
+            GetMap()->RemoveFromSpawnIdStore(this);
 
         ReachCounter::Shared(ReachCounter::SharedObjectStoreErase);
-        GetMap()->GetObjectsStore().Remove<Creature>(GetGUID());
+        GetMap()->StoreRemove<Creature>(GetGUID());
     }
 }
 
@@ -450,14 +453,34 @@ void Creature::RemoveCorpse(bool setSpawnTime, bool skipVisibility)
         float x, y, z, o;
         GetRespawnPosition(x, y, z, &o);
         SetHomePosition(x, y, z, o);
-        SetPosition(x, y, z, o);
+        auto const moveHome = [x, y, z, o](Creature& creature)
+        {
+            creature.SetPosition(x, y, z, o);
 
-        // xinef: relocate notifier
-        m_last_notify_position.Relocate(-5000.0f, -5000.0f, -5000.0f, 0.0f);
+            // xinef: relocate notifier
+            creature.m_last_notify_position.Relocate(-5000.0f, -5000.0f, -5000.0f, 0.0f);
 
-        // pussywizard: if corpse was removed during falling then the falling will continue after respawn, so stop falling is such case
-        if (IsFalling())
-            StopMoving();
+            // pussywizard: a corpse removed while falling would fall on after the respawn, so stop it
+            if (creature.IsFalling())
+                creature.StopMoving();
+        };
+
+        // map-chunks MC29: a home beyond the reach inside a chunk task is reached in the serial step, as
+        // Unit::NearTeleportTo does (MC19): the move would write cells another task owns
+        if (ChunkPass::MovesFarInTask(*this, x, y))
+        {
+            Map* const map = GetMap();
+            ObjectGuid const guid = GetGUID();
+            map->RunSerial(
+                [map, guid, moveHome]()
+                {
+                    Creature* const creature = map->GetCreature(guid);
+                    if (creature && creature->IsInWorld() && creature->getDeathState() == DeathState::Dead)
+                        moveHome(*creature);
+                });
+        }
+        else
+            moveHome(*this);
     }
     else
     {
@@ -1704,22 +1727,25 @@ bool Creature::LoadCreatureFromDB(ObjectGuid::LowType spawnId, Map* map, bool ad
     {
         // If an alive instance of this spawnId is already found, skip creation
         // If only dead instance(s) exist, despawn them and spawn a new (maybe also dead) version
-        const auto creatureBounds = map->GetCreatureBySpawnIdStore().equal_range(spawnId);
+        std::vector<Creature*> spawned;
+        map->GetCreaturesBySpawnId(spawnId, spawned);
         std::vector <Creature*> despawnList;
 
-        if (creatureBounds.first != creatureBounds.second)
+        if (!spawned.empty())
         {
-            for (auto itr = creatureBounds.first; itr != creatureBounds.second; ++itr)
+            for (Creature* creature : spawned)
             {
-                if (itr->second->IsAlive())
+                if (creature->IsAlive())
                 {
-                    LOG_DEBUG("maps", "Would have spawned {} but {} already exists", spawnId, creatureBounds.first->second->GetGUID().ToString());
+                    LOG_DEBUG("maps", "Would have spawned {} but {} already exists", spawnId,
+                              spawned.front()->GetGUID().ToString());
                     return false;
                 }
                 else
                 {
-                    despawnList.push_back(itr->second);
-                    LOG_DEBUG("maps", "Despawned dead instance of spawn {} ({})", spawnId, itr->second->GetGUID().ToString());
+                    despawnList.push_back(creature);
+                    LOG_DEBUG("maps", "Despawned dead instance of spawn {} ({})", spawnId,
+                              creature->GetGUID().ToString());
                 }
             }
 

@@ -34,6 +34,30 @@
       "success": "search-bound: \\d+ passed, 0 failed"
     },
     {
+      "file": "chunk-grid-selftest.cpp",
+      "includes": [
+        "src/server/game/Maps"
+      ],
+      "success": "chunk-grid: \\d+ passed, 0 failed"
+    },
+    {
+      "file": "reach-allowed-selftest.cpp",
+      "includes": [
+        "src/server/game/Maps"
+      ],
+      "sources": [
+        "src/server/game/Maps/ReachAllowed.cpp"
+      ],
+      "success": "reach-allowed: \\d+ passed, 0 failed"
+    },
+    {
+      "file": "chunk-claim-selftest.cpp",
+      "includes": [
+        "src/server/game/Maps"
+      ],
+      "success": "chunk-claim: \\d+ passed, 0 failed"
+    },
+    {
       "file": "chase-destination-selftest.cpp",
       "includes": [
         "src/server/game/Movement/MovementGenerators"

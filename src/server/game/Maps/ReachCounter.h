@@ -18,6 +18,7 @@
 #ifndef AZEROTHCORE_REACH_COUNTER_H
 #define AZEROTHCORE_REACH_COUNTER_H
 
+#include "ChunkGrid.h"
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -25,6 +26,7 @@
 #include <string>
 #include <vector>
 
+struct CellArea;
 class Map;
 class Player;
 class Unit;
@@ -36,10 +38,11 @@ class WorldObject;
 // Option MapUpdate.ReachCounter; off, a lookup tests one flag.
 namespace ReachCounter
 {
-// The reach around the subject's search cell, in cells (8 x 66.67 = 533.33 yd)
-constexpr int ReachCells = 8;
+// The reach around the subject's search cell, in cells (8 x 66.67 = 533.33 yd): the chunk grid's (MC.10)
+constexpr int ReachCells = ChunkGrid::Default::Reach;
 
 // Out of reach: the two positions' search cells (GridDefines.h) are more than ReachCells apart in x or in y
+// (ChunkGrid::Default::Far)
 bool Far(WorldObject const& subject, WorldObject const& other);
 
 // The leaf lookups: a wrapper that delegates to one of them is counted there only
@@ -101,13 +104,74 @@ private:
     bool _on = false;
 };
 
+// A chunk phase's task runs on this thread (map-chunks: MC10a opens it around a task of a phase, off the serial
+// head and tail). Scopes nest; with none open PhaseOpen is false. It holds whether the counter is on or off.
+class PhaseScope
+{
+public:
+    PhaseScope() : _previous(Enter()) { }
+    ~PhaseScope() { Leave(_previous); }
+    PhaseScope(PhaseScope const&) = delete;
+    PhaseScope& operator=(PhaseScope const&) = delete;
+
+private:
+    static bool Enter();
+    static void Leave(bool previous);
+
+    bool _previous;
+};
+
+// Set by PhaseScope; read inline, so a check off a phase costs one flag test
+extern thread_local bool phaseOpen;
+
+inline bool PhaseOpen() { return phaseOpen; }
+
+// MC16: the subject of this thread's innermost Scope, set whether the counter is on or off (null outside one). A
+// lookup by id in a chunk task finds nothing beyond its reach (ChunkPass::LookupCut)
+extern thread_local WorldObject const* lookupSubject;
+
+inline WorldObject const* LookupSubject() { return lookupSubject; }
+
+// MC16: open while an object signs off (its removal from the map or the world, its cleanup before delete, a game
+// object's or single-target aura's sign-off at its owner): its lookups stay whole, so the far owner is found; such a
+// far find in a task is counted (count_chunk_cleanup_far, expected 0 in play). Depths nest
+extern thread_local std::uint32_t lookupWhole;
+
+class LookupWhole
+{
+public:
+    LookupWhole() { ++lookupWhole; }
+    ~LookupWhole() { --lookupWhole; }
+    LookupWhole(LookupWhole const&) = delete;
+    LookupWhole& operator=(LookupWhole const&) = delete;
+};
+
+// Batch D2's two check sites (map-chunks MC12h fills the bodies; until then they count nothing): a write to a cell
+// and a grid search's cell area, each outside the running task's widened area (count_chunk_cell_write_outside,
+// count_chunk_search_outside). Off a phase: one flag test
+void RecordCellWrite(Map const& map, int cellX, int cellY);
+void RecordSearchArea(Map const& map, CellArea const& area);
+
+inline void CheckCellWrite(Map const& map, int cellX, int cellY)
+{
+    if (PhaseOpen())
+        RecordCellWrite(map, cellX, cellY);
+}
+
+inline void CheckSearchArea(Map const& map, CellArea const& area)
+{
+    if (PhaseOpen())
+        RecordSearchArea(map, area);
+}
+
 // The entity whose update makes the lookups. Scopes nest: an inner one names its subject until it ends. Without
 // a task scope on this thread it does nothing.
 class Scope
 {
 public:
-    explicit Scope(WorldObject const* subject)
+    explicit Scope(WorldObject const* subject) : _lookupPrevious(lookupSubject)
     {
+        lookupSubject = subject;
         if (Enabled())
             _on = Enter(subject, _previous);
     }
@@ -115,6 +179,7 @@ public:
     {
         if (_on)
             Leave(_previous);
+        lookupSubject = _lookupPrevious;
     }
     Scope(Scope const&) = delete;
     Scope& operator=(Scope const&) = delete;
@@ -123,6 +188,7 @@ private:
     static bool Enter(WorldObject const* subject, WorldObject const*& previous);
     static void Leave(WorldObject const* previous);
 
+    WorldObject const* _lookupPrevious;
     WorldObject const* _previous = nullptr;
     bool _on = false;
 };
@@ -149,6 +215,18 @@ enum SharedMember : std::size_t
     SharedGridLoaded,        // MapGridManager::LoadGrid when it loads
     SharedCollisionRebuild,  // BIHWrap::balance when it rebuilds (the map's dynamic collision tree)
     SharedPathSearch,        // PathGenerator::CalculatePath on the map's own nav mesh query
+    // Batch C2: the writes a phase hands to the tail (MC10a, MC10b add the call sites; until then they count nothing)
+    SharedPoolStep,          // a pool's spawn step (PoolMgr)
+    SharedSpawnGroup,        // a spawn group's spawn or despawn
+    SharedZoneWideList,      // a change of the map's zone-wide visible list
+    SharedScriptRun,         // a run of the map's script schedule (ScriptsProcess)
+    SharedDeferredSpawn,     // a spawn the phase hands to the tail
+    // Batch D (MC12a declares them; MC12b, MC12d, MC12e add the call sites)
+    SharedZoneCount,         // a change of the map's player count per zone
+    SharedZoneInfo,          // a change of the map's zone dynamic info (weather, music, light)
+    SharedCorpse,            // a change of the map's corpse lists
+    SharedSpawnIdLookup,     // a lookup in a spawn-id store (Map::GetCreaturesBySpawnId, GetGameObjectsBySpawnId)
+    SharedStoreSlot,         // an object store change a chunk task keeps in its slot's table
     SharedCount
 };
 
@@ -161,6 +239,31 @@ inline void Shared(SharedMember member)
 {
     if (Enabled())
         RecordShared(member);
+}
+
+// map-chunks MC14: the bot module's shared structures. The first five are written only on the world thread while
+// the maps wait; a write inside a chunk task is counted (row count_botshared_<name>, expected 0) and its first one
+// logged. The last is the shared value context, which bots fill from their updates under its lock: a value built
+// inside a task is counted as a readout (the locked path ran there)
+enum BotShared : std::size_t
+{
+    BotSharedAiMap,       // PlayerbotsMgr::_playerbotsAIMap (AddPlayerbotData, RemovePlayerBotData)
+    BotSharedMgrMap,      // PlayerbotsMgr::_playerbotsMgrMap (the same)
+    BotSharedHolderBots,  // PlayerbotHolder::playerBots, a master's bots and the random bots (login, logout)
+    BotSharedPlayers,     // RandomPlayerbotMgr::players (OnPlayerLogin, OnPlayerLogout)
+    BotSharedTravelMgr,   // TravelMgr's caches (TravelMgr::Init)
+    BotSharedContext,     // SharedValueContext: a value made and calculated (getGlobalValue, under its lock)
+    BotSharedCount
+};
+
+// Out of line, called only inside a chunk task
+void RecordBotShared(BotShared member);
+
+// Off a phase: one flag test
+inline void BotSharedWrite(BotShared member)
+{
+    if (PhaseOpen())
+        RecordBotShared(member);
 }
 
 // A packet sent to a player's session while a subject updates (WorldSession::SendPacket). Row count_packet_far:
@@ -190,48 +293,69 @@ void SampleCells();
 enum class LinkAction : std::uint8_t
 {
     Count,
-    Cut // Counted like Count until the cut exists
+    // MC17a: ends the far links of the fights (victim, attackers, combat references, threat), of the chases and
+    // follows and of the combo points; MC17b the controlled units; MC18 the duel, the trade, the single-target and
+    // area auras and the dynamic objects. The other families are only walked; the modules' walkers count into a
+    // tally of their own
+    Cut
 };
 
 // Core families; the printed row is count_link_<name> (LinkFamilyName)
 enum LinkFamily : std::size_t
 {
-    LinkVictim,      // Unit::GetVictim
-    LinkAttacker,    // Unit::getAttackers
-    LinkCombatPvE,   // CombatManager PvE references
-    LinkCombatPvP,   // CombatManager PvP references
-    LinkThreat,      // own threat list victims and the threat lists this unit is on
-    LinkOwner,       // UNIT_FIELD_SUMMONEDBY
-    LinkCharmer,     // UNIT_FIELD_CHARMEDBY
-    LinkCharmed,     // UNIT_FIELD_CHARM
-    LinkControlled,  // m_Controlled entries that are neither pet, totem nor guardian (charmed units)
-    LinkPet,         // summon slot pet
-    LinkTotem,       // the other summon slots (totems, mini-pet, quest summon)
-    LinkGuardian,    // m_Controlled guardians and minions other than pets and totems
-    LinkVehicle,     // the vehicle base ridden and the passengers of the own vehicle kit
-    LinkSingleAura,  // single-target auras this unit cast: the unit the aura is on
-    LinkAuraCaster,  // the caster of each aura applied to this unit
-    LinkDynObj,      // own dynamic objects
-    LinkGameObj,     // own game objects
-    LinkFollow,      // the target of the current follow movement
-    LinkFormation,   // the other members of the creature's formation
-    LinkCombo,       // combo target and the units holding combo points on this one
-    LinkSummoner,    // TempSummon summoner
-    LinkGroupMember, // player: every other member of the group
-    LinkSelection,   // player: the selected unit
-    LinkViewpoint,   // player: the seer when it is not the player
+    LinkVictim,       // Unit::GetVictim
+    LinkAttacker,     // Unit::getAttackers
+    LinkCombatPvE,    // CombatManager PvE references
+    LinkCombatPvP,    // CombatManager PvP references
+    LinkThreat,       // own threat list victims and the threat lists this unit is on
+    LinkOwner,        // UNIT_FIELD_SUMMONEDBY
+    LinkCharmer,      // UNIT_FIELD_CHARMEDBY
+    LinkCharmed,      // UNIT_FIELD_CHARM
+    LinkControlled,   // m_Controlled entries that are neither pet, totem nor guardian (charmed units)
+    LinkPet,          // summon slot pet
+    LinkTotem,        // the other summon slots (totems, mini-pet, quest summon)
+    LinkGuardian,     // m_Controlled guardians and minions other than pets and totems
+    LinkVehicle,      // the vehicle base ridden and the passengers of the own vehicle kit
+    LinkSingleAura,   // single-target auras this unit cast (the unit the aura is on) and those on it (their caster)
+    LinkAuraCaster,   // the caster of each other aura this unit owns (an aura's ordinary caster, kept by id)
+    LinkDynObj,       // own dynamic objects
+    LinkGameObj,      // own game objects
+    LinkFollow,       // the target of the current follow movement
+    LinkFormation,    // the other members of the creature's formation
+    LinkCombo,        // combo target and the units holding combo points on this one
+    LinkSummoner,     // TempSummon summoner
+    LinkGroupMember,  // player: every other member of the group
+    LinkSelection,    // player: the selected unit
+    LinkViewpoint,    // player: the seer when it is not the player
+    LinkAreaAura,     // the units holding an application of an aura this unit owns, the owners of those it holds
+    LinkDuel,         // player: the duel opponent
+    LinkTrade,        // player: the trader
     LinkFamilyCoreCount
 };
 
 // Core families and those modules register; LightweightPerf::LinkFamilyCount rows
-constexpr std::size_t LinkFamilyMax = 32;
+constexpr std::size_t LinkFamilyMax = 40;
 
 struct LinkTally
 {
     std::array<std::uint32_t, LinkFamilyMax> seen{};
     std::array<std::uint32_t, LinkFamilyMax> distant{};
     std::array<float, LinkFamilyMax> farthest{}; // flat yd of the farthest far link
+    // Cut: distant holds the far links ended; kept the far ends this thread may not write (outside the running
+    // task's widened area, ChunkPass::CutsInTask), left for the tail
+    std::uint32_t kept = 0;
 };
+
+// The last cuts (a ring of 256 since the start), for a test's check (.debug reach cutcheck): raw guids
+struct CutRecord
+{
+    std::uint64_t unit = 0;
+    std::uint64_t other = 0;
+    std::size_t family = 0;
+    float yards = 0.0f;
+};
+// The cuts with this raw guid at either end, oldest first
+std::vector<CutRecord> CutsNaming(std::uint64_t guid);
 
 // Walks every stored link of the unit once. A link counts when its other end exists and is on the unit's map (one
 // to another map is no reach); it is far when out of reach (Far). Reads only; its lookups are never counted

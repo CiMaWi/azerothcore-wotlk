@@ -16,13 +16,14 @@
  */
 
 #include "MapUpdater.h"
+#include "ChunkPass.h"
 #include "DatabaseEnv.h"
 #include "LFGMgr.h"
+#include "LightweightPerf.h"
 #include "Log.h"
 #include "Map.h"
 #include "MapMgr.h"
 #include "Metric.h"
-#include "LightweightPerf.h"
 
 class UpdateRequest
 {
@@ -96,6 +97,40 @@ private:
     MapUpdater& m_updater;
     uint32 m_diff;
 };
+
+// A chunked phase's help ticket (map-chunks MC15a): the pool thread that pops it runs tasks of the ticket's phase of
+// the map in the ticket's slot until none is left; a ticket that comes after its phase runs none. Like every request
+// it counts as pending until it returns, so the world thread's wait covers it
+class ChunkHelpRequest : public UpdateRequest
+{
+public:
+    ChunkHelpRequest(Map& map, MapUpdater& updater, uint64 sequence, uint8 slot)
+        : _map(map), _updater(updater), _sequence(sequence), _slot(slot)
+    {
+    }
+
+    void call() override
+    {
+        ChunkPass::Help(_map, _sequence, _slot);
+        _updater.update_finished();
+    }
+
+private:
+    Map& _map;
+    MapUpdater& _updater;
+    uint64 _sequence;
+    uint8 _slot;
+};
+
+bool ScheduleChunkHelp(Map& map, uint64 sequence, uint8 slot)
+{
+    MapUpdater* const updater = sMapMgr->GetMapUpdater();
+    if (!updater->activated())
+        return false;
+
+    updater->schedule_task(new ChunkHelpRequest(map, *updater, sequence, slot));
+    return true;
+}
 
 MapUpdater::MapUpdater() : pending_requests(0), _cancelationToken(false)
 {

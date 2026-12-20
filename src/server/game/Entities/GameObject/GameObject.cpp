@@ -18,6 +18,7 @@
 #include "AccountMgr.h"
 #include "BattlegroundAV.h"
 #include "CellImpl.h"
+#include "ChunkPass.h"
 #include "CreatureAISelector.h"
 #include "DisableMgr.h"
 #include "GameObjectAI.h"
@@ -29,6 +30,7 @@
 #include "ObjectMgr.h"
 #include "OutdoorPvPMgr.h"
 #include "PoolMgr.h"
+#include "ReachCounter.h"
 #include "ReputationMgr.h"
 #include "ScriptMgr.h"
 #include "Spell.h"
@@ -193,7 +195,14 @@ void GameObject::RemoveFromOwner()
     if (!ownerGUID)
         return;
 
-    if (Unit* owner = ObjectAccessor::GetUnit(*this, ownerGUID))
+    // MC19c: the owner keeps this object's guid at most (MC16): a far owner is looked up as in play, also while an
+    // outer sign-off holds the lookups whole (ReachCounter::LookupWhole). Inside a task it is not found, so its state
+    // stays its own task's, and the object lets go of it below
+    std::uint32_t const whole = ReachCounter::lookupWhole;
+    ReachCounter::lookupWhole = 0;
+    Unit* const owner = ObjectAccessor::GetUnit(*this, ownerGUID);
+    ReachCounter::lookupWhole = whole;
+    if (owner)
     {
         owner->RemoveGameObject(this, false);
         ASSERT(!GetOwnerGUID());
@@ -212,12 +221,15 @@ void GameObject::AddToWorld()
     if (!IsInWorld())
     {
         if (m_zoneScript)
+        {
+            ZoneScriptGuard const scriptGuard(m_zoneScript);  // map-chunks MC23: tasks of one map create at once
             m_zoneScript->OnGameObjectCreate(this);
+        }
 
         ReachCounter::Shared(ReachCounter::SharedObjectStoreInsert);
-        GetMap()->GetObjectsStore().Insert<GameObject>(GetGUID(), this);
+        GetMap()->StoreInsert<GameObject>(GetGUID(), this);
         if (m_spawnId)
-            GetMap()->GetGameObjectBySpawnIdStore().insert(std::make_pair(m_spawnId, this));
+            GetMap()->AddToSpawnIdStore(this);
 
         if (m_model)
         {
@@ -243,7 +255,10 @@ void GameObject::RemoveFromWorld()
         sScriptMgr->OnGameObjectRemoveWorld(this);
 
         if (m_zoneScript)
+        {
+            ZoneScriptGuard const scriptGuard(m_zoneScript);  // map-chunks MC23
             m_zoneScript->OnGameObjectRemove(this);
+        }
 
         RemoveFromOwner();
 
@@ -263,9 +278,9 @@ void GameObject::RemoveFromWorld()
         WorldObject::RemoveFromWorld();
 
         if (m_spawnId)
-            Acore::Containers::MultimapErasePair(GetMap()->GetGameObjectBySpawnIdStore(), m_spawnId, this);
+            GetMap()->RemoveFromSpawnIdStore(this);
         ReachCounter::Shared(ReachCounter::SharedObjectStoreErase);
-        GetMap()->GetObjectsStore().Remove<GameObject>(GetGUID());
+        GetMap()->StoreRemove<GameObject>(GetGUID());
     }
 }
 
@@ -2295,7 +2310,10 @@ void GameObject::EventInform(uint32 eventId)
         AI()->EventInform(eventId);
 
     if (m_zoneScript)
+    {
+        ZoneScriptGuard const scriptGuard(m_zoneScript);  // map-chunks MC23
         m_zoneScript->ProcessEvent(this, eventId);
+    }
 }
 
 uint32 GameObject::GetScriptId() const
@@ -2730,7 +2748,8 @@ void GameObject::UpdateModel()
     if (m_model)
         if (GetMap()->ContainsGameObjectModel(*m_model))
             GetMap()->RemoveGameObjectModel(*m_model);
-    delete m_model;
+    // Inside a chunk phase a ray of another task may still hold the old model: it is freed in the tail (MC12g)
+    GetMap()->FreeModelDeferred(m_model);
     m_model = CreateModel();
     if (m_model)
         GetMap()->InsertGameObjectModel(*m_model);
@@ -3019,11 +3038,25 @@ void GameObject::UpdateModelPosition()
     if (!m_model)
         return;
 
-    if (GetMap()->ContainsGameObjectModel(*m_model))
+    // Inside a chunk task while other threads run tasks of the map, a ray of theirs may read the model between its
+    // removal and its insert: the move waits for the tail (map-chunks MC15a), where the object is looked up again
+    Map* map = GetMap();
+    if (ChunkPass::DefersModelMove(*map))
     {
-        GetMap()->RemoveGameObjectModel(*m_model);
+        ObjectGuid const guid = GetGUID();
+        map->RunSerial([map, guid]()
+        {
+            if (GameObject* gameObject = map->GetGameObject(guid))
+                gameObject->UpdateModelPosition();
+        });
+        return;
+    }
+
+    if (map->ContainsGameObjectModel(*m_model))
+    {
+        map->RemoveGameObjectModel(*m_model);
         m_model->UpdatePosition();
-        GetMap()->InsertGameObjectModel(*m_model);
+        map->InsertGameObjectModel(*m_model);
     }
 }
 

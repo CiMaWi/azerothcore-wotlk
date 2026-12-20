@@ -48,13 +48,15 @@ enum WorldPhase : std::size_t
     WorldPhaseCount
 };
 
-constexpr std::size_t MapSectionCount = 11;
+// MapUpdateSection (MapSectionStats.h): the laps, then a chunked pass's two wall times over them
+constexpr std::size_t MapLapSectionCount = 11;
+constexpr std::size_t MapSectionCount = 19;
 // ReachCounter::SiteCount, checked there
 constexpr std::size_t ReachSiteCount = 11;
 // ReachCounter::LinkFamilyMax (core and registered families), checked there
-constexpr std::size_t LinkFamilyCount = 32;
+constexpr std::size_t LinkFamilyCount = 40;
 // ReachCounter::SharedCount, checked there
-constexpr std::size_t SharedMemberCount = 13;
+constexpr std::size_t SharedMemberCount = 23;
 
 // Why a non-player object is on a map's update list: the first reason that holds, in this order. Seen: a player
 // has it in view. Cell: a player's marked cells cover it, but no player sees it. The reasons after those keep an
@@ -132,6 +134,92 @@ enum MapRow : std::size_t
     // Pair counters (calls = all, total = hits): updates with a non-zero work mask, AI checks with live
     WorkMaskUpdates,
     LiveAiChecks,
+    // One call per chunked pass (map-chunks MC9d), total = the passes whose subjects did not add up
+    ChunkMismatch,
+    // One call per chunked pass each (MC9e), total = the players that left the map while the phases ran, the
+    // move-list entries and the queued units the tasks handed to the tail
+    ChunkPlayerLeft,
+    ChunkRelinkTail,
+    ChunkVisibilityTail,
+    // One call per chunked pass each (MC10a), total = the grid loads, RunSerial calls and immediate script starts the
+    // tasks queued for the tail, and the grid object loads and script schedule runs inside a task (expected 0)
+    ChunkSerialQueued,
+    ChunkPhaseGridLoaded,
+    ChunkPhaseScriptRun,
+    // One call per chunked pass each (MC10b), total = the pool steps, spawn-group spawns and despawns and changes of
+    // the zone-wide visible list inside a task (expected 0), and the spawns whose cell link a task queued for the tail
+    ChunkPhasePoolStep,
+    ChunkPhaseSpawnGroup,
+    ChunkPhaseZoneWide,
+    ChunkDeferredSpawn,
+    // One call per chunked pass each (MC11), total = the dynamic collision tree nodes rebuilt before the phases (H9),
+    // by reads in the phases (expected 0) and by reads in the serial slice's updates (L1)
+    ChunkCollisionBalance,
+    ChunkPhaseCollisionRebuild,
+    ChunkSerialCollisionRebuild,
+    // One call per chunked pass each (batch D: MC12a fills the first, MC12c to MC12h the others), total = the list
+    // lock taken while holding one (expected 0), the slots that left a barrier, the object store changes kept in a
+    // slot's table, the grids created in a phase, the collision models whose free waited for the tail, the raw
+    // spawn-id store reads in a phase, the nav queries a phase shared, the nav queries made, and the cell writes
+    // and grid searches outside the task's widened area (expected 0); MC19: the relocations inside a task beyond the
+    // reach or outside its widened area (expected 0)
+    ChunkListLockNested,
+    ChunkSlotLeft,
+    ChunkStoreSlot,
+    ChunkPhaseGridCreated,
+    ChunkModelDeferred,
+    ChunkPhaseRawSpawnStore,
+    ChunkPhaseSharedNavQuery,
+    ChunkNavQueryMade,
+    ChunkCellWriteOutside,
+    ChunkSearchOutside,
+    ChunkFarRelocation,
+    // MC16, one call per chunked pass each: total = the lookups by id a task's subject made of an object beyond its
+    // reach, which found nothing, and those made while an object signed off, which found it (expected 0)
+    ChunkLookupCut,
+    ChunkCleanupFar,
+    // One call per chunked pass each (MC14, ReachCounter::BotShared), total = the writes inside a task to the bot
+    // module's structures kept to the world thread (expected 0), and the shared value context's values built in a
+    // task under its lock (a readout)
+    ChunkBotSharedAiMap,
+    ChunkBotSharedMgrMap,
+    ChunkBotSharedHolderBots,
+    ChunkBotSharedPlayers,
+    ChunkBotSharedTravelMgr,
+    ChunkBotSharedContext,
+    // One call per chunked pass each (MC15a), total = the tasks helper threads ran, the help tickets pushed, the
+    // tickets that found every task of their phase claimed (one that runs after its pass ended counts in the next),
+    // and the game object model moves a task left to the tail because other threads run tasks of its map
+    ChunkHelperTasks,
+    ChunkTickets,
+    ChunkTicketsLate,
+    ChunkModelMoveQueued,
+    // MC15a: calls = the helper runs that ran a task, total = their thread CPU (ns). The map's cpu row holds the same
+    // time without a call, so cpu / task is the number of threads the map's updates used
+    ChunkHelperCpu,
+    // Reserved for MC15b: the tickets that claimed a task (one call per chunked pass); the coordinator's wait at the
+    // barriers, the helpers' wake from a phase's publish to their first claim, and the contended takes of the list
+    // lock and the pass mutex (calls = waits, total = ns)
+    ChunkTicketsClaimed,
+    ChunkBarrierWait,
+    ChunkHelperWake,
+    ChunkListLockWait,
+    ChunkPassMutexWait,
+    // MC17a, one call per chunked pass: total = the units whose cut of far links (Map::NoteCellChange) found a far
+    // end outside their task's widened area and cut in the tail
+    ChunkCutTail,
+    // MC23, one call per chunked pass: total = the game events a task's SmartScript started or stopped, run in the
+    // serial step
+    ChunkEventSerial,
+    // MC20, one call per chunked pass: total = the writes to a player out of a task (an offer, a failed escort, an
+    // area's kill credit) the task queued for the serial step
+    ChunkFarOfferSerial,
+    // MC20, one call per chunked pass: total = such writes made inside a task (expected 0)
+    ChunkFarWrite,
+    // MCL6, one call per chunked pass each: total = the fights across the reach refused or cut in the serial step,
+    // and a fight's writes made inside a task to a unit outside the task's widened area (expected 0)
+    ChunkFarFight,
+    ChunkFarFightWrite,
     // Pair counters per ReachCounter::Site (calls = lookups made while a subject updates, total = far ones)
     ReachRows,
     // Census per ReachCounter link family (calls = links seen, total = far ones, maximum = farthest far one in yd)
@@ -140,14 +228,18 @@ enum MapRow : std::size_t
     SharedRows = LinkRows + LinkFamilyCount,
     // Pair counter (calls = packets from a subject scope to another player, total = far ones)
     PacketFar = SharedRows + SharedMemberCount,
-    MapRowCount
+    // MC17a, per ReachCounter link family, one call per chunked pass: total = the far links the cut ended
+    // (count_chunk_cut_<family>)
+    CutRows,
+    MapRowCount = CutRows + LinkFamilyCount
 };
 
 bool Enabled();
 void Configure(bool enabled);
 std::uint64_t QueuedAt();
 void SetMapQueuedAt(std::uint64_t queuedAt);
-void RecordMapSections(std::uint64_t const* sections, std::uint32_t players, std::uint32_t playerUpdates);
+// chunked: the pass ran in chunk order, so its two wall-time sections are recorded too
+void RecordMapSections(std::uint64_t const* sections, std::uint32_t players, std::uint32_t playerUpdates, bool chunked);
 // True while a timed map task runs on this thread
 bool MapTimed();
 // Nanoseconds since this thread's timed map task began; none: 0
@@ -163,11 +255,13 @@ void MergeMapRows(std::uint32_t mapId, std::size_t first, Row const* rows, std::
 // World thread only: it reads the world update-time table, whose percentiles sort it without a lock.
 std::string Snapshot(bool reset, bool metricsEnabled);
 
-// One task owns its buffer. Only completion merges into the bounded shared interval.
+// One task owns its buffer. Only completion merges into the bounded shared interval. A chunk helper's scope (helper,
+// map-chunks MC15a) joins a map task another thread times: its rows merge as that task's, its CPU joins the task's
+// cpu row without a call and fills ChunkHelperCpu, and it adds no task, queue or CPU validity row.
 class MapScope
 {
 public:
-    explicit MapScope(std::uint32_t mapId);
+    explicit MapScope(std::uint32_t mapId, bool helper = false);
     ~MapScope();
     MapScope(MapScope const&) = delete;
     MapScope& operator=(MapScope const&) = delete;
@@ -179,6 +273,7 @@ private:
     friend std::uint64_t TaskElapsedNs();
 
     bool _on;
+    bool _helper;
     bool _cpuValid = false;
     std::uint32_t _mapId;
     std::uint64_t _epoch = 0;

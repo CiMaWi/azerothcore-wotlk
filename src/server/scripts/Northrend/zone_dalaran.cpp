@@ -16,6 +16,7 @@
  */
 
 #include "AreaDefines.h"
+#include "ChunkPass.h"
 #include "CreatureScript.h"
 #include "Map.h"
 #include "MoveSplineInit.h"
@@ -389,8 +390,12 @@ struct npc_minigob_manabonk : public ScriptedAI
         std::list<Player*> playerInDalaranList;
         playerInDalaranList.clear();
 
+        Map const* const map = me->GetMap();
         me->GetMap()->DoForAllPlayers([&](Player* player)
             {
+                // map-chunks MC29: inside a chunk task a player beyond the reach is another task's
+                if (ChunkPass::PlayerOutOfTask(*map, *player))
+                    return;
                 if (player->GetZoneId() == AREA_DALARAN && !player->IsFlying() && !player->IsMounted() && !player->IsGameMaster())
                     playerInDalaranList.push_back(player);
             });

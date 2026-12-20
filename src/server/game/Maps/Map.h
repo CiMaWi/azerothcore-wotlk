@@ -19,6 +19,7 @@
 #define ACORE_MAP_H
 
 #include "Cell.h"
+#include "ChunkGrid.h"
 #include "DBCStructure.h"
 #include "DataMap.h"
 #include "Define.h"
@@ -40,11 +41,17 @@
 #include "SpawnData.h"
 #include "Timer.h"
 #include "GridTerrainData.h"
+#include <array>
+#include <atomic>
 #include <bitset>
+#include <functional>
 #include <list>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <shared_mutex>
+#include <source_location>
+#include <string>
 
 class Unit;
 class WorldPacket;
@@ -58,6 +65,14 @@ class TempSummon;
 class Player;
 class CreatureGroup;
 struct ScriptInfo;
+class ChunkPass;
+class MapSectionClock;
+class MovableMapObject;
+class UpdatableMapObject;
+namespace LightweightPerf
+{
+struct Row;
+}
 struct ScriptAction;
 struct Position;
 class Battleground;
@@ -169,6 +184,7 @@ class Map : public GridRefMgr<MapGridType>
 {
     friend class MapReference;
     friend class GridObjectLoader;
+    friend class ChunkPass;
 public:
     Map(uint32 id, uint32 InstanceId, uint8 SpawnMode, Map* _parent = nullptr);
     ~Map() override;
@@ -197,6 +213,15 @@ public:
     void MarkNearbyCellsOf(WorldObject* obj);
 
     virtual void Update(const uint32, const uint32, bool thread = true);
+
+    // MapUpdate.Chunks as this map's last pass read it; 0 on every map but the four continents (map-chunks MC.12)
+    [[nodiscard]] uint32 GetChunksSwitch() const { return _chunksSwitch; }
+    // This map's line of ".debug chunks status"
+    [[nodiscard]] std::string GetChunkStatus() const;
+    // The running chunk task's widened area in search cells; no task running: false
+    bool GetRunningChunkArea(ChunkGrid::Span& x, ChunkGrid::Span& y) const;
+    // Work that must not run inside a chunk task: the tail runs it (map-chunks MC10a); until then it runs at once
+    void RunSerial(std::function<void()> work);
 
     [[nodiscard]] float GetVisibilityRange() const { return m_VisibleDistance; }
     void SetVisibilityRange(float range) { m_VisibleDistance = range; }
@@ -237,7 +262,7 @@ public:
     [[nodiscard]] Map const* GetParent() const { return m_parentMap; }
 
     // pussywizard:
-    std::unordered_set<Unit*> i_objectsForDelayedVisibility;
+    void QueueDelayedVisibility(Unit* unit);
     void HandleDelayedVisibility();
 
     // some calls like isInWater should not use vmaps due to processor power
@@ -335,6 +360,11 @@ public:
     typedef MapRefMgr PlayerList;
     [[nodiscard]] PlayerList const& GetPlayers() const { return m_mapRefMgr; }
 
+    // A player's link into and out of the player list, under the list lock (map-chunks MC12b): Player::SetMap and
+    // Player::ResetMap (a player leaves the map inside its own update, so inside a chunk task)
+    void LinkPlayer(Player* player);
+    void UnlinkPlayer(Player* player);
+
     //per-map script storage
     void ScriptsStart(std::map<uint32, std::multimap<uint32, ScriptInfo> > const& scripts, uint32 id, Object* source, Object* target);
     void ScriptCommandStart(ScriptInfo const& script, uint32 delay, Object* source, Object* target);
@@ -358,29 +388,18 @@ public:
 
     MapStoredObjectTypesContainer& GetObjectsStore() { return _objectsStore; }
 
+    // The raw spawn-id stores, out of line so MC12e can count a call made inside a chunk phase
+    // (count_chunk_phase_raw_spawn_store); readers inside an update use GetCreaturesBySpawnId/GetGameObjectsBySpawnId
     typedef std::unordered_multimap<ObjectGuid::LowType, Creature*> CreatureBySpawnIdContainer;
-    CreatureBySpawnIdContainer& GetCreatureBySpawnIdStore() { return _creatureBySpawnIdStore; }
+    CreatureBySpawnIdContainer& GetCreatureBySpawnIdStore();
 
     typedef std::unordered_multimap<ObjectGuid::LowType, GameObject*> GameObjectBySpawnIdContainer;
-    GameObjectBySpawnIdContainer& GetGameObjectBySpawnIdStore() { return _gameobjectBySpawnIdStore; }
+    GameObjectBySpawnIdContainer& GetGameObjectBySpawnIdStore();
 
-    [[nodiscard]] std::unordered_set<Corpse*> const* GetCorpsesInGrid(uint32 gridId) const
-    {
-        auto itr = _corpsesByGrid.find(gridId);
-        if (itr != _corpsesByGrid.end())
-            return &itr->second;
-
-        return nullptr;
-    }
-
-    [[nodiscard]] Corpse* GetCorpseByPlayer(ObjectGuid const& ownerGuid) const
-    {
-        auto itr = _corpsesByPlayer.find(ownerGuid);
-        if (itr != _corpsesByPlayer.end())
-            return itr->second;
-
-        return nullptr;
-    }
+    // The corpse lists are read and written under the list lock (map-chunks MC12b): the corpses of a grid come as a
+    // copy
+    void GetCorpsesInGrid(uint32 gridId, std::vector<Corpse*>& corpses) const;
+    [[nodiscard]] Corpse* GetCorpseByPlayer(ObjectGuid const& ownerGuid) const;
 
     SpawnedPoolData& GetPoolData() { return *_poolData; }
     [[nodiscard]] SpawnedPoolData const& GetPoolData() const { return *_poolData; }
@@ -416,6 +435,7 @@ public:
     [[nodiscard]] time_t GetLinkedRespawnTime(ObjectGuid guid) const;
     [[nodiscard]] time_t GetCreatureRespawnTime(ObjectGuid::LowType dbGuid) const
     {
+        ListGuard const guard(*this);
         std::unordered_map<ObjectGuid::LowType /*dbGUID*/, time_t>::const_iterator itr = _creatureRespawnTimes.find(dbGuid);
         if (itr != _creatureRespawnTimes.end())
             return itr->second;
@@ -425,6 +445,7 @@ public:
 
     [[nodiscard]] time_t GetGORespawnTime(ObjectGuid::LowType dbGuid) const
     {
+        ListGuard const guard(*this);
         std::unordered_map<ObjectGuid::LowType /*dbGUID*/, time_t>::const_iterator itr = _goRespawnTimes.find(dbGuid);
         if (itr != _goRespawnTimes.end())
             return itr->second;
@@ -535,17 +556,62 @@ public:
         return GetGuidSequenceGenerator<high>().Generate();
     }
 
-    void AddUpdateObject(Object* obj)
-    {
-        ReachCounter::Shared(ReachCounter::SharedUpdateObjects);
-        _updateObjects.insert(obj);
-    }
+    void AddUpdateObject(Object* obj);
+    void RemoveUpdateObject(Object* obj);
 
-    void RemoveUpdateObject(Object* obj)
+    // The list lock (map-chunks MC12a): one leaf mutex for the shared lists a chunk task writes at a low rate (the
+    // removal list, the update objects, the pending adds, the respawn tables and their queue, the script schedule's
+    // inserts, the adds to Events, CreatureGroupHolder, RunSerial's queue). It is held around the container's own
+    // operation only; a loop copies under it and works on the copy. Taken while this thread holds a list lock, it
+    // counts count_chunk_list_lock_nested and logs the site once; on the same map it does not lock again
+    class ListGuard
     {
-        ReachCounter::Shared(ReachCounter::SharedUpdateObjects);
-        _updateObjects.erase(obj);
-    }
+    public:
+        explicit ListGuard(Map const& map, std::source_location const& site = std::source_location::current());
+        ~ListGuard();
+        ListGuard(ListGuard const&) = delete;
+        ListGuard& operator=(ListGuard const&) = delete;
+
+    private:
+        Map const& _map;
+        Map const* _previous;
+        bool _locked = false;
+    };
+
+    // Batch D's chunk slots (MC12c): the slot of this thread's chunk worker, 1 to MaxChunkSlots; 0 is the
+    // coordinator and every serial part
+    static constexpr uint8 MaxChunkSlots = 16;
+    static uint8 GetChunkSlot();
+    static void SetChunkSlot(uint8 slot);
+
+    // MC12d: the object store's inserts and removes (a chunk task's go to its slot's table, merged in the tail) and
+    // the guid lookup that reads the calling slot's table first while that table is not empty
+    template<class T>
+    void StoreInsert(ObjectGuid const& guid, T* object);
+    template<class T>
+    void StoreRemove(ObjectGuid const& guid);
+    template<class T>
+    T* StoreFind(ObjectGuid const& guid);
+    // MC12d: the barrier and the start of the tail apply every slot's table to the store
+    void ApplyChunkSlotStores();
+
+    // MC12e: the objects of a spawn id, copied under the list lock (a raw spawn-id store read in a phase is counted)
+    void GetCreaturesBySpawnId(ObjectGuid::LowType spawnId, std::vector<Creature*>& creatures) const;
+    void GetGameObjectsBySpawnId(ObjectGuid::LowType spawnId, std::vector<GameObject*>& gameObjects) const;
+    // MC12e: the spawn-id stores' writers (an object enters or leaves the world), under the list lock
+    void AddToSpawnIdStore(Creature* creature);
+    void RemoveFromSpawnIdStore(Creature* creature);
+    void AddToSpawnIdStore(GameObject* gameObject);
+    void RemoveFromSpawnIdStore(GameObject* gameObject);
+
+    // MC12f: before a chunked map's first chunk-ordered pass, in the head, every grid of the map is created with its
+    // cells; the status line names how many and how long it took
+    void CreateGridsUpFront();
+    [[nodiscard]] uint32 GetGridsCreatedUpFront() const { return _gridsCreatedUpFront; }
+    [[nodiscard]] uint32 GetGridsUpFrontMs() const { return _gridsUpFrontMs; }
+
+    // MC12g: a collision model released in a phase is freed in the tail (count_chunk_model_deferred)
+    void FreeModelDeferred(GameObjectModel* model);
 
     size_t GetUpdatableObjectsCount() const { return _updatableObjectList.size(); }
 
@@ -568,20 +634,23 @@ public:
     void RemoveWorldObjectFromZoneWideVisibleMap(uint32 zoneId, WorldObject* obj);
     ZoneWideVisibleWorldObjectsSet const* GetZoneWideVisibleWorldObjectsForZone(uint32 zoneId) const;
 
-    [[nodiscard]] uint32 GetPlayerCountInZone(uint32 zoneId) const
-    {
-        if (auto const& it = _zonePlayerCountMap.find(zoneId); it != _zonePlayerCountMap.end())
-            return it->second;
-
-        return 0;
-    };
+    // Under the list lock (map-chunks MC12b)
+    [[nodiscard]] uint32 GetPlayerCountInZone(uint32 zoneId) const;
 
     MapCollisionData& GetMapCollisionData() { return _mapCollisionData; }
     MapCollisionData const& GetMapCollisionData()  const { return _mapCollisionData; }
 
 private:
+    // fn(Player*) for each player of the list (map-chunks MC12b): inside one of this map's chunk tasks over a copy
+    // taken under the list lock, otherwise over the list itself; fn runs outside the lock. Defined in Map.cpp
+    template <class Fn>
+    void ForEachPlayer(Fn&& fn) const;
 
     template<class T> void InitializeObject(T* obj);
+    // MC17a: a unit that entered another cell is noted while the chunk pass runs on this map; inside a task in its
+    // slot's list, elsewhere in the map's. The pass drains the notes (ChunkPass::DrainCuts): each noted unit cuts its
+    // far links (ReachCounter::Census, LinkAction::Cut)
+    void NoteCellChange(Unit const& unit);
     void AddCreatureToMoveList(Creature* c);
     void RemoveCreatureFromMoveList(Creature* c);
     void AddGameObjectToMoveList(GameObject* go);
@@ -592,6 +661,8 @@ private:
     std::vector<Creature*> _creaturesToMove;
     std::vector<GameObject*> _gameObjectsToMove;
     std::vector<DynamicObject*> _dynamicObjectsToMove;
+    // MC17a: the cell changes noted outside a task and in slot 0's tasks (NoteCellChange)
+    std::vector<ObjectGuid> _cellChanges;
 
     bool EnsureGridLoaded(Cell const& cell);
     MapGridType* GetMapGrid(uint16 const x, uint16 const y);
@@ -608,6 +679,27 @@ protected:
     void AddToGrid(T* object, Cell const& cell);
 
     std::mutex Lock;
+
+    // The list lock (ListGuard): mutable, const readers take it too
+    mutable std::mutex _listLock;
+    mutable std::atomic<uint32> _listLockNested{0};
+    // Per chunk slot (index slot - 1) its worker's move lists and delayed-visibility set (MC12c) and its object
+    // store table (MC12d); made by the first step that uses them
+    struct ChunkSlotLists
+    {
+        std::vector<Creature*> creaturesToMove;
+        std::vector<GameObject*> gameObjectsToMove;
+        std::vector<DynamicObject*> dynamicObjectsToMove;
+        std::unordered_set<Unit*> objectsForDelayedVisibility;
+        MapStoredObjectTypesContainer store;
+        std::vector<ObjectGuid> cellChanges;  // MC17a, NoteCellChange
+    };
+    std::unique_ptr<std::array<ChunkSlotLists, MaxChunkSlots>> _chunkSlotLists;
+    // MC12g: the collision models whose free waits for the tail
+    std::vector<GameObjectModel*> _modelsToFree;
+    // MC12f: the grids CreateGridsUpFront created and the time it took
+    uint32 _gridsCreatedUpFront = 0;
+    uint32 _gridsUpFrontMs = 0;
 
     MapGridManager _mapGridManager;
     MapEntry const* i_mapEntry;
@@ -650,8 +742,26 @@ private:
     void DeleteFromWorld(T*);
 
     void UpdateNonPlayerObjects(uint32 const diff);
+    // Today's pass in list order: MapUpdate.Chunks 0, and every map but the four continents
+    void UpdateWhole(uint32 const t_diff, uint32 const s_diff);
+    // A continent's pass in chunk order (ChunkPass.cpp)
+    void UpdateChunked(uint32 const t_diff, uint32 const s_diff);
+    // The per-subject bodies both orders share: a player's update (its session before, the marking after are the
+    // caller's) and a listed object's (recheck: the pass that rechecks the list; kinds: the sample's time per kind,
+    // null when the pass is not sampled; removing it from the list is the caller's)
+    void UpdatePlayerSubject(Player* player, uint32 const s_diff, bool const sample, ReachCounter::LinkTally* census,
+                             MapSectionClock& clock);
+    void UpdateObjectSubject(WorldObject* obj, uint32 const diff, uint32 const unseenInterval,
+                             ReachCounter::LinkTally* census, bool const recheck, LightweightPerf::Row* kinds);
+    // What ChunkPass reads of an object that opens it to Map only: the cell it is linked in, its
+    // MapObjectCellMoveState, its UpdatableMapObject::UpdateState
+    static Cell const& CurrentCellOf(MovableMapObject const& obj);
+    static uint8 MoveStateOf(MovableMapObject const& obj);
+    static uint8 UpdateStateOf(UpdatableMapObject const& obj);
 
     void _AddObjectToUpdateList(WorldObject* obj);
+    // The pending adds, taken under the list lock, join the update list
+    void AddPendingObjectsToUpdateList();
     void _RemoveObjectFromUpdateList(WorldObject* obj);
     // Whether an object of the update list updates on this pass, and with which diff
     static bool TakeUpdateDiff(WorldObject* obj, uint32 diff, uint32 unseenInterval, uint32& updateDiff);
@@ -691,14 +801,12 @@ private:
 
     IntervalTimer _corpseUpdateTimer;
 
+    // Map::Map makes the generator of every map-specific kind (GenerateLowGuid takes no other), so a chunk task
+    // never inserts here (map-chunks MC12a)
     template<HighGuid high>
     inline ObjectGuidGeneratorBase& GetGuidSequenceGenerator()
     {
-        auto itr = _guidGenerators.find(high);
-        if (itr == _guidGenerators.end())
-            itr = _guidGenerators.insert(std::make_pair(high, std::unique_ptr<ObjectGuidGenerator<high>>(new ObjectGuidGenerator<high>()))).first;
-
-        return *itr->second;
+        return *_guidGenerators.find(high)->second;
     }
 
     std::map<HighGuid, std::unique_ptr<ObjectGuidGeneratorBase>> _guidGenerators;
@@ -715,6 +823,10 @@ private:
     PendingAddUpdatableObjectList _pendingAddUpdatableObjectList;
     IntervalTimer _updatableObjectListRecheckTimer;
     ZoneWideVisibleWorldObjectsMap _zoneWideVisibleWorldObjectsMap;
+    std::unordered_set<Unit*> i_objectsForDelayedVisibility;
+    // A continent's chunk order, made at its first chunked pass (destroyed in ~Map, where the type is complete)
+    std::unique_ptr<ChunkPass> _chunkPass;
+    uint32 _chunksSwitch = 0;
 
     TimeTrackerSmall _redirectKickTimer;
     TimeTrackerSmall _lastAnnounceRedirectKickTimer;

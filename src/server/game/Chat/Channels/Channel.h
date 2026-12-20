@@ -20,7 +20,10 @@
 
 #include "WorldPacket.h"
 #include "WorldSession.h"
+#include <memory>
+#include <mutex>
 #include <string>
+#include <vector>
 
 class Player;
 
@@ -183,8 +186,10 @@ public:
     [[nodiscard]] bool IsAnnounce() const { return _announce; }
     [[nodiscard]] bool IsLFG() const { return HasFlag(CHANNEL_FLAG_LFG); }
     [[nodiscard]] std::string const& GetPassword() const { return _password; }
-    void SetPassword(std::string const& npassword) { _password = npassword; }
-    [[nodiscard]] uint32 GetNumPlayers() const { return playersStore.size(); }
+    void SetPassword(std::string const& npassword);
+    [[nodiscard]] uint32 GetNumPlayers() const;
+    // map-chunks MC33: whether the player is a member now (read under the channel's lock)
+    [[nodiscard]] bool HasMember(ObjectGuid guid) const;
     [[nodiscard]] uint8 GetFlags() const { return _flags; }
     [[nodiscard]] bool HasFlag(uint8 flag) const { return _flags & flag; }
 
@@ -193,7 +198,7 @@ public:
     void KickOrBan(Player const* player, std::string const& badname, bool ban);
     void Kick(Player const* player, std::string const& badname) { KickOrBan(player, badname, false); }
     void Ban(Player const* player, std::string const& badname) { KickOrBan(player, badname, true); }
-    void AddBan(ObjectGuid guid, uint32 time) { bannedStore[guid] = time; }
+    void AddBan(ObjectGuid guid, uint32 time);
     void UnBan(Player const* player, std::string const& badname);
     void UnBan(ObjectGuid guid);
     void Password(Player const* player, std::string const& pass);
@@ -222,6 +227,32 @@ public:
     void RemoveWatching(Player* p);
 
 private:
+    // map-chunks MC33: every public function holds the channel's recursive lock (_lock) through a Guard; the members,
+    // bans, watchers, owner and the flags written with them are read and written only under it. Packets are not sent
+    // under it: SendTo* queue them in _outbox and the outermost Guard sends them after releasing the lock, so no
+    // packet hook (the bot modules') runs under it. Nothing else is locked under it but leaf locks (the player
+    // store's, the database queue's, the log's); the channel manager's lock is never held with it
+    struct Delivery
+    {
+        Player* player;  // a member's, valid until the world thread logs it out; null: looked up by guid at the send
+        ObjectGuid guid;
+        std::shared_ptr<WorldPacket const> packet;
+    };
+
+    class Guard
+    {
+    public:
+        explicit Guard(Channel& channel);
+        ~Guard();
+        Guard(Guard const&) = delete;
+        Guard& operator=(Guard const&) = delete;
+
+    private:
+        Channel& _channel;
+    };
+
+    void SendSysMessageToOne(ObjectGuid who, std::string const& text);
+
     // initial packet data (notify type and channel name)
     void MakeNotifyPacket(WorldPacket* data, uint8 notify_type);
     // type specific packet data
@@ -333,5 +364,8 @@ private:
     PlayerContainer playersStore;
     BannedContainer bannedStore;
     PlayersWatchingContainer playersWatchingStore;
+    mutable std::recursive_mutex _lock;
+    uint32 _lockDepth = 0;           // the Guards on the thread holding _lock
+    std::vector<Delivery> _outbox;  // packets the holder queued, sent when its outermost Guard ends
 };
 #endif

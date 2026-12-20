@@ -16,12 +16,14 @@
  */
 
 #include "CellImpl.h"
+#include "ChunkPass.h"
 #include "GameTime.h"
 #include "GridNotifiers.h"
 #include "Map.h"
 #include "MapMgr.h"
 #include "ObjectMgr.h"
 #include "Pet.h"
+#include "ReachCounter.h"
 #include "ScriptMgr.h"
 #include "ScriptedCreature.h"
 #include "Transport.h"
@@ -51,14 +53,20 @@ void Map::ScriptsStart(ScriptMapMap const& scripts, uint32 id, Object* source, O
         sa.ownerGUID  = ownerGUID;
 
         sa.script = &iter->second;
-        m_scriptSchedule.insert(ScriptScheduleMap::value_type(time_t(GameTime::GetGameTime().count() + iter->first), sa));
+        {
+            ListGuard const guard(*this);
+            m_scriptSchedule.insert(
+                ScriptScheduleMap::value_type(time_t(GameTime::GetGameTime().count() + iter->first), sa));
+        }
+
         if (iter->first == 0)
             immedScript = true;
 
         sScriptMgr->IncreaseScheduledScriptsCount();
     }
-    ///- If one of the effects should be immediate, launch the script execution
-    if (/*start &&*/ immedScript && !i_scriptLock)
+    ///- If one of the effects should be immediate, launch the script execution; inside one of this map's chunk tasks
+    ///- it stays scheduled and the tail's run takes it (map-chunks MC10a)
+    if (/*start &&*/ immedScript && !i_scriptLock && !ChunkPass::HoldScript(*this))
     {
         i_scriptLock = true;
         ScriptsProcess();
@@ -81,12 +89,16 @@ void Map::ScriptCommandStart(ScriptInfo const& script, uint32 delay, Object* sou
     sa.ownerGUID  = ownerGUID;
 
     sa.script = &script;
-    m_scriptSchedule.insert(ScriptScheduleMap::value_type(time_t(GameTime::GetGameTime().count() + delay), sa));
+    {
+        ListGuard const guard(*this);
+        m_scriptSchedule.insert(ScriptScheduleMap::value_type(time_t(GameTime::GetGameTime().count() + delay), sa));
+    }
 
     sScriptMgr->IncreaseScheduledScriptsCount();
 
-    ///- If effects should be immediate, launch the script execution
-    if (delay == 0 && !i_scriptLock)
+    ///- If effects should be immediate, launch the script execution; inside one of this map's chunk tasks it stays
+    ///- scheduled and the tail's run takes it (map-chunks MC10a)
+    if (delay == 0 && !i_scriptLock && !ChunkPass::HoldScript(*this))
     {
         i_scriptLock = true;
         ScriptsProcess();
@@ -266,11 +278,9 @@ inline void Map::_ScriptProcessDoor(Object* source, Object* target, ScriptInfo c
 
 inline GameObject* Map::_FindGameObject(WorldObject* searchObject, ObjectGuid::LowType guid) const
 {
-    auto bounds = searchObject->GetMap()->GetGameObjectBySpawnIdStore().equal_range(guid);
-    if (bounds.first == bounds.second)
-        return nullptr;
-
-    return bounds.first->second;
+    std::vector<GameObject*> gameObjects;
+    searchObject->GetMap()->GetGameObjectsBySpawnId(guid, gameObjects);
+    return gameObjects.empty() ? nullptr : gameObjects.front();
 }
 
 /// Process queued scripts
@@ -278,6 +288,9 @@ void Map::ScriptsProcess()
 {
     if (m_scriptSchedule.empty())
         return;
+
+    ReachCounter::Shared(ReachCounter::SharedScriptRun);
+    ChunkPass::NoteScriptRun(*this);
 
     ///- Process overdue queued scripts
     ScriptScheduleMap::iterator iter = m_scriptSchedule.begin();
@@ -785,15 +798,15 @@ void Map::ScriptsProcess()
                     }
 
                     Creature* cTarget = nullptr;
-                    auto creatureBounds = _creatureBySpawnIdStore.equal_range(step.script->CallScript.CreatureEntry);
-                    if (creatureBounds.first != creatureBounds.second)
+                    std::vector<Creature*> creatures;
+                    GetCreaturesBySpawnId(step.script->CallScript.CreatureEntry, creatures);
+                    if (!creatures.empty())
                     {
                         // Prefer alive (last respawned) creature
-                        auto creatureItr = std::find_if(creatureBounds.first, creatureBounds.second, [](Map::CreatureBySpawnIdContainer::value_type const& pair)
-                        {
-                            return pair.second->IsAlive();
-                        });
-                        cTarget = creatureItr != creatureBounds.second ? creatureItr->second : creatureBounds.first->second;
+                        auto const creatureItr =
+                            std::find_if(creatures.begin(), creatures.end(),
+                                         [](Creature const* creature) { return creature->IsAlive(); });
+                        cTarget = creatureItr != creatures.end() ? *creatureItr : creatures.front();
                     }
 
                     if (!cTarget)

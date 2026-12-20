@@ -20,6 +20,7 @@
 
 #include "GridCell.h"
 #include "GridReference.h"
+#include <atomic>
 #include <memory>
 
 class GridTerrainData;
@@ -43,8 +44,18 @@ public:
     uint16 GetX() const { return _x; }
     uint16 GetY() const { return _y; }
 
-    bool IsObjectDataLoaded() const { return _objectDataLoaded; }
-    void SetObjectDataLoaded() { _objectDataLoaded = true; }
+    // Atomic (map-chunks MC12f): a chunk task tests it while the tail of another pass may set it
+    bool IsObjectDataLoaded() const { return _objectDataLoaded.load(std::memory_order_acquire); }
+    void SetObjectDataLoaded() { _objectDataLoaded.store(true, std::memory_order_release); }
+
+    // Map-chunks MC12f: a chunked continent's grids are created with every cell in the head, so a chunk task's
+    // cell write never creates one; other maps keep creating their cells on first use
+    void CreateAllCells()
+    {
+        for (uint16 x = 0; x < MAX_NUMBER_OF_CELLS; ++x)
+            for (uint16 y = 0; y < MAX_NUMBER_OF_CELLS; ++y)
+                GetOrCreateCell(x, y);
+    }
 
     template<class SPECIFIC_OBJECT> void AddGridObject(uint16 const x, uint16 const y, SPECIFIC_OBJECT* obj)
     {
@@ -144,7 +155,7 @@ private:
     uint16 _x;
     uint16 _y;
 
-    bool _objectDataLoaded;
+    std::atomic<bool> _objectDataLoaded;
     std::array<std::array<std::unique_ptr<GridCellType>, MAX_NUMBER_OF_CELLS>, MAX_NUMBER_OF_CELLS> _cells; // N * N array
     GridReference<MapGrid<GRID_OBJECT_TYPES, FAR_VISIBLE_OBJECT_TYPES>> _gridReference;
 

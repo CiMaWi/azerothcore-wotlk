@@ -143,6 +143,9 @@ public:
 
     static void __cdecl WheatyCrtHandler(wchar_t const* expression, wchar_t const* function, wchar_t const* file, unsigned int line, uintptr_t pReserved);
 
+    // heap corruption never reaches the unhandled exception filter: ntdll raises it under its own handler
+    static LONG WINAPI WheatyHeapCorruptionHandler(PEXCEPTION_POINTERS pExceptionInfo);
+
     static void printTracesForAllThreads(bool);
 private:
     // where report info is extracted and generated
@@ -181,6 +184,7 @@ private:
     static TCHAR m_szDumpFileName[MAX_PATH];
     static LPTOP_LEVEL_EXCEPTION_FILTER m_previousFilter;
     static _invalid_parameter_handler m_previousCrtHandler;
+    static PVOID m_heapCorruptionHandler;
     static HANDLE m_hReportFile;
     static HANDLE m_hDumpFile;
     static HANDLE m_hProcess;

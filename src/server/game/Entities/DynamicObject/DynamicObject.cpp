@@ -61,7 +61,7 @@ void DynamicObject::AddToWorld()
     if (!IsInWorld())
     {
         ReachCounter::Shared(ReachCounter::SharedObjectStoreInsert);
-        GetMap()->GetObjectsStore().Insert<DynamicObject>(GetGUID(), this);
+        GetMap()->StoreInsert<DynamicObject>(GetGUID(), this);
 
         WorldObject::AddToWorld();
 
@@ -92,7 +92,7 @@ void DynamicObject::RemoveFromWorld()
         WorldObject::RemoveFromWorld();
 
         ReachCounter::Shared(ReachCounter::SharedObjectStoreErase);
-        GetMap()->GetObjectsStore().Remove<DynamicObject>(GetGUID());
+        GetMap()->StoreRemove<DynamicObject>(GetGUID());
     }
 }
 

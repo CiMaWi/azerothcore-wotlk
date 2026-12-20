@@ -35,6 +35,7 @@
 #include "CharacterCache.h"
 #include "CharacterDatabaseCleaner.h"
 #include "Chat.h"
+#include "ChunkPass.h"
 #include "CombatLogPackets.h"
 #include "Common.h"
 #include "ConditionMgr.h"
@@ -96,6 +97,7 @@
 #include "WorldState.h"
 #include "WorldStateDefines.h"
 #include "WorldStatePackets.h"
+#include <atomic>
 #include <cmath>
 #include <queue>
 
@@ -1530,7 +1532,13 @@ bool Player::TeleportTo(uint32 mapid, float x, float y, float z, float orientati
 
         // a dead player releasing spirit on the same map must not end its killer's pvp timeout (#27967)
         if (!(options & TELE_TO_NOT_LEAVE_COMBAT))
+        {
             CombatStop(false, /*mutualPvP*/ true, /*keepPvPForOthers*/ !IsAlive());
+            // map-chunks MC19: the pet that stays leaves its fights with its owner, or creatures keep chasing it
+            // (the pathing plan's finding); found again, as the check above may have unsummoned it
+            if (Pet* stayingPet = GetPet())
+                stayingPet->CombatStop(false, /*mutualPvP*/ true, /*keepPvPForOthers*/ !IsAlive());
+        }
 
         // this will be used instead of the current location in SaveToDB
         teleportStore_dest = WorldLocation(mapid, x, y, z, orientation);
@@ -4805,6 +4813,33 @@ void Player::RemoveCorpse()
 void Player::SpawnCorpseBones(bool triggerSave /*= true*/)
 {
     _corpseLocation.WorldRelocate();
+    // Inside a chunk task the corpse turns into bones in the tail (map-chunks MC12b), and with it the ghost flag's
+    // save below. Only the corpse there is now: CreateCorpse calls this before it registers the player's new corpse,
+    // which the tail must not turn into bones
+    if (ChunkPass::TaskOn(*GetMap()))
+    {
+        Map* const map = GetMap();
+        Corpse const* const corpse = map->GetCorpseByPlayer(GetGUID());
+        if (!corpse)
+            return;
+
+        ObjectGuid const guid = GetGUID();
+        ObjectGuid const corpseGuid = corpse->GetGUID();
+        map->RunSerial(
+            [map, guid, corpseGuid, triggerSave]()
+            {
+                Corpse const* const now = map->GetCorpseByPlayer(guid);
+                if (!now || now->GetGUID() != corpseGuid)
+                    return;
+
+                if (Player* player = ObjectAccessor::GetPlayer(map, guid))
+                    player->SpawnCorpseBones(triggerSave);
+                else
+                    map->ConvertCorpseToBones(guid);
+            });
+        return;
+    }
+
     if (GetMap()->ConvertCorpseToBones(GetGUID()))
         if (triggerSave && !GetSession()->PlayerLogoutWithSave())   // at logout we will already store the player
         {
@@ -8525,7 +8560,10 @@ void Player::SendInitWorldStates(uint32 zoneId, uint32 areaId)
                 break;
             case AREA_EASTERN_PLAGUELANDS:
                 if (outdoorPvP && outdoorPvP->GetTypeId() == OUTDOOR_PVP_EP)
+                {
+                    ZoneScriptGuard const scriptGuard(outdoorPvP);  // map-chunks MC23
                     outdoorPvP->FillInitialWorldStates(packet);
+                }
                 else
                 {
                     packet.Worldstates.reserve(32);
@@ -8566,7 +8604,10 @@ void Player::SendInitWorldStates(uint32 zoneId, uint32 areaId)
                 break;
             case AREA_SILITHUS:
                 if (outdoorPvP && outdoorPvP->GetTypeId() == OUTDOOR_PVP_SI)
+                {
+                    ZoneScriptGuard const scriptGuard(outdoorPvP);  // map-chunks MC23
                     outdoorPvP->FillInitialWorldStates(packet);
+                }
                 else
                 {
                     packet.Worldstates.reserve(3);
@@ -8765,7 +8806,10 @@ void Player::SendInitWorldStates(uint32 zoneId, uint32 areaId)
             // ON EVERY ZONE LEAVE, RESET THE OLD ZONE'S WORLD STATE, BUT AT LEAST THE UI STUFF!
             case AREA_HELLFIRE_PENINSULA:
                 if (outdoorPvP && outdoorPvP->GetTypeId() == OUTDOOR_PVP_HP)
+                {
+                    ZoneScriptGuard const scriptGuard(outdoorPvP);  // map-chunks MC23
                     outdoorPvP->FillInitialWorldStates(packet);
+                }
                 else
                 {
                     packet.Worldstates.reserve(16);
@@ -8789,7 +8833,10 @@ void Player::SendInitWorldStates(uint32 zoneId, uint32 areaId)
                 break;
         case AREA_NAGRAND:
             if (outdoorPvP && outdoorPvP->GetTypeId() == OUTDOOR_PVP_NA)
+            {
+                ZoneScriptGuard const scriptGuard(outdoorPvP);  // map-chunks MC23
                 outdoorPvP->FillInitialWorldStates(packet);
+            }
             else
             {
                 packet.Worldstates.reserve(28);
@@ -8825,7 +8872,10 @@ void Player::SendInitWorldStates(uint32 zoneId, uint32 areaId)
                 break;
             case AREA_TEROKKAR_FOREST:
                 if (outdoorPvP && outdoorPvP->GetTypeId() == OUTDOOR_PVP_TF)
+                {
+                    ZoneScriptGuard const scriptGuard(outdoorPvP);  // map-chunks MC23
                     outdoorPvP->FillInitialWorldStates(packet);
+                }
                 else
                 {
                     packet.Worldstates.reserve(28);
@@ -8861,7 +8911,10 @@ void Player::SendInitWorldStates(uint32 zoneId, uint32 areaId)
                 break;
             case AREA_ZANGARMARSH:
                 if (outdoorPvP && outdoorPvP->GetTypeId() == OUTDOOR_PVP_ZM)
+                {
+                    ZoneScriptGuard const scriptGuard(outdoorPvP);  // map-chunks MC23
                     outdoorPvP->FillInitialWorldStates(packet);
+                }
                 else
                 {
                     packet.Worldstates.reserve(26);
@@ -9107,6 +9160,7 @@ void Player::SendInitWorldStates(uint32 zoneId, uint32 areaId)
             case AREA_WINTERGRASP:
                 if (battlefield && battlefield->GetTypeId() == BATTLEFIELD_WG)
                 {
+                    ZoneScriptGuard const scriptGuard(battlefield);  // map-chunks MC23
                     battlefield->FillInitialWorldStates(packet);
                     break;
                 }
@@ -13162,7 +13216,15 @@ bool Player::IsAtGroupRewardDistance(WorldObject const* pRewardSource) const
         return false;
     }
 
-    if (pRewardSource->GetMap()->IsDungeon())
+    // MC.36: inside a chunk task a player beyond the reach of the reward source, or off its map, gets nothing, alive or
+    // a ghost whose corpse lies near (R2: it is absent there); the head and the tail reward as before
+    Map const* const rewardMap = pRewardSource->GetMap();
+    if (ChunkPass::TaskOn(*rewardMap) && (FindMap() != rewardMap || ReachCounter::Far(*pRewardSource, *this)))
+    {
+        return false;
+    }
+
+    if (rewardMap->IsDungeon())
     {
         return true;
     }
@@ -13589,6 +13651,19 @@ void Player::SetViewpoint(WorldObject* target, bool apply)
 {
     if (apply)
     {
+        // MC.9: a bot's viewpoint never leaves its reach: a far one would update beside the bot's far view
+        if (GetSession()->IsHeadless() && (target->FindMap() != FindMap() || ReachCounter::Far(*this, *target)))
+        {
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true, std::memory_order_relaxed))
+                LOG_INFO(
+                    "maps",
+                    "Player::SetViewpoint: bot {} kept its own view, a viewpoint {:.0f} yd away is beyond its reach "
+                    "(MC.9; logged once)",
+                    GetName(), GetExactDist2d(target));
+            return;
+        }
+
         LOG_DEBUG("maps", "Player::CreateViewpoint: Player {} create seer {} (TypeId: {}).", GetName(), target->GetEntry(), target->GetTypeId());
 
         if (!AddGuidValue(PLAYER_FARSIGHT, target->GetGUID()))
@@ -15217,15 +15292,16 @@ void Player::ResetMap()
     // when the first element of the list is being removed
     // nocheck_prev will return the padding element of the RefMgr
     // instead of nullptr in the case of prev
-    GetMap()->UpdateIteratorBack(this);
+    // The iterator fix-up and the unlink happen together under the map's list lock (map-chunks MC12b)
+    Map* const map = GetMap();
     Unit::ResetMap();
-    GetMapRef().unlink();
+    map->UnlinkPlayer(this);
 }
 
 void Player::SetMap(Map* map)
 {
     Unit::SetMap(map);
-    m_mapRef.link(map, this);
+    map->LinkPlayer(this);
 }
 
 void Player::_SaveCharacter(bool create, CharacterDatabaseTransaction trans)

@@ -29,6 +29,25 @@
 #include "WorldConfig.h"
 #include "WorldStateDefines.h"
 #include <chrono>
+#include <utility>
+#include <vector>
+
+namespace
+{
+// map-chunks MC29, the buff and dispel walks external events ask for (guarded by WorldState::_mutex). A walk visits
+// the players of Outland and of its instances (Map::DoForAllPlayers) and casts or removes an aura on each, while its
+// event fires inside a map's update: a quest turn-in's script or the Magtheridon head's object in an Outland chunk
+// task, where the walk would write players other tasks update. WorldState::Update runs them on the world thread once
+// every map has updated; the event's own state changes at once
+enum class TeamWalk : uint8
+{
+    AdalBuff,
+    MagtheridonBuff,
+    MagtheridonDispel
+};
+
+std::vector<std::pair<TeamWalk, TeamId>> pendingWalks;
+}  // namespace
 
 WorldState* WorldState::instance()
 {
@@ -278,31 +297,31 @@ void WorldState::HandleExternalEvent(WorldStateEvent eventId, uint32 param)
             if (!_adalSongOfBattleTimer)
             {
                 _adalSongOfBattleTimer = 120 * MINUTE * IN_MILLISECONDS;
-                BuffAdalsSongOfBattle();
+                pendingWalks.emplace_back(TeamWalk::AdalBuff, TEAM_NEUTRAL);
             }
             break;
         case WORLD_STATE_CUSTOM_EVENT_ON_MAGTHERIDON_HEAD_SPAWN:
             if (param == TEAM_ALLIANCE)
             {
                 _isMagtheridonHeadSpawnedAlliance = true;
-                BuffMagtheridonTeam(TEAM_ALLIANCE);
+                pendingWalks.emplace_back(TeamWalk::MagtheridonBuff, TEAM_ALLIANCE);
             }
             else
             {
                 _isMagtheridonHeadSpawnedHorde = true;
-                BuffMagtheridonTeam(TEAM_HORDE);
+                pendingWalks.emplace_back(TeamWalk::MagtheridonBuff, TEAM_HORDE);
             }
             break;
         case WORLD_STATE_CUSTOM_EVENT_ON_MAGTHERIDON_HEAD_DESPAWN:
             if (param == TEAM_ALLIANCE)
             {
                 _isMagtheridonHeadSpawnedAlliance = false;
-                DispelMagtheridonTeam(TEAM_ALLIANCE);
+                pendingWalks.emplace_back(TeamWalk::MagtheridonDispel, TEAM_ALLIANCE);
             }
             else
             {
                 _isMagtheridonHeadSpawnedHorde = false;
-                DispelMagtheridonTeam(TEAM_HORDE);
+                pendingWalks.emplace_back(TeamWalk::MagtheridonDispel, TEAM_HORDE);
             }
             break;
         default:
@@ -312,6 +331,23 @@ void WorldState::HandleExternalEvent(WorldStateEvent eventId, uint32 param)
 
 void WorldState::Update(uint32 diff)
 {
+    // map-chunks MC29: the walks the events of the maps' update asked for
+    std::vector<std::pair<TeamWalk, TeamId>> walks;
+    {
+        std::lock_guard<std::mutex> guard(_mutex);
+        walks.swap(pendingWalks);
+    }
+
+    for (auto const& [walk, team] : walks)
+    {
+        if (walk == TeamWalk::AdalBuff)
+            BuffAdalsSongOfBattle();
+        else if (walk == TeamWalk::MagtheridonBuff)
+            BuffMagtheridonTeam(team);
+        else
+            DispelMagtheridonTeam(team);
+    }
+
     if (_adalSongOfBattleTimer)
     {
         if (_adalSongOfBattleTimer <= diff)

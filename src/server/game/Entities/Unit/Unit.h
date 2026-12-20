@@ -1918,6 +1918,8 @@ public:
     // Followers
     void FollowerAdded(AbstractFollower* f) { m_followingMe.insert(f); }
     void FollowerRemoved(AbstractFollower* f) { m_followingMe.erase(f); }
+    // The census and the cut of stored links read them (ReachCounter::Census)
+    [[nodiscard]] std::unordered_set<AbstractFollower*> const& GetFollowers() const { return m_followingMe; }
     [[nodiscard]] virtual float GetFollowAngle() const { return static_cast<float>(M_PI / 2); }
     void RemoveAllFollowers();
 
