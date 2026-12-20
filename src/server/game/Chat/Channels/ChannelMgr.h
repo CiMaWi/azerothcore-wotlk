@@ -21,6 +21,7 @@
 #include "Channel.h"
 #include "World.h"
 #include <map>
+#include <mutex>
 #include <string>
 
 #define MAX_CHANNEL_PASS_STR 31
@@ -40,7 +41,8 @@ public:
 
     Channel* GetJoinChannel(std::string const& name, uint32 channel_id);
     Channel* GetChannel(std::string const& name, Player* p, bool pkt = true);
-    [[nodiscard]] ChannelMap const& GetChannels() const { return channels; }
+    // A copy taken under the managers' lock (map-chunks MC33): map threads iterate it while others add channels
+    [[nodiscard]] ChannelMap GetChannels() const;
     static void LoadChannels();
 
     static void LoadChannelRights();
@@ -49,6 +51,10 @@ public:
     static uint32 _channelIdMax;
 
 private:
+    // map-chunks MC33: one lock for both teams' maps and _channelIdMax (a new channel takes its id under it). A leaf:
+    // no channel's lock and no packet send under it. Channels are never erased before shutdown, so a Channel* handed
+    // out stays valid after the release
+    static std::mutex _lock;
     ChannelMap channels;
     TeamId _teamId;
     static ChannelRightsMap channels_rights;

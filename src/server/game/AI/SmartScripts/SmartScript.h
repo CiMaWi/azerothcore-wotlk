@@ -140,29 +140,30 @@ public:
         return 0;
     }
 
+    // The spawn-id store is read through the map's locked copy (map-chunks MC12e)
     GameObject* FindGameObjectNear(WorldObject* searchObject, ObjectGuid::LowType guid) const
     {
-        auto bounds = searchObject->GetMap()->GetGameObjectBySpawnIdStore().equal_range(guid);
-        GameObject* const found = bounds.first == bounds.second ? nullptr : bounds.first->second;
+        std::vector<GameObject*> gameObjects;
+        searchObject->GetMap()->GetGameObjectsBySpawnId(guid, gameObjects);
+        GameObject* const found = gameObjects.empty() ? nullptr : gameObjects.front();
         ReachCounter::Check(ReachCounter::SiteSpawnedGameObject, found);
         return found;
     }
 
     Creature* FindCreatureNear(WorldObject* searchObject, ObjectGuid::LowType guid) const
     {
-        auto bounds = searchObject->GetMap()->GetCreatureBySpawnIdStore().equal_range(guid);
-        if (bounds.first == bounds.second)
+        std::vector<Creature*> creatures;
+        searchObject->GetMap()->GetCreaturesBySpawnId(guid, creatures);
+        if (creatures.empty())
         {
             ReachCounter::Check(ReachCounter::SiteSpawnedCreature, nullptr);
             return nullptr;
         }
 
-        auto creatureItr = std::find_if(bounds.first, bounds.second, [](Map::CreatureBySpawnIdContainer::value_type const& pair)
-        {
-            return pair.second->IsAlive();
-        });
+        auto const creatureItr = std::find_if(creatures.begin(), creatures.end(),
+                                              [](Creature const* creature) { return creature->IsAlive(); });
 
-        Creature* const found = creatureItr != bounds.second ? creatureItr->second : bounds.first->second;
+        Creature* const found = creatureItr != creatures.end() ? *creatureItr : creatures.front();
         ReachCounter::Check(ReachCounter::SiteSpawnedCreature, found);
         return found;
     }

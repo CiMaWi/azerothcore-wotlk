@@ -5297,9 +5297,10 @@ bool Player::LoadFromDB(ObjectGuid playerGuid, CharacterDatabaseQueryHolder cons
             map = sMapMgr->CreateMap(mapId, this);
             if (map)
             {
-                auto bounds = map->GetGameObjectBySpawnIdStore().equal_range(std::abs(transLowGUID));
-                if (bounds.first != bounds.second)
-                    transGO = bounds.first->second->ToTransport();
+                std::vector<GameObject*> gameObjects;
+                map->GetGameObjectsBySpawnId(std::abs(transLowGUID), gameObjects);
+                if (!gameObjects.empty())
+                    transGO = gameObjects.front()->ToTransport();
             }
         }
 
@@ -5764,8 +5765,9 @@ bool Player::isAllowedToLoot(Creature const* creature)
         return creature->GetLootRecipientGUID() == GetGUID();
 
     Group* thisGroup = GetGroup();
+    // map-chunks MC29: the recipient by guid, as for skinning above: no lookup
     if (!thisGroup)
-        return this == creature->GetLootRecipient();
+        return creature->GetLootRecipientGUID() == GetGUID();
     else if (thisGroup != creature->GetLootRecipientGroup())
         return false;
 

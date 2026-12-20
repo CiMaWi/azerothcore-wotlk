@@ -42,6 +42,12 @@
 #include <chrono>
 #include <vector>
 
+// map-chunks MC29: defined in ChunkPass.cpp; declared here alone so that ChunkPass.h stays as it is
+namespace ChunkCrossMap
+{
+void RunWrites();
+}
+
 MapMgr::MapMgr()
 {
     i_timer.SetInterval(sWorld->getIntConfig(CONFIG_INTERVAL_MAPUPDATE));
@@ -363,6 +369,10 @@ void MapMgr::Update(uint32 diff)
         if (m_updater.activated())
             m_updater.wait();
     }
+
+    // map-chunks MC29: the offers a map's serial step found for a player on another map, written now that no map
+    // updates
+    ChunkCrossMap::RunWrites();
 
     LightweightPerf::WorldPhaseScope delayedPerf(LightweightPerf::MapsDelayed);
     for (MapMapType::iterator iter = i_maps.begin(); iter != i_maps.end(); ++iter)

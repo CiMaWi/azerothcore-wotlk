@@ -375,7 +375,11 @@ public:
 
     void InitStalker(uint32 entry, float x, float y, float z, float o);
 
+    // map-chunks MC23: taken by every call the core makes into the battlefield (ZoneScriptGuard)
+    std::recursive_mutex* GetScriptLock() override { return &_scriptLock; }
+
 protected:
+    std::recursive_mutex _scriptLock;
     ObjectGuid StalkerGuid;
     uint32 Timer;                                           // Global timer for event
     bool Enabled;

@@ -15,7 +15,10 @@
  * with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "CellImpl.h"
 #include "CreatureScript.h"
+#include "GridNotifiers.h"
+#include "GridNotifiersImpl.h"
 #include "Player.h"
 #include "ScriptedCreature.h"
 #include "ScriptedGossip.h"
@@ -44,6 +47,9 @@ enum Spells
     SPELL_ARCANE_VACUUM_TP    = 21150
 };
 
+// Reset clears its fight's debuffs from the players within this range (yards)
+constexpr float CLEAR_RANGE = 200.0f;
+
 class boss_azuregos : public CreatureScript
 {
 public:
@@ -60,14 +66,17 @@ public:
             scheduler.CancelAll();
             me->SetNpcFlag(UNIT_NPC_FLAG_GOSSIP);
             me->RestoreFaction();
-            me->GetMap()->DoForAllPlayers([&](Player* p)
-                {
-                    if (p->GetZoneId() == me->GetZoneId())
-                    {
-                        p->RemoveAurasDueToSpell(SPELL_CHILL);
-                        p->RemoveAurasDueToSpell(SPELL_FROST_BREATH);
-                    }
-                });
+            // Chill and Frost Breath come from its fight, so only players near it carry them: a search around it, not
+            // the map's whole list, which a chunk task of the map may not walk (map-chunks MCL6, the reach)
+            std::list<Player*> players;
+            Acore::AnyPlayerInObjectRangeCheck checker(me, CLEAR_RANGE, false);
+            Acore::PlayerListSearcher<Acore::AnyPlayerInObjectRangeCheck> searcher(me, players, checker);
+            Cell::VisitObjects(me, searcher, CLEAR_RANGE);
+            for (Player* player : players)
+            {
+                player->RemoveAurasDueToSpell(SPELL_CHILL);
+                player->RemoveAurasDueToSpell(SPELL_FROST_BREATH);
+            }
         }
 
         void KilledUnit(Unit* victim) override

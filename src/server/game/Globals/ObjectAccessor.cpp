@@ -16,6 +16,7 @@
  */
 
 #include "ObjectAccessor.h"
+#include "ChunkPass.h"
 #include "Corpse.h"
 #include "Creature.h"
 #include "DynamicObject.h"
@@ -249,7 +250,8 @@ Player* ObjectAccessor::GetPlayer(Map const* m, ObjectGuid const& guid)
         player = nullptr;
 
     ReachCounter::Check(ReachCounter::SitePlayerOnMap, player);
-    return player;
+    // MC16: in a task of the map nothing beyond its subject's reach
+    return m && ChunkPass::LookupCut(*m, player) ? nullptr : player;
 }
 
 Player* ObjectAccessor::GetPlayer(WorldObject const& u, ObjectGuid const& guid)
@@ -321,9 +323,10 @@ Creature* ObjectAccessor::GetSpawnedCreatureByDBGUID(uint32 mapId, uint64 guid)
     Creature* creature = nullptr;
     if (Map* map = sMapMgr->FindBaseMap(mapId))
     {
-        auto bounds = map->GetCreatureBySpawnIdStore().equal_range(guid);
-        if (bounds.first != bounds.second)
-            creature = bounds.first->second;
+        std::vector<Creature*> creatures;
+        map->GetCreaturesBySpawnId(guid, creatures);
+        if (!creatures.empty())
+            creature = creatures.front();
     }
 
     ReachCounter::Check(ReachCounter::SiteSpawnedCreature, creature);
@@ -341,9 +344,10 @@ GameObject* ObjectAccessor::GetSpawnedGameObjectByDBGUID(uint32 mapId, uint64 gu
     GameObject* go = nullptr;
     if (Map* map = sMapMgr->FindBaseMap(mapId))
     {
-        auto bounds = map->GetGameObjectBySpawnIdStore().equal_range(guid);
-        if (bounds.first != bounds.second)
-            go = bounds.first->second;
+        std::vector<GameObject*> gameObjects;
+        map->GetGameObjectsBySpawnId(guid, gameObjects);
+        if (!gameObjects.empty())
+            go = gameObjects.front();
     }
 
     ReachCounter::Check(ReachCounter::SiteSpawnedGameObject, go);

@@ -28,6 +28,7 @@
 #include "Chat.h"
 #include "ChatPackets.h"
 #include "ChatTextBuilder.h"
+#include "ChunkPass.h"
 #include "CombatPackets.h"
 #include "Common.h"
 #include "ConditionMgr.h"
@@ -55,6 +56,8 @@
 #include "PetAI.h"
 #include "PetPackets.h"
 #include "Player.h"
+#include "ReachCounter.h"
+#include "ReachTrace.h"
 #include "ReputationMgr.h"
 #include "ScriptMgr.h"
 #include "SharedDefines.h"
@@ -530,7 +533,7 @@ void Unit::Update(uint32 p_time)
             {
                 m_delayed_unit_relocation_timer = 0;
                 //ExecuteDelayedUnitRelocationEvent();
-                FindMap()->i_objectsForDelayedVisibility.insert(this);
+                FindMap()->QueueDelayedVisibility(this);
             }
             else
                 m_delayed_unit_relocation_timer -= p_time;
@@ -4619,6 +4622,35 @@ void Unit::_ApplyAura(AuraApplication* aurApp, uint8 effMask)
 }
 
 // removes aura application from lists and unapplies effects
+// MC19c: an aura's caster holds a link to it or its unit only for a single-target aura or a control or sight effect
+// (charm, possess, vehicle, bind sight); else it is known by id alone (MC16)
+static bool CasterHoldsLink(Aura const& aura)
+{
+    static constexpr AuraType Held[] = {SPELL_AURA_BIND_SIGHT,      SPELL_AURA_MOD_POSSESS, SPELL_AURA_MOD_CHARM,
+                                        SPELL_AURA_MOD_POSSESS_PET, SPELL_AURA_AOE_CHARM,   SPELL_AURA_CONTROL_VEHICLE};
+    return aura.IsSingleTarget() ||
+           std::any_of(std::begin(Held), std::end(Held), [&aura](AuraType type) { return aura.HasEffectType(type); });
+}
+
+// MC19c: while the unit signs off (ReachCounter::LookupWhole) a caster it knows by id alone is looked up as in play:
+// inside a task a far one is not found, so its state stays its own task's. A nested LookupWhole opens it again
+class LookupAsInPlay
+{
+public:
+    explicit LookupAsInPlay(bool asInPlay) : _whole(ReachCounter::lookupWhole)
+    {
+        if (asInPlay)
+            ReachCounter::lookupWhole = 0;
+    }
+
+    ~LookupAsInPlay() { ReachCounter::lookupWhole = _whole; }
+    LookupAsInPlay(LookupAsInPlay const&) = delete;
+    LookupAsInPlay& operator=(LookupAsInPlay const&) = delete;
+
+private:
+    std::uint32_t const _whole;
+};
+
 void Unit::_UnapplyAura(AuraApplicationMap::iterator& i, AuraRemoveMode removeMode)
 {
     AuraApplication* aurApp = i->second;
@@ -4635,6 +4667,8 @@ void Unit::_UnapplyAura(AuraApplicationMap::iterator& i, AuraRemoveMode removeMo
 
     ++m_removedAurasCount;
 
+    // MC19c: the caster, the effects and the scripts below meet a far caster known by id alone as in play
+    LookupAsInPlay const asInPlay(ReachCounter::lookupWhole && !CasterHoldsLink(*aura));
     Unit* caster = aura->GetCaster();
 
     // Remove all pointers from lists here to prevent possible pointer invalidation on spellcast/auraapply/auraremove
@@ -8077,7 +8111,11 @@ Unit* Unit::GetNextRandomRaidMemberOrPet(float radius)
         player = ToPlayer();
     // Should we enable this also for charmed units?
     else if (IsCreature() && IsPet())
-        player = GetOwner()->ToPlayer();
+    {
+        // map-chunks MC29: inside a chunk task an owner beyond the reach is cut (MC16): no owner, no member
+        Unit* const owner = GetOwner();
+        player = owner ? owner->ToPlayer() : nullptr;
+    }
 
     if (!player)
         return nullptr;
@@ -11263,7 +11301,10 @@ void Unit::setDeathState(DeathState s, bool despawn)
 
         // players in instance don't have ZoneScript, but they have InstanceScript
         if (ZoneScript* zoneScript = GetZoneScript() ? GetZoneScript() : (ZoneScript*)GetInstanceScript())
+        {
+            ZoneScriptGuard const scriptGuard(zoneScript);  // map-chunks MC23
             zoneScript->OnUnitDeath(this);
+        }
     }
     else if (s == DeathState::JustRespawned)
     {
@@ -12306,6 +12347,9 @@ void Unit::CleanupBeforeRemoveFromMap(bool finalCleanup)
 {
     if (IsDuringRemoveFromWorld())
         return;
+
+    // MC16: the unit signs off at its far links by id (ReachCounter::LookupWhole)
+    ReachCounter::LookupWhole const whole;
 
     // This needs to be before RemoveFromWorld to make GetCaster() return a valid pointer on aura removal
     InterruptNonMeleeSpells(true);
@@ -13703,7 +13747,11 @@ void Unit::Kill(Unit* killer, Unit* victim, bool durabilityLoss, WeaponAttackTyp
     if (isRewardAllowed && creature)
     {
         Player* lr = creature->GetLootRecipient();
-        if (lr && lr->IsInMap(creature))
+        // MC21: inside a chunk task a first attacker beyond the reach takes nothing: the tap and the kill go to a near
+        // member of its group (IsAtLootRewardDistance refuses the far ones), else to the killer as for one off the map
+        bool const lrFar =
+            lr && lr->IsInMap(creature) && ChunkPass::TaskOn(*creature->GetMap()) && ReachCounter::Far(*creature, *lr);
+        if (lr && lr->IsInMap(creature) && !lrFar)
             player = creature->GetLootRecipient();
         else if (Group* lrg = creature->GetLootRecipientGroup())
             for (GroupReference* itr = lrg->GetFirstMember(); itr != nullptr; itr = itr->next())
@@ -13711,8 +13759,15 @@ void Unit::Kill(Unit* killer, Unit* victim, bool durabilityLoss, WeaponAttackTyp
                     if (member->IsAtLootRewardDistance(creature))
                     {
                         player = member;
+                        if (lrFar)
+                            creature->SetLootRecipient(member);
                         break;
                     }
+
+        // MC29: a killer that is itself the far tapper (its pet or its damage over time made the kill) is rewarded
+        // by no task beyond its reach: its rewards would write to it. Off a task lrFar is false
+        if (lrFar && player == lr)
+            player = nullptr;
     }
 
     // Exploit fix
@@ -13741,6 +13796,10 @@ void Unit::Kill(Unit* killer, Unit* victim, bool durabilityLoss, WeaponAttackTyp
                 if (group->GetLooterGuid() && group->GetLootMethod() != FREE_FOR_ALL)
                 {
                     looter = ObjectAccessor::FindPlayer(group->GetLooterGuid());
+                    // MC21: a looter beyond the reach inside a chunk task gives way to the kill's player
+                    if (looter && ChunkPass::TaskOn(*creature->GetMap()) &&
+                        (looter->FindMap() != creature->GetMap() || ReachCounter::Far(*creature, *looter)))
+                        looter = player;
                     if (looter)
                     {
                         hasLooterGuid = true;
@@ -13962,11 +14021,18 @@ void Unit::Kill(Unit* killer, Unit* victim, bool durabilityLoss, WeaponAttackTyp
     // handle player kill only if not suicide (spirit of redemption for example)
     if (player && killer != victim)
     {
+        // map-chunks MC23: under the script's lock, as every call into a zone script
         if (OutdoorPvP* pvp = player->GetOutdoorPvP())
+        {
+            ZoneScriptGuard const scriptGuard(pvp);
             pvp->HandleKill(player, victim);
+        }
 
         if (Battlefield* bf = sBattlefieldMgr->GetBattlefieldToZoneId(player->GetZoneId()))
+        {
+            ZoneScriptGuard const scriptGuard(bf);
             bf->HandleKill(player, victim);
+        }
     }
 
     //if (victim->IsPlayer())
@@ -15093,6 +15159,8 @@ void Unit::UpdateObjectVisibility(bool forced, bool /*fromUpdate*/)
         AddToNotify(NOTIFY_VISIBILITY_CHANGED);
     else
     {
+        // Map-chunks MC15e: names this unit at a search outside its chunk task's area
+        ReachTrace::Mark mark(*this, 60.0f);
         WorldObject::UpdateObjectVisibility(true);
         Acore::AIRelocationNotifier notifier(*this);
         float radius = 60.0f;
@@ -15701,6 +15769,22 @@ void Unit::NearTeleportTo(float x, float y, float z, float orientation, bool cas
         ToPlayer()->TeleportTo(GetMapId(), x, y, z, orientation, TELE_TO_NOT_LEAVE_COMBAT | (removeTransport ? 0 : TELE_TO_NOT_LEAVE_TRANSPORT) | TELE_TO_NOT_UNSUMMON_PET | (casting ? TELE_TO_SPELL : 0) | (vehicleTeleport ? TELE_TO_NOT_LEAVE_VEHICLE : 0) | (withPet ? TELE_TO_WITH_PET : 0));
     else
     {
+        // map-chunks MC19: a creature's teleport beyond the reach from inside a chunk task moves whole in the pass's
+        // serial step, the creature found again by its guid (it may be gone by then); near, or outside a task, here
+        if (ChunkPass::MovesFarInTask(*this, x, y))
+        {
+            Map* const map = GetMap();
+            ObjectGuid const guid = GetGUID();
+            map->RunSerial(
+                [map, guid, x, y, z, orientation]()
+                {
+                    Unit* const unit = guid.IsPet() ? static_cast<Unit*>(map->GetPet(guid)) : map->GetCreature(guid);
+                    if (unit && unit->IsInWorld())
+                        unit->NearTeleportTo(x, y, z, orientation);
+                });
+            return;
+        }
+
         Position pos = {x, y, z, orientation};
         SendTeleportPacket(pos);
         UpdatePosition(x, y, z, orientation, true);

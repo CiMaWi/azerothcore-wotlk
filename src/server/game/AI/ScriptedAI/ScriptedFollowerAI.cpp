@@ -16,6 +16,7 @@
  */
 
 #include "ScriptedFollowerAI.h"
+#include "ChunkPass.h"
 #include "Group.h"
 #include "Player.h"
 #include "ScriptedCreature.h"
@@ -113,20 +114,18 @@ void FollowerAI::JustDied(Unit* /*pKiller*/)
     {
         if (Group* group = player->GetGroup())
         {
+            // A member beyond the reach fails it in the map's serial step (map-chunks MC20)
             for (GroupReference* groupRef = group->GetFirstMember(); groupRef != nullptr; groupRef = groupRef->next())
             {
                 if (Player* member = groupRef->GetSource())
                 {
-                    if (member->IsInMap(player) && member->GetQuestStatus(m_pQuestForFollow->GetQuestId()) == QUEST_STATUS_INCOMPLETE)
-                        member->FailQuest(m_pQuestForFollow->GetQuestId());
+                    if (member->IsInMap(player))
+                        ChunkPass::FailIncompleteQuest(*me->GetMap(), *member, m_pQuestForFollow->GetQuestId());
                 }
             }
         }
         else
-        {
-            if (player->GetQuestStatus(m_pQuestForFollow->GetQuestId()) == QUEST_STATUS_INCOMPLETE)
-                player->FailQuest(m_pQuestForFollow->GetQuestId());
-        }
+            ChunkPass::FailIncompleteQuest(*me->GetMap(), *player, m_pQuestForFollow->GetQuestId());
     }
 }
 

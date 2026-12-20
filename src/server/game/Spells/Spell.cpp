@@ -37,6 +37,7 @@
 #include "Opcodes.h"
 #include "Pet.h"
 #include "Player.h"
+#include "ReachTrace.h"
 #include "ScriptMgr.h"
 #include "SharedDefines.h"
 #include "SpellAuraDefines.h"
@@ -2198,6 +2199,8 @@ void Spell::SearchAreaTargets(std::list<WorldObject*>& targets, float range, Pos
         return;
     Acore::WorldObjectSpellAreaTargetCheck check(range, position, m_caster, referer, m_spellInfo, selectionType, condList, searchReason, referenceType);
     Acore::WorldObjectListSearcher<Acore::WorldObjectSpellAreaTargetCheck> searcher(m_caster, targets, check, containerTypeMask);
+    // Map-chunks MC15e: names this cast at a search outside its chunk task's area
+    ReachTrace::Mark mark(*this, position, range, static_cast<uint8>(searchReason), static_cast<uint8>(referenceType));
     SearchTargets<Acore::WorldObjectListSearcher<Acore::WorldObjectSpellAreaTargetCheck> > (searcher, containerTypeMask, m_caster, position, range);
 }
 
@@ -2678,8 +2681,8 @@ void Spell::DoAllEffectOnTarget(TargetInfo* target)
         if (!effectUnit)
             return;
 
-        // do far effects on the unit
-        // can't use default call because of threading, do stuff as fast as possible
+        // do far effects on the unit: the four handlers (IsFarUnitTargetEffect) work out their offer from the caster
+        // and write it to a player out of the running chunk task in the map's serial step (map-chunks MC20)
         for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
             if (farMask & (1 << i))
                 HandleEffects(effectUnit, nullptr, nullptr, i, SPELL_EFFECT_HANDLE_HIT_TARGET);
@@ -5439,6 +5442,7 @@ void Spell::SendChannelStart(uint32 duration)
     unitCaster->SetUInt32Value(UNIT_CHANNEL_SPELL, m_spellInfo->Id);
 }
 
+// Unused since map-chunks MC20 (SpellEffects.cpp's ApplyResurrectOffer sends it); goes at the next touch of Spell.h
 void Spell::SendResurrectRequest(Player* target)
 {
     Unit* unitCaster = m_caster->ToUnit();

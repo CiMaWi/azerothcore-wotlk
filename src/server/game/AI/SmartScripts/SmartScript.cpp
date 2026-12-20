@@ -19,6 +19,7 @@
 #include "Cell.h"
 #include "CellImpl.h"
 #include "ChatTextBuilder.h"
+#include "ChunkPass.h"
 #include "CreatureGroups.h"
 #include "CreatureTextMgr.h"
 #include "GameEventMgr.h"
@@ -355,25 +356,20 @@ void SmartScript::ProcessAction(SmartScriptHolder& e, Unit* unit, uint32 var0, u
             {
                 if (me && me->FindMap())
                 {
-                    Map::PlayerList const& players = me->GetMap()->GetPlayers();
-
-                    if (!players.IsEmpty())
+                    // Inside a chunk task the walk reads a copy of the players (map-chunks MC12b, U5)
+                    me->GetMap()->DoForAllPlayers([&](Player* player)
                     {
-                        for (Map::PlayerList::const_iterator i = players.begin(); i != players.end(); ++i)
-                            if (Player* player = i->GetSource())
+                        if (player->GetZoneId() == me->GetZoneId())
+                        {
+                            if (e.action.music.type > 1)
                             {
-                                if (player->GetZoneId() == me->GetZoneId())
-                                {
-                                    if (e.action.music.type > 1)
-                                    {
-                                        if (player->GetAreaId() == me->GetAreaId())
-                                            targets.push_back(player);
-                                    }
-                                    else
-                                        targets.push_back(player);
-                                }
+                                if (player->GetAreaId() == me->GetAreaId())
+                                    targets.push_back(player);
                             }
-                    }
+                            else
+                                targets.push_back(player);
+                        }
+                    });
                 }
             }
             else
@@ -401,25 +397,20 @@ void SmartScript::ProcessAction(SmartScriptHolder& e, Unit* unit, uint32 var0, u
             {
                 if (me && me->FindMap())
                 {
-                    Map::PlayerList const& players = me->GetMap()->GetPlayers();
-
-                    if (!players.IsEmpty())
+                    // Inside a chunk task the walk reads a copy of the players (map-chunks MC12b, U5)
+                    me->GetMap()->DoForAllPlayers([&](Player* player)
                     {
-                        for (Map::PlayerList::const_iterator i = players.begin(); i != players.end(); ++i)
-                            if (Player* player = i->GetSource())
+                        if (player->GetZoneId() == me->GetZoneId())
+                        {
+                            if (e.action.randomMusic.type > 1)
                             {
-                                if (player->GetZoneId() == me->GetZoneId())
-                                {
-                                    if (e.action.randomMusic.type > 1)
-                                    {
-                                        if (player->GetAreaId() == me->GetAreaId())
-                                            targets.push_back(player);
-                                    }
-                                    else
-                                        targets.push_back(player);
-                                }
+                                if (player->GetAreaId() == me->GetAreaId())
+                                    targets.push_back(player);
                             }
-                    }
+                            else
+                                targets.push_back(player);
+                        }
+                    });
                 }
             }
             else
@@ -2557,25 +2548,38 @@ void SmartScript::ProcessAction(SmartScriptHolder& e, Unit* unit, uint32 var0, u
             break;
         }
         case SMART_ACTION_GAME_EVENT_STOP:
-        {
-            uint32 eventId = e.action.gameEventStop.id;
-            if (!sGameEventMgr->IsActiveEvent(eventId))
-            {
-                LOG_ERROR("scripts.ai.sai", "SmartScript::ProcessAction: At case SMART_ACTION_GAME_EVENT_STOP, inactive event (id: {})", eventId);
-                break;
-            }
-            sGameEventMgr->StopEvent(eventId, true);
-            break;
-        }
         case SMART_ACTION_GAME_EVENT_START:
         {
-            uint32 eventId = e.action.gameEventStart.id;
-            if (sGameEventMgr->IsActiveEvent(eventId))
+            // A game event spawns and removes map-wide: inside a chunk task it starts or stops in the serial step,
+            // where the event's state is read again (map-chunks MC23); outside a task at once
+            bool const start = e.GetActionType() == SMART_ACTION_GAME_EVENT_START;
+            uint32 const eventId = start ? e.action.gameEventStart.id : e.action.gameEventStop.id;
+            auto const change = [eventId, start]()
             {
-                LOG_ERROR("scripts.ai.sai", "SmartScript::ProcessAction: At case SMART_ACTION_GAME_EVENT_START, already activated event (id: {})", eventId);
+                if (sGameEventMgr->IsActiveEvent(eventId) == start)
+                {
+                    LOG_ERROR("scripts.ai.sai",
+                              "SmartScript::ProcessAction: At case SMART_ACTION_GAME_EVENT_{}, {} event (id: {})",
+                              start ? "START" : "STOP", start ? "already activated" : "inactive", eventId);
+                    return;
+                }
+
+                if (start)
+                    sGameEventMgr->StartEvent(eventId, true);
+                else
+                    sGameEventMgr->StopEvent(eventId, true);
+            };
+
+            WorldObject* obj = GetBaseObject();
+            Map* map = obj ? obj->FindMap() : nullptr;
+            if (!map)
+            {
+                change();
                 break;
             }
-            sGameEventMgr->StartEvent(eventId, true);
+
+            ChunkPass::NoteEventSerial(*map);
+            map->RunSerial(change);
             break;
         }
         case SMART_ACTION_START_CLOSEST_WAYPOINT:
@@ -3054,9 +3058,13 @@ void SmartScript::ProcessAction(SmartScriptHolder& e, Unit* unit, uint32 var0, u
             if (!obj)
                 break;
 
-            obj->GetMap()->SpawnGroupSpawn(e.action.groupSpawn.groupId,
-                e.action.groupSpawn.ignoreRespawn != 0,
-                e.action.groupSpawn.force != 0);
+            // A spawn group spawns map-wide: inside a chunk task it waits for the tail as a whole (map-chunks MC10b)
+            Map* map = obj->GetMap();
+            uint32 const groupId = e.action.groupSpawn.groupId;
+            bool const ignoreRespawn = e.action.groupSpawn.ignoreRespawn != 0;
+            bool const force = e.action.groupSpawn.force != 0;
+            map->RunSerial([map, groupId, ignoreRespawn, force]()
+                           { map->SpawnGroupSpawn(groupId, ignoreRespawn, force); });
             break;
         }
         case SMART_ACTION_DESPAWN_SPAWNGROUP:
@@ -3065,8 +3073,13 @@ void SmartScript::ProcessAction(SmartScriptHolder& e, Unit* unit, uint32 var0, u
             if (!obj)
                 break;
 
-            obj->GetMap()->SpawnGroupDespawn(e.action.groupSpawn.groupId,
-                e.action.groupSpawn.ignoreRespawn != 0); // reuse ignoreRespawn as deleteRespawnTimes
+            // As the spawn above
+            Map* map = obj->GetMap();
+            uint32 const groupId = e.action.groupSpawn.groupId;
+            // reuse ignoreRespawn as deleteRespawnTimes
+            bool const deleteRespawnTimes = e.action.groupSpawn.ignoreRespawn != 0;
+            map->RunSerial([map, groupId, deleteRespawnTimes]()
+                           { map->SpawnGroupDespawn(groupId, deleteRespawnTimes); });
             break;
         }
         case SMART_ACTION_SET_GUID:

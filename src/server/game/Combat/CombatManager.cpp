@@ -24,6 +24,7 @@
  */
 
 #include "CombatManager.h"
+#include "ChunkPass.h"
 #include "Containers.h"
 #include "Creature.h"
 #include "CreatureAI.h"
@@ -113,6 +114,21 @@ namespace
         hold.MarkOnUnit = reacher && reacher->GetCannotReachTarget() == owner->GetGUID();
         return hold;
     }
+
+    // MCL6: owner's references across the reach (ChunkPass::FarFight) go to the serial step's cut; true when one did
+    template <class Refs>
+    bool CutFarFightsInTail(Unit* owner, Refs const& refs)
+    {
+        bool found = false;
+        for (auto const& [guid, ref] : refs)
+            if (Unit const* const other = ref->GetOther(owner); ChunkPass::FarFight(*owner, *other))
+            {
+                ChunkPass::CutFarFightInTail(*owner, *other, "update");
+                found = true;
+            }
+
+        return found;
+    }
 }
 
 CombatReference::CombatReference(Unit* a, Unit* b, bool pvp) :
@@ -120,6 +136,9 @@ CombatReference::CombatReference(Unit* a, Unit* b, bool pvp) :
 
 void CombatReference::EndCombat()
 {
+    // MCL6: in a chunk task both ends lie in its widened area (count_chunk_far_fight_write, expected 0)
+    ChunkPass::NoteFightWrite(*first, *second, "end");
+
     // sequencing matters here - AI might do nasty stuff, so make sure refs are in a consistent state before you hand off!
 
     // first, get rid of any threat that still exists...
@@ -195,6 +214,17 @@ CombatManager::~CombatManager()
 
 void CombatManager::Update(uint32 tdiff)
 {
+    // MCL6: on a chunked map a reference across the reach that no cut ended goes to the serial step's cut, and this
+    // pass times out and ends none of the owner's fights here, where the far unit may be another task's
+    if (Map const* const map = _owner->FindMap();
+        map && map->GetChunksSwitch() && (!_pveRefs.empty() || !_pvpRefs.empty()))
+    {
+        bool const farPvE = CutFarFightsInTail(_owner, _pveRefs);
+        bool const farPvP = CutFarFightsInTail(_owner, _pvpRefs);
+        if (farPvE || farPvP)
+            return;
+    }
+
     // Update evade timer
     if (_evadeTimer)
     {
@@ -315,6 +345,17 @@ Unit* CombatManager::GetAnyTarget() const
 
 bool CombatManager::SetInCombatWith(Unit* who, bool addSecondUnitSuppressed)
 {
+    // MCL6: on a chunked map no fight starts or goes on across the reach (MC.4), where the far unit may be another
+    // task's: a reference there goes to the serial step's cut, and none is made
+    if (ChunkPass::FarFight(*_owner, *who))
+    {
+        if (IsInCombatWith(who))
+            ChunkPass::CutFarFightInTail(*_owner, *who, "act");
+        else
+            ChunkPass::NoteFarFightRefused(*_owner, *who, "start");
+        return false;
+    }
+
     // Are we already in combat? If yes, refresh pvp combat
     if (PvPCombatReference* existingPvpRef = Acore::Containers::MapGetValuePtr(_pvpRefs, who->GetGUID()))
     {
@@ -346,7 +387,8 @@ bool CombatManager::SetInCombatWith(Unit* who, bool addSecondUnitSuppressed)
     if (addSecondUnitSuppressed)
         ref->Suppress(who);
 
-    // ...and insert it into both managers
+    // ...and insert it into both managers (MCL6: in a chunk task both lie in its widened area, as EndCombat counts)
+    ChunkPass::NoteFightWrite(*_owner, *who, "start");
     PutReference(who->GetGUID(), ref);
     who->GetCombatManager().PutReference(_owner->GetGUID(), ref);
 
@@ -429,8 +471,14 @@ void CombatManager::RevalidateCombat()
     {
         std::vector<ObjectGuid> invalid;
         for (auto const& [guid, ref] : refs)
-            if (!CanBeginCombat(_owner, ref->GetOther(_owner)))
+        {
+            // MCL6: one across the reach is ended by the serial step's cut, never from here
+            Unit const* const other = ref->GetOther(_owner);
+            if (ChunkPass::FarFight(*_owner, *other))
+                ChunkPass::CutFarFightInTail(*_owner, *other, "revalidate");
+            else if (!CanBeginCombat(_owner, other))
                 invalid.push_back(guid);
+        }
 
         for (ObjectGuid const& guid : invalid)
             if (auto* ref = Acore::Containers::MapGetValuePtr(refs, guid))

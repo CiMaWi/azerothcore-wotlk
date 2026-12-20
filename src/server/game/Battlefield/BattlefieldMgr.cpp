@@ -71,6 +71,8 @@ void BattlefieldMgr::HandlePlayerEnterZone(Player* player, uint32 zoneId)
     if (itr == _battlefieldMap.end())
         return;
 
+    // map-chunks MC23: the battlefield's lock, as OutdoorPvPMgr's enter: several maps' and tasks' players enter at once
+    ZoneScriptGuard const scriptGuard(itr->second);
     if (itr->second->HasPlayer(player) || !itr->second->IsEnabled())
         return;
 
@@ -84,7 +86,8 @@ void BattlefieldMgr::HandlePlayerLeaveZone(Player* player, uint32 zoneId)
     if (itr == _battlefieldMap.end())
         return;
 
-    // teleport: remove once in removefromworld, once in updatezone
+    // teleport: remove once in removefromworld, once in updatezone; map-chunks MC23: under the battlefield's lock
+    ZoneScriptGuard const scriptGuard(itr->second);
     if (!itr->second->HasPlayer(player))
         return;
     sScriptMgr->OnBattlefieldPlayerLeaveZone(itr->second, player);

@@ -94,6 +94,57 @@ Channel::Channel(std::string const& name, uint32 channelId, uint32 channelDBId, 
     }
 }
 
+Channel::Guard::Guard(Channel& channel) : _channel(channel)
+{
+    _channel._lock.lock();
+    ++_channel._lockDepth;
+}
+
+Channel::Guard::~Guard()
+{
+    std::vector<Delivery> deliveries;
+    if (--_channel._lockDepth == 0)
+        deliveries.swap(_channel._outbox);
+
+    _channel._lock.unlock();
+
+    // After the release: a packet hook may take other locks or call back into this channel
+    for (Delivery const& delivery : deliveries)
+        if (Player* player = delivery.player ? delivery.player : ObjectAccessor::FindConnectedPlayer(delivery.guid))
+            player->SendDirectMessage(delivery.packet.get());
+}
+
+void Channel::SetPassword(std::string const& npassword)
+{
+    Guard const guard(*this);
+    _password = npassword;
+}
+
+uint32 Channel::GetNumPlayers() const
+{
+    std::lock_guard<std::recursive_mutex> const lock(_lock);
+    return playersStore.size();
+}
+
+bool Channel::HasMember(ObjectGuid guid) const
+{
+    std::lock_guard<std::recursive_mutex> const lock(_lock);
+    return IsOn(guid);
+}
+
+void Channel::AddBan(ObjectGuid guid, uint32 time)
+{
+    Guard const guard(*this);
+    bannedStore[guid] = time;
+}
+
+void Channel::SendSysMessageToOne(ObjectGuid who, std::string const& text)
+{
+    WorldPacket data;
+    ChatHandler::BuildChatPacket(data, CHAT_MSG_SYSTEM, LANG_UNIVERSAL, nullptr, nullptr, text);
+    SendToOne(&data, who);
+}
+
 bool Channel::IsBanned(ObjectGuid guid) const
 {
     BannedContainer::const_iterator itr = bannedStore.find(guid);
@@ -157,6 +208,7 @@ void Channel::CleanOldChannelsInDB()
 
 void Channel::JoinChannel(Player* player, std::string const& pass)
 {
+    Guard const guard(*this);
     ObjectGuid guid = player->GetGUID();
     if (IsOn(guid))
     {
@@ -211,7 +263,7 @@ void Channel::JoinChannel(Player* player, std::string const& pass)
     playersStore[guid] = pinfo;
 
     if (_channelRights.joinMessage.length())
-        ChatHandler(player->GetSession()).PSendSysMessage("{}", _channelRights.joinMessage);
+        SendSysMessageToOne(guid, _channelRights.joinMessage);
 
     WorldPacket data;
     MakeYouJoined(&data);
@@ -249,6 +301,7 @@ void Channel::JoinChannel(Player* player, std::string const& pass)
 
 void Channel::LeaveChannel(Player* player, bool send)
 {
+    Guard const guard(*this);
     ObjectGuid guid = player->GetGUID();
     if (!IsOn(guid))
     {
@@ -315,6 +368,7 @@ void Channel::LeaveChannel(Player* player, bool send)
 
 void Channel::KickOrBan(Player const* player, std::string const& badname, bool ban)
 {
+    Guard const guard(*this);
     ObjectGuid good = player->GetGUID();
 
     if (!IsOn(good))
@@ -362,7 +416,7 @@ void Channel::KickOrBan(Player const* player, std::string const& badname, bool b
                     }
                     else
                     {
-                        ChatHandler(player->GetSession()).PSendSysMessage("Character {} has other faction!", badname);
+                        SendSysMessageToOne(good, Acore::StringFormat("Character {} has other faction!", badname));
                         return;
                     }
                 }
@@ -467,6 +521,7 @@ void Channel::KickOrBan(Player const* player, std::string const& badname, bool b
 
 void Channel::UnBan(Player const* player, std::string const& badname)
 {
+    Guard const guard(*this);
     ObjectGuid good = player->GetGUID();
 
     if (!IsOn(good))
@@ -526,6 +581,7 @@ void Channel::UnBan(Player const* player, std::string const& badname)
 
 void Channel::UnBan(ObjectGuid guid)
 {
+    Guard const guard(*this);
     if (!IsBanned(guid))
         return;
     bannedStore.erase(guid);
@@ -534,6 +590,7 @@ void Channel::UnBan(ObjectGuid guid)
 
 void Channel::Password(Player const* player, std::string const& pass)
 {
+    Guard const guard(*this);
     ObjectGuid guid = player->GetGUID();
 
     ChatHandler chat(player->GetSession());
@@ -572,6 +629,7 @@ void Channel::Password(Player const* player, std::string const& pass)
 
 void Channel::SetMode(Player const* player, std::string const& p2n, bool mod, bool set)
 {
+    Guard const guard(*this);
     ObjectGuid guid = player->GetGUID();
 
     if (!IsOn(guid))
@@ -642,6 +700,7 @@ void Channel::SetMode(Player const* player, std::string const& p2n, bool mod, bo
 
 void Channel::SetOwner(Player const* player, std::string const& newname)
 {
+    Guard const guard(*this);
     ObjectGuid guid = player->GetGUID();
 
     if (!IsOn(guid))
@@ -678,6 +737,7 @@ void Channel::SetOwner(Player const* player, std::string const& newname)
 
 void Channel::SendWhoOwner(ObjectGuid guid)
 {
+    Guard const guard(*this);
     WorldPacket data;
     if (IsOn(guid))
         MakeChannelOwner(&data);
@@ -688,6 +748,7 @@ void Channel::SendWhoOwner(ObjectGuid guid)
 
 void Channel::List(Player const* player)
 {
+    Guard const guard(*this);
     ObjectGuid guid = player->GetGUID();
 
     if (!IsOn(guid))
@@ -729,6 +790,7 @@ void Channel::List(Player const* player)
 
 void Channel::Announce(Player const* player)
 {
+    Guard const guard(*this);
     ObjectGuid guid = player->GetGUID();
 
     if (!IsOn(guid))
@@ -769,6 +831,7 @@ void Channel::Announce(Player const* player)
 
 void Channel::Say(ObjectGuid guid, std::string const& what, uint32 lang)
 {
+    Guard const guard(*this);
     if (what.empty())
         return;
 
@@ -810,6 +873,7 @@ void Channel::Say(ObjectGuid guid, std::string const& what, uint32 lang)
 
 void Channel::Invite(Player const* player, std::string const& newname)
 {
+    Guard const guard(*this);
     ObjectGuid guid = player->GetGUID();
 
     if (!IsOn(guid))
@@ -868,6 +932,7 @@ void Channel::Invite(Player const* player, std::string const& newname)
 
 void Channel::SetOwner(ObjectGuid guid, bool exclaim)
 {
+    Guard const guard(*this);
     if (_ownerGUID)
     {
         // [] will re-add player after it possible removed
@@ -910,30 +975,33 @@ void Channel::SetOwner(ObjectGuid guid, bool exclaim)
     }
 }
 
+// MC33: the SendTo* run under the Guard and queue; its outermost one sends after releasing the lock
 void Channel::SendToAll(WorldPacket* data, ObjectGuid guid)
 {
+    auto const packet = std::make_shared<WorldPacket const>(*data);
     for (PlayerContainer::const_iterator i = playersStore.begin(); i != playersStore.end(); ++i)
         if (!guid || !i->second.plrPtr->GetSocial()->HasIgnore(guid))
-            i->second.plrPtr->SendDirectMessage(data);
+            _outbox.push_back({i->second.plrPtr, i->first, packet});
 }
 
 void Channel::SendToAllButOne(WorldPacket* data, ObjectGuid who)
 {
+    auto const packet = std::make_shared<WorldPacket const>(*data);
     for (PlayerContainer::const_iterator i = playersStore.begin(); i != playersStore.end(); ++i)
         if (i->first != who)
-            i->second.plrPtr->SendDirectMessage(data);
+            _outbox.push_back({i->second.plrPtr, i->first, packet});
 }
 
 void Channel::SendToOne(WorldPacket* data, ObjectGuid who)
 {
-    if (Player* player = ObjectAccessor::FindConnectedPlayer(who))
-        player->SendDirectMessage(data);
+    _outbox.push_back({nullptr, who, std::make_shared<WorldPacket const>(*data)});
 }
 
 void Channel::SendToAllWatching(WorldPacket* data)
 {
+    auto const packet = std::make_shared<WorldPacket const>(*data);
     for (PlayersWatchingContainer::const_iterator i = playersWatchingStore.begin(); i != playersWatchingStore.end(); ++i)
-        (*i)->SendDirectMessage(data);
+        _outbox.push_back({*i, (*i)->GetGUID(), packet});
 }
 
 bool Channel::ShouldAnnouncePlayer(Player const* player) const
@@ -1162,6 +1230,7 @@ void Channel::MakeVoiceOff(WorldPacket* data, ObjectGuid guid)
 
 void Channel::JoinNotify(Player* p)
 {
+    Guard const guard(*this);
     if (_channelRights.flags & CHANNEL_RIGHT_CANT_SPEAK)
         return;
     if (p->GetSession()->HasPermission(rbac::RBAC_PERM_SILENTLY_JOIN_CHANNEL))
@@ -1179,6 +1248,7 @@ void Channel::JoinNotify(Player* p)
 
 void Channel::LeaveNotify(Player* p)
 {
+    Guard const guard(*this);
     if (_channelRights.flags & CHANNEL_RIGHT_CANT_SPEAK)
         return;
     if (p->GetSession()->HasPermission(rbac::RBAC_PERM_SILENTLY_JOIN_CHANNEL))
@@ -1195,6 +1265,7 @@ void Channel::LeaveNotify(Player* p)
 
 void Channel::FlagsNotify(Player* p)
 {
+    Guard const guard(*this);
     if (_channelRights.flags & CHANNEL_RIGHT_CANT_SPEAK)
         return;
     if (p->GetSession()->HasPermission(rbac::RBAC_PERM_SILENTLY_JOIN_CHANNEL))
@@ -1212,6 +1283,7 @@ void Channel::FlagsNotify(Player* p)
 
 void Channel::AddWatching(Player* p)
 {
+    Guard const guard(*this);
     if (!IsOn(p->GetGUID()))
         return;
     playersWatchingStore.insert(p);
@@ -1219,6 +1291,7 @@ void Channel::AddWatching(Player* p)
 
 void Channel::RemoveWatching(Player* p)
 {
+    Guard const guard(*this);
     PlayersWatchingContainer::iterator itr = playersWatchingStore.find(p);
     if (itr != playersWatchingStore.end())
         playersWatchingStore.erase(itr);
@@ -1226,6 +1299,7 @@ void Channel::RemoveWatching(Player* p)
 
 void Channel::ToggleModeration(Player* player)
 {
+    Guard const guard(*this);
     ObjectGuid guid = player->GetGUID();
 
     if (!IsOn(guid))

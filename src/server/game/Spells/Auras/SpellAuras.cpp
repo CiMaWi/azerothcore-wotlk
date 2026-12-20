@@ -25,6 +25,7 @@
 #include "ObjectMgr.h"
 #include "Opcodes.h"
 #include "Player.h"
+#include "ReachCounter.h"
 #include "ScriptMgr.h"
 #include "Spell.h"
 #include "SpellAuraEffects.h"
@@ -1240,6 +1241,8 @@ bool Aura::IsSingleTargetWith(Aura const* aura) const
 void Aura::UnregisterSingleTarget()
 {
     ASSERT(m_isSingleTarget);
+    // MC16: the aura signs off at its caster, near or far: a caster not found would keep it in its list
+    ReachCounter::LookupWhole const whole;
     Unit* caster = GetCaster();
     if (!caster)
     {

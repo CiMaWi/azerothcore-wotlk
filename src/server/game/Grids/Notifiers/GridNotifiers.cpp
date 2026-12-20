@@ -43,6 +43,10 @@ void VisibleNotifier::SendToSelf()
     {
         for (WorldObject* obj : *zoneWideVisibleObjects)
         {
+            // Inside a chunk task an object's removal from the list waits for the tail (map-chunks MC10b)
+            if (!obj->IsInWorld())
+                continue;
+
             switch (obj->GetTypeId())
             {
                 case TYPEID_GAMEOBJECT:

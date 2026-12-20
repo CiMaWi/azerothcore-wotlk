@@ -198,6 +198,7 @@ PathGenerator::PathGenerator(dtNavMesh const* navMesh, dtNavMeshQuery const* nav
     _endPosition(G3D::Vector3::zero()), _source(nullptr), _navMesh(navMesh),
     _navMeshQuery(navMeshQuery), _filter(filter)
 {
+    _queryGiven = true;
 }
 
 PathGenerator::~PathGenerator()
@@ -230,6 +231,17 @@ bool PathGenerator::CalculatePath(float x, float y, float z, float destX, float 
     _searchStatus = 0;
     _cornerSearch = CornerSearch();
     _vesselAnswer = false;
+    // map-chunks MC32: a query taken from the map is taken again at each calculation, as a movement generator keeps
+    // its path object over passes that may run on other threads (MMapData::GetNavMeshQuery: a phase's thread has its
+    // own); a given query stays. The mesh and its tables are taken with it from the same map, so a path object whose
+    // unit was teleported to another map never pairs one map's query with another's mesh
+    if (!_queryGiven)
+    {
+        MMapData& mmap = _source->GetMap()->GetMapCollisionData().GetMMapData();
+        _navMesh = mmap.GetNavMesh();
+        _navMeshQuery = mmap.GetNavMeshQuery();
+        _cornerTables = mmap.GetMeshTables();
+    }
 
     // The search bound (SearchBound.h, pathing PA158): a bounded caller's range and cost bound by the straight line on
     // the map; a caller's own limit stands before the cost bound
@@ -385,6 +397,14 @@ bool PathGenerator::CalculateRegionPath(float x, float y, float z, PathRegion co
     _cornerSearch = CornerSearch();
     _vesselAnswer = false;
     _ruleBound = 0.0f;
+    // map-chunks MC32: as CalculatePath, the mesh, its tables and the query from the unit's map
+    if (!_queryGiven)
+    {
+        MMapData& mmap = _source->GetMap()->GetMapCollisionData().GetMMapData();
+        _navMesh = mmap.GetNavMesh();
+        _navMeshQuery = mmap.GetNavMeshQuery();
+        _cornerTables = mmap.GetMeshTables();
+    }
 
     // aboard a transport there is no world floor under the unit to search from
     if (_source->GetTransport())

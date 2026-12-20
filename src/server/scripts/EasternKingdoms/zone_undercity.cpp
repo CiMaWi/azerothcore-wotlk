@@ -1058,16 +1058,8 @@ public:
 
         void UpdateWorldState(Map* map, uint32 id, uint32 state)
         {
-            Map::PlayerList const& players = map->GetPlayers();
-
-            if (!players.IsEmpty())
-            {
-                for (Map::PlayerList::const_iterator itr = players.begin(); itr != players.end(); ++itr)
-                {
-                    if (Player* player = itr->GetSource())
-                        player->SendUpdateWorldState(id, state);
-                }
-            }
+            // Inside a chunk task the walk reads a copy of the players (map-chunks MC12b, U5)
+            map->DoForAllPlayers([id, state](Player* player) { player->SendUpdateWorldState(id, state); });
         }
 
         void SetHoldState(bool bOnHold)
@@ -1912,10 +1904,12 @@ public:
                                     (*itr)->DespawnOrUnsummon();
                             if (Map* map = me->GetMap())
                             {
-                                Map::PlayerList const& PlayerList = map->GetPlayers();
-                                for (Map::PlayerList::const_iterator i = PlayerList.begin(); i != PlayerList.end(); ++i)
+                                // Inside a chunk task the walk reads a copy of the players (map-chunks MC12b, U5)
+                                std::vector<Player*> players;
+                                map->DoForAllPlayers([&players](Player* player) { players.push_back(player); });
+                                for (Player* player : players)
                                 {
-                                    if (Player* player = i->GetSource())
+                                    if (player)
                                     {
                                         if (me->IsInRange(player, 0.0f, 50.0f))
                                         {
@@ -2437,16 +2431,8 @@ public:
 
         void UpdateWorldState(Map* map, uint32 id, uint32 state)
         {
-            Map::PlayerList const& players = map->GetPlayers();
-
-            if (!players.IsEmpty())
-            {
-                for (Map::PlayerList::const_iterator itr = players.begin(); itr != players.end(); ++itr)
-                {
-                    if (Player* player = itr->GetSource())
-                        player->SendUpdateWorldState(id, state);
-                }
-            }
+            // Inside a chunk task the walk reads a copy of the players (map-chunks MC12b, U5)
+            map->DoForAllPlayers([id, state](Player* player) { player->SendUpdateWorldState(id, state); });
         }
 
         void SetHoldState(bool bOnHold)
@@ -3780,10 +3766,12 @@ public:
                                 saurfang->AI()->Talk(SAY_SAURFANG_ARRIVAL_3);
                             if (Map* map = me->GetMap())
                             {
-                                Map::PlayerList const& PlayerList = map->GetPlayers();
-                                for (Map::PlayerList::const_iterator i = PlayerList.begin(); i != PlayerList.end(); ++i)
+                                // Inside a chunk task the walk reads a copy of the players (map-chunks MC12b, U5)
+                                std::vector<Player*> players;
+                                map->DoForAllPlayers([&players](Player* player) { players.push_back(player); });
+                                for (Player* player : players)
                                 {
-                                    if (Player* player = i->GetSource())
+                                    if (player)
                                     {
                                         if (me->IsInRange(player, 0.0f, 50.0f))
                                         {

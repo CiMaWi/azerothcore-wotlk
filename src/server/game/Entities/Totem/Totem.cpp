@@ -17,6 +17,7 @@
 
 #include "Totem.h"
 #include "Group.h"
+#include "Map.h"
 #include "ObjectMgr.h"
 #include "Player.h"
 #include "SpellAuraEffects.h"
@@ -29,6 +30,12 @@ Totem::Totem(SummonPropertiesEntry const* properties, ObjectGuid owner) : Minion
     m_unitTypeMask |= UNIT_MASK_TOTEM;
     m_duration = 0;
     m_type = TOTEM_PASSIVE;
+}
+
+namespace
+{
+    // A totem whose owner is farther away than this is unsummoned (the user, 2026-12-11; map-chunks MC.33)
+    constexpr float TOTEM_MAX_OWNER_DISTANCE = 200.0f;
 }
 
 void Totem::Update(uint32 time)
@@ -45,6 +52,22 @@ void Totem::Update(uint32 time)
     if (!owner->IsAlive() && !(m_Properties && m_Properties->Type == SUMMON_TYPE_LIGHTWELL))
     {
         UnSummon();
+        return;
+    }
+
+    // An owner that went on left the totem behind. The normal unsummon clears its totem bar; it writes the owner, its
+    // group and the totem's watchers, so inside a chunk task (the owner may stand in another task's area) it waits for
+    // the pass's tail, where the totem is looked up again
+    if (GetExactDistSq(owner) > TOTEM_MAX_OWNER_DISTANCE * TOTEM_MAX_OWNER_DISTANCE)
+    {
+        Map* map = GetMap();
+        ObjectGuid const guid = GetGUID();
+        map->RunSerial([map, guid]()
+        {
+            if (Creature* creature = map->GetCreature(guid))
+                if (creature->IsTotem() && creature->IsInWorld())
+                    static_cast<Totem*>(creature)->UnSummon();
+        });
         return;
     }
 

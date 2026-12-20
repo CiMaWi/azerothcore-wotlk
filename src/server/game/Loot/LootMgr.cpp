@@ -16,6 +16,7 @@
  */
 
 #include "LootMgr.h"
+#include "ChunkPass.h"
 #include "Containers.h"
 #include "DisableMgr.h"
 #include "Group.h"
@@ -504,10 +505,16 @@ void Loot::AddItem(LootStoreItem const& item)
         {
             if (auto group = player->GetGroup())
             {
+                // map-chunks MC29: inside a chunk task a member beyond the reach or on another map is not asked, as
+                // its conditions would search the grid around it (far is absent). Off a task and near, unchanged
+                Map const* const map = player->FindMap();
                 for (auto itr = group->GetFirstMember(); itr != nullptr; itr = itr->next())
                 {
                     if (auto member = itr->GetSource())
                     {
+                        if (map && ChunkPass::PlayerOutOfTask(*map, *member))
+                            continue;
+
                         if (generatedLoot.AllowedForPlayer(member, sourceWorldObjectGUID))
                         {
                             canSeeItemInLootWindow = true;

@@ -158,13 +158,10 @@ bool OPvPCapturePoint::DelCreature(uint32 type)
         return false;
     }
 
-    auto bounds = _pvp->GetMap()->GetCreatureBySpawnIdStore().equal_range(spawnId);
-    for (auto itr = bounds.first; itr != bounds.second;)
+    std::vector<Creature*> creatures;
+    _pvp->GetMap()->GetCreaturesBySpawnId(spawnId, creatures);
+    for (Creature* c : creatures)
     {
-        // can happen when closing the core
-        Creature* c = itr->second;
-        ++itr;
-
         // Don't save respawn time
         c->SetRespawnTime(0);
         c->RemoveCorpse();
@@ -197,11 +194,10 @@ bool OPvPCapturePoint::DelObject(uint32 type)
     if (!spawnId)
         return false;
 
-    auto bounds = _pvp->GetMap()->GetGameObjectBySpawnIdStore().equal_range(spawnId);
-    for (auto itr = bounds.first; itr != bounds.second;)
+    std::vector<GameObject*> gameObjects;
+    _pvp->GetMap()->GetGameObjectsBySpawnId(spawnId, gameObjects);
+    for (GameObject* go : gameObjects)
     {
-        GameObject* go = itr->second;
-        ++itr;
         // Don't save respawn time
         go->SetRespawnTime(0);
         go->Delete();
@@ -672,6 +668,11 @@ void OutdoorPvP::TeamApplyBuff(TeamId teamId, uint32 spellId, uint32 spellId2, P
 {
     TeamCastSpell(teamId, (int32)spellId, sameMapPlr);
     TeamCastSpell(teamId == TEAM_ALLIANCE ? TEAM_HORDE : TEAM_ALLIANCE, spellId2 ? -(int32)spellId2 : -(int32)spellId, sameMapPlr);
+}
+
+std::recursive_mutex* OutdoorPvP::GetScriptLock()
+{
+    return &sOutdoorPvPMgr->_lock;
 }
 
 void OutdoorPvP::OnGameObjectCreate(GameObject* go)

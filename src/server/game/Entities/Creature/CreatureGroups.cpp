@@ -16,6 +16,7 @@
  */
 
 #include "CreatureGroups.h"
+#include "ChunkPass.h"
 #include "Creature.h"
 #include "CreatureAI.h"
 #include "GameTime.h"
@@ -24,9 +25,49 @@
 #include "MoveSplineInit.h"
 #include "ObjectMgr.h"
 #include "QueryResult.h"
+#include "ReachCounter.h"
 #include "Timer.h"
 #include "WaypointMgr.h"
 #include <algorithm>
+
+namespace
+{
+// Map chunks MC18: the members a walk reads, copied under the map's list lock (a member that leaves the world in
+// another chunk task erases itself, CreatureGroup::RemoveMember); inside a chunk task a member out of the acting
+// creature's reach is skipped, as a far unit is absent (R1). The head, the tail and the world thread see them all. No
+// acting creature (a formation without its leader): the members as they are
+CreatureGroup::CreatureGroupMemberType ReachableMembers(CreatureGroup::CreatureGroupMemberType const& members,
+                                                        Creature const* actor)
+{
+    Map const* const map = actor ? actor->FindMap() : nullptr;
+    if (!map)
+        return members;
+
+    CreatureGroup::CreatureGroupMemberType reachable;
+    {
+        Map::ListGuard const guard(*map);
+        reachable = members;
+    }
+
+    if (ChunkPass::TaskOn(*map))
+        std::erase_if(reachable, [actor](auto const& member)
+                      { return member.first && member.first != actor && ReachCounter::Far(*actor, *member.first); });
+    return reachable;
+}
+
+// A write of the member list (and the leader) under the map's list lock: it is the formation's shared list
+template <typename Write>
+void UnderListLock(Creature const* member, Write&& write)
+{
+    if (Map const* const map = member->FindMap())
+    {
+        Map::ListGuard const guard(*map);
+        write();
+    }
+    else
+        write();
+}
+}  // namespace
 
 FormationMgr::~FormationMgr()
 {
@@ -46,22 +87,29 @@ void FormationMgr::AddCreatureToGroup(uint32 groupId, Creature* member)
         return;
     }
 
-    CreatureGroupHolderType::iterator itr = map->CreatureGroupHolder.find(groupId);
+    // The find and the insert of a new group in one block under the map's list lock (map-chunks MC12a)
+    CreatureGroup* group = nullptr;
+    bool created = false;
+    {
+        Map::ListGuard const guard(*map);
+        CreatureGroupHolderType::iterator itr = map->CreatureGroupHolder.find(groupId);
+        if (itr != map->CreatureGroupHolder.end())
+            group = itr->second;
+        else
+        {
+            group = new CreatureGroup(groupId);
+            map->CreatureGroupHolder[groupId] = group;
+            created = true;
+        }
+    }
 
-    //Add member to an existing group
-    if (itr != map->CreatureGroupHolder.end())
-    {
-        LOG_DEBUG("entities.unit", "Group found: {}, inserting creature {}, Group InstanceID {}", groupId, member->GetGUID().ToString(), member->GetInstanceId());
-        itr->second->AddMember(member);
-    }
-    //Create new group
-    else
-    {
+    if (created)
         LOG_DEBUG("entities.unit", "Group not found: {}. Creating new group.", groupId);
-        CreatureGroup* group = new CreatureGroup(groupId);
-        map->CreatureGroupHolder[groupId] = group;
-        group->AddMember(member);
-    }
+    else
+        LOG_DEBUG("entities.unit", "Group found: {}, inserting creature {}, Group InstanceID {}", groupId,
+                  member->GetGUID().ToString(), member->GetInstanceId());
+
+    group->AddMember(member);
 }
 
 void FormationMgr::RemoveCreatureFromGroup(CreatureGroup* group, Creature* member)
@@ -78,7 +126,10 @@ void FormationMgr::RemoveCreatureFromGroup(CreatureGroup* group, Creature* membe
         }
 
         LOG_DEBUG("entities.unit", "Deleting group with InstanceID {}", member->GetInstanceId());
-        map->CreatureGroupHolder.erase(group->GetId());
+        {
+            Map::ListGuard const guard(*map);
+            map->CreatureGroupHolder.erase(group->GetId());
+        }
         delete group;
     }
 }
@@ -177,25 +228,34 @@ void CreatureGroup::AddMember(Creature* member)
     LOG_DEBUG("entities.unit", "CreatureGroup::AddMember: Adding unit {}.", member->GetGUID().ToString());
 
     //Check if it is a leader
-    if (member->GetSpawnId() == m_groupID)
-    {
+    bool const leader = member->GetSpawnId() == m_groupID;
+    if (leader)
         LOG_DEBUG("entities.unit", "Unit {} is formation leader. Adding group.", member->GetGUID().ToString());
-        m_leader = member;
-    }
 
-    m_members[member] = sFormationMgr->CreatureGroupMap.find(member->GetSpawnId())->second;
+    FormationInfo const& info = sFormationMgr->CreatureGroupMap.find(member->GetSpawnId())->second;
+    UnderListLock(member,
+                  [&]
+                  {
+                      if (leader)
+                          m_leader = member;
+                      m_members[member] = info;
+                  });
     member->SetFormation(this);
 }
 
 void CreatureGroup::RemoveMember(Creature* member)
 {
-    if (m_leader == member)
-    {
+    bool const leader = m_leader == member;
+    if (leader)
         RemoveFormationMovement();
-        m_leader = nullptr;
-    }
 
-    m_members.erase(member);
+    UnderListLock(member,
+                  [&]
+                  {
+                      if (leader)
+                          m_leader = nullptr;
+                      m_members.erase(member);
+                  });
     member->SetFormation(nullptr);
 }
 
@@ -214,7 +274,7 @@ void CreatureGroup::MemberEngagingTarget(Creature* member, Unit* target)
         return;
     }
 
-    for (auto const& itr : m_members)
+    for (auto const& itr : ReachableMembers(m_members, member))
     {
         Creature* pMember = itr.first;
         if (!pMember)
@@ -259,7 +319,7 @@ Unit* CreatureGroup::GetNewTargetForMember(Creature* member)
         return nullptr;
     }
 
-    for (auto const& itr : m_members)
+    for (auto const& itr : ReachableMembers(m_members, member))
     {
         Creature* pMember = itr.first;
         if (!pMember)
@@ -296,7 +356,7 @@ void CreatureGroup::MemberEvaded(Creature* member)
 
     // Copy the member list first: Respawn() below takes the member out of the
     // world, which erases it from m_members and would invalidate this loop.
-    CreatureGroupMemberType members = m_members;
+    CreatureGroupMemberType members = ReachableMembers(m_members, member);
 
     for (auto const& itr : members)
     {
@@ -385,10 +445,12 @@ void CreatureGroup::RespawnRemovedMembers(Map* map)
 
 void CreatureGroup::FormationReset(bool dismiss, bool initMotionMaster)
 {
-    if (m_members.size() && !(m_members.begin()->second.HasGroupFlag(std::underlying_type_t<GroupAIFlags>(GroupAIFlags::GROUP_AI_FLAG_FOLLOW_LEADER))))
+    CreatureGroupMemberType const members = ReachableMembers(m_members, m_leader);
+    if (members.size() && !(members.begin()->second.HasGroupFlag(
+                              std::underlying_type_t<GroupAIFlags>(GroupAIFlags::GROUP_AI_FLAG_FOLLOW_LEADER))))
         return;
 
-    for (auto const& itr : m_members)
+    for (auto const& itr : members)
     {
         Creature* member = itr.first;
         if (member && member != m_leader && member->IsAlive())
@@ -412,7 +474,7 @@ void CreatureGroup::LeaderStartedMoving()
     if (!m_leader)
         return;
 
-    for (auto const& itr : m_members)
+    for (auto const& itr : ReachableMembers(m_members, m_leader))
     {
         Creature* member = itr.first;
         FormationInfo const& pFormationInfo = itr.second;
@@ -432,7 +494,7 @@ void CreatureGroup::LeaderStartedMoving()
 
 bool CreatureGroup::CanLeaderStartMoving() const
 {
-    for (auto const& itr : m_members)
+    for (auto const& itr : ReachableMembers(m_members, m_leader))
     {
         if (itr.first && itr.first != m_leader && itr.first->IsAlive())
             if (itr.first->IsEngaged() || itr.first->IsInEvadeMode())
@@ -444,7 +506,7 @@ bool CreatureGroup::CanLeaderStartMoving() const
 
 void CreatureGroup::RemoveFormationMovement()
 {
-    for (auto const& itr : m_members)
+    for (auto const& itr : ReachableMembers(m_members, m_leader))
     {
         Creature* member = itr.first;
         if (!member || member == m_leader)
@@ -459,7 +521,7 @@ void CreatureGroup::DespawnFormation(Milliseconds timeToDespawn /*=0ms*/, Second
 {
     // Copy the member list first: DespawnOrUnsummon() takes the member out of
     // the world, which erases it from m_members and would invalidate this loop.
-    CreatureGroupMemberType members = m_members;
+    CreatureGroupMemberType members = ReachableMembers(m_members, m_leader);
 
     for (auto const& itr : members)
     {
@@ -472,7 +534,7 @@ void CreatureGroup::RespawnFormation(bool force)
 {
     // Copy the member list first: Respawn() takes the member out of the world,
     // which erases it from m_members and would invalidate this loop.
-    CreatureGroupMemberType members = m_members;
+    CreatureGroupMemberType members = ReachableMembers(m_members, m_leader);
 
     for (auto const& itr : members)
     {
@@ -485,7 +547,7 @@ void CreatureGroup::RespawnFormation(bool force)
 
 bool CreatureGroup::IsFormationInCombat()
 {
-    for (auto const& itr : m_members)
+    for (auto const& itr : ReachableMembers(m_members, m_leader))
     {
         if (itr.first && itr.first->IsInCombat())
         {
@@ -498,7 +560,7 @@ bool CreatureGroup::IsFormationInCombat()
 
 bool CreatureGroup::IsAnyMemberAlive(bool ignoreLeader /*= false*/)
 {
-    for (auto const& itr : m_members)
+    for (auto const& itr : ReachableMembers(m_members, m_leader))
     {
         if (itr.first && itr.first->IsAlive())
         {
