@@ -25,6 +25,7 @@
 #include "Errors.h"
 #include "GitRevision.h"
 #include <algorithm>
+#include <atomic>
 
 #define CrashFolder _T("Crashes")
 #pragma comment(linker, "/DEFAULTLIB:dbghelp.lib")
@@ -61,6 +62,7 @@ TCHAR WheatyExceptionReport::m_szLogFileName[MAX_PATH];
 TCHAR WheatyExceptionReport::m_szDumpFileName[MAX_PATH];
 LPTOP_LEVEL_EXCEPTION_FILTER WheatyExceptionReport::m_previousFilter;
 _invalid_parameter_handler WheatyExceptionReport::m_previousCrtHandler;
+PVOID WheatyExceptionReport::m_heapCorruptionHandler;
 HANDLE WheatyExceptionReport::m_hReportFile;
 HANDLE WheatyExceptionReport::m_hDumpFile;
 HANDLE WheatyExceptionReport::m_hProcess;
@@ -81,6 +83,7 @@ WheatyExceptionReport::WheatyExceptionReport()             // Constructor
     // Install the unhandled exception filter function
     m_previousFilter = SetUnhandledExceptionFilter(WheatyUnhandledExceptionFilter);
     m_previousCrtHandler = _set_invalid_parameter_handler(WheatyCrtHandler);
+    m_heapCorruptionHandler = AddVectoredExceptionHandler(1, WheatyHeapCorruptionHandler);
     m_hProcess = GetCurrentProcess();
     stackOverflowException = false;
     alreadyCrashed = false;
@@ -107,7 +110,45 @@ WheatyExceptionReport::~WheatyExceptionReport()
     {
         _set_invalid_parameter_handler(m_previousCrtHandler);
     }
+    if (m_heapCorruptionHandler)
+    {
+        RemoveVectoredExceptionHandler(m_heapCorruptionHandler);
+    }
     ClearSymbols();
+}
+
+//======================================================================
+// Heap corruption (STATUS_HEAP_CORRUPTION) is raised by ntdll's critical
+// failure report under its own exception handler, which ends the process
+// without calling the unhandled exception filter, so it left no report.
+// A vectored handler sees it first (as Crashpad's HandleHeapCorruption):
+// write the same report, then let the process end as before. The first
+// thread to report writes it; another thread that detects corruption
+// meanwhile waits for the process to end, a nested one on the reporting
+// thread passes on.
+//======================================================================
+LONG WINAPI WheatyExceptionReport::WheatyHeapCorruptionHandler(PEXCEPTION_POINTERS pExceptionInfo)
+{
+    static constexpr DWORD HeapCorruptionCode = 0xC0000374; // STATUS_HEAP_CORRUPTION (ntstatus.h)
+    static std::atomic<DWORD> reportingThread{0};
+
+    if (pExceptionInfo->ExceptionRecord->ExceptionCode != HeapCorruptionCode)
+    {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    DWORD const self = GetCurrentThreadId();
+    DWORD expected = 0;
+    if (reportingThread.compare_exchange_strong(expected, self))
+    {
+        WheatyUnhandledExceptionFilter(pExceptionInfo);
+    }
+    else if (expected != self)
+    {
+        Sleep(INFINITE);
+    }
+
+    return EXCEPTION_CONTINUE_SEARCH;
 }
 
 //===========================================================
