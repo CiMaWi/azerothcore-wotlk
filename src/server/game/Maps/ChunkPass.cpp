@@ -581,8 +581,6 @@ std::array<std::atomic<uint32>, 2> farFightTotals{};
 // MCL6: with the reach counter on, the first ones a run meets are logged, then no more
 std::atomic<uint32> farFightLogged{0};
 constexpr uint32 FarFightLogLimit = 300;
-// MCL6's fixture (.debug reach seedlink fight): on, FarFight is false on this thread
-thread_local bool seedFarFight = false;
 
 // An end of a fight across the reach, for the log: what it is, where, how it moves or is held, whose it is
 std::string FightEnd(Unit const& unit, char const* area)
@@ -642,7 +640,7 @@ char const* ChunkPass::FightArea(RunningTask const* task, Unit const& unit)
 bool ChunkPass::FarFight(Unit const& unit, Unit const& other)
 {
     Map const* const map = unit.FindMap();
-    return map && map->GetChunksSwitch() && !seedFarFight && other.FindMap() == map && ReachCounter::Far(unit, other);
+    return map && map->GetChunksSwitch() && other.FindMap() == map && ReachCounter::Far(unit, other);
 }
 
 void ChunkPass::NoteFarFightRefused(Unit const& unit, Unit const& other, char const* how)
@@ -707,8 +705,6 @@ std::array<uint32, 2> ChunkPass::FarFightTotals()
 {
     return {farFightTotals[0].load(std::memory_order_relaxed), farFightTotals[1].load(std::memory_order_relaxed)};
 }
-
-void ChunkPass::SeedFarFight(bool on) { seedFarFight = on; }
 
 // MC29: declared where they are used alone (MapMgr.cpp, cs_debug.cpp), so ChunkPass.h stays as it is
 namespace ChunkCrossMap

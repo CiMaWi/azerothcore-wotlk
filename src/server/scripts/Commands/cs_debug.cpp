@@ -1743,14 +1743,10 @@ public:
     // first holding a combo point on the second. Neither moves, so no cell change explains the far link and no drain
     // cuts it: the next census in a phase notes it and the recheck files unexplained_link:link_combo:creature. Only
     // at MapUpdate.Chunks 1 (one thread: the far link is a planted hazard). Called again: the link ends, the summons
-    // go. With "fight" (MCL6) the first summon, made hostile, is put in combat with the far player past the far fight's
-    // refusal (ChunkPass::SeedFarFight), and the second, hostile too, tries a fight with the near player unseeded:
-    // that one is refused, and the planted one is cut in the serial step of the next pass (count_chunk_far_fight).
-    // Called again it says whether the planted fight still stands
+    // go. With "fight" (MCL6) the second summon, made hostile and attackable, tries a fight with the first player
+    // instead: CombatManager refuses a fight across the reach (count_chunk_far_fight +1)
     static bool HandleDebugReachSeedLinkCommand(ChatHandler* handler, uint32 mapId, Optional<std::string> mode)
     {
-        static ObjectGuid foe;
-        static std::array<uint32, 2> fightsBefore{};
         // The chunk seeds' trigger creature (ChunkPass.cpp SeedCreature)
         static constexpr uint32 Trigger = 12999;
         static constexpr int Cells = 12;
@@ -1762,17 +1758,6 @@ public:
         {
             if (Map* const map = sMapMgr->FindBaseNonInstanceMap(seededMap))
             {
-                if (!foe.IsEmpty())
-                {
-                    Creature const* const first = map->GetCreature(holder);
-                    std::array<uint32, 2> const fights = ChunkPass::FarFightTotals();
-                    handler->PSendSysMessage(
-                        "reach seedlink fight: the planted fight {}; far fights +{}, written in a "
-                        "task +{}",
-                        first && first->GetCombatManager().IsInCombatWith(foe) ? "still stands" : "is gone",
-                        fights[0] - fightsBefore[0], fights[1] - fightsBefore[1]);
-                    foe.Clear();
-                }
                 if (Creature* const first = map->GetCreature(holder))
                 {
                     first->ClearComboPoints();
@@ -1849,21 +1834,18 @@ public:
         seededMap = mapId;
         if (mode && *mode == "fight")
         {
-            fightsBefore = ChunkPass::FarFightTotals();
-            first->SetFaction(FACTION_MONSTER);
+            std::array<uint32, 2> const before = ChunkPass::FarFightTotals();
+            second->RemoveUnitFlag(UNIT_FLAG_NOT_SELECTABLE);
+            second->SetImmuneToAll(false);
             second->SetFaction(FACTION_MONSTER);
-            ChunkPass::SeedFarFight(true);
-            bool const planted = first->GetCombatManager().SetInCombatWith(there);
-            ChunkPass::SeedFarFight(false);
             bool const refused = !second->GetCombatManager().SetInCombatWith(here);
-            foe = planted ? there->GetGUID() : ObjectGuid::Empty;
+            uint32 const counted = ChunkPass::FarFightTotals()[0] - before[0];
             handler->PSendSysMessage(
-                "reach seedlink fight map {}: {} in combat with {} at {:.0f} yd: {}; a new fight "
-                "of {} with {} at {:.0f} yd refused: {}; expect the planted one gone after a pass",
-                mapId, holder.ToString(), there->GetGUID().ToString(), first->GetExactDist2d(there),
-                planted ? "planted" : "NOT planted", target.ToString(), here->GetGUID().ToString(),
-                second->GetExactDist2d(here), refused ? "yes" : "NO");
-            return planted && refused;
+                "reach seedlink fight map {}: a new fight of {} with {} at {:.0f} yd refused: {}, "
+                "far fights +{}",
+                mapId, target.ToString(), here->GetGUID().ToString(), second->GetExactDist2d(here),
+                refused ? "yes" : "NO", counted);
+            return refused && counted == 1;
         }
 
         first->AddComboPoints(second, 1);

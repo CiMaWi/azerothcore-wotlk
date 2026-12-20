@@ -354,8 +354,6 @@ public:
     static void NoteFightWrite(Unit const& first, Unit const& second, char const* how);
     // The far fights and such writes since the start, on every map, in this order
     static std::array<uint32, 2> FarFightTotals();
-    // MCL6's fixture (.debug reach seedlink fight): while on, FarFight is false on this thread, so a far fight is made
-    static void SeedFarFight(bool on);
     // For the far fight log: where unit stands from the task (in or outside its widened area; "" outside a task)
     static char const* FightArea(RunningTask const* task, Unit const& unit);
 
