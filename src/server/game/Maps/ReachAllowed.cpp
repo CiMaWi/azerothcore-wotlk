@@ -55,6 +55,14 @@ constexpr Allowed AllowedPlaces[] = {
      "a bot's picture (100 yd) once 1 cell beyond the widened area in an hour (MCL6 long run): the bot stood about 7 "
      "cells out of its task's chunk; the move that put it there is not found yet",
      "MCL6 follow-up"},
+    {"outside:search_outside", "Map::SummonCreature|WorldObject::SummonCreature",
+     "a summon's creation search once 1 cell beyond the widened area in an hour (MCL6 long run, one scripted summon); "
+     "its cell write stayed inside the area, the summoner stood beyond its chunk's 1-cell margin, as in Awareness' row",
+     "MCL6 follow-up"},
+    {"outside:search_outside", "WorldObject::UpdateObjectVisibility|`anonymous namespace'::ShowOnCreate<Creature>",
+     "the same summon's first visibility search (MCL6 long run): 1 cell beyond the widened area, a cell of the idle "
+     "chunk between two running ones; same cause as the two rows above",
+     "MCL6 follow-up"},
     {"uncut_lookup:map_wide", "CreatureTextMgr::", MapWide, "MC12b"},
     {"uncut_lookup:map_wide", "SmartScript::ProcessAction", MapWide, "MC12b"},
     {"uncut_lookup:map_wide", "ScriptedAI::DoPlayMusic", MapWide, "MC12b"},

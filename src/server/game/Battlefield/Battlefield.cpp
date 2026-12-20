@@ -872,21 +872,28 @@ BfCapturePoint::BfCapturePoint(Battlefield* bf) :
 {
 }
 
+// map-chunks MCL6: the slider's world states are the capture point's template data, read without the object: a
+// player leaving the zone inside a chunk task can stand beyond the reach of the point, where a lookup by id must not go
+static GameObjectTemplate const* CapturePointTemplate(ObjectGuid const& capturePoint, uint32 entry)
+{
+    return capturePoint ? sObjectMgr->GetGameObjectTemplate(entry) : nullptr;
+}
+
 bool BfCapturePoint::HandlePlayerEnter(Player* player)
 {
-    if (GameObject* go = GetCapturePointGo(player))
+    if (GameObjectTemplate const* goInfo = CapturePointTemplate(CapturePoint, CapturePointEntry))
     {
-        player->SendUpdateWorldState(go->GetGOInfo()->capturePoint.worldState1, 1);
-        player->SendUpdateWorldState(go->GetGOInfo()->capturePoint.worldstate2, uint32(std::ceil((Value + MaxValue) / (2 * MaxValue) * 100.0f)));
-        player->SendUpdateWorldState(go->GetGOInfo()->capturePoint.worldstate3, NeutralValuePct);
+        player->SendUpdateWorldState(goInfo->capturePoint.worldState1, 1);
+        player->SendUpdateWorldState(goInfo->capturePoint.worldstate2, uint32(std::ceil((Value + MaxValue) / (2 * MaxValue) * 100.0f)));
+        player->SendUpdateWorldState(goInfo->capturePoint.worldstate3, NeutralValuePct);
     }
     return ActivePlayers.insert(player->GetGUID()).second;
 }
 
 GuidUnorderedSet::iterator BfCapturePoint::HandlePlayerLeave(Player* player)
 {
-    if (GameObject* go = GetCapturePointGo(player))
-        player->SendUpdateWorldState(go->GetGOInfo()->capturePoint.worldState1, 0);
+    if (GameObjectTemplate const* goInfo = CapturePointTemplate(CapturePoint, CapturePointEntry))
+        player->SendUpdateWorldState(goInfo->capturePoint.worldState1, 0);
 
     GuidUnorderedSet::iterator current = ActivePlayers.find(player->GetGUID());
 
