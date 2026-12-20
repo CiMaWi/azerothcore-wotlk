@@ -5240,6 +5240,18 @@ void SpellMgr::LoadSpellInfoCorrections()
         spellInfo->CategoryEntry = sSpellCategoryStore.LookupEntry(79);
     });
 
+    // Our policy, not a retail fix (content-treadmill WCT1): profession research has no wait; its finite pool, reagents
+    // and skill requirements stay. spell_gen_profession_research clears the client's own copy of the wait after a cast.
+    ApplySpellFix({
+        60893, // Northrend Alchemy Research
+        61177, // Northrend Inscription Research
+        61288  // Minor Inscription Research
+    }, [](SpellInfo* spellInfo)
+    {
+        spellInfo->RecoveryTime = 0;
+        spellInfo->CategoryRecoveryTime = 0;
+    });
+
     for (uint32 i = 0; i < GetSpellInfoStoreSize(); ++i)
     {
         SpellInfo* spellInfo = mSpellInfoMap[i];

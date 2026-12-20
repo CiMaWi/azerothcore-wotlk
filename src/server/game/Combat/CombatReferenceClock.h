@@ -51,6 +51,7 @@ namespace Acore::CombatClock
         NoThreatList, // the creature has no threat list
         NoVictim,     // the creature attacks nobody and is not polymorphed
         OtherSide,    // the creature attacks someone not on the unit's side
+        Unreachable,  // the creature's reach mark names the unit: it cannot get to it (CF.101)
         Unavailable   // the unit's entry on the creature's threat list is offline and the creature is not evading
     };
 
@@ -69,6 +70,7 @@ namespace Acore::CombatClock
         bool Polymorphed = false;
         bool EntryAvailable = false; // the unit's entry on the creature's threat list, online or suppressed
         bool Evading = false;        // the creature's evade timer runs
+        bool MarkOnUnit = false;     // the creature's reach mark (Creature::GetCannotReachTarget) names the unit
     };
 
     struct Judgement
@@ -110,6 +112,11 @@ namespace Acore::CombatClock
 
         if (hold.CreatureVictim == Victim::Other)
             return EndReason::OtherSide;
+
+        // A creature that cannot get to the unit holds it only by acts; one that cannot reach another unit of the
+        // unit's side holds it as before, its evade timer included
+        if (hold.MarkOnUnit)
+            return EndReason::Unreachable;
 
         if (!hold.EntryAvailable && !hold.Evading)
             return EndReason::Unavailable;

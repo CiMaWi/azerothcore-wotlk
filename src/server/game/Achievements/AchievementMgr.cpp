@@ -46,6 +46,7 @@
 #include "ScriptMgr.h"
 #include "SpellMgr.h"
 #include "World.h"
+#include "WorldDay.h"
 #include "WorldPacket.h"
 #include "WorldSessionMgr.h"
 
@@ -1049,13 +1050,16 @@ void AchievementMgr::UpdateAchievementCriteria(AchievementCriteriaTypes type, ui
                 }
             case ACHIEVEMENT_CRITERIA_TYPE_COMPLETE_DAILY_QUEST_DAILY:
                 {
-                    Seconds nextDailyResetTime = sWorld->GetNextDailyQuestsResetTime();
+                    int64 const nextDailyResetTime = sWorld->GetNextDailyQuestsResetTime().count();
+                    int64 const daySeconds =
+                        Acore::WorldDay::DaySeconds(sWorld->getFloatConfig(CONFIG_WORLD_DAY_HOURS));
                     CriteriaProgress* progress = GetCriteriaProgress(achievementCriteria);
 
                     if (!miscValue1) // Login case.
                     {
-                        // reset if player missed one day.
-                        if (progress && Seconds(progress->date) < (nextDailyResetTime - 2_days))
+                        // reset if player missed one world day.
+                        if (progress && Acore::WorldDay::DailyStreakStep(progress->date, nextDailyResetTime,
+                            daySeconds) == Acore::WorldDay::DailyStreak::Restart)
                             SetCriteriaProgress(achievementCriteria, 0, PROGRESS_SET);
                         continue;
                     }
@@ -1064,15 +1068,23 @@ void AchievementMgr::UpdateAchievementCriteria(AchievementCriteriaTypes type, ui
                     if (!progress)
                         // 1st time. Start count.
                         progressType = PROGRESS_SET;
-                    else if (Seconds(progress->date) < (nextDailyResetTime - 2_days))
-                        // last progress is older than 2 days. Player missed 1 day => Retart count.
-                        progressType = PROGRESS_RESET;
-                    else if (Seconds(progress->date) < (nextDailyResetTime - 1_days))
-                        // last progress is between 1 and 2 days. => 1st time of the day.
-                        progressType = PROGRESS_ACCUMULATE;
                     else
-                        // last progress is within the day before the reset => Already counted today.
-                        continue;
+                    {
+                        switch (Acore::WorldDay::DailyStreakStep(progress->date, nextDailyResetTime, daySeconds))
+                        {
+                            case Acore::WorldDay::DailyStreak::Restart:
+                                // last progress is older than 2 world days. Player missed 1 day => Restart count.
+                                progressType = PROGRESS_RESET;
+                                break;
+                            case Acore::WorldDay::DailyStreak::Advance:
+                                // last progress is between 1 and 2 world days. => 1st time of the day.
+                                progressType = PROGRESS_ACCUMULATE;
+                                break;
+                            default:
+                                // last progress is within the world day before the reset => Already counted today.
+                                continue;
+                        }
+                    }
 
                     SetCriteriaProgress(achievementCriteria, 1, progressType);
                     break;
