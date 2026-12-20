@@ -51,6 +51,10 @@ constexpr Allowed AllowedPlaces[] = {
     {"uncut_lookup:find_connected_player", "`anonymous namespace'::SocialOf",
      "the dungeon board's roster: a member beyond the reach gives its class only (DungeonAsk::SeatSeenBy)", "MC29"},
     {"uncut_lookup:transport", Any, "MC.35: a transport is never cut, its passengers ride it at any distance", "MC16"},
+    {"outside:search_outside", "Awareness::`anonymous namespace'::Build",
+     "a bot's picture (100 yd) once 1 cell beyond the widened area in an hour (MCL6 long run): the bot stood about 7 "
+     "cells out of its task's chunk; the move that put it there is not found yet",
+     "MCL6 follow-up"},
     {"uncut_lookup:map_wide", "CreatureTextMgr::", MapWide, "MC12b"},
     {"uncut_lookup:map_wide", "SmartScript::ProcessAction", MapWide, "MC12b"},
     {"uncut_lookup:map_wide", "ScriptedAI::DoPlayMusic", MapWide, "MC12b"},

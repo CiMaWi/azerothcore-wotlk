@@ -17,6 +17,7 @@
 
 #include "SpellInfo.h"
 #include "Chat.h"
+#include "ChunkPass.h"
 #include "ConditionMgr.h"
 #include "Corpse.h"
 #include "DBCStores.h"
@@ -1792,8 +1793,12 @@ SpellCastResult SpellInfo::CheckTarget(WorldObject const* caster, WorldObject co
         // cannot target bare bones
         if (corpseTarget->GetType() == CORPSE_BONES)
             return SPELL_FAILED_BAD_TARGETS;
-        // we have to use owner for some checks (aura preventing resurrection for example)
-        if (Player* owner = ObjectAccessor::FindPlayer(corpseTarget->GetOwnerGUID()))
+        // we have to use owner for some checks (aura preventing resurrection for example); in a chunk task only the
+        // map's lookup (MCL6: an owner beyond the reach is absent there, so its corpse is no target)
+        Map const* const corpseMap = corpseTarget->FindMap();
+        if (Player* owner = corpseMap && ChunkPass::TaskOn(*corpseMap)
+                                ? ObjectAccessor::GetPlayer(*corpseTarget, corpseTarget->GetOwnerGUID())
+                                : ObjectAccessor::FindPlayer(corpseTarget->GetOwnerGUID()))
             unitTarget = owner;
         // we're not interested in corpses without owner
         else

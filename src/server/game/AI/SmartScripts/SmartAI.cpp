@@ -133,7 +133,8 @@ void SmartAI::UpdateFollow(const uint32 diff)
         if (_followCheckTimer < diff)
         {
             bool shouldDespawn = false;
-            if (Player* player = ObjectAccessor::FindPlayer(mFollowGuid))
+            // On the creature's map only (MCL6: in a chunk task one beyond the reach is absent too, and so far away)
+            if (Player* player = ObjectAccessor::GetPlayer(*me, mFollowGuid))
             {
                 float checkDist = me->GetInstanceScript() ? SMART_ESCORT_MAX_PLAYER_DIST * 2 : SMART_ESCORT_MAX_PLAYER_DIST;
                 if (!me->IsWithinDistInMap(player, checkDist))

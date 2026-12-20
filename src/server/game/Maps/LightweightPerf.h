@@ -216,6 +216,10 @@ enum MapRow : std::size_t
     ChunkFarOfferSerial,
     // MC20, one call per chunked pass: total = such writes made inside a task (expected 0)
     ChunkFarWrite,
+    // MCL6, one call per chunked pass each: total = the fights across the reach refused or cut in the serial step,
+    // and a fight's writes made inside a task to a unit outside the task's widened area (expected 0)
+    ChunkFarFight,
+    ChunkFarFightWrite,
     // Pair counters per ReachCounter::Site (calls = lookups made while a subject updates, total = far ones)
     ReachRows,
     // Census per ReachCounter link family (calls = links seen, total = far ones, maximum = farthest far one in yd)

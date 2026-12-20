@@ -573,6 +573,143 @@ std::array<uint32, 2> ChunkPass::FarOfferTotals()
     return {farOfferTotals[0].load(std::memory_order_relaxed), farOfferTotals[1].load(std::memory_order_relaxed)};
 }
 
+namespace
+{
+// MCL6: the fights across the reach refused or cut in the serial step, and the fight writes made in a task to a unit
+// outside its widened area, every map
+std::array<std::atomic<uint32>, 2> farFightTotals{};
+// MCL6: with the reach counter on, the first ones a run meets are logged, then no more
+std::atomic<uint32> farFightLogged{0};
+constexpr uint32 FarFightLogLimit = 300;
+// MCL6's fixture (.debug reach seedlink fight): on, FarFight is false on this thread
+thread_local bool seedFarFight = false;
+
+// An end of a fight across the reach, for the log: what it is, where, how it moves or is held, whose it is
+std::string FightEnd(Unit const& unit, char const* area)
+{
+    SearchCell const cell = CellOf(unit);
+    Player const* const player = unit.ToPlayer();
+    Creature const* const creature = unit.ToCreature();
+    std::string line =
+        Acore::StringFormat("{} at ({:.0f}, {:.0f}) cell ({}, {}){}{}", unit.GetGUID().ToString(), unit.GetPositionX(),
+                            unit.GetPositionY(), cell.x, cell.y, area, unit.IsInCombat() ? " in combat" : "");
+    if (!unit.IsAlive())
+        line += " dead";
+    if (unit.GetTransport())
+        line += " on a transport";
+    if (unit.IsInFlight())
+        line += " in flight";
+    if (player && player->IsBeingTeleportedNear())
+        line += " near-teleporting";
+    if (player && player->IsBeingTeleportedFar())
+        line += " far-teleporting";
+    if (creature && creature->IsInEvadeMode())
+        line += " evading";
+    if (unit.IsPet() || unit.IsTotem() || unit.IsSummon())
+        line += unit.IsPet() ? " pet" : (unit.IsTotem() ? " totem" : " summon");
+    if (unit.GetOwnerGUID())
+        line += " owner " + unit.GetOwnerGUID().ToString();
+    if (unit.GetCharmerGUID())
+        line += " charmer " + unit.GetCharmerGUID().ToString();
+    return line;
+}
+
+// MCL6: the log of a fight across the reach (the reach counter's runs only, the first FarFightLogLimit)
+void LogFarFight(char const* what, char const* how, Unit const& unit, char const* unitArea, Unit const& other,
+                 char const* otherArea, ChunkPass::RunningTask const* task)
+{
+    if (!ReachCounter::Enabled() || farFightLogged.fetch_add(1, std::memory_order_relaxed) >= FarFightLogLimit)
+        return;
+
+    WorldObject const* const subject = ReachCounter::LookupSubject();
+    LOG_INFO("maps", "Map {} chunk far fight: {} ({}) {} yd apart, {} | {} | subject {} | {}", unit.GetMapId(), what,
+             how, static_cast<uint32>(unit.GetExactDist2d(&other)), FightEnd(unit, unitArea),
+             FightEnd(other, otherArea), subject ? subject->GetGUID().ToString() : std::string("none"),
+             task ? Acore::StringFormat("slot {} phase {}", task->slot, task->phase) : std::string("serial"));
+}
+}  // namespace
+
+char const* ChunkPass::FightArea(RunningTask const* task, Unit const& unit)
+{
+    if (!task)
+        return "";
+
+    SearchCell const cell = CellOf(unit);
+    return Grid::InWidened(cell.x, cell.y, task->chunk, task->pass._offset) ? " in the task's area"
+                                                                            : " outside the task's area";
+}
+
+bool ChunkPass::FarFight(Unit const& unit, Unit const& other)
+{
+    Map const* const map = unit.FindMap();
+    return map && map->GetChunksSwitch() && !seedFarFight && other.FindMap() == map && ReachCounter::Far(unit, other);
+}
+
+void ChunkPass::NoteFarFightRefused(Unit const& unit, Unit const& other, char const* how)
+{
+    Map const* const map = unit.FindMap();
+    RunningTask const* const task = map ? TaskOn(*map) : nullptr;
+    if (task)
+        ++task->pass._counts.farFight;
+    else if (map && map->_chunkPass)
+        ++map->_chunkPass->_counts.farFight;
+
+    farFightTotals[0].fetch_add(1, std::memory_order_relaxed);
+    LogFarFight("refused", how, unit, FightArea(task, unit), other, FightArea(task, other), task);
+}
+
+void ChunkPass::CutFarFightInTail(Unit const& unit, Unit const& other, char const* how)
+{
+    Map* const map = unit.FindMap();
+    if (!map || !map->_chunkPass)
+        return;
+
+    // Inside a task the unit waits in the tail's list; outside one (the head, the serial step) in the map's notes,
+    // which the tail's or the next head's drain takes. The cut ends all of its far links (ReachCounter::Census)
+    RunningTask const* const task = TaskOn(*map);
+    if (task)
+    {
+        Map::ListGuard const guard(*map);
+        task->pass._cutsTail.push_back(unit.GetGUID());
+        ++task->pass._counts.farFight;
+    }
+    else
+    {
+        map->_cellChanges.push_back(unit.GetGUID());
+        ++map->_chunkPass->_counts.farFight;
+    }
+
+    farFightTotals[0].fetch_add(1, std::memory_order_relaxed);
+    LogFarFight("cut in the serial step", how, unit, FightArea(task, unit), other, FightArea(task, other), task);
+}
+
+void ChunkPass::NoteFightWrite(Unit const& first, Unit const& second, char const* how)
+{
+    Map const* const map = first.FindMap();
+    RunningTask const* const task = map ? TaskOn(*map) : nullptr;
+    if (!task)
+        return;
+
+    SearchCell const firstCell = CellOf(first);
+    SearchCell const secondCell = CellOf(second);
+    bool const firstIn = Grid::InWidened(firstCell.x, firstCell.y, task->chunk, task->pass._offset);
+    bool const secondIn =
+        second.FindMap() != map || Grid::InWidened(secondCell.x, secondCell.y, task->chunk, task->pass._offset);
+    if (firstIn && secondIn)
+        return;
+
+    ++task->pass._counts.farFightWrite;
+    farFightTotals[1].fetch_add(1, std::memory_order_relaxed);
+    LogFarFight("written in a task", how, first, FightArea(task, first), second, FightArea(task, second), task);
+}
+
+std::array<uint32, 2> ChunkPass::FarFightTotals()
+{
+    return {farFightTotals[0].load(std::memory_order_relaxed), farFightTotals[1].load(std::memory_order_relaxed)};
+}
+
+void ChunkPass::SeedFarFight(bool on) { seedFarFight = on; }
+
 // MC29: declared where they are used alone (MapMgr.cpp, cs_debug.cpp), so ChunkPass.h stays as it is
 namespace ChunkCrossMap
 {
@@ -2324,6 +2461,12 @@ void ChunkPass::EndPass(Map const& map)
     LightweightPerf::Row farWrite;
     farWrite.Add(_counts.farWrite);
     LightweightPerf::MergeMapRows(mapId, LightweightPerf::ChunkFarWrite, &farWrite, 1);
+    // MCL6: the fights across the reach refused or cut in the serial step, and the fight writes a task made outside
+    // its widened area (expected 0)
+    std::array<LightweightPerf::Row, 2> farFights{};
+    farFights[0].Add(_counts.farFight);
+    farFights[1].Add(_counts.farFightWrite);
+    LightweightPerf::MergeMapRows(mapId, LightweightPerf::ChunkFarFight, farFights.data(), farFights.size());
 
     // MC15b: a burst's pass logs its tasks
     if (_burstLeft)
@@ -2406,12 +2549,13 @@ std::string ChunkPass::Status() const
     return Acore::StringFormat(
         " offset {},{} chosen {} changed {} score {} | passes {} slots {} | threads {} ran in slots {} tickets {} late "
         "{} helper tasks {}{} | chunks per phase {}/{}/{}/{} | slices {} serial {} real {} world {} | mismatches {} | "
-        "longest task {}",
+        "longest task {} | far fights {} written in a task {}",
         _offset.x, _offset.y, _offsetChoices, _offsetChanges, _offsetScore, _passes, _slots, _threads,
         ran.empty() ? "none" : ran, _counts.tickets, _counts.ticketsLate, static_cast<uint32>(_counts.helperTasks),
         _threads > 1 ? " (seeds wait for one thread)" : "", _counts.phaseChunks[0], _counts.phaseChunks[1],
         _counts.phaseChunks[2], _counts.phaseChunks[3], static_cast<uint32>(_counts.tasks), _counts.serial,
-        _counts.real, _counts.world, _mismatches, task);
+        _counts.real, _counts.world, _mismatches, task, farFightTotals[0].load(std::memory_order_relaxed),
+        farFightTotals[1].load(std::memory_order_relaxed));
 }
 
 void ChunkPass::TaskLines(uint32 mapId, std::vector<std::string>& lines) const

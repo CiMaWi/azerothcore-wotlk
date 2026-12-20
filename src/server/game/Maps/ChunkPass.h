@@ -339,6 +339,26 @@ public:
     // widened area (R6). Called by ReachCounter::Census with LinkAction::Cut
     static bool CutsInTask(WorldObject const& object);
 
+    // MCL6, fights across the reach (MC.4, MC17a): true when unit and other stand on one map whose pass runs chunked
+    // (MapUpdate.Chunks 1 or more) beyond the reach of each other (ReachCounter::Far). CombatManager starts no fight
+    // between such two (counted with the far fights) and acts on no reference between them
+    static bool FarFight(Unit const& unit, Unit const& other);
+    // MCL6, the bound for a reference across the reach that no cut ended: unit's far links are cut in the serial step,
+    // never from a task (inside one unit waits in the tail's list, outside one in the map's notes, drained in the tail
+    // or the next head). Both count far fights (count_chunk_far_fight); with the reach counter on the first ones are
+    // logged with both ends and the subject whose update met them ("chunk far fight:")
+    static void NoteFarFightRefused(Unit const& unit, Unit const& other, char const* how);
+    static void CutFarFightInTail(Unit const& unit, Unit const& other, char const* how);
+    // MCL6: a fight's write (a reference's start or end) made inside a task while one end stands outside the task's
+    // widened area, where another task may write it: counted (count_chunk_far_fight_write, expected 0) and logged
+    static void NoteFightWrite(Unit const& first, Unit const& second, char const* how);
+    // The far fights and such writes since the start, on every map, in this order
+    static std::array<uint32, 2> FarFightTotals();
+    // MCL6's fixture (.debug reach seedlink fight): while on, FarFight is false on this thread, so a far fight is made
+    static void SeedFarFight(bool on);
+    // For the far fight log: where unit stands from the task (in or outside its widened area; "" outside a task)
+    static char const* FightArea(RunningTask const* task, Unit const& unit);
+
     // Map::RemovePlayerFromMap: a player that leaves the map while the phases run (count_chunk_player_left)
     void NotePlayerLeft()
     {
@@ -493,6 +513,8 @@ private:
         TaskCount eventSerial;  // game events a task started or stopped, run in the serial step (MC23)
         TaskCount farOfferSerial;  // writes to a player out of the task, run in the serial step (MC20)
         TaskCount farWrite;        // writes to a player out of the task made in it (MC20, expected 0)
+        TaskCount farFight;        // fights across the reach refused or cut in the serial step (MCL6)
+        TaskCount farFightWrite;   // fight writes in a task to a unit outside its widened area (MCL6, expected 0)
     };
 
     // MC15a, the phase the tasks run in: its claims, its tasks in claim order, and what a helper needs to run one.
