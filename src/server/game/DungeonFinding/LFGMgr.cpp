@@ -606,7 +606,9 @@ namespace lfg
         LfgJoinResultData joinData;
         LfgGuidSet players;
         uint32 rDungeonId = 0;
-        bool isContinue = grp && grp->isLFGGroup() && GetState(gguid) != LFG_STATE_FINISHED_DUNGEON;
+        // A finder group that left its dungeon has none (LeaveLfg), so it joins afresh
+        bool isContinue =
+            grp && grp->isLFGGroup() && GetState(gguid) != LFG_STATE_FINISHED_DUNGEON && GetDungeon(gguid);
 
         if (grp && (grp->isBGGroup() || grp->isBFGroup()))
             return;
@@ -977,6 +979,25 @@ namespace lfg
             case LFG_STATE_BOOT:
                 if (guid != gguid) // Player
                     SetState(guid, LFG_STATE_NONE);
+                else if (state != LFG_STATE_BOOT)
+                {
+                    // A group that lives on after its dungeon is no longer in it once no member stands there: it
+                    // drops the dungeon, also from its saved row, so a later join is a new one
+                    uint32 const mapId = GetDungeonMapId(gguid);
+                    Group* group = sGroupMgr->GetGroupByGUID(gguid.GetCounter());
+                    bool inside = false;
+                    if (group && mapId)
+                        for (GroupReference* itr = group->GetFirstMember(); itr != nullptr; itr = itr->next())
+                            if (Player* member = itr->GetSource())
+                                if (member->GetMapId() == mapId)
+                                    inside = true;
+                    if (!inside)
+                    {
+                        SetState(gguid, LFG_STATE_NONE);
+                        SetDungeon(gguid, 0);
+                        _SaveToDB(gguid);
+                    }
+                }
                 break;
             case LFG_STATE_RAIDBROWSER:
                 LeaveRaidBrowser(guid);
@@ -1699,9 +1720,12 @@ namespace lfg
         if (proposal.leader && proposal.players.contains(proposal.leader))
             players.push_back(proposal.leader);
 
+        // A finder group that joins afresh (LeaveLfg dropped its dungeon) goes in whole like a new one; only a group
+        // that continues its dungeon keeps its members where they are
+        bool const continues = !proposal.isNew && GetDungeon(proposal.group);
         for (auto const& [guid, player] : proposal.players)
         {
-            if (proposal.isNew || GetGroup(guid) != proposal.group)
+            if (!continues || GetGroup(guid) != proposal.group)
                 playersToTeleport.insert(guid);
 
             if (guid == proposal.leader)
