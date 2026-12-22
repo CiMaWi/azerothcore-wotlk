@@ -813,7 +813,7 @@ class spell_midsummer_ribbon_pole : public AuraScript
             }
 
             // Achievement
-            if ((time(nullptr) - GetApplyTime()) > 60 && target->IsPlayer())
+            if ((GameTime::GetGameTime().count() - GetApplyTime()) > 60 && target->IsPlayer())
                 target->ToPlayer()->UpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_BE_SPELL_TARGET, 58934, 0, target);
         }
     }

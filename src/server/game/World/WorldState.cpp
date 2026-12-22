@@ -382,7 +382,7 @@ void WorldState::Update(uint32 diff)
                         StartNewCityAttackIfTime(SI_TIMER_STORMWIND, zone.second.zoneId);
                 }
 
-                TimePoint now = std::chrono::steady_clock::now();
+                TimePoint now = Acore::Time::SteadyNow();
                 for (auto& zone : m_siData.m_activeInvasions)
                     HandleActiveZone(GetTimerIdForZone(zone.second.zoneId), zone.second.zoneId, zone.second.remainingNecropoli, now);
             }
@@ -1116,7 +1116,7 @@ std::string WorldState::GetScourgeInvasionPrintout()
     output += formatRemaining(SI_REMAINING_EASTERN_PLAGUELANDS, "Eastern Plaguelands");
 
     output += "Zone Timers (time until next event):\n";
-    TimePoint now = std::chrono::steady_clock::now();
+    TimePoint now = Acore::Time::SteadyNow();
     auto formatTimer = [this](SITimers timerId, char const* name, TimePoint now)
     {
         TimePoint tp = m_siData.m_timers[timerId];
@@ -1660,7 +1660,7 @@ void WorldState::StartZoneEvent(SIZoneIds eventId)
 
 void WorldState::StartNewInvasionIfTime(uint32 attackTimeVar, uint32 zoneId)
 {
-    TimePoint now = std::chrono::steady_clock::now();
+    TimePoint now = Acore::Time::SteadyNow();
 
     // Not yet time
     if (now < sWorldState->GetSITimer(SITimers(attackTimeVar)))
@@ -1671,7 +1671,7 @@ void WorldState::StartNewInvasionIfTime(uint32 attackTimeVar, uint32 zoneId)
 
 void WorldState::StartNewCityAttackIfTime(uint32 attackTimeVar, uint32 zoneId)
 {
-    TimePoint now = std::chrono::steady_clock::now();
+    TimePoint now = Acore::Time::SteadyNow();
 
     // Not yet time
     if (now < sWorldState->GetSITimer(SITimers(attackTimeVar)))
