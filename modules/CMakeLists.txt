@@ -359,11 +359,17 @@ set_target_properties(modules
     FOLDER
       "modules")
 
-# Generate precompiled header
-# if (USE_SCRIPTPCH)
-#   list(APPEND ALL_SCRIPT_PROJECTS modules ${DYNAMIC_SCRIPT_MODULE_PROJECTS})
-#   add_cxx_pch("${ALL_SCRIPT_PROJECTS}" ${PRIVATE_PCH_HEADER})
-# endif()
+# Generate precompiled header. It is force-included, so a source can miss an include and still compile: build once with
+# NOPCH=1 before a module's change goes upstream.
+if (USE_SCRIPTPCH)
+  list(APPEND ALL_SCRIPT_PROJECTS modules ${DYNAMIC_SCRIPT_MODULE_PROJECTS})
+  add_cxx_pch("${ALL_SCRIPT_PROJECTS}" ${PRIVATE_PCH_HEADER})
+  # These name a type of their own like one of mod-playerbots' (Event, BotState)
+  set_source_files_properties(
+    ${CMAKE_CURRENT_SOURCE_DIR}/mod-dungeon-clear/src/Lab/DcLabOracles.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/mod-ollama-chat/src/mod-ollama-chat_governor.cpp
+    PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+endif()
 
 # Remove all shared libraries in the installl directory which
 # are contained in the static library already.
