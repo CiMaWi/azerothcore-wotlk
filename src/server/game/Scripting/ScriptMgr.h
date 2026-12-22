@@ -490,6 +490,7 @@ public: /* PlayerScript */
     void OnPlayerBeforeTrainSpell(Player* player, Creature* trainer, uint32 spellId, int32 cost);
     void OnPlayerAfterWorldport(Player* player, uint32 oldMapId);
     void OnPlayerBeforeSwapItem(Player* player, Item* srcItem, Item* dstItem, uint16 src, uint16 dst);
+    void OnPlayerGetQuestMinLevel(Player const* player, Quest const* quest, uint32& minLevel);
 
     // Anti cheat
     void AnticheatSetCanFlybyServer(Player* player, bool apply);

@@ -72,6 +72,8 @@ namespace Movement
         // the rest of a way ordered by pieces (MoveSplineInit::Launch): launched where this piece ends
         // (Unit::UpdateSplineMovement); a new spline, a stop and an interrupt drop it
         std::unique_ptr<MoveSplineInitArgs> rest;
+        // A vehicle exit the passenger asked for: the client plays the seat's voluntary exit animations
+        bool            VehicleExitVoluntary;
 
         void init_spline(MoveSplineInitArgs const& args);
 
