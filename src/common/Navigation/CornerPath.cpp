@@ -1165,6 +1165,13 @@ Memory& Kept()
 // stop one step past 100,000 nodes; only tools search on.
 constexpr std::size_t KEPT_NODES = 120000;
 
+// Search::Straight: a line that passes the end of an edge or doorway this near (yards on the map) is left to the
+// search. So far may a place lie outside its polygon, and so far apart may two tiles hold one corner; at the maps' far
+// coordinates a float step is 0.001 yd, so a corner that near is on either side of the line by rounding alone.
+constexpr double LINE_MARGIN = 0.01;
+// Search::Straight: a line through more polygons than this is left to the search.
+constexpr std::size_t LINE_POLYGONS = 512;
+
 class Search : private Memory
 {
 public:
@@ -1252,6 +1259,146 @@ public:
     {
         nearest = _apartEnd;
         return _apart;
+    }
+
+    // A way that is one straight line, answered without a search: no way is shorter than the line, and one without an
+    // entry into water, or with the one that every way from a dry start to a goal in water makes, is no dearer. It
+    // walks from the start's polygon through the doorway the line crosses to the next, as the search reads both, up to
+    // the goal's polygon, and writes what Trace would. False, and nothing is known: wherever another row could hold
+    // the line too (it passes the end of an edge or doorway, two floors lie behind one place of an edge), where it
+    // makes another entry, where Run would not answer FOUND, and where a polygon lies against the order of the row.
+    // It leaves nothing behind that Run reads but the tiles' rims.
+    bool Straight(Place const& start, Place const& goal, Answer& answer)
+    {
+        View view;
+        View there;
+        bool const counted =
+            _settings.waterRule != WaterRule::AT_MOST || _settings.waterEntriesCounted <= MOST_ENTRIES_COUNTED;
+        if (!_settings.filter || !counted || !Good(start, view, true) || !Good(goal, there, false))
+            return false;
+
+        Vec const from = Into(view, MapOf(start.pos));
+        Vec const to = Into(there, MapOf(goal.pos));
+        Vec const d = to - from;
+        double const length = Length(d);
+        std::size_t const entries = !view.wet && there.wet ? 1 : 0;
+        double const water = WaterCost(_settings, entries, there.wet);
+        if (_settings.maxCost > 0.0 && length + water > _settings.maxCost)
+            return false;
+
+        // 1: the line passes between a and b; -1: it passes beside them; 0: too near one of them to say
+        double const margin = LINE_MARGIN * length;
+        auto const passes = [&](Vec a, Vec b)
+        {
+            double const sa = Cross(d, a - from);
+            double const sb = Cross(d, b - from);
+            if (std::fabs(sa) <= margin || std::fabs(sb) <= margin)
+                return 0;
+            return (sa > 0.0) != (sb > 0.0) ? 1 : -1;
+        };
+
+        Vec const first = MapOf(start.pos);
+        Vec const last = MapOf(goal.pos);
+        answer.polys.push_back(start.ref);
+        double part = -1.0;  // how much of the line lies before the last doorway
+        while (view.ref != goal.ref)
+        {
+            int edge = -1;
+            for (int i = 0; i < view.count; ++i)
+            {
+                Vec const a = view.v[i];
+                Vec const b = view.v[(i + 1) % view.count];
+                if (Cross(b - a, d) <= 0.0)
+                    continue;  // the line does not leave through it
+                int const how = passes(a, b);
+                if (how == 0 || (how > 0 && edge >= 0))
+                    return false;
+                if (how > 0)
+                    edge = i;
+            }
+            if (edge < 0)
+                return false;
+
+            Vec const side = view.v[(edge + 1) % view.count] - view.v[edge];
+            double const at = Cross(view.v[edge] - from, side) / Cross(d, side);
+            // The doorways come one after the other and none behind the goal; so the walk ends too
+            if (at <= part || at > 1.0 || answer.polys.size() >= LINE_POLYGONS)
+                return false;
+            part = at;
+
+            dtPolyRef next = 0;
+            dtMeshTile const* nextTile = nullptr;
+            dtPoly const* nextPoly = nullptr;
+            Door through;
+            for (unsigned int l = view.poly->firstLink; l != DT_NULL_LINK; l = view.tile->links[l].next)
+            {
+                dtLink const& link = view.tile->links[l];
+                if (link.edge != edge || link.ref == next)
+                    continue;
+                dtMeshTile const* tile = nullptr;
+                dtPoly const* poly = nullptr;
+                _mesh.getTileAndPolyByRefUnsafe(link.ref, &tile, &poly);
+                if (poly->getType() == DT_POLYTYPE_OFFMESH_CONNECTION ||
+                    !_settings.filter->passFilter(link.ref, tile, poly))
+                    continue;
+                Door door;
+                door.a = EndOf(view.ref, view.tile, view.poly, edge);
+                door.b = EndOf(view.ref, view.tile, view.poly, (edge + 1) % view.count);
+                if (link.side != 0xff)
+                {
+                    if (!BorderDoor(link, tile, poly, door))
+                        continue;
+                    int const how = passes(door.a.at, door.b.at);
+                    if (how == 0)
+                        return false;
+                    if (how < 0)
+                        continue;
+                }
+                if (next)
+                    return false;  // two floors behind one place of the edge
+                next = link.ref;
+                nextTile = tile;
+                nextPoly = poly;
+                through = door;
+            }
+            if (!next)
+                return false;
+
+            if (!view.wet && Wet(nextPoly))
+            {
+                // A start at the shore itself: the search places the entry in the start
+                if (answer.waterEntries.size() >= entries || at * length <= LINE_MARGIN)
+                    return false;
+
+                // on the line between the answer's points, as Trace places it
+                Vec const line = last - first;
+                double const sq = Dot(line, line);
+                Vec const met = Meet(first, last, through.a.at, through.b.at);
+                double const share = sq > 0.0 ? std::clamp(Dot(met - first, line) / sq, 0.0, 1.0) : 0.0;
+                Vec const place = Along(first, last, share);
+                WaterEntry entry;
+                entry.pos[0] = static_cast<float>(place.x);
+                entry.pos[1] = static_cast<float>(start.pos[1] + (goal.pos[1] - start.pos[1]) * share);
+                entry.pos[2] = static_cast<float>(place.z);
+                entry.from = view.ref;
+                entry.into = next;
+                answer.waterEntries.push_back(entry);
+            }
+            Fill(view, next, nextTile, nextPoly);
+            answer.polys.push_back(next);
+        }
+
+        answer.points.resize(2);
+        PathPoint& end = answer.points.back();
+        std::copy(start.pos, start.pos + 3, answer.points.front().pos);
+        std::copy(goal.pos, goal.pos + 3, end.pos);
+        end.kind = PointKind::END;
+        end.firstPoly = static_cast<std::uint32_t>(answer.polys.size() - 1);
+        answer.mapLength = Dist(first, last);
+        answer.cost = answer.mapLength + water;
+        answer.end = 0;
+        answer.status = Status::FOUND;
+        return true;
     }
 
     // To the cheapest of the ends. With `estimate` the open list is ordered towards the nearest of them; else outward.
@@ -3599,6 +3746,11 @@ Answer FindPath(dtNavMesh const& mesh, Settings const& settings, Place const& st
                 Pieces const* pieces, Rims const* rims)
 {
     Search search(mesh, settings, rims);
+    // Most ways of the game are straight. The counters of such an answer stay 0: no search ran
+    Answer line;
+    if (search.Straight(start, goal, line))
+        return line;
+
     return search.Run(start, &goal, 1, true, pieces);
 }
 
