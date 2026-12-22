@@ -97,8 +97,8 @@ public:
         int64 const elapsed = GameTime::GetGameTime().count() - sGameEventMgr->GetCalendarState().Start;
         Acore::EventCalendar::Phase const& next = Acore::EventCalendar::Next(*phase,
             sWorld->getIntConfig(CONFIG_MAX_PLAYER_LEVEL));
-        handler->PSendSysMessage("calendar phase={} elapsed_s={} ends_after_s={} length_s={} events={} next={}", phase->Id,
-            elapsed, Acore::EventCalendar::NeededSeconds(*phase), phase->Minutes * MINUTE,
+        handler->PSendSysMessage("calendar phase={} elapsed_s={} ends_after_s={} length_s={} events={} next={}",
+            phase->Id, elapsed, Acore::EventCalendar::NeededSeconds(*phase), phase->Minutes * MINUTE,
             events.empty() ? "none" : events, next.Id);
         handler->PSendSysMessage("Now: {}. Next, at a server start: {}.", phase->Name, next.Name);
         return true;
@@ -118,8 +118,8 @@ public:
         }
 
         sGameEventMgr->SetNextCalendarState(phaseId, elapsedMinutes.value_or(0) * MINUTE);
-        handler->PSendSysMessage("calendar next start phase={} elapsed_min={} ({})", phaseId, elapsedMinutes.value_or(0),
-            phase->Name);
+        handler->PSendSysMessage("calendar next start phase={} elapsed_min={} ({})", phaseId,
+            elapsedMinutes.value_or(0), phase->Name);
         return true;
     }
 

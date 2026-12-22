@@ -115,6 +115,12 @@ namespace Acore::WorldDay
         return std::uint32_t(std::clamp<std::int64_t>(tenth, MinCheckIntervalMs, RealCheckIntervalMs));
     }
 
+    // A holiday quest's reward mail that promises the next day comes one world day later; any other wait is kept.
+    inline std::uint32_t HolidayMailDelay(std::uint32_t delay, std::int64_t daySeconds)
+    {
+        return delay == RealDaySeconds ? std::uint32_t(daySeconds) : delay;
+    }
+
     // Instance lockouts. The real period is today's: the map's reset time times Rate.InstanceResetTime, at least one
     // day (the same float expression, so the value is identical).
     inline std::uint32_t RealInstancePeriod(std::uint32_t resetTime, float rate)

@@ -22,7 +22,6 @@
 #include "GameObjectScript.h"
 #include "GossipDef.h"
 #include "GridNotifiers.h"
-#include "Group.h"
 #include "LFGMgr.h"
 #include "PassiveAI.h"
 #include "ScriptedCreature.h"
@@ -1051,9 +1050,7 @@ struct boss_headless_horseman : public ScriptedAI
         for (std::list<Creature*>::iterator itr = unitList.begin(); itr != unitList.end(); ++itr)
             (*itr)->ToCreature()->DespawnOrUnsummon(500ms);
 
-        Map::PlayerList const& players = me->GetMap()->GetPlayers();
-        if (!players.IsEmpty() && players.begin()->GetSource() && players.begin()->GetSource()->GetGroup())
-            sLFGMgr->FinishDungeon(players.begin()->GetSource()->GetGroup()->GetGUID(), lfg::LFG_DUNGEON_HEADLESS_HORSEMAN, me->FindMap());
+        sLFGMgr->FinishSeasonalDungeon(lfg::LFG_DUNGEON_HEADLESS_HORSEMAN, me->GetMap());
 
         if (InstanceScript* instance = me->GetInstanceScript())
             instance->SetData(DATA_HORSEMAN_EVENT, DONE);
@@ -1451,14 +1448,13 @@ struct boss_headless_horseman_pumpkin : public ScriptedAI
     }
 };
 
-// The Headless Horseman can only be summoned through the Dungeon Finder
+// The Headless Horseman can be summoned by a group of his level, from the Dungeon Finder or not
 static bool CanSeeHorsemanSummoner(Player const* player)
 {
     if (player->IsGameMaster())
         return true;
 
-    Group const* group = player->GetGroup();
-    return group && sLFGMgr->GetDungeon(group->GetGUID()) == lfg::LFG_DUNGEON_HEADLESS_HORSEMAN;
+    return sLFGMgr->CanMeetSeasonalBoss(player, lfg::LFG_DUNGEON_HEADLESS_HORSEMAN);
 }
 
 class go_loosely_turned_soil : public GameObjectScript
