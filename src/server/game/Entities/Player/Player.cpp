@@ -6752,12 +6752,23 @@ void Player::DuelComplete(DuelCompleteType type)
         duel->Initiator->RemoveGameObject(obj, true);
     }
 
+    // A debuff that needs an enemy target and is on its own caster was reflected in the duel
+    auto const isDuelAura = [this](AuraApplication const* application, Player const* rival)
+    {
+        Aura const* aura = application->GetBase();
+        if (application->IsPositive() || aura->GetApplyTime() < duel->StartTime)
+            return false;
+
+        return aura->GetCasterGUID() == rival->GetGUID() ||
+            (aura->GetCasterGUID() == application->GetTarget()->GetGUID() &&
+            (aura->GetSpellInfo()->GetExplicitTargetMask() & TARGET_FLAG_UNIT_ENEMY));
+    };
+
     /* remove auras */
     AuraApplicationMap& itsAuras = opponent->GetAppliedAuras();
     for (AuraApplicationMap::iterator i = itsAuras.begin(); i != itsAuras.end();)
     {
-        Aura const* aura = i->second->GetBase();
-        if (!i->second->IsPositive() && aura->GetCasterGUID() == GetGUID() && aura->GetApplyTime() >= duel->StartTime)
+        if (isDuelAura(i->second, this))
         {
             opponent->RemoveAura(i);
         }
@@ -6770,8 +6781,7 @@ void Player::DuelComplete(DuelCompleteType type)
     AuraApplicationMap& myAuras = GetAppliedAuras();
     for (AuraApplicationMap::iterator i = myAuras.begin(); i != myAuras.end();)
     {
-        Aura const* aura = i->second->GetBase();
-        if (!i->second->IsPositive() && aura->GetCasterGUID() == opponent->GetGUID() && aura->GetApplyTime() >= duel->StartTime)
+        if (isDuelAura(i->second, opponent))
             RemoveAura(i);
         else
             ++i;
