@@ -8240,23 +8240,24 @@ void ObjectMgr::LoadPetNumber()
 
 std::string ObjectMgr::GeneratePetNameLocale(uint32 entry, LocaleConstant locale)
 {
-    std::vector<std::string>& list0 = _petHalfLocaleName0[std::make_pair(entry, locale)];
-    std::vector<std::string>& list1 = _petHalfLocaleName1[std::make_pair(entry, locale)];
+    // Looked up, never inserted: map threads and chunk tasks name their pets at the same time
+    auto const list0 = _petHalfLocaleName0.find(std::make_pair(entry, locale));
+    auto const list1 = _petHalfLocaleName1.find(std::make_pair(entry, locale));
 
-    if (list0.empty() || list1.empty())
-    {
-       return GeneratePetName(entry);
-    }
+    if (list0 == _petHalfLocaleName0.end() || list1 == _petHalfLocaleName1.end() || list0->second.empty() ||
+        list1->second.empty())
+        return GeneratePetName(entry);
 
-    return *(list0.begin() + urand(0, list0.size() - 1)) + *(list1.begin() + urand(0, list1.size() - 1));
+    return list0->second[urand(0, list0->second.size() - 1)] + list1->second[urand(0, list1->second.size() - 1)];
 }
 
 std::string ObjectMgr::GeneratePetName(uint32 entry)
 {
-    std::vector<std::string>& list0 = _petHalfName0[entry];
-    std::vector<std::string>& list1 = _petHalfName1[entry];
+    // As GeneratePetNameLocale: no insert
+    auto const list0 = _petHalfName0.find(entry);
+    auto const list1 = _petHalfName1.find(entry);
 
-    if (list0.empty() || list1.empty())
+    if (list0 == _petHalfName0.end() || list1 == _petHalfName1.end() || list0->second.empty() || list1->second.empty())
     {
         CreatureTemplate const* cinfo = GetCreatureTemplate(entry);
         char const* petname = GetPetName(cinfo->family, sWorld->GetDefaultDbcLocale());
@@ -8266,7 +8267,7 @@ std::string ObjectMgr::GeneratePetName(uint32 entry)
         return std::string(petname);
     }
 
-    return *(list0.begin() + urand(0, list0.size() - 1)) + *(list1.begin() + urand(0, list1.size() - 1));
+    return list0->second[urand(0, list0->second.size() - 1)] + list1->second[urand(0, list1->second.size() - 1)];
 }
 
 uint32 ObjectMgr::GeneratePetNumber()
