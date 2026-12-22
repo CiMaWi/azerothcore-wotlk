@@ -4606,7 +4606,7 @@ void CheckKeptMemory()
     Settings few = settings;
     few.maxNodes = 5000;
     Settings tooLong = settings;
-    tooLong.maxCost = 300.0;
+    tooLong.maxCost = 466.0;  // the way costs 467: cut in the middle of the search
     Settings halving = settings;
     halving.waterRule = WaterRule::HALVING;
     Settings many = settings;
