@@ -4747,14 +4747,17 @@ class spell_silithyst : public AuraScript
     void OnRemove(AuraEffect const* /*aurEff*/, AuraEffectHandleModes /*mode*/)
     {
         Player* player = GetTarget()->ToPlayer();
-        // A logout saves the aura with its load
-        if (!player || !player->FindMap() || player->GetSession()->PlayerLogout())
+        if (!player || !player->FindMap())
+            return;
+
+        // A logout saves the aura with its load, unless the aura ends with the map: then the logout ends it first
+        if (player->GetSession()->PlayerLogout() && !(GetSpellInfo()->AuraInterruptFlags & AURA_INTERRUPT_FLAG_CHANGE_MAP))
             return;
 
         // At the own depot the load was handed in (OutdoorPvPSI::HandleAreaTrigger); anywhere else it falls to the ground,
         // whatever ended the aura. The map summons it, so that it belongs to nobody
         AreaTrigger const* depot = sObjectMgr->GetAreaTrigger(player->GetTeamId() == TEAM_ALLIANCE ? AREATRIGGER_SILITHYST_DEPOT_A : AREATRIGGER_SILITHYST_DEPOT_H);
-        if (depot && player->GetMapId() == depot->map && player->GetDistance(depot->x, depot->y, depot->z) <= DEPOT_MARGIN + depot->radius)
+        if (!depot || player->GetMapId() != depot->map || player->GetDistance(depot->x, depot->y, depot->z) <= DEPOT_MARGIN + depot->radius)
             return;
 
         player->GetMap()->SummonGameObject(GO_SILITHYST_MOUND, player->GetPosition(), 0.0f, 0.0f, 0.0f, 0.0f, MOUND_SECONDS);
