@@ -110,7 +110,10 @@ bool TransactionTask::Execute()
             // Make sure only 1 async thread retries a transaction so they don't keep dead-locking each other
             std::lock_guard<std::mutex> lock(_deadlockLock);
 
-            for (Milliseconds loopDuration{}, startMSTime = GetTimeMS(); loopDuration <= DEADLOCK_MAX_RETRY_TIME_MS; loopDuration = GetMSTimeDiffToNow(startMSTime))
+            // Real time, not the server's clock: that one stands still while the world thread waits for this query
+            TimePoint const start = std::chrono::steady_clock::now();
+            for (Milliseconds loopDuration{}; loopDuration <= DEADLOCK_MAX_RETRY_TIME_MS;
+                loopDuration = std::chrono::duration_cast<Milliseconds>(std::chrono::steady_clock::now() - start))
             {
                 if (!TryExecute())
                     return true;
@@ -157,7 +160,10 @@ bool TransactionWithResultTask::Execute()
             // Make sure only 1 async thread retries a transaction so they don't keep dead-locking each other
             std::lock_guard<std::mutex> lock(_deadlockLock);
 
-            for (Milliseconds loopDuration{}, startMSTime = GetTimeMS(); loopDuration <= DEADLOCK_MAX_RETRY_TIME_MS; loopDuration = GetMSTimeDiffToNow(startMSTime))
+            // Real time, not the server's clock: that one stands still while the world thread waits for this query
+            TimePoint const start = std::chrono::steady_clock::now();
+            for (Milliseconds loopDuration{}; loopDuration <= DEADLOCK_MAX_RETRY_TIME_MS;
+                loopDuration = std::chrono::duration_cast<Milliseconds>(std::chrono::steady_clock::now() - start))
             {
                 if (!TryExecute())
                 {
