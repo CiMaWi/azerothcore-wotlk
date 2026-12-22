@@ -16,6 +16,9 @@
  */
 
 #include "ObjectVisibilityContainer.h"
+#include "ChunkPass.h"
+#include "Corpse.h"
+#include "Map.h"
 #include "Object.h"
 #include "Player.h"
 
@@ -25,7 +28,39 @@
 * the most important and mainly used map is 'VisibleWorldObjectsMap'
 * which is only accessible for player objects. The 'VisiblePlayersMap'
 * map is simply for managing the references so we can use direct pointers.
+*
+* Inside a chunk task (map-chunks) the two ends of a link can lie in different tasks' areas: an object visible in its
+* whole zone is seen from any distance. The own end changes at once, the other end's map only where the running task
+* may write it, else in the pass's serial step: other tasks change or walk that map meanwhile.
 */
+
+namespace
+{
+// Whether an object that a queued change names is still there. The serial step itself deletes a corpse that turns to
+// bones, which keep its guid, so the address is compared; every other object outlives the pass
+bool OutlivesQueue(Map* map, WorldObject const* object, ObjectGuid const& guid)
+{
+    return !guid.IsCorpse() || map->GetCorpse(guid) == object;
+}
+
+// Changes the map of a link's other end: now, or in the serial step when it lies outside the running task's area
+template <typename Change>
+void ChangeOtherEnd(WorldObject* other, Change change)
+{
+    if (ChunkPass::CutsInTask(*other))
+    {
+        change();
+        return;
+    }
+
+    Map* const map = other->GetMap();
+    map->RunSerial([map, other, guid = other->GetGUID(), change = std::move(change)]()
+    {
+        if (OutlivesQueue(map, other, guid))
+            change();
+    });
+}
+}  // namespace
 
 ObjectVisibilityContainer::ObjectVisibilityContainer(WorldObject* selfObject) :
     _selfObject(selfObject)
@@ -47,12 +82,12 @@ void ObjectVisibilityContainer::InitForPlayer()
 void ObjectVisibilityContainer::CleanVisibilityReferences()
 {
     for (auto const& kvPair : _visiblePlayersMap)
-        kvPair.second->GetObjectVisibilityContainer().DirectRemoveVisibilityReference(_selfObject->GetGUID());
+        RemoveFromPlayer(kvPair.second);
 
     if (_visibleWorldObjectsMap)
     {
         for (auto const& kvPair : *_visibleWorldObjectsMap)
-            kvPair.second->GetObjectVisibilityContainer().DirectRemoveVisiblePlayerReference(_selfObject->GetGUID());
+            RemoveFromWorldObject(kvPair.second);
 
         (*_visibleWorldObjectsMap).clear();
     }
@@ -75,7 +110,27 @@ void ObjectVisibilityContainer::LinkWorldObjectVisibility(WorldObject* worldObje
         return;
 
     (*_visibleWorldObjectsMap).insert(std::make_pair(worldObject->GetGUID(), worldObject));
-    worldObject->GetObjectVisibilityContainer().DirectInsertVisiblePlayerReference(_selfObject->ToPlayer());
+
+    Player* const player = _selfObject->ToPlayer();
+    if (ChunkPass::CutsInTask(*worldObject))
+    {
+        worldObject->GetObjectVisibilityContainer().DirectInsertVisiblePlayerReference(player);
+        return;
+    }
+
+    Map* const map = worldObject->GetMap();
+    map->RunSerial([map, player, worldObject, guid = worldObject->GetGUID()]()
+    {
+        // The player left the world since: its removal follows in the queue. The object did: its own cleaning did not
+        // know this player yet
+        if (!player->IsInWorld())
+            return;
+
+        if (OutlivesQueue(map, worldObject, guid) && worldObject->IsInWorld())
+            worldObject->GetObjectVisibilityContainer().DirectInsertVisiblePlayerReference(player);
+        else
+            player->GetObjectVisibilityContainer().DirectRemoveVisibilityReference(guid);
+    });
 }
 
 void ObjectVisibilityContainer::UnlinkWorldObjectVisibility(WorldObject* worldObject)
@@ -84,21 +139,33 @@ void ObjectVisibilityContainer::UnlinkWorldObjectVisibility(WorldObject* worldOb
     if (!_visibleWorldObjectsMap)
         return;
 
-    worldObject->GetObjectVisibilityContainer().DirectRemoveVisiblePlayerReference(_selfObject->GetGUID());
+    RemoveFromWorldObject(worldObject);
     (*_visibleWorldObjectsMap).erase(worldObject->GetGUID());
 }
 
 VisibleWorldObjectsMap::iterator ObjectVisibilityContainer::UnlinkVisibilityFromPlayer(WorldObject* worldObject, VisibleWorldObjectsMap::iterator itr)
 {
     ASSERT(_visibleWorldObjectsMap); // Ensure we aren't for some reason calling this as a non-player object
-    worldObject->GetObjectVisibilityContainer().DirectRemoveVisiblePlayerReference(_selfObject->GetGUID());
+    RemoveFromWorldObject(worldObject);
     return (*_visibleWorldObjectsMap).erase(itr);
 }
 
 VisiblePlayersMap::iterator ObjectVisibilityContainer::UnlinkVisibilityFromWorldObject(Player* player, VisiblePlayersMap::iterator itr)
 {
-    player->GetObjectVisibilityContainer().DirectRemoveVisibilityReference(_selfObject->GetGUID());
+    RemoveFromPlayer(player);
     return _visiblePlayersMap.erase(itr);
+}
+
+void ObjectVisibilityContainer::RemoveFromPlayer(Player* player) const
+{
+    ChangeOtherEnd(player, [player, guid = _selfObject->GetGUID()]()
+        { player->GetObjectVisibilityContainer().DirectRemoveVisibilityReference(guid); });
+}
+
+void ObjectVisibilityContainer::RemoveFromWorldObject(WorldObject* worldObject) const
+{
+    ChangeOtherEnd(worldObject, [worldObject, guid = _selfObject->GetGUID()]()
+        { worldObject->GetObjectVisibilityContainer().DirectRemoveVisiblePlayerReference(guid); });
 }
 
 void ObjectVisibilityContainer::DirectRemoveVisibilityReference(ObjectGuid guid)
