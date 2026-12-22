@@ -499,10 +499,17 @@ bool Map::AddToMap(T* obj, bool checkTransport)
     //obj->SetMap(this);
     obj->AddToWorld();
 
-    if (checkTransport)
-        if (!(obj->IsGameObject() && obj->ToGameObject()->IsTransport())) // dont add transport to transport ;d
-            if (Transport* transport = GetTransportForPos(obj->GetPhaseMask(), obj->GetPositionX(), obj->GetPositionY(), obj->GetPositionZ(), obj))
-                transport->AddPassenger(obj, true);
+    // Searches the cells around the spawn, so it waits with the link
+    auto board = [this, obj, checkTransport]()
+    {
+        if (checkTransport)
+            if (!(obj->IsGameObject() && obj->ToGameObject()->IsTransport())) // dont add transport to transport ;d
+                if (Transport* transport = GetTransportForPos(obj->GetPhaseMask(), obj->GetPositionX(), obj->GetPositionY(), obj->GetPositionZ(), obj))
+                    transport->AddPassenger(obj, true);
+    };
+
+    if (!linkInTail)
+        board();
 
     InitializeObject(obj);
 
@@ -513,7 +520,7 @@ bool Map::AddToMap(T* obj, bool checkTransport)
     }
 
     // Removed from the map before the tail, it is dropped (ChunkPass::CancelSpawn)
-    auto link = [this, obj, cell]()
+    auto link = [this, obj, cell, board]()
     {
         // Linked once, in the cell of its position now: a move before the tail kept its cell or queued a move-list
         // entry, relinked in L5
@@ -526,6 +533,7 @@ bool Map::AddToMap(T* obj, bool checkTransport)
         AddToGrid(obj, linkCell);
         if (obj->IsInWorld())
         {
+            board();
             ShowOnCreate(obj);
             return;
         }
