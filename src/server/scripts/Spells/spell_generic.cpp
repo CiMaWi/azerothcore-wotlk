@@ -26,6 +26,7 @@
 #include "GameTime.h"
 #include "GridNotifiers.h"
 #include "Group.h"
+#include "ObjectMgr.h"
 #include "Pet.h"
 #include "ReputationMgr.h"
 #include "SkillDiscovery.h"
@@ -4722,10 +4723,21 @@ class spell_contagion_of_rot : public AuraScript
     }
 };
 
+// The mound and the depots of OutdoorPvPSI.h
+enum SilithystData
+{
+    GO_SILITHYST_MOUND            = 181597,
+    AREATRIGGER_SILITHYST_DEPOT_A = 4162,
+    AREATRIGGER_SILITHYST_DEPOT_H = 4168,
+};
+
 // 29519 - Silithyst
 class spell_silithyst : public AuraScript
 {
     PrepareAuraScript(spell_silithyst);
+
+    static constexpr float DEPOT_MARGIN = 5.0f;
+    static constexpr uint32 MOUND_SECONDS = 10 * MINUTE;
 
     void OnApply(AuraEffect const* /*aurEff*/, AuraEffectHandleModes /*mode*/)
     {
@@ -4734,10 +4746,18 @@ class spell_silithyst : public AuraScript
 
     void OnRemove(AuraEffect const* /*aurEff*/, AuraEffectHandleModes /*mode*/)
     {
-        if (GetCaster()->IsMounted())
-        {
-            GetCaster()->SummonGameObject(181597, GetCaster()->GetPositionX(), GetCaster()->GetPositionY(), GetCaster()->GetPositionZ(), 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 10 * IN_MILLISECONDS * MINUTE);
-        }
+        Player* player = GetTarget()->ToPlayer();
+        // A logout saves the aura with its load
+        if (!player || !player->FindMap() || player->GetSession()->PlayerLogout())
+            return;
+
+        // At the own depot the load was handed in (OutdoorPvPSI::HandleAreaTrigger); anywhere else it falls to the ground,
+        // whatever ended the aura. The map summons it, so that it belongs to nobody
+        AreaTrigger const* depot = sObjectMgr->GetAreaTrigger(player->GetTeamId() == TEAM_ALLIANCE ? AREATRIGGER_SILITHYST_DEPOT_A : AREATRIGGER_SILITHYST_DEPOT_H);
+        if (depot && player->GetMapId() == depot->map && player->GetDistance(depot->x, depot->y, depot->z) <= DEPOT_MARGIN + depot->radius)
+            return;
+
+        player->GetMap()->SummonGameObject(GO_SILITHYST_MOUND, player->GetPosition(), 0.0f, 0.0f, 0.0f, 0.0f, MOUND_SECONDS);
     }
 
     void Register() override
