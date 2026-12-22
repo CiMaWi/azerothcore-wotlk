@@ -27,6 +27,7 @@
 #include "SharedDefines.h"
 #include "StraightStep.h"
 #include <G3D/Vector3.h>
+#include <chrono>
 #include <vector>
 
 class Map;
@@ -182,9 +183,37 @@ class PathGenerator
         static bool FindVesselRandomPoint(dtNavMeshQuery const* navMeshQuery, dtQueryFilterExt const& filter, G3D::Vector3 const& offset, float radius,
                                           G3D::Vector3& point, float (*random)() = nullptr);
 
-        // Called, when set, with the time of each CalculatePath in microseconds, on the caller's thread. A module's
-        // performance monitor sets it once at load, before the map threads run; unset, the cost is a null test.
-        static void (*CalculatePathTimeHook)(uint32 microseconds);
+        // Why a CalculatePath or CalculateRegionPath ran no corner search (PathCall::noSearch)
+        enum class NoSearch : uint8
+        {
+            NONE,  // a corner search ran
+            NO_TABLES,
+            IGNORED,  // the unit is told to ignore the mesh
+            NO_TILE,
+            OVER_RANGE,  // a bounded caller's range (SearchBound.h)
+            OFF_FLOOR,   // no place for the start or the end
+            VESSEL,      // a vessel's deck's own search
+            RAY,         // SetUseRaycast
+            TRANSPORT,   // CalculateRegionPath aboard a transport
+            COUNT
+        };
+        // What one CalculatePath or CalculateRegionPath cost. Its parts and its search's time
+        // (CornerSearch::nanoseconds) sum to the whole, but for the hooks' own work; a call without a search has
+        // no parts.
+        struct PathCall
+        {
+            WorldObject const* source = nullptr;  // the unit asked for (valid during the hook's call)
+            bool bot = false;
+            Acore::CornerPath::Caller caller = Acore::CornerPath::Caller::Other;
+            NoSearch noSearch = NoSearch::NONE;
+            uint32 corners = 0;      // a found way's corner points (2: a straight line); 0: no way
+            uint64 nanoseconds = 0;  // the whole call
+            uint64 placesNs = 0;     // from the call's start to the search: filter, floor, places
+            uint64 heightsNs = 0;    // from the search to the call's end: points, heights, slope
+        };
+        // Called, when set, after each CalculatePath and CalculateRegionPath, on the caller's thread. A module's
+        // performance monitor sets it once at load, before the map threads run; unset, no clock is read.
+        static void (*CalculatePathTimeHook)(PathCall const& call);
 
         // The corner search (pathing PA115a, PA115d1, PA.23). Every unit on a map whose mesh has its tables (a unit
         // of the corner search: creature, pet, player, bot) gets its world path from one Acore::CornerPath::FindPath
@@ -234,6 +263,7 @@ class PathGenerator
             uint32 waterEntries = 0;
             uint64 nodes = 0;         // search nodes made
             uint32 microseconds = 0;  // the search alone; 0 while CornerSearchHook is unset
+            uint64 nanoseconds = 0;   // the same time, unrounded
             float mapYards = 0.0f;    // the way's length on the map
             float cost = 0.0f;        // mapYards and the water entries' price
             bool region = false;      // CalculateRegionPath's search (Acore::CornerPath::FindRegion)
@@ -413,6 +443,10 @@ class PathGenerator
         bool _cornerBot = false;                          // the unit is a bot: the steep start, never the line
         bool _vesselAnswer = false;                       // the last CalculatePath was a vessel's deck's
         CornerSearch _cornerSearch;                       // the last CalculatePath's (GetCornerSearch)
+        // the running call's cost and clocks, used only while CalculatePathTimeHook is set
+        PathCall _call;
+        std::chrono::steady_clock::time_point _callBegan;
+        std::chrono::steady_clock::time_point _heightsBegan;  // unset: no search
         float _lengthLimit = 0.0f;                        // SetPathLengthLimit's yards; 0: none
         float _costLimit = 0.0f;                          // SetPathCostLimit's cost; 0: none
         Acore::CornerPath::Caller _caller = Acore::CornerPath::Caller::Other;  // SetCaller's

@@ -40,7 +40,7 @@
 #include <cmath>
 #include <vector>
 
-void (*PathGenerator::CalculatePathTimeHook)(uint32 microseconds) = nullptr;
+void (*PathGenerator::CalculatePathTimeHook)(PathGenerator::PathCall const& call) = nullptr;
 void (*PathGenerator::CornerSearchHook)(PathGenerator::CornerSearch const& search) = nullptr;
 
 // The map's pieces table is built for the floor that CreateFilter gives a bot
@@ -54,31 +54,48 @@ static constexpr int RAY_MAX_POLYS = 256;
 // Blades Edge Arena Ropes normalization
 namespace
 {
-    // Times one CalculatePath for PathGenerator::CalculatePathTimeHook; without a hook it reads no clock
+    // Times one call for PathGenerator::CalculatePathTimeHook; without a hook it reads no clock
     class CalculatePathTimer
     {
     public:
-        explicit CalculatePathTimer(void (*hook)(uint32)) : _hook(hook)
+        CalculatePathTimer(void (*hook)(PathGenerator::PathCall const&), PathGenerator::PathCall& call,
+                           std::chrono::steady_clock::time_point& began,
+                           std::chrono::steady_clock::time_point& heightsBegan)
+            : _hook(hook), _call(call), _began(began), _heightsBegan(heightsBegan)
         {
-            if (_hook)
-                _start = std::chrono::steady_clock::now();
+            if (!_hook)
+                return;
+
+            _heightsBegan = {};
+            _began = std::chrono::steady_clock::now();
         }
 
         ~CalculatePathTimer()
         {
-            if (_hook)
-            {
-                auto const elapsed = std::chrono::steady_clock::now() - _start;
-                _hook(uint32(std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count()));
-            }
+            if (!_hook)
+                return;
+
+            auto const ended = std::chrono::steady_clock::now();
+            _call.nanoseconds = Nanoseconds(ended - _began);
+            if (_heightsBegan != std::chrono::steady_clock::time_point{})
+                _call.heightsNs = Nanoseconds(ended - _heightsBegan);
+
+            _hook(_call);
         }
 
         CalculatePathTimer(CalculatePathTimer const&) = delete;
         CalculatePathTimer& operator=(CalculatePathTimer const&) = delete;
 
+        static uint64 Nanoseconds(std::chrono::steady_clock::duration elapsed)
+        {
+            return uint64(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
+        }
+
     private:
-        void (*_hook)(uint32);
-        std::chrono::steady_clock::time_point _start;
+        void (*_hook)(PathGenerator::PathCall const&);
+        PathGenerator::PathCall& _call;
+        std::chrono::steady_clock::time_point& _began;
+        std::chrono::steady_clock::time_point& _heightsBegan;
     };
 
     constexpr float BLADE_EDGE_ROPE_SNAP_DIST = 1.5f;
@@ -218,7 +235,8 @@ bool PathGenerator::CalculatePath(float x, float y, float z, float destX, float 
     if (!Acore::IsValidMapCoord(destX, destY, destZ) || !Acore::IsValidMapCoord(x, y, z))
         return false;
 
-    CalculatePathTimer const timer(CalculatePathTimeHook);
+    _call = PathCall{_source, _cornerBot, _caller};
+    CalculatePathTimer const timer(CalculatePathTimeHook, _call, _callBegan, _heightsBegan);
     METRIC_DETAILED_EVENT("mmap_events", "CalculatePath", "");
 
     G3D::Vector3 dest(destX, destY, destZ);
@@ -254,6 +272,7 @@ bool PathGenerator::CalculatePath(float x, float y, float z, float destX, float 
     if (CalculateVesselPath(start, dest))
     {
         _vesselAnswer = true;
+        _call.noSearch = NoSearch::VESSEL;
         return true;
     }
 
@@ -264,6 +283,8 @@ bool PathGenerator::CalculatePath(float x, float y, float z, float destX, float 
     if (!_navMesh || !_navMeshQuery || !_cornerTables ||
         (_sourceUnit && _sourceUnit->HasUnitState(UNIT_STATE_IGNORE_PATHFINDING)))
     {
+        _call.noSearch =
+            !_navMesh || !_navMeshQuery || !_cornerTables ? NoSearch::NO_TABLES : NoSearch::IGNORED;
         BuildShortcut();
         _type = PathType(PATHFIND_NORMAL | PATHFIND_NOT_USING_PATH);
         return true;
@@ -272,6 +293,7 @@ bool PathGenerator::CalculatePath(float x, float y, float z, float destX, float 
     bool const destTile = HaveTile(dest);
     if (!startTile || !destTile)
     {
+        _call.noSearch = NoSearch::NO_TILE;
         // A unit of the corner search holds its map's whole mesh: a point outside every tile has no floor, so there is
         // no way (pathing PA115b; DP.17: a line the mesh does not carry is no answer) unless the floor does not bind
         // the unit (AnswerNoCornerWay). The ray keeps its line.
@@ -290,6 +312,7 @@ bool PathGenerator::CalculatePath(float x, float y, float z, float destX, float 
     // way within its bound (BuildCornerPath), built here as AnswerNoCornerWay would give a stated place its line
     if (rule.refused)
     {
+        _call.noSearch = NoSearch::OVER_RANGE;
         BuildShortcut();
         _type = PathType(PATHFIND_NOPATH | PATHFIND_SHORT);
         _searchStatus = DT_FAILURE | DT_BUFFER_TOO_SMALL;
@@ -313,7 +336,10 @@ bool PathGenerator::CalculatePath(float x, float y, float z, float destX, float 
     // Every unit's world path is one search that turns only at corners (pathing PA115a, PA115d1). A question to the
     // surface (raycast) stays Detour's.
     if (_useRaycast)
+    {
+        _call.noSearch = NoSearch::RAY;
         BuildRayPath(start, dest);
+    }
     else
         BuildCornerPath(start, dest);
 
@@ -385,7 +411,8 @@ bool PathGenerator::CalculateRegionPath(float x, float y, float z, PathRegion co
     if (!Acore::IsValidMapCoord(centre.x, centre.y, centre.z) || !Acore::IsValidMapCoord(x, y, z))
         return false;
 
-    CalculatePathTimer const timer(CalculatePathTimeHook);
+    _call = PathCall{_source, _cornerBot, _caller};
+    CalculatePathTimer const timer(CalculatePathTimeHook, _call, _callBegan, _heightsBegan);
     METRIC_DETAILED_EVENT("mmap_events", "CalculateRegionPath", "");
 
     SetEndPosition(centre);
@@ -409,6 +436,7 @@ bool PathGenerator::CalculateRegionPath(float x, float y, float z, PathRegion co
     // aboard a transport there is no world floor under the unit to search from
     if (_source->GetTransport())
     {
+        _call.noSearch = NoSearch::TRANSPORT;
         BuildShortcut();
         _type = PATHFIND_NOPATH;
         return true;
@@ -417,6 +445,8 @@ bool PathGenerator::CalculateRegionPath(float x, float y, float z, PathRegion co
     Unit const* unit = _source->ToUnit();
     if (!_navMesh || !_navMeshQuery || !_cornerTables || (unit && unit->HasUnitState(UNIT_STATE_IGNORE_PATHFINDING)))
     {
+        _call.noSearch =
+            !_navMesh || !_navMeshQuery || !_cornerTables ? NoSearch::NO_TABLES : NoSearch::IGNORED;
         // the line to the region's point nearest the start, as CalculatePath's line to its end
         float const dx = x - centre.x;
         float const dy = y - centre.y;
@@ -441,6 +471,7 @@ bool PathGenerator::CalculateRegionPath(float x, float y, float z, PathRegion co
     bool const centreTile = HaveTile(centre);
     if (!startTile || !centreTile)
     {
+        _call.noSearch = NoSearch::NO_TILE;
         AnswerNoCornerWay(startTile, centreTile, KeepsLineOffFloor(start, centre));
         return true;
     }
@@ -1317,6 +1348,7 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
 
         if (line || !haveStart || !haveEnd)
         {
+            _call.noSearch = NoSearch::OFF_FLOOR;
             AnswerNoCornerWay(haveStart, haveEnd, line);
             return;
         }
@@ -1342,8 +1374,9 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
         settings.maxCost = _ruleBound;
 
     void (*const hook)(CornerSearch const&) = CornerSearchHook;
+    bool const timed = hook || CalculatePathTimeHook;
     std::chrono::steady_clock::time_point began;
-    if (hook)
+    if (timed)
         began = std::chrono::steady_clock::now();
 
     CP::Answer const answer =
@@ -1361,11 +1394,16 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
     _cornerSearch.mapYards = float(answer.mapLength);
     _cornerSearch.cost = float(answer.cost);
     _cornerSearch.endFloor = answer.points.empty() ? 0.0f : answer.points.back().pos[1] + island.rise;
-    if (hook)
+    if (timed)
     {
         auto const elapsed = std::chrono::steady_clock::now() - began;
         _cornerSearch.microseconds = uint32(std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count());
-        hook(_cornerSearch);
+        _cornerSearch.nanoseconds = CalculatePathTimer::Nanoseconds(elapsed);
+        _call.placesNs = CalculatePathTimer::Nanoseconds(began - _callBegan);
+        if (hook)
+            hook(_cornerSearch);
+
+        _heightsBegan = std::chrono::steady_clock::now();
     }
 
     // A search cut at CORNER_PATH_MAX_NODES is told for every unit kind, bots too (pathing PA.42 item 1), with the
@@ -1441,6 +1479,7 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
     }
 
     _searchStatus = DT_SUCCESS;
+    _call.corners = uint32(answer.points.size());
 
     // The points: the unit's place, the way's turns and its end, and between two of them a point every
     // SMOOTH_PATH_STEP_SIZE on the map (callers count on that step). Heights are the mesh's along each straight piece

@@ -61,6 +61,7 @@ void PointMovementGenerator<T>::DoInitialize(T* unit)
     else if (_generatePath || _cornerPath)
     {
         PathGenerator path(unit);
+        path.SetCaller(Acore::CornerPath::Caller::PointOrder);
         bool result = path.CalculatePath(i_x, i_y, i_z, _forceDestination);
         if (result && path.IsCornerSearch())
         {
@@ -152,6 +153,7 @@ void PointMovementGenerator<T>::OrderToPoint(T* unit, Movement::MoveSplineInit& 
     }
 
     PathGenerator path(unit);
+    path.SetCaller(Acore::CornerPath::Caller::PointOrder);
     bool const result = path.IsCornerUnit() && path.CalculatePath(i_x, i_y, i_z, _forceDestination);
     if (!path.IsCornerSearch())
     {
