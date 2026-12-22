@@ -17,6 +17,7 @@
 
 #include "ObjectVisibilityContainer.h"
 #include "ChunkPass.h"
+#include "Corpse.h"
 #include "Map.h"
 #include "Object.h"
 #include "Player.h"
@@ -35,15 +36,29 @@
 
 namespace
 {
-// Changes the map of a link's other end: now, or in the serial step when it lies outside the running task's area.
-// Both ends outlive the pass, so what is queued may hold pointers
+// Whether an object that a queued change names is still there. The serial step itself deletes a corpse that turns to
+// bones, which keep its guid, so the address is compared; every other object outlives the pass
+bool OutlivesQueue(Map* map, WorldObject const* object, ObjectGuid const& guid)
+{
+    return !guid.IsCorpse() || map->GetCorpse(guid) == object;
+}
+
+// Changes the map of a link's other end: now, or in the serial step when it lies outside the running task's area
 template <typename Change>
-void ChangeOtherEnd(WorldObject* other, Change&& change)
+void ChangeOtherEnd(WorldObject* other, Change change)
 {
     if (ChunkPass::CutsInTask(*other))
+    {
         change();
-    else
-        other->GetMap()->RunSerial(std::forward<Change>(change));
+        return;
+    }
+
+    Map* const map = other->GetMap();
+    map->RunSerial([map, other, guid = other->GetGUID(), change = std::move(change)]()
+    {
+        if (OutlivesQueue(map, other, guid))
+            change();
+    });
 }
 }  // namespace
 
@@ -103,17 +118,18 @@ void ObjectVisibilityContainer::LinkWorldObjectVisibility(WorldObject* worldObje
         return;
     }
 
-    worldObject->GetMap()->RunSerial([player, worldObject]()
+    Map* const map = worldObject->GetMap();
+    map->RunSerial([map, player, worldObject, guid = worldObject->GetGUID()]()
     {
         // The player left the world since: its removal follows in the queue. The object did: its own cleaning did not
         // know this player yet
         if (!player->IsInWorld())
             return;
 
-        if (worldObject->IsInWorld())
+        if (OutlivesQueue(map, worldObject, guid) && worldObject->IsInWorld())
             worldObject->GetObjectVisibilityContainer().DirectInsertVisiblePlayerReference(player);
         else
-            player->GetObjectVisibilityContainer().DirectRemoveVisibilityReference(worldObject->GetGUID());
+            player->GetObjectVisibilityContainer().DirectRemoveVisibilityReference(guid);
     });
 }
 
