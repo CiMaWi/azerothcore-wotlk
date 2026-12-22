@@ -3478,6 +3478,9 @@ void Map::ForceCreatureRespawn(ObjectGuid::LowType spawnId)
 {
     time_t now = GameTime::GetGameTime().count();
     SaveCreatureRespawnTime(spawnId, now);
+
+    // Scripts and SmartAI force respawns inside chunk tasks
+    ListGuard const guard(*this);
     _forcedCreatureRespawns.insert(spawnId);
 }
 
