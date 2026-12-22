@@ -32,6 +32,9 @@
 * Inside a chunk task (map-chunks) the two ends of a link can lie in different tasks' areas: an object visible in its
 * whole zone is seen from any distance. The own end changes at once, the other end's map only where the running task
 * may write it, else in the pass's serial step: other tasks change or walk that map meanwhile.
+* A later phase or the serial slice can change the same link directly before that step runs, so a queued change is not
+* replayed: it brings the other end in line with what the own end holds by then. Else one end would keep a pointer
+* that the other's cleaning does not know.
 */
 
 namespace
@@ -43,22 +46,12 @@ bool OutlivesQueue(Map* map, WorldObject const* object, ObjectGuid const& guid)
     return !guid.IsCorpse() || map->GetCorpse(guid) == object;
 }
 
-// Changes the map of a link's other end: now, or in the serial step when it lies outside the running task's area
-template <typename Change>
-void ChangeOtherEnd(WorldObject* other, Change change)
+// Whether the player's map of what it sees holds this very object. The object is compared, not read
+bool Sees(Player* player, WorldObject const* object, ObjectGuid const& guid)
 {
-    if (ChunkPass::CutsInTask(*other))
-    {
-        change();
-        return;
-    }
-
-    Map* const map = other->GetMap();
-    map->RunSerial([map, other, guid = other->GetGUID(), change = std::move(change)]()
-    {
-        if (OutlivesQueue(map, other, guid))
-            change();
-    });
+    VisibleWorldObjectsMap const* const seen = player->GetObjectVisibilityContainer().GetVisibleWorldObjectsMap();
+    auto const itr = seen->find(guid);
+    return itr != seen->end() && itr->second == object;
 }
 }  // namespace
 
@@ -121,9 +114,9 @@ void ObjectVisibilityContainer::LinkWorldObjectVisibility(WorldObject* worldObje
     Map* const map = worldObject->GetMap();
     map->RunSerial([map, player, worldObject, guid = worldObject->GetGUID()]()
     {
-        // The player left the world since: its removal follows in the queue. The object did: its own cleaning did not
+        // The player left the world or lost sight of the object since. The object left it: its own cleaning did not
         // know this player yet
-        if (!player->IsInWorld())
+        if (!player->IsInWorld() || !Sees(player, worldObject, guid))
             return;
 
         if (OutlivesQueue(map, worldObject, guid) && worldObject->IsInWorld())
@@ -158,14 +151,42 @@ VisiblePlayersMap::iterator ObjectVisibilityContainer::UnlinkVisibilityFromWorld
 
 void ObjectVisibilityContainer::RemoveFromPlayer(Player* player) const
 {
-    ChangeOtherEnd(player, [player, guid = _selfObject->GetGUID()]()
-        { player->GetObjectVisibilityContainer().DirectRemoveVisibilityReference(guid); });
+    if (ChunkPass::CutsInTask(*player))
+    {
+        player->GetObjectVisibilityContainer().DirectRemoveVisibilityReference(_selfObject->GetGUID());
+        return;
+    }
+
+    Map* const map = player->GetMap();
+    map->RunSerial([map, player, self = _selfObject, guid = _selfObject->GetGUID()]()
+    {
+        if (!Sees(player, self, guid))
+            return;
+
+        // Linked again since: both ends hold it
+        if (OutlivesQueue(map, self, guid) &&
+            self->GetObjectVisibilityContainer().GetVisiblePlayersMap().contains(player->GetGUID()))
+            return;
+
+        player->GetObjectVisibilityContainer().DirectRemoveVisibilityReference(guid);
+    });
 }
 
 void ObjectVisibilityContainer::RemoveFromWorldObject(WorldObject* worldObject) const
 {
-    ChangeOtherEnd(worldObject, [worldObject, guid = _selfObject->GetGUID()]()
-        { worldObject->GetObjectVisibilityContainer().DirectRemoveVisiblePlayerReference(guid); });
+    if (ChunkPass::CutsInTask(*worldObject))
+    {
+        worldObject->GetObjectVisibilityContainer().DirectRemoveVisiblePlayerReference(_selfObject->GetGUID());
+        return;
+    }
+
+    Map* const map = worldObject->GetMap();
+    map->RunSerial([map, player = _selfObject->ToPlayer(), worldObject, guid = worldObject->GetGUID()]()
+    {
+        // Seen again since: both ends hold it, or its own queued insert follows
+        if (OutlivesQueue(map, worldObject, guid) && !Sees(player, worldObject, guid))
+            worldObject->GetObjectVisibilityContainer().DirectRemoveVisiblePlayerReference(player->GetGUID());
+    });
 }
 
 void ObjectVisibilityContainer::DirectRemoveVisibilityReference(ObjectGuid guid)
