@@ -36,6 +36,7 @@
 #include "UpdateData.h"
 #include "UpdateMask.h"
 #include "ObjectVisibilityContainer.h"
+#include <atomic>
 #include <memory>
 #include <set>
 #include <sstream>
@@ -453,29 +454,30 @@ protected:
 private:
     void SetMapUpdateListOffset(std::size_t const offset)
     {
-        ASSERT(_mapUpdateState == Updating, "Attempted to set update list offset when object is not in map update list");
+        ASSERT(GetUpdateState() == Updating, "Attempted to set update list offset when object is not in map update list");
         _mapUpdateListOffset = offset;
     }
 
     size_t GetMapUpdateListOffset() const
     {
-        ASSERT(_mapUpdateState == Updating, "Attempted to get update list offset when object is not in map update list");
+        ASSERT(GetUpdateState() == Updating, "Attempted to get update list offset when object is not in map update list");
         return _mapUpdateListOffset;
     }
 
     void SetUpdateState(UpdateState state)
     {
-        _mapUpdateState = state;
+        _mapUpdateState.store(state, std::memory_order_relaxed);
     }
 
     UpdateState GetUpdateState() const
     {
-        return _mapUpdateState;
+        return _mapUpdateState.load(std::memory_order_relaxed);
     }
 
 private:
     std::size_t _mapUpdateListOffset;
-    UpdateState _mapUpdateState;
+    // Written under the map's list lock or in its serial steps; read by any chunk task without it
+    std::atomic<UpdateState> _mapUpdateState;
     // The map time an unseen creature has not been given yet, because it updates at most once per
     // MapUpdate.UnseenCreatureInterval. Kept only while the object is on the map's update list
     uint32 _pendingUpdateDiff = 0;
