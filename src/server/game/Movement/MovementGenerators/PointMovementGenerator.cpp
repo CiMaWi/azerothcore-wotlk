@@ -23,7 +23,9 @@
 #include "ObjectAccessor.h"
 #include "Player.h"
 #include "World.h"
+#include <cmath>
 #include <limits>
+#include <utility>
 
 //----- Point Movement Generator
 template<class T>
@@ -33,8 +35,14 @@ void PointMovementGenerator<T>::DoInitialize(T* unit)
     _hasBeenStalled = false;
     _pauseTime.reset();
 
+    // A handed way is walked now or never: a unit that starts later may stand elsewhere, and searches then
+    bool const handed = std::exchange(_handedWay, false) && !m_precomputedPath.empty();
+
     if (unit->HasUnitState(UNIT_STATE_NOT_MOVE) || unit->IsMovementPreventedByCasting())
     {
+        if (handed)
+            m_precomputedPath.clear();
+
         // the next line is to ensure that a new spline is created in DoUpdate() once the unit is no longer rooted/stunned
         /// @todo: rename this flag to something more appropriate since it is set to true even without speed change now.
         i_recalculateSpeed = true;
@@ -56,11 +64,23 @@ void PointMovementGenerator<T>::DoInitialize(T* unit)
     if (_reverseOrientation)
         init.SetOrientationInversed();
 
-    if (m_precomputedPath.size() > 2 && !_cornerPath) // pussywizard: for charge
+    if (handed)
+    {
+        // StopMoving above has moved a walking unit up to its spline's place
+        if (AtWayStart(unit))
+            _cornerPath = true;
+        else
+            m_precomputedPath.clear();
+    }
+
+    if (handed && _cornerPath)
+        OrderPrecomputedPath(init);
+    else if (m_precomputedPath.size() > 2 && !_cornerPath) // pussywizard: for charge
         init.MovebyPath(m_precomputedPath);
     else if (_generatePath || _cornerPath)
     {
         PathGenerator path(unit);
+        path.SetCaller(Acore::CornerPath::Caller::PointOrder);
         bool result = path.CalculatePath(i_x, i_y, i_z, _forceDestination);
         if (result && path.IsCornerSearch())
         {
@@ -121,6 +141,15 @@ void PointMovementGenerator<T>::DoInitialize(T* unit)
     init.Launch();
 }
 
+// Whether the unit stands at m_precomputedPath's first point. That point lies on the ground lookup's height, which may
+// differ a little from the unit's own.
+template<class T>
+bool PointMovementGenerator<T>::AtWayStart(T const* unit) const
+{
+    G3D::Vector3 const& start = m_precomputedPath.front();
+    return unit->GetExactDist2dSq(start.x, start.y) < 0.01f && std::fabs(unit->GetPositionZ() - start.z) < 1.0f;
+}
+
 // m_precomputedPath to the spline: all of it, or for a unit of the corner search the piece one move packet carries
 template<class T>
 void PointMovementGenerator<T>::OrderPrecomputedPath(Movement::MoveSplineInit& init)
@@ -152,6 +181,7 @@ void PointMovementGenerator<T>::OrderToPoint(T* unit, Movement::MoveSplineInit& 
     }
 
     PathGenerator path(unit);
+    path.SetCaller(Acore::CornerPath::Caller::PointOrder);
     bool const result = path.IsCornerUnit() && path.CalculatePath(i_x, i_y, i_z, _forceDestination);
     if (!path.IsCornerSearch())
     {

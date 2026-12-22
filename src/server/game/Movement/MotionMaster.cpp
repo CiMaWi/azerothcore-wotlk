@@ -501,6 +501,27 @@ void MotionMaster::MovePoint(uint32 id, float x, float y, float z, ForcedMovemen
     }
 }
 
+/**
+ * @brief The unit will walk a way of the corner search to its end. Doesn't work with UNIT_FLAG_DISABLE_MOVE
+ */
+void MotionMaster::MoveCornerWay(uint32 id, PathGenerator const& path, ForcedMovement forcedMovement)
+{
+    if (_owner->HasUnitFlag(UNIT_FLAG_DISABLE_MOVE))
+        return;
+
+    Movement::PointsArray const& way = path.GetPath();
+    if (!path.IsCornerSearch() || (path.GetPathType() & PATHFIND_NOPATH) || way.size() < 2)
+        return;
+
+    G3D::Vector3 const& end = way.back();
+    if (_owner->IsPlayer())
+        Mutate(new PointMovementGenerator<Player>(id, end.x, end.y, end.z, forcedMovement, 0.0f, 0.0f, &way, true,
+            false, std::nullopt, ObjectGuid::Empty, false, true), MOTION_SLOT_ACTIVE);
+    else
+        Mutate(new PointMovementGenerator<Creature>(id, end.x, end.y, end.z, forcedMovement, 0.0f, 0.0f, &way, true,
+            false, std::nullopt, ObjectGuid::Empty, false, true), MOTION_SLOT_ACTIVE);
+}
+
 void MotionMaster::MoveSplinePath(Movement::PointsArray* path, ForcedMovement forcedMovement)
 {
     // Xinef: do not allow to move with UNIT_FLAG_DISABLE_MOVE
