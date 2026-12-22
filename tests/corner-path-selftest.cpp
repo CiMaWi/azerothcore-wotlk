@@ -24,6 +24,8 @@
 //   7. a fold (a border edge linked to two floors that lie over each other) with the way worked out by hand, and
 //      a field of real size (3600 cells, open and with pillars and ponds, as one tile and as 64) with a bound on the
 //      nodes the search makes for each question, so that its work cannot grow back unseen.
+//   8. searches of every size in turn on one thread and on four, against the same question on a new thread: the memory
+//      a thread keeps between its searches changes no answer.
 // Run by the hub's tools/selftests.js (tests/selftests.json), which asks for 10,000 random meshes.
 //
 // Arguments: --seed N (the seed of the random meshes; it is printed), --meshes N (how many), --mesh K (only random
@@ -4559,6 +4561,176 @@ LargeMesh MakeLarge()
     return made;
 }
 
+// The first field in which two answers differ, all but Counters::bytes (the memory held is the thread's own). Empty:
+// the same answer to the bit.
+std::string Difference(Answer const& a, Answer const& b)
+{
+    if (a.status != b.status)
+        return std::string("status ") + Name(a.status) + " and " + Name(b.status);
+    if (a.end != b.end || a.cost != b.cost || a.mapLength != b.mapLength || a.endPrice != b.endPrice)
+        return "end, cost, length or the end's price";
+    if (a.counters.nodesMade != b.counters.nodesMade || a.counters.polysTouched != b.counters.polysTouched)
+        return "nodes " + std::to_string(a.counters.nodesMade) + " and " + std::to_string(b.counters.nodesMade) +
+               ", polygons " + std::to_string(a.counters.polysTouched) + " and " +
+               std::to_string(b.counters.polysTouched);
+    auto const samePos = [](float const* l, float const* r) { return std::equal(l, l + 3, r); };
+    if (!std::equal(a.points.begin(), a.points.end(), b.points.begin(), b.points.end(),
+                    [&](PathPoint const& l, PathPoint const& r)
+                    {
+                        return samePos(l.pos, r.pos) && l.kind == r.kind && l.vertexPoly == r.vertexPoly &&
+                               l.vertexIndex == r.vertexIndex && l.firstPoly == r.firstPoly;
+                    }))
+        return "points";
+    if (a.polys != b.polys)
+        return "polygons of the way";
+    if (!std::equal(
+            a.waterEntries.begin(), a.waterEntries.end(), b.waterEntries.begin(), b.waterEntries.end(),
+            [&](WaterEntry const& l, WaterEntry const& r)
+            { return samePos(l.pos, r.pos) && l.segment == r.segment && l.from == r.from && l.into == r.into; }))
+        return "entries into water";
+    return "";
+}
+
+// A long, a short, a cut and a region search and the forms between them, in turn on one thread and on four at once:
+// each answers as it does on a thread that has searched nothing before.
+void CheckKeptMemory()
+{
+    FieldMesh const field = MakeField(512, 12);
+    Check(field.mesh != nullptr, "kept memory: the field is built");
+    if (!field.mesh)
+        return;
+    dtNavMesh const& mesh = *field.mesh->nav;
+    Settings settings;
+    settings.filter = &FilterOf(FilterKind::BOTS);
+    settings.maxNodes = 100000;
+    Settings few = settings;
+    few.maxNodes = 5000;
+    Settings tooLong = settings;
+    tooLong.maxCost = 300.0;
+    Settings halving = settings;
+    halving.waterRule = WaterRule::HALVING;
+    Settings many = settings;
+    many.maxNodes = 150000;  // more than a thread keeps the memory of
+    many.waterRule = WaterRule::AT_MOST;
+    many.waterEntriesCounted = 30;
+    Pieces const pieces = BuildPieces(mesh, *settings.filter);
+    Rims const rims = BuildRims(mesh);
+
+    auto const around = [](Place const& place, double least, double greatest)
+    {
+        Region region;
+        std::copy(place.pos, place.pos + 3, region.centre);
+        region.least = least;
+        region.greatest = greatest;
+        region.below = 2.0;
+        region.above = 2.0;
+        return region;
+    };
+    Region const disc = around(field.to, 0.0, 3.0);
+    auto const ring = [&](Place const& place, std::vector<double> const& taken)
+    {
+        Region region = around(place, 3.0, 3.0);
+        for (double degrees : taken)
+        {
+            Region::Occupant one;
+            double const turn = degrees * 3.14159265 / 180;
+            one.pos[0] = static_cast<float>(region.centre[0] + 3.0 * std::cos(turn));
+            one.pos[1] = region.centre[1];
+            one.pos[2] = static_cast<float>(region.centre[2] + 3.0 * std::sin(turn));
+            one.apart = 1.5;
+            region.occupants.push_back(one);
+        }
+        region.heightPrice = 5.0;
+        return region;
+    };
+    Region const cut = ring(field.to, {210.0, 225.0, 240.0});
+    Region const cutElsewhere = ring(field.spots.back(), {150.0, 180.0, 200.0, 290.0});
+    Region listed = disc;
+    listed.points = {field.to};
+    Region const isle = around(field.isle, 0.0, 1.0);
+    Place const nearby = field.spots.front();
+
+    struct Question
+    {
+        std::string name;
+        std::function<Answer()> ask;
+        Status want;
+    };
+    std::vector<Question> const questions = {
+        {"long", [&]() { return FindPath(mesh, settings, field.from, field.to, &pieces, &rims); }, Status::FOUND},
+        {"short", [&]() { return FindPath(mesh, settings, field.from, nearby, &pieces, &rims); }, Status::FOUND},
+        {"cut by the nodes", [&]() { return FindPath(mesh, few, field.from, field.to); }, Status::LIMIT},
+        {"region", [&]() { return FindRegion(mesh, settings, field.from, disc, &pieces, &rims); }, Status::FOUND},
+        {"cut by the cost", [&]() { return FindPath(mesh, tooLong, field.from, field.to); }, Status::TOO_LONG},
+        {"region with occupants", [&]() { return FindRegion(mesh, settings, field.from, cut, &pieces, &rims); },
+         Status::FOUND},
+        // two searches alive at once: the second goes to the start's piece's point nearest the island
+        {"region apart from the start", [&]() { return FindRegion(mesh, settings, field.from, isle, &pieces, &rims); },
+         Status::SHORT},
+        {"region with occupants elsewhere",
+         [&]() { return FindRegion(mesh, settings, field.from, cutElsewhere, &pieces, &rims); }, Status::FOUND},
+        {"several prices", [&]() { return FindPath(mesh, halving, field.from, field.to, &pieces, &rims); },
+         Status::FOUND},
+        {"region with listed ends", [&]() { return FindRegion(mesh, settings, field.from, listed, &pieces, &rims); },
+         Status::FOUND},
+        {"more nodes than are kept", [&]() { return FindNearest(mesh, many, field.from, {field.isle}); },
+         Status::LIMIT},
+    };
+
+    std::vector<Answer> fresh(questions.size());
+    for (std::size_t i = 0; i < questions.size(); ++i)
+    {
+        std::thread([&, i]() { fresh[i] = questions[i].ask(); }).join();
+        Check(fresh[i].status == questions[i].want, "kept memory: " + questions[i].name + ": " + Name(fresh[i].status) +
+                                                        ", " + std::to_string(fresh[i].counters.nodesMade) + " nodes");
+    }
+
+    // A thread keeps a long search's memory for the next one, and gives that of a search of too many nodes back
+    std::uint64_t kept = 0;
+    std::uint64_t givenBack = 0;
+    std::thread(
+        [&]()
+        {
+            questions.front().ask();
+            kept = questions[1].ask().counters.bytes;
+            questions.back().ask();
+            givenBack = questions[1].ask().counters.bytes;
+        })
+        .join();
+    Check(kept >= fresh.front().counters.bytes && givenBack == fresh[1].counters.bytes,
+          "kept memory: a short search holds " + std::to_string(fresh[1].counters.bytes) + " bytes on a new thread, " +
+              std::to_string(kept) + " after a long one (" + std::to_string(fresh.front().counters.bytes) + "), " +
+              std::to_string(givenBack) + " after one of " + std::to_string(fresh.back().counters.nodesMade) +
+              " nodes");
+
+    // Every question after others: each round takes them in steps of another width (coprime to their number, 11)
+    static constexpr std::size_t STEPS[4] = {1, 3, 7, 9};
+    auto const inTurn = [&](std::size_t first, std::string& fault)
+    {
+        std::size_t const count = questions.size();
+        for (std::size_t round = 0; round < 4; ++round)
+            for (std::size_t i = 0; i < count; ++i)
+            {
+                std::size_t const which = (first + i * STEPS[(first + round) % 4]) % count;
+                std::string const differs = Difference(fresh[which], questions[which].ask());
+                if (!differs.empty() && fault.empty())
+                    fault = questions[which].name + ", round " + std::to_string(round) + ": " + differs;
+            }
+    };
+    for (std::size_t threads : {1, 4})
+    {
+        std::vector<std::string> faults(threads);
+        std::vector<std::thread> running;
+        for (std::size_t t = 0; t < threads; ++t)
+            running.emplace_back([&, t]() { inTurn(t, faults[t]); });
+        for (std::thread& thread : running)
+            thread.join();
+        for (std::size_t t = 0; t < threads; ++t)
+            Check(faults[t].empty(), "kept memory: thread " + std::to_string(t + 1) + " of " + std::to_string(threads) +
+                                         ": " + (faults[t].empty() ? "the same answers" : faults[t]));
+    }
+}
+
 int Run(Options const& options)
 {
     WallMesh const wall = MakeWall();
@@ -6070,6 +6242,9 @@ int Run(Options const& options)
                   "floors, threads: one table of two polygons for the four, and no other floor built by it");
         }
     }
+
+    // ----- the memory a thread keeps between its searches (pathing-cost PC2)
+    CheckKeptMemory();
 
     // ----- the caller's Rims (pathing PA115a1): every case gives the same answer, with the same work, with them as
     // without them

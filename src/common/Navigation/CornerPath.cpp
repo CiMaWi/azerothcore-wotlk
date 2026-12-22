@@ -13,6 +13,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <utility>
 
 // The search of CornerPath.h (pathing PA104). How it holds the header's rules:
 //
@@ -521,7 +522,19 @@ public:
         return _slots[i].used ? &_slots[i].value : nullptr;
     }
 
-    std::size_t Bytes() const { return _slots.capacity() * sizeof(Slot); }
+    std::size_t Bytes() const { return (_slots.capacity() + _old.capacity()) * sizeof(Slot); }
+
+    // Forgets every key and keeps the buffers. The next key makes 256 slots again, whatever the buffers hold: a short
+    // search touches no more than it needs.
+    void Clear()
+    {
+        _slots.clear();
+        _old.clear();
+        if (_crossed)
+            _slots.swap(_old);
+        _crossed = false;
+        _used = 0;
+    }
 
 private:
     struct Slot
@@ -544,17 +557,21 @@ private:
 
     void Grow()
     {
-        std::vector<Slot> old;
-        old.swap(_slots);
-        _slots.assign(old.empty() ? 256 : old.size() * 2, Slot());
+        _old.swap(_slots);
+        _crossed = !_crossed;
+        _slots.assign(_old.empty() ? 256 : _old.size() * 2, Slot());
         _used = 0;
         bool fresh = false;
-        for (Slot const& slot : old)
+        for (Slot const& slot : _old)
             if (slot.used)
                 At(slot.key, slot.value, fresh);
     }
 
     std::vector<Slot> _slots;
+    std::vector<Slot> _old;  // the slots before the last growth: a buffer for the next one
+    // The two buffers stand the other way round than at first. Clear turns them back, so each size of the table always
+    // falls to the same buffer, and only one of them ever grows to the largest size.
+    bool _crossed = false;
     std::size_t _used = 0;
 };
 
@@ -1040,13 +1057,135 @@ bool NearestIn(std::vector<Vec> const& piece, Vec from, double least, double gre
     return found;
 }
 
-class Search
+// The memory a search works in. It is kept per thread between searches (Kept) and lent to one search at a time, since
+// fresh memory for every way costs more than a short search does. Every list here comes back empty: Clear names them
+// all, so no answer carries over to the next call. Only Counters::bytes tells of it: it counts what earlier searches of
+// the thread left as well.
+struct Memory
+{
+    // One end of Region::points that is a good place in the region: the position the search walks to, its height price,
+    // its index in the list.
+    struct Listed
+    {
+        dtPolyRef ref = 0;
+        Vec at;
+        double price = 0.0;
+        std::uint32_t index = 0;
+    };
+
+    struct RootNear
+    {
+        bool asked = false;
+        bool found = false;
+        Vec at;
+        double value = 0.0;
+    };
+
+    void Clear()
+    {
+        _goals.clear();
+        _price.clear();
+        _sum.clear();
+        _worse.clear();
+        _ends.clear();
+        _roots.clear();
+        _states.clear();
+        _nodes.clear();
+        _open.clear();
+        _seen.clear();
+        _doors.clear();
+        _hops.clear();
+        _spokes.clear();
+        _sectors.clear();
+        _seats.clear();
+        _holes.clear();
+        _square.clear();
+        _circles.clear();
+        _cone.clear();
+        _rootNear.clear();
+        _listed.clear();
+        _regionEnds.clear();
+        _endPrice.clear();
+        _cuts.clear();
+        _seenPart.clear();
+        _part.clear();
+        _under.clear();
+        _piece.clear();
+        _scratch.clear();
+        _chain.clear();
+        _raw.clear();
+        _soaks.clear();
+        _table.Clear();
+    }
+
+    std::vector<Target> _goals;  // the ends the estimate aims at: not apart from the start, not yet taken (Run)
+    std::vector<double> _price;  // per layer: what the next entry costs (Prices)
+    std::vector<double> _sum;    // per layer: what the entries before it have cost
+    std::vector<double> _worse;  // per pair of layers (Prices)
+    std::vector<Target> _ends;
+    std::vector<Root> _roots;
+    std::vector<State> _states;
+    std::vector<Node> _nodes;
+    std::vector<Open> _open;
+    std::vector<Seen> _seen;
+    std::vector<Door> _doors;
+    std::vector<Hop> _hops;
+    std::vector<Spoke> _spokes;
+    std::vector<Sector> _sectors;
+    std::vector<Seat> _seats;
+    std::vector<Circle> _holes;    // the occupants, in the region's frame
+    std::vector<Vec> _square;      // a square round the region's rim, in the region's frame
+    std::vector<Circle> _circles;  // the annulus's and the holes' (NearestIn)
+    std::vector<Vec> _cone;
+    std::vector<RootNear> _rootNear;  // by root: the region's nearest point from it (RegionThrough)
+    std::vector<Listed> _listed;
+    std::vector<Place> _regionEnds;  // the ends put in the list (RegionEnds), by Node::pens
+    std::vector<double> _endPrice;
+    std::vector<Half> _cuts;
+    std::vector<Vec> _seenPart;
+    std::vector<Vec> _part;
+    std::vector<Vec> _under;  // a triangle's part under the centre's height (RegionEnds, a height price)
+    std::vector<Vec> _piece;
+    std::vector<Vec> _scratch;
+    // the answer while it is written (Trace)
+    std::vector<std::uint32_t> _chain;
+    std::vector<Raw> _raw;
+    std::vector<Soak> _soaks;
+    Table _table;
+};
+
+// This thread's memory between two searches; empty while a search has it.
+Memory& Kept()
+{
+    thread_local Memory kept;
+    return kept;
+}
+
+// A search that made more nodes than this frees its memory instead of leaving it to the thread. The server's searches
+// stop one step past 100,000 nodes; only tools search on.
+constexpr std::size_t KEPT_NODES = 120000;
+
+class Search : private Memory
 {
 public:
     Search(dtNavMesh const& mesh, Settings const& settings, Rims const* rims)
         : _mesh(mesh), _settings(settings), _known(rims)
     {
+        // A second search while this one lives finds nothing kept and makes its own memory
+        std::swap(static_cast<Memory&>(*this), Kept());
     }
+
+    ~Search()
+    {
+        if (_nodes.size() > KEPT_NODES)
+            return;
+
+        Clear();
+        std::swap(static_cast<Memory&>(*this), Kept());
+    }
+
+    Search(Search const&) = delete;
+    Search& operator=(Search const&) = delete;
 
     // Makes the next Run a region search (FindRegion); false when the region is no good one (BAD_INPUT).
     bool Aim(Region const& region)
@@ -2661,16 +2800,19 @@ private:
     }
 
     // Writes the way out: from the end's node back to the start, then forward as points, row and entries.
-    void Trace(std::uint32_t last, Place const& start, Place const* ends, Answer& answer) const
+    void Trace(std::uint32_t last, Place const& start, Place const* ends, Answer& answer)
     {
         Place const& goal = ends[_nodes[last].pens];
-        std::vector<std::uint32_t> chain;
+        std::vector<std::uint32_t>& chain = _chain;
+        chain.clear();
         for (std::uint32_t i = _nodes[last].parent; i != NONE; i = _nodes[i].parent)
             chain.push_back(i);
         std::reverse(chain.begin(), chain.end());
 
-        std::vector<Raw> raw;
-        std::vector<Soak> soaks;
+        std::vector<Raw>& raw = _raw;
+        raw.clear();
+        std::vector<Soak>& soaks = _soaks;
+        soaks.clear();
         std::vector<dtPolyRef>& row = answer.polys;
         row.push_back(start.ref);
         raw.push_back({MapOf(start.pos), start.pos, PointKind::START, 0, -1, 0});
@@ -3210,58 +3352,19 @@ private:
     Settings const& _settings;
     Rims const* _known = nullptr;  // the caller's
     bool _estimate = false;
-    std::vector<Target> _goals;  // the ends the estimate aims at: not apart from the start, not yet taken (Run)
-    bool _goalWet = false;       // every one of them lies in water
+    bool _goalWet = false;  // every end the estimate aims at lies in water
     double _penalty = 0.0;
-    std::vector<double> _price;  // per layer: what the next entry costs (Prices)
-    std::vector<double> _sum;    // per layer: what the entries before it have cost
-    std::vector<double> _worse;  // per pair of layers (Prices)
-    std::uint32_t _most = 0;     // the last layer
-    double _dryEnd = 0.0;        // what a way that has made an entry pays at a dry end (GOAL_FREE)
-    double _floor = 0.0;         // where the open list's order stands: the key of the node that is being opened
+    std::uint32_t _most = 0;  // the last layer
+    double _dryEnd = 0.0;     // what a way that has made an entry pays at a dry end (GOAL_FREE)
+    double _floor = 0.0;      // where the open list's order stands: the key of the node that is being opened
     std::uint64_t _touched = 0;
-    std::vector<Target> _ends;
-    std::vector<Root> _roots;
-    std::vector<State> _states;
-    std::vector<Node> _nodes;
-    std::vector<Open> _open;
-    std::vector<Seen> _seen;
-    std::vector<Door> _doors;
-    std::vector<Hop> _hops;
-    std::vector<Spoke> _spokes;
-    std::vector<Sector> _sectors;
-    std::vector<Seat> _seats;
-    // a region search (FindRegion): the region, its centre on the map, its band and holes
+    // a region search (FindRegion): the region, its centre on the map, its band
     Region const* _region = nullptr;
     Vec _centre;
     double _low = 0.0;
     double _high = 0.0;
-    std::vector<Circle> _holes;  // the occupants, in the region's frame
-    std::vector<Vec> _square;    // a square round the region's rim, in the region's frame
-    std::vector<Circle> _circles;  // the annulus's and the holes' (NearestIn)
-    bool _tight = false;           // the estimate aims at the region itself, not its rim (RegionNear)
-    std::vector<Vec> _cone;
-    struct RootNear
-    {
-        bool asked = false;
-        bool found = false;
-        Vec at;
-        double value = 0.0;
-    };
-    std::vector<RootNear> _rootNear;  // by root: the region's nearest point from it (RegionThrough)
-    // the listed ends (Region::points) that are good places in the region, by polygon (Aim): the position the search
-    // walks to, its height price, its index in the list
-    struct Listed
-    {
-        dtPolyRef ref = 0;
-        Vec at;
-        double price = 0.0;
-        std::uint32_t index = 0;
-    };
+    bool _tight = false;    // the estimate aims at the region itself, not its rim (RegionNear)
     bool _listing = false;  // the region lists its ends
-    std::vector<Listed> _listed;
-    std::vector<Place> _regionEnds;  // the ends put in the list (RegionEnds), by Node::pens
-    std::vector<double> _endPrice;
     bool _regionPushed = false;  // an end of the region is in the list: the search does not run dry
     double _nearDist = 0.0;      // the polygon point nearest the centre among those the search has opened
     double _nearCost = 0.0;
@@ -3269,16 +3372,9 @@ private:
     Place _nearPlace;
     bool _apart = false;  // with pieces: the region's floor lies apart from the start, and was not searched
     Place _apartEnd;
-    std::vector<Half> _cuts;
-    std::vector<Vec> _seenPart;
-    std::vector<Vec> _part;
-    std::vector<Vec> _under;  // a triangle's part under the centre's height (RegionEnds, a height price)
-    std::vector<Vec> _piece;
-    std::vector<Vec> _scratch;
     std::vector<std::unique_ptr<Rim>> _rims;  // the tiles that _known does not hold, read by this search
     dtMeshTile const* _rimTile = nullptr;     // the tile asked for last, and its sides
     std::uint8_t const* _rimSides = nullptr;
-    Table _table;
 };
 }  // namespace
 
