@@ -1140,14 +1140,17 @@ void Map::AddObjectToPendingUpdateList(WorldObject* obj)
         return;
 
     UpdatableMapObject* mapUpdatableObject = dynamic_cast<UpdatableMapObject*>(obj);
+    // Asked for every object of every visibility check, so without the lock first
     if (!mapUpdatableObject || mapUpdatableObject->GetUpdateState() != UpdatableMapObject::UpdateState::NotUpdating)
         return;
 
+    // Several chunk tasks can add one object that is visible in its whole zone: tested again and changed under the lock
+    ListGuard const guard(*this);
+    if (mapUpdatableObject->GetUpdateState() != UpdatableMapObject::UpdateState::NotUpdating)
+        return;
+
     ReachCounter::Shared(ReachCounter::SharedUpdateListAdd);
-    {
-        ListGuard const guard(*this);
-        _pendingAddUpdatableObjectList.insert(obj);
-    }
+    _pendingAddUpdatableObjectList.insert(obj);
     mapUpdatableObject->SetUpdateState(UpdatableMapObject::UpdateState::PendingAdd);
 }
 
