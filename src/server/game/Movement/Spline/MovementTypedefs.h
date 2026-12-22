@@ -19,6 +19,7 @@
 #define AC_TYPEDEFS_H
 
 #include "Common.h"
+#include <atomic>
 
 namespace G3D
 {
@@ -46,26 +47,26 @@ namespace Movement
     float computeFallTime(float path_length, bool isSafeFall);
     float computeFallElevation(float t_passed, bool isSafeFall, float start_velocity = 0.0f);
 
+    // Counts up to the limit, then from 0 again; every map's threads and chunk tasks take their ids from one counter
     template<class T, T limit>
     class counter
     {
     public:
-        counter() { init(); }
-
-        void Increase()
+        T NewId()
         {
-            if (m_counter == limit)
-                init();
-            else
-                ++m_counter;
+            T last = m_counter.load(std::memory_order_relaxed);
+            T next;
+            do
+                next = last == limit ? T(0) : T(last + 1);
+            while (!m_counter.compare_exchange_weak(last, next, std::memory_order_relaxed));
+
+            return next;
         }
 
-        T NewId() { Increase(); return m_counter; }
-        T getCurrent() const { return m_counter; }
+        T getCurrent() const { return m_counter.load(std::memory_order_relaxed); }
 
     private:
-        void init() { m_counter = 0; }
-        T m_counter;
+        std::atomic<T> m_counter{0};
     };
 
     typedef counter<uint32, 0xFFFFFFFF> UInt32Counter;

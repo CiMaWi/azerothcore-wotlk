@@ -73,6 +73,9 @@ public:
     }
 
 private:
+    // The other end's removals: where the running chunk task may not write it, in the pass's serial step
+    void RemoveFromPlayer(Player* player) const;
+    void RemoveFromWorldObject(WorldObject* worldObject) const;
 
     // Directly removes visibility reference. This is to be ONLY used as
     // a more efficient method for cleaning up visibility references.
