@@ -27,61 +27,6 @@
 #include <limits>
 #include <utility>
 
-// PC4 TRACE BEGIN (pathing-cost PC4a; PC4b removes it): beside each handed way the search it saves, compared
-#include "Log.h"
-#include <atomic>
-
-namespace
-{
-    std::atomic<uint32> TraceCompared{ 0 };
-    std::atomic<uint32> TraceMismatched{ 0 };
-    std::atomic<uint32> TraceUnable{ 0 };
-    std::atomic<uint32> TraceMoved{ 0 };
-
-    void TraceCount(std::atomic<uint32>& count)
-    {
-        ++count;
-        uint32 const compared = TraceCompared;
-        uint32 const unable = TraceUnable;
-        uint32 const moved = TraceMoved;
-        if ((compared + unable + moved) % 25 == 0)
-            LOG_INFO("server",
-                "PC4 trace: {} ways compared, {} mismatched; dropped: {} unit unable to move, {} not at the start",
-                compared, TraceMismatched.load(), unable, moved);
-    }
-
-    float TraceLength(Movement::PointsArray const& points)
-    {
-        float yards = 0.0f;
-        for (std::size_t i = 1; i < points.size(); ++i)
-            yards += (points[i] - points[i - 1]).length();
-        return yards;
-    }
-
-    void TraceHandedWay(Unit const* unit, Movement::PointsArray const& way)
-    {
-        G3D::Vector3 const& end = way.back();
-        PathGenerator path(unit);
-        path.SetCaller(Acore::CornerPath::Caller::PointOrder);
-        path.CalculatePath(end.x, end.y, end.z);
-        Movement::PointsArray const& fresh = path.GetPath();
-        G3D::Vector3 const freshEnd = fresh.empty() ? G3D::Vector3() : fresh.back();
-        float const yards = TraceLength(way);
-        float const freshYards = TraceLength(fresh);
-        if ((path.GetPathType() & PATHFIND_NOPATH) || (freshEnd - end).length() > 0.1f ||
-            std::fabs(yards - freshYards) > 0.1f)
-        {
-            ++TraceMismatched;
-            LOG_INFO("server", "PC4 trace mismatch: {} on map {} from ({}, {}, {}): kept end ({}, {}, {}) {} yd "
-                "{} points, searched end ({}, {}, {}) {} yd {} points, type {:#x}", unit->GetName(), unit->GetMapId(),
-                unit->GetPositionX(), unit->GetPositionY(), unit->GetPositionZ(), end.x, end.y, end.z, yards,
-                way.size(), freshEnd.x, freshEnd.y, freshEnd.z, freshYards, fresh.size(), uint32(path.GetPathType()));
-        }
-        TraceCount(TraceCompared);
-    }
-}
-// PC4 TRACE END
-
 //----- Point Movement Generator
 template<class T>
 void PointMovementGenerator<T>::DoInitialize(T* unit)
@@ -96,10 +41,7 @@ void PointMovementGenerator<T>::DoInitialize(T* unit)
     if (unit->HasUnitState(UNIT_STATE_NOT_MOVE) || unit->IsMovementPreventedByCasting())
     {
         if (handed)
-        {
             m_precomputedPath.clear();
-            TraceCount(TraceUnable);  // PC4 TRACE
-        }
 
         // the next line is to ensure that a new spline is created in DoUpdate() once the unit is no longer rooted/stunned
         /// @todo: rename this flag to something more appropriate since it is set to true even without speed change now.
@@ -128,17 +70,11 @@ void PointMovementGenerator<T>::DoInitialize(T* unit)
         if (AtWayStart(unit))
             _cornerPath = true;
         else
-        {
             m_precomputedPath.clear();
-            TraceCount(TraceMoved);  // PC4 TRACE
-        }
     }
 
     if (handed && _cornerPath)
-    {
-        TraceHandedWay(unit, m_precomputedPath);  // PC4 TRACE
         OrderPrecomputedPath(init);
-    }
     else if (m_precomputedPath.size() > 2 && !_cornerPath) // pussywizard: for charge
         init.MovebyPath(m_precomputedPath);
     else if (_generatePath || _cornerPath)
