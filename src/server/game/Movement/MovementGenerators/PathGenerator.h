@@ -262,7 +262,7 @@ class PathGenerator
             uint8 status = 0;                     // Acore::CornerPath::Status as a number; 0: no search ran
             uint32 waterEntries = 0;
             uint64 nodes = 0;         // search nodes made
-            uint32 microseconds = 0;  // the search alone; 0 while CornerSearchHook is unset
+            uint32 microseconds = 0;  // the search alone; 0 while CornerSearchHook and CalculatePathTimeHook are unset
             uint64 nanoseconds = 0;   // the same time, unrounded
             float mapYards = 0.0f;    // the way's length on the map
             float cost = 0.0f;        // mapYards and the water entries' price
@@ -443,7 +443,7 @@ class PathGenerator
         bool _cornerBot = false;                          // the unit is a bot: the steep start, never the line
         bool _vesselAnswer = false;                       // the last CalculatePath was a vessel's deck's
         CornerSearch _cornerSearch;                       // the last CalculatePath's (GetCornerSearch)
-        // the running call's cost and clocks, used only while CalculatePathTimeHook is set
+        // the running call's cost, and its clocks: these are read only while CalculatePathTimeHook is set
         PathCall _call;
         std::chrono::steady_clock::time_point _callBegan;
         std::chrono::steady_clock::time_point _heightsBegan;  // unset: no search
