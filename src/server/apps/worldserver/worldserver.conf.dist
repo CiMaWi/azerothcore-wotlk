@@ -1215,7 +1215,8 @@ PreventAFKLogout = 0
 #                     cleanup 1, weekly quests 7, monthly quests 30, arena points
 #                     Arena.AutoDistributeInterval, heroic and raid lockouts the map's period
 #                     (at least one world day). A frozen world that runs a few hours a day uses a
-#                     short world day so these resets keep their pace. Holidays keep the calendar.
+#                     short world day so these resets keep their pace. Holidays follow a
+#                     calendar of their own (.event calendar).
 #                     At 24 the calendar schedule is unchanged. At any other value each reset
 #                     follows the previous one by its period, the reset hours
 #                     (Battleground.Random.ResetHour, Calendar.DeleteOldEventsHour,
