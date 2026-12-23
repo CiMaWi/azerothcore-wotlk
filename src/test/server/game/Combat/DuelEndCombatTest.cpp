@@ -146,6 +146,49 @@ protected:
         player->GetSession()->HandleDuelCancelledOpcode(pkt);
     }
 
+    void BuildDamageSpell(SpellImplicitTargetInfo target, uint32 explicitTargetMask)
+    {
+        _spellRange.RangeMax[0] = 40.0f;
+        _spellRange.RangeMax[1] = 40.0f;
+
+        _castSpellInfo = SpellInfoBuilder()
+            .WithId(900103)
+            .WithSchoolMask(SPELL_SCHOOL_MASK_FIRE)
+            .WithDmgClass(SPELL_DAMAGE_CLASS_MAGIC)
+            .WithEffect(0, SPELL_EFFECT_SCHOOL_DAMAGE)
+            .WithEffectBasePoints(0, PlayerMaxHealth)
+            .BuildUnique();
+        _castSpellInfo->AttributesEx2 |= SPELL_ATTR2_IGNORE_LINE_OF_SIGHT;
+        _castSpellInfo->CastTimeEntry = &_castTime;
+        _castSpellInfo->RangeEntry = &_spellRange;
+        _castSpellInfo->Effects[0].TargetA = target;
+        _castSpellInfo->ExplicitTargetMask = explicitTargetMask;
+        _castSpellInfo->AttributesCu |= SPELL_ATTR0_CU_NEGATIVE_EFF0;
+    }
+
+    void AddReflectAura(TestPlayer* player)
+    {
+        _duration.Duration[0] = -1;
+        _duration.Duration[1] = -1;
+        _duration.Duration[2] = -1;
+        _reflectSpellInfo = SpellInfoBuilder()
+            .WithId(900104)
+            .WithEffect(0, SPELL_EFFECT_APPLY_AURA, SPELL_AURA_REFLECT_SPELLS)
+            .WithEffectBasePoints(0, 100)
+            .BuildUnique();
+        _reflectSpellInfo->DurationEntry = &_duration;
+        ASSERT_NE(player->AddAura(_reflectSpellInfo.get(), 0x1, player), nullptr);
+    }
+
+    void ExpectDuelLostAtOneHealth()
+    {
+        EXPECT_TRUE(_playerA->IsAlive());
+        EXPECT_EQ(_playerA->GetHealth(), 1u);
+        EXPECT_EQ(_playerB->GetHealth(), PlayerMaxHealth);
+        EXPECT_EQ(_playerA->duel, nullptr);
+        EXPECT_EQ(_playerB->duel, nullptr);
+    }
+
     TestPlayer* _playerA = nullptr;
     TestPlayer* _playerB = nullptr;
     TestPlayer* _playerC = nullptr;
@@ -154,8 +197,10 @@ protected:
     TestCreature* _petB = nullptr;
     SpellCastTimesEntry _castTime{};
     SpellRangeEntry _spellRange{};
+    SpellDurationEntry _duration{};
     std::unique_ptr<SpellInfo> _castSpellInfo;
     std::unique_ptr<SpellInfo> _autoRepeatSpellInfo;
+    std::unique_ptr<SpellInfo> _reflectSpellInfo;
 };
 }
 
@@ -376,4 +421,81 @@ TEST_F(DuelEndCombatTest, DuelForfeit_InterruptsOpponentAutoRepeatButKeepsPvEAut
 
     EXPECT_EQ(_playerB->GetCurrentSpell(CURRENT_AUTOREPEAT_SPELL), nullptr);
     EXPECT_EQ(_playerA->GetCurrentSpell(CURRENT_AUTOREPEAT_SPELL), pveAutoSpell);
+}
+
+TEST_F(DuelEndCombatTest, ReflectedCast_EndsDuelAtOneHP)
+{
+    StartActiveDuel(_playerA, _playerB);
+    BuildDamageSpell(SpellImplicitTargetInfo(TARGET_UNIT_TARGET_ENEMY), TARGET_FLAG_UNIT_ENEMY);
+    AddReflectAura(_playerB);
+    // The test pet has no AI to be told of its owner's attack
+    _playerA->m_Controlled.clear();
+
+    ASSERT_EQ(_playerA->CastSpell(_playerB, _castSpellInfo.get(), true), SPELL_CAST_OK);
+    _playerA->m_Events.Update(1);
+
+    ExpectDuelLostAtOneHealth();
+}
+
+TEST_F(DuelEndCombatTest, ReflectedPeriodicDamage_EndsDuelAtOneHPAndIsRemoved)
+{
+    StartActiveDuel(_playerA, _playerB);
+    _playerA->duel->StartTime = 0;
+    _playerB->duel->StartTime = 0;
+    BuildDamageSpell(SpellImplicitTargetInfo(TARGET_UNIT_TARGET_ENEMY), TARGET_FLAG_UNIT_ENEMY);
+    AddReflectAura(_playerB);
+    _castSpellInfo->Effects[0].Effect = SPELL_EFFECT_APPLY_AURA;
+    _castSpellInfo->Effects[0].ApplyAuraName = SPELL_AURA_PERIODIC_DAMAGE;
+    _castSpellInfo->Effects[0].Amplitude = 3000;
+    _castSpellInfo->DurationEntry = &_duration;
+    _playerA->m_Controlled.clear();
+
+    ASSERT_EQ(_playerA->CastSpell(_playerB, _castSpellInfo.get(), true), SPELL_CAST_OK);
+    _playerA->m_Events.Update(1);
+    ASSERT_TRUE(_playerA->HasAura(_castSpellInfo->Id, _playerA->GetGUID()));
+    ASSERT_FALSE(_playerB->HasAura(_castSpellInfo->Id));
+
+    Unit::DealDamage(_playerA, _playerA, PlayerMaxHealth, nullptr, DOT, SPELL_SCHOOL_MASK_FIRE,
+        _castSpellInfo.get(), false);
+
+    ExpectDuelLostAtOneHealth();
+    EXPECT_FALSE(_playerA->HasAura(_castSpellInfo->Id));
+}
+
+TEST_F(DuelEndCombatTest, ReflectedSpellBeforeDuelStarts_StillKills)
+{
+    StartActiveDuel(_playerA, _playerB);
+    _playerA->duel->State = DUEL_STATE_CHALLENGED;
+    _playerB->duel->State = DUEL_STATE_CHALLENGED;
+    BuildDamageSpell(SpellImplicitTargetInfo(TARGET_UNIT_TARGET_ENEMY), TARGET_FLAG_UNIT_ENEMY);
+
+    Unit::DealDamage(_playerA, _playerA, PlayerMaxHealth, nullptr, SPELL_DIRECT_DAMAGE, SPELL_SCHOOL_MASK_FIRE,
+        _castSpellInfo.get(), false);
+
+    EXPECT_FALSE(_playerA->IsAlive());
+}
+
+TEST_F(DuelEndCombatTest, OwnCostSpell_StillKillsInDuel)
+{
+    StartActiveDuel(_playerA, _playerB);
+    BuildDamageSpell(SpellImplicitTargetInfo(TARGET_UNIT_CASTER), TARGET_FLAG_NONE);
+
+    Unit::DealDamage(_playerA, _playerA, PlayerMaxHealth, nullptr, SPELL_DIRECT_DAMAGE, SPELL_SCHOOL_MASK_SHADOW,
+        _castSpellInfo.get(), false);
+
+    EXPECT_FALSE(_playerA->IsAlive());
+    EXPECT_EQ(_playerA->duel, nullptr);
+    EXPECT_EQ(_playerB->duel, nullptr);
+}
+
+TEST_F(DuelEndCombatTest, EnvironmentalDamage_StillKillsInDuel)
+{
+    StartActiveDuel(_playerA, _playerB);
+
+    Unit::DealDamage(_playerA, _playerA, PlayerMaxHealth, nullptr, SELF_DAMAGE, SPELL_SCHOOL_MASK_NORMAL, nullptr,
+        false);
+
+    EXPECT_FALSE(_playerA->IsAlive());
+    EXPECT_EQ(_playerA->duel, nullptr);
+    EXPECT_EQ(_playerB->duel, nullptr);
 }
