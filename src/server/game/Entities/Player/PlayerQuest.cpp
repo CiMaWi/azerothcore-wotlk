@@ -32,6 +32,8 @@
 #include "ScriptMgr.h"
 #include "SpellAuraEffects.h"
 #include "SpellMgr.h"
+#include "World.h"
+#include "WorldDay.h"
 #include "WorldSession.h"
 
 /*********************************************************/
@@ -822,12 +824,17 @@ void Player::RewardQuest(Quest const* quest, uint32 reward, Object* questGiver, 
     // Send reward mail
     if (uint32 mail_template_id = quest->GetRewMailTemplateId())
     {
+        uint32 delay = quest->GetRewMailDelaySecs();
+        if (quest->IsSeasonal())
+            delay = Acore::WorldDay::HolidayMailDelay(delay,
+                Acore::WorldDay::DaySeconds(sWorld->getFloatConfig(CONFIG_WORLD_DAY_HOURS)));
+
         //- TODO: Poor design of mail system
         CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
         if (quest->GetRewMailSenderEntry() != 0)
-            MailDraft(mail_template_id).SendMailTo(trans, this, quest->GetRewMailSenderEntry(), MAIL_CHECK_MASK_HAS_BODY, quest->GetRewMailDelaySecs());
+            MailDraft(mail_template_id).SendMailTo(trans, this, quest->GetRewMailSenderEntry(), MAIL_CHECK_MASK_HAS_BODY, delay);
         else
-            MailDraft(mail_template_id).SendMailTo(trans, this, questGiver, MAIL_CHECK_MASK_HAS_BODY, quest->GetRewMailDelaySecs());
+            MailDraft(mail_template_id).SendMailTo(trans, this, questGiver, MAIL_CHECK_MASK_HAS_BODY, delay);
         CharacterDatabase.CommitTransaction(trans);
     }
 

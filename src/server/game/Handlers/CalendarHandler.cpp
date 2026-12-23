@@ -40,6 +40,7 @@ Copied events should probably have a new owner
 #include "GameEventMgr.h"
 #include "GameTime.h"
 #include "GuildMgr.h"
+#include "HolidayDateCalculator.h"
 #include "InstanceSaveMgr.h"
 #include "Log.h"
 #include "MiscPackets.h"
@@ -48,7 +49,10 @@ Copied events should probably have a new owner
 #include "Player.h"
 #include "SocialMgr.h"
 #include "StringFormat.h"
+#include "Timer.h"
 #include "WorldSession.h"
+#include <algorithm>
+#include <array>
 #include <utf8.h>
 
 void WorldSession::HandleCalendarGetCalendar(WorldPacket& /*recvData*/)
@@ -162,9 +166,29 @@ void WorldSession::HandleCalendarGetCalendar(WorldPacket& /*recvData*/)
     {
         HolidaysEntry const* holiday = sHolidaysStore.LookupEntry(entry);
 
-        if (sDisableMgr->IsDisabledFor(DISABLE_TYPE_GAME_EVENT, sGameEventMgr->GetHolidayEventId(holiday->Id), nullptr))
+        uint32 const eventId = sGameEventMgr->GetHolidayEventId(holiday->Id);
+        if (sDisableMgr->IsDisabledFor(DISABLE_TYPE_GAME_EVENT, eventId, nullptr))
         {
             continue;
+        }
+
+        // A holiday of the event calendar has no dates ahead: it is shown today while it runs and nowhere else. The
+        // empty entry stays in the packet, because the client would show its own dates for a holiday left out
+        bool const governed = Acore::EventCalendar::IsGoverned(eventId);
+        std::array<uint32, MAX_HOLIDAY_DATES> dates = {};
+        std::array<uint32, MAX_HOLIDAY_DURATIONS> durations = {};
+        if (!governed)
+        {
+            std::copy_n(holiday->Date, MAX_HOLIDAY_DATES, dates.begin());
+            std::copy_n(holiday->Duration, MAX_HOLIDAY_DURATIONS, durations.begin());
+        }
+        else if (sGameEventMgr->IsActiveEvent(eventId))
+        {
+            tm today = Acore::Time::TimeBreakdown(GameTime::GetGameTime().count());
+            today.tm_hour = 0;
+            today.tm_min = 0;
+            dates[0] = HolidayDateCalculator::PackDate(today);
+            durations[0] = DAY / HOUR;
         }
 
         dataBuffer << uint32(holiday->Id);                  // m_ID
@@ -174,10 +198,10 @@ void WorldSession::HandleCalendarGetCalendar(WorldPacket& /*recvData*/)
         dataBuffer << uint32(holiday->CalendarFilterType);  // m_calendarFilterType
 
         for (uint8 j = 0; j < MAX_HOLIDAY_DATES; ++j)
-            dataBuffer << uint32(holiday->Date[j]);         // 26 * m_date -- WritePackedTime ?
+            dataBuffer << dates[j];                         // 26 * m_date -- WritePackedTime ?
 
         for (uint8 j = 0; j < MAX_HOLIDAY_DURATIONS; ++j)
-            dataBuffer << uint32(holiday->Duration[j]);     // 10 * m_duration
+            dataBuffer << durations[j];                     // 10 * m_duration
 
         for (uint8 j = 0; j < MAX_HOLIDAY_FLAGS; ++j)
             dataBuffer << uint32(holiday->CalendarFlags[j]); // 10 * m_calendarFlags

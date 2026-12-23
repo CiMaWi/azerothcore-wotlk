@@ -22,6 +22,7 @@
 #include "Language.h"
 #include "RBAC.h"
 #include "Timer.h"
+#include "World.h"
 
 using namespace Acore::ChatCommands;
 
@@ -34,8 +35,14 @@ public:
 
     ChatCommandTable GetCommands() const override
     {
+        static ChatCommandTable eventCalendarCommandTable =
+        {
+            { "set",        HandleEventCalendarSetCommand, rbac::RBAC_PERM_COMMAND_EVENT_START,     Console::Yes },
+            { "",           HandleEventCalendarCommand,   rbac::RBAC_PERM_COMMAND_EVENT_ACTIVELIST, Console::Yes }
+        };
         static ChatCommandTable eventCommandTable =
         {
+            { "calendar",   eventCalendarCommandTable },
             { "activelist", HandleEventActiveListCommand, rbac::RBAC_PERM_COMMAND_EVENT_ACTIVELIST, Console::Yes },
             { "start",      HandleEventStartCommand,      rbac::RBAC_PERM_COMMAND_EVENT_START,      Console::Yes },
             { "stop",       HandleEventStopCommand,       rbac::RBAC_PERM_COMMAND_EVENT_STOP,       Console::Yes },
@@ -72,6 +79,47 @@ public:
         if (counter == 0)
             handler->SendSysMessage(LANG_NOEVENTFOUND);
 
+        return true;
+    }
+
+    // The running phase, its time, its events and the phase after it
+    static bool HandleEventCalendarCommand(ChatHandler* handler)
+    {
+        Acore::EventCalendar::Phase const* phase = sGameEventMgr->GetCalendarPhase();
+        if (!phase)
+            return false;
+
+        std::string events;
+        for (uint16 eventId : sGameEventMgr->GetActiveEventList())
+            if (Acore::EventCalendar::IsGoverned(eventId))
+                events += (events.empty() ? "" : " ") + std::to_string(eventId);
+
+        int64 const elapsed = GameTime::GetGameTime().count() - sGameEventMgr->GetCalendarState().Start;
+        Acore::EventCalendar::Phase const& next = Acore::EventCalendar::Next(*phase,
+            sWorld->getIntConfig(CONFIG_MAX_PLAYER_LEVEL));
+        handler->PSendSysMessage("calendar phase={} elapsed_s={} ends_after_s={} length_s={} events={} next={}",
+            phase->Id, elapsed, Acore::EventCalendar::NeededSeconds(*phase), phase->Minutes * MINUTE,
+            events.empty() ? "none" : events, next.Id);
+        handler->PSendSysMessage("Now: {}. Next, at a server start: {}.", phase->Name, next.Name);
+        return true;
+    }
+
+    // For tests: the phase the next server start goes on with, elapsed for so many minutes
+    static bool HandleEventCalendarSetCommand(ChatHandler* handler, uint32 phaseId, Optional<uint32> elapsedMinutes)
+    {
+        Acore::EventCalendar::Phase const* phase = Acore::EventCalendar::Find(phaseId);
+        if (!phase)
+        {
+            for (Acore::EventCalendar::Phase const& known : Acore::EventCalendar::Phases)
+                handler->PSendSysMessage("{}: {}", known.Id, known.Name);
+
+            handler->SendErrorMessage(LANG_EVENT_NOT_EXIST);
+            return false;
+        }
+
+        sGameEventMgr->SetNextCalendarState(phaseId, elapsedMinutes.value_or(0) * MINUTE);
+        handler->PSendSysMessage("calendar next start phase={} elapsed_min={} ({})", phaseId,
+            elapsedMinutes.value_or(0), phase->Name);
         return true;
     }
 
