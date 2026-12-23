@@ -142,6 +142,14 @@ void BattlegroundWS::StartingEventOpenDoors()
     _bgEvents.ScheduleEvent(BG_WS_EVENT_DESPAWN_DOORS, BG_WS_DOOR_DESPAWN_TIME);
 }
 
+void BattlegroundWS::SetTimeLeft(Milliseconds left)
+{
+    // The start time counts the two minutes of preparation, the end event does not
+    SetStartTime(BG_WS_TOTAL_GAME_TIME - static_cast<uint32>(left.count()));
+    _bgEvents.RescheduleEvent(BG_WS_EVENT_NO_TIME_LEFT, left);
+    _bgEvents.RescheduleEvent(BG_WS_EVENT_UPDATE_GAME_TIME, 0ms);
+}
+
 void BattlegroundWS::AddPlayer(Player* player)
 {
     Battleground::AddPlayer(player);

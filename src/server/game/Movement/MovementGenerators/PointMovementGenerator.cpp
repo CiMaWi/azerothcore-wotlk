@@ -27,6 +27,14 @@
 #include <limits>
 #include <utility>
 
+// Whether an order without a path of its own is still searched on the ground. Not for a flying player: its point is in
+// the air, where the corner search finds no way, and a bot without a way gets no order at all and hovers in place.
+template<class T>
+static bool SearchesGround(T const* unit)
+{
+    return !unit->IsPlayer() || !unit->IsFlying();
+}
+
 //----- Point Movement Generator
 template<class T>
 void PointMovementGenerator<T>::DoInitialize(T* unit)
@@ -120,7 +128,7 @@ void PointMovementGenerator<T>::DoInitialize(T* unit)
             i_y += 0.2f * std::sin(unit->GetOrientation());
         }
 
-        init.MoveTo(i_x, i_y, i_z, true);
+        init.MoveTo(i_x, i_y, i_z, SearchesGround(unit));
     }
     if (speed > 0.0f)
         init.SetVelocity(speed);
@@ -176,7 +184,7 @@ void PointMovementGenerator<T>::OrderToPoint(T* unit, Movement::MoveSplineInit& 
 {
     if (!_cornerPath && !_generatePath)
     {
-        init.MoveTo(i_x, i_y, i_z, true);
+        init.MoveTo(i_x, i_y, i_z, SearchesGround(unit));
         return;
     }
 
