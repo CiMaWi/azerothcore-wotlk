@@ -138,6 +138,9 @@ public:
         RollId.clear();
     }
 
+    // The test is one thread: Group itself hands out no roll pointers
+    Rolls const& GetRolls() const { return RollId; }
+
     Roll* AddRollForTest(ObjectGuid rollGuid, Loot* loot, uint8 slot,
                          std::vector<std::pair<ObjectGuid, RollVote>> const& votes)
     {
