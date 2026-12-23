@@ -167,8 +167,8 @@ enum UnitGroup : std::size_t
     X(ChunkLookupCut, "count_chunk_lookup_cut", Readout) \
     /* MC16: the far holders Map::FindHolder found in a task */ \
     X(ChunkCleanupFar, "count_chunk_cleanup_far", Zero) \
-    /* MC14: the writes inside a task to the bot module's structures kept to the world thread (ReachCounter::BotShared, \
-     in its members' order) */ \
+    /* MC14: the writes inside a task to the bot module's structures kept to the world thread \
+     (ReachCounter::BotShared, in its members' order) */ \
     X(ChunkBotSharedAiMap, "count_botshared_ai_map", Zero) \
     X(ChunkBotSharedMgrMap, "count_botshared_mgr_map", Zero) \
     X(ChunkBotSharedHolderBots, "count_botshared_holder_bots", Zero) \
