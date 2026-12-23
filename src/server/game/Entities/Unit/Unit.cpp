@@ -14197,7 +14197,7 @@ void Unit::Kill(Unit* killer, Unit* victim, bool durabilityLoss, WeaponAttackTyp
     // A death no player of the match caused (a guardian without its owner, the damage over time of one who left) counts
     // as well: an arena otherwise never learns that a side is dead and runs until its time is up
     if (Player* plrVictim = victim->ToPlayer(); plrVictim && (!player || !player->GetBattleground()))
-        if (Battleground* bg = plrVictim->GetBattleground())
+        if (Battleground* bg = plrVictim->GetBattleground(); bg && plrVictim->FindMap() == bg->FindBgMap())
             bg->HandleKillPlayer(plrVictim, plrVictim);
 
     // achievement stuff
