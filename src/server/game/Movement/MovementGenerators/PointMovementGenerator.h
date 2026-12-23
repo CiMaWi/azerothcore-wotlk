@@ -32,11 +32,13 @@ template<class T>
 class PointMovementGenerator : public MovementGeneratorMedium< T, PointMovementGenerator<T> >
 {
 public:
+    // handedWay: _path is a way of the corner search from the unit's place to the point (MotionMaster::MoveCornerWay)
     PointMovementGenerator(uint32 _id, float _x, float _y, float _z, ForcedMovement forcedMovement, float _speed = 0.0f,
         float orientation = 0.0f, Movement::PointsArray const* _path = nullptr, bool generatePath = false, bool forceDestination = false,
-        std::optional<AnimTier> animTier = std::nullopt, ObjectGuid chargeTargetGUID = ObjectGuid::Empty, bool reverseOrientation = false)
+        std::optional<AnimTier> animTier = std::nullopt, ObjectGuid chargeTargetGUID = ObjectGuid::Empty,
+        bool reverseOrientation = false, bool handedWay = false)
         : id(_id), i_x(_x), i_y(_y), i_z(_z), speed(_speed), i_orientation(orientation), _generatePath(generatePath), _forceDestination(forceDestination), _reverseOrientation(reverseOrientation),
-        _chargeTargetGUID(chargeTargetGUID), _forcedMovement(forcedMovement), _animTier(animTier)
+        _chargeTargetGUID(chargeTargetGUID), _forcedMovement(forcedMovement), _animTier(animTier), _handedWay(handedWay)
     {
         if (_path)
             m_precomputedPath = *_path;
@@ -58,7 +60,7 @@ public:
     // as on a speed change
     void FloorMoved() override
     {
-        if (_cornerPath)
+        if (_cornerPath || _handedWay)
             m_precomputedPath.clear();
 
         i_recalculateSpeed = true;
@@ -90,6 +92,10 @@ private:
     // the spline is not a piece of a longer way).
     bool _cornerPath{};
     std::size_t _orderedPoints{};
+    // m_precomputedPath is the caller's way and the order has not begun: DoInitialize walks it if the unit can move
+    // and stands at its start, else drops it, and the unit searches from where it stands
+    bool _handedWay;
+    [[nodiscard]] bool AtWayStart(T const* unit) const;
     void OrderPrecomputedPath(Movement::MoveSplineInit& init);
     void OrderToPoint(T* unit, Movement::MoveSplineInit& init);
 };

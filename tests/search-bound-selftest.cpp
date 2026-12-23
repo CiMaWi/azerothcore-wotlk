@@ -85,6 +85,9 @@ void Callers()
     Check(std::string(CP::CallerWord(CP::Caller::FightApproach)) == "fight approach" &&
               std::string(CP::CallerWord(CP::Caller::LineOfSight)) == "line of sight",
           "the words the night check reads");
+    Check(std::string(CP::CallerWord(CP::Caller::PointOrder)) == "point order" &&
+              std::string(CP::CallerWord(CP::Caller::Loot)) == "loot",
+          "the words of the path cost rows");
 }
 
 void Rule()

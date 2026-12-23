@@ -180,14 +180,19 @@ void WorldState::LoadWorldStates()
 // Setting a worldstate will save it to DB
 void WorldState::setWorldState(uint32 index, uint64 timeValue)
 {
+    bool isNew = false;
+    {
+        std::unique_lock const guard(_worldstatesLock);
+        isNew = _worldstates.insert_or_assign(index, timeValue).second;
+    }
+
     // Crossrealm nodes must not persist worldstates: their CharacterDatabase is
     // the routing proxy and the write would land in an arbitrary realm DB. The
-    // in-memory value still has to be updated so read-modify-write users
+    // in-memory value above still has to be updated so read-modify-write users
     // (e.g. the Wintergrasp clock) keep working.
     if (!sToCloud9Sidecar->IsCrossrealm())
     {
-        auto const& it = _worldstates.find(index);
-        if (it != _worldstates.end())
+        if (!isNew)
         {
             CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_WORLDSTATE);
             stmt->SetData(0, uint32(timeValue));
@@ -202,13 +207,12 @@ void WorldState::setWorldState(uint32 index, uint64 timeValue)
             CharacterDatabase.Execute(stmt);
         }
     }
-
-    _worldstates[index] = timeValue;
 }
 
 uint64 WorldState::getWorldState(uint32 index) const
 {
-    auto const& itr = _worldstates.find(index);
+    std::shared_lock const guard(_worldstatesLock);
+    auto const itr = _worldstates.find(index);
     return itr != _worldstates.end() ? itr->second : 0;
 }
 
@@ -378,7 +382,7 @@ void WorldState::Update(uint32 diff)
                         StartNewCityAttackIfTime(SI_TIMER_STORMWIND, zone.second.zoneId);
                 }
 
-                TimePoint now = std::chrono::steady_clock::now();
+                TimePoint now = Acore::Time::SteadyNow();
                 for (auto& zone : m_siData.m_activeInvasions)
                     HandleActiveZone(GetTimerIdForZone(zone.second.zoneId), zone.second.zoneId, zone.second.remainingNecropoli, now);
             }
@@ -1112,7 +1116,7 @@ std::string WorldState::GetScourgeInvasionPrintout()
     output += formatRemaining(SI_REMAINING_EASTERN_PLAGUELANDS, "Eastern Plaguelands");
 
     output += "Zone Timers (time until next event):\n";
-    TimePoint now = std::chrono::steady_clock::now();
+    TimePoint now = Acore::Time::SteadyNow();
     auto formatTimer = [this](SITimers timerId, char const* name, TimePoint now)
     {
         TimePoint tp = m_siData.m_timers[timerId];
@@ -1656,7 +1660,7 @@ void WorldState::StartZoneEvent(SIZoneIds eventId)
 
 void WorldState::StartNewInvasionIfTime(uint32 attackTimeVar, uint32 zoneId)
 {
-    TimePoint now = std::chrono::steady_clock::now();
+    TimePoint now = Acore::Time::SteadyNow();
 
     // Not yet time
     if (now < sWorldState->GetSITimer(SITimers(attackTimeVar)))
@@ -1667,7 +1671,7 @@ void WorldState::StartNewInvasionIfTime(uint32 attackTimeVar, uint32 zoneId)
 
 void WorldState::StartNewCityAttackIfTime(uint32 attackTimeVar, uint32 zoneId)
 {
-    TimePoint now = std::chrono::steady_clock::now();
+    TimePoint now = Acore::Time::SteadyNow();
 
     // Not yet time
     if (now < sWorldState->GetSITimer(SITimers(attackTimeVar)))
