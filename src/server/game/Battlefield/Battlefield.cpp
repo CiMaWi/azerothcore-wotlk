@@ -1024,7 +1024,7 @@ bool BfCapturePoint::Update(uint32 diff)
         return false;
 
     TeamId challengerId = TEAM_NEUTRAL;
-    float maxDiff = MaxSpeed * diff;
+    float maxDiff = MaxSpeed * diff / BATTLEFIELD_OBJECTIVE_UPDATE_INTERVAL;  // per second, as the difference above
 
     if (factDiff < 0)
     {
