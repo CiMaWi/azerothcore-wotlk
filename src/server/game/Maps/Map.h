@@ -36,7 +36,7 @@
 #include "ObjectGuid.h"
 #include "PathGenerator.h"
 #include "Position.h"
-#include "ReachCounter.h"
+#include "ReachLimit.h"
 #include "SharedDefines.h"
 #include "SpawnData.h"
 #include "Timer.h"
@@ -215,8 +215,6 @@ public:
 
     virtual void Update(const uint32, const uint32, bool thread = true);
 
-    // MapUpdate.Chunks as this map's last pass read it; 0 on every map but the four continents (map-chunks MC.12)
-    [[nodiscard]] uint32 GetChunksSwitch() const { return _chunksSwitch; }
     // This map's line of ".debug chunks status"
     [[nodiscard]] std::string GetChunkStatus() const;
     // The running chunk task's widened area in search cells; no task running: false
@@ -389,6 +387,10 @@ public:
     Transport* GetTransport(ObjectGuid const& guid);
     DynamicObject* GetDynamicObject(ObjectGuid const& guid);
     Pet* GetPet(ObjectGuid const& guid);
+    // The unit on the map that holds a pointer to the caller (its owner, charmer, an aura's caster, ..), near or far,
+    // also inside a chunk task: only to end that link, so no pointer to a departing object stays behind (map-chunks-2
+    // MD10). A far one found in a task is counted (count_chunk_cleanup_far, expected 0)
+    Unit* FindHolder(ObjectGuid const& guid);
 
     MapStoredObjectTypesContainer& GetObjectsStore() { return _objectsStore; }
 
@@ -746,7 +748,7 @@ private:
     void DeleteFromWorld(T*);
 
     void UpdateNonPlayerObjects(uint32 const diff);
-    // Today's pass in list order: MapUpdate.Chunks 0, and every map but the four continents
+    // The pass in list order: every map but the four continents
     void UpdateWhole(uint32 const t_diff, uint32 const s_diff);
     // A continent's pass in chunk order (ChunkPass.cpp)
     void UpdateChunked(uint32 const t_diff, uint32 const s_diff);
@@ -830,7 +832,6 @@ private:
     std::unordered_set<Unit*> i_objectsForDelayedVisibility;
     // A continent's chunk order, made at its first chunked pass (destroyed in ~Map, where the type is complete)
     std::unique_ptr<ChunkPass> _chunkPass;
-    uint32 _chunksSwitch = 0;
 
     TimeTrackerSmall _redirectKickTimer;
     TimeTrackerSmall _lastAnnounceRedirectKickTimer;

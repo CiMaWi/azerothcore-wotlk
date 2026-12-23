@@ -155,6 +155,14 @@ void RealTable()
     Check(!AllowsAll(table, "unexplained_link:link_combo"), "the combo link is checked");
     Check(Match(table, "uncut_lookup:creature:ChunkPass::PlantLookup|ChunkPass::PlantSeed") == -1,
           "the uncut seed is unlisted");
+    Check(ReachCheck::SmallClip == 2 && AllowsAll(table, "outside:search_clip"),
+          "a search clipped by up to 2 cells is allowed anywhere");
+    Check(Match(table, "outside:search_clip:Map::SummonCreature|WorldObject::SummonCreature") >= 0,
+          "a summon's search clipped by up to 2 cells allowed");
+    Check(Match(table, "outside:search_outside:Map::SummonCreature|WorldObject::SummonCreature") == -1,
+          "the same search clipped by more is unlisted");
+    Check(Match(table, "outside:cell_write_outside:Map::AddToGrid<Creature>|X") == -1,
+          "a cell write outside the area is unlisted");
     Check(Match(table, "outside:search_outside:WorldObject::FindNearestGameObject|Condition::Meets") == -1,
           "the loot condition search is unlisted (MC29)");
     Check(Match(table, "unexplained_link:link_combo:creature") == -1, "the link seed is unlisted");

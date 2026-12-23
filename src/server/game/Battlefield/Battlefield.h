@@ -227,8 +227,12 @@ public:
     /// Invite all players in zone to join battle on battle start
     void InvitePlayersInZoneToWar();
 
-    /// Called when a Unit is killed in battlefield zone
-    virtual void HandleKill(Player* /*killer*/, Unit* /*killed*/) {};
+    /// A unit was killed in the battlefield's zone: HandleKill under the battlefield's lock
+    void CallHandleKill(Player* killer, Unit* killed)
+    {
+        std::lock_guard<std::recursive_mutex> const guard(_scriptLock);
+        HandleKill(killer, killed);
+    }
 
     uint32 GetTypeId() const { return TypeId; }
     uint32 GetZoneId() const { return ZoneId; }
@@ -248,11 +252,6 @@ public:
      * \param guid : guid of player who must be kicked
      */
     void KickPlayerFromBattlefield(ObjectGuid guid);
-
-    /// Called when player (player) enters the zone
-    void HandlePlayerEnterZone(Player* player, uint32 zone);
-    /// Called when player (player) leaves the zone
-    void HandlePlayerLeaveZone(Player* player, uint32 zone);
 
     // All-purpose data storage 64 bit
     uint64 GetData64(uint32 dataId) const override { return Data64[dataId]; }
@@ -294,7 +293,7 @@ public:
     // Find which graveyard the player must be teleported to to be resurrected by spiritguide
     GraveyardStruct const* GetClosestGraveyard(Player* player);
 
-    virtual void AddPlayerToResurrectQueue(ObjectGuid npcGuid, ObjectGuid playerGuid);
+    void AddPlayerToResurrectQueue(ObjectGuid npcGuid, ObjectGuid playerGuid);
     void RemovePlayerFromResurrectQueue(ObjectGuid playerGuid);
     void SetGraveyardNumber(uint32 number) { GraveyardList.resize(number); }
     BfGraveyard* GetGraveyardById(uint32 id) const;
@@ -334,7 +333,12 @@ public:
 
     /// Send all worldstate data to all players in zone.
     virtual void SendInitWorldStatesToAll() = 0;
-    virtual void FillInitialWorldStates(WorldPackets::WorldState::InitWorldStates& /*packet*/) = 0;
+    /// FillInitialWorldStates under the battlefield's lock
+    void CallFillInitialWorldStates(WorldPackets::WorldState::InitWorldStates& packet)
+    {
+        std::lock_guard<std::recursive_mutex> const guard(_scriptLock);
+        FillInitialWorldStates(packet);
+    }
     virtual void SendUpdateWorldStates(Player* player = nullptr) = 0;
 
     /// Return if we can use mount in battlefield
@@ -380,10 +384,21 @@ public:
 
     void InitStalker(uint32 entry, float x, float y, float z, float o);
 
-    // map-chunks MC23: taken by every call the core makes into the battlefield (ZoneScriptGuard)
+    // map-chunks MC23: every call the core makes into the battlefield holds it. The invites, the answers to them, the
+    // kick and the spirit healer calls take it themselves, the script's virtual functions are reached through the Call
+    // functions, and BattlefieldMgr holds it for enter and leave
     std::recursive_mutex* GetScriptLock() override { return &_scriptLock; }
 
 protected:
+    /// Called when a Unit is killed in battlefield zone
+    virtual void HandleKill(Player* /*killer*/, Unit* /*killed*/) {};
+    virtual void FillInitialWorldStates(WorldPackets::WorldState::InitWorldStates& /*packet*/) = 0;
+
+    /// Called when player (player) enters the zone
+    void HandlePlayerEnterZone(Player* player, uint32 zone);
+    /// Called when player (player) leaves the zone
+    void HandlePlayerLeaveZone(Player* player, uint32 zone);
+
     std::recursive_mutex _scriptLock;
     ObjectGuid StalkerGuid;
     uint32 Timer;                                           // Global timer for event

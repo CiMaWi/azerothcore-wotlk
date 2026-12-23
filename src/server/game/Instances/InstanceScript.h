@@ -176,6 +176,9 @@ public:
     void OnGameObjectCreate(GameObject* go) override;
     void OnGameObjectRemove(GameObject* go) override;
 
+    // public again: an instance's script has no lock, and callers hold the InstanceScript itself
+    using ZoneScript::ProcessEvent;
+
     ObjectGuid GetObjectGuid(uint32 type) const;
     ObjectGuid GetGuidData(uint32 type) const override;
 

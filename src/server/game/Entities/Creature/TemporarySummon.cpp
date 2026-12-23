@@ -381,7 +381,8 @@ void Minion::RemoveFromWorld()
     if (!IsInWorld())
         return;
 
-    if (Unit* owner = GetOwner())
+    // The owner holds this minion by pointer (Unit::m_Controlled)
+    if (Unit* owner = GetMap()->FindHolder(m_owner))
     {
         // the autocast state the player chose has to outlive the summon, so record it while it still exists
         SavePetAutocast(owner->ToPlayer(), this);

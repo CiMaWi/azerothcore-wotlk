@@ -48,29 +48,18 @@ constexpr Allowed AllowedPlaces[] = {
      "the earned packet to the guild's members: a packet only (packet_far)", "MC34b"},
     {"uncut_lookup:find_connected_player", "Player::SendLoot",
      "the tapper's identity only: whether it is online and whether it is the looter", "MC29"},
-    {"uncut_lookup:find_connected_player", "`anonymous namespace'::SocialOf",
+    {"uncut_lookup:find_connected_player", "QuestGroupDetail::SocialOf",
      "the dungeon board's roster: a member beyond the reach gives its class only (DungeonAsk::SeatSeenBy)", "MC29"},
+    {"uncut_lookup:find_connected_player", "GroupPurposeMgr::RosterOf",
+     "who a member is (WhoIs): its session and AI kind, fixed at login; the random bots' lists, written on the world "
+     "thread; its master pointer, compared with the member and never followed",
+     "MD4d"},
     {"uncut_lookup:transport", Any, "MC.35: a transport is never cut, its passengers ride it at any distance", "MC16"},
-    {"outside:search_outside", "Awareness::`anonymous namespace'::Build",
-     "a bot's picture (100 yd) once 1 cell beyond the widened area in an hour (MCL6 long run): the bot stood about 7 "
-     "cells out of its task's chunk; the move that put it there is not found yet",
-     "MCL6 follow-up"},
-    {"outside:search_outside", "Map::SummonCreature|WorldObject::SummonCreature",
-     "a summon's creation search once 1 cell beyond the widened area in an hour (MCL6 long run, one scripted summon); "
-     "its cell write stayed inside the area; the search is centred on a unit beyond its chunk's 1-cell margin (one "
-     "acting in another subject's task, or moved there), as in the rows around it. A summon whose own cell lies "
-     "outside the area searches in the serial step, so a hit many cells out is a fault",
-     "MCL6 follow-up"},
-    {"outside:search_outside", "WorldObject::UpdateObjectVisibility|`anonymous namespace'::ShowOnCreate<Creature>",
-     "the same summon's first visibility search (MCL6 long run): 1 cell beyond the widened area, a cell of the idle "
-     "chunk between two running ones; same cause as the rows around it",
-     "MCL6 follow-up"},
-    {"outside:search_outside",
-     "Spell::SearchTargets<Acore::WorldObjectLastSearcher<Acore::WorldObjectSpellNearbyTargetCheck> >|"
-     "Spell::SearchNearbyTarget",
-     "a cast's nearest-target search 3 times 1 cell beyond the widened area in the final hour (MCL6, a scripted "
-     "dummy that casts when hit, so in the hitter's task): centred on a unit other than the task's subject",
-     "MCL6 follow-up"},
+    {"outside:search_clip", Any,
+     "a search centred beyond its chunk (a unit acting in another subject's task, or moved there) lost its outermost 1 "
+     "or 2 cells to the clip: no other task's cell was read, and the next search finds what it missed. A search that "
+     "lost more (search_outside) missed something that matters",
+     "MD1"},
     {"uncut_lookup:map_wide", "CreatureTextMgr::", MapWide, "MC12b"},
     {"uncut_lookup:map_wide", "SmartScript::ProcessAction", MapWide, "MC12b"},
     {"uncut_lookup:map_wide", "ScriptedAI::DoPlayMusic", MapWide, "MC12b"},

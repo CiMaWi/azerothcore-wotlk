@@ -220,6 +220,8 @@ void Battlefield::InvitePlayersInZoneToQueue()
 
 void Battlefield::InvitePlayerToQueue(Player* player)
 {
+    std::lock_guard<std::recursive_mutex> const guard(_scriptLock);
+
     if (player->IsGameMaster()) // GMs are not invited to war, so don't queue them either
         return;
 
@@ -263,6 +265,8 @@ void Battlefield::InvitePlayersInZoneToWar()
 
 void Battlefield::InvitePlayerToWar(Player* player)
 {
+    std::lock_guard<std::recursive_mutex> const guard(_scriptLock);
+
     if (!player)
         return;
 
@@ -337,6 +341,8 @@ void Battlefield::KickAfkPlayers()
 
 void Battlefield::KickPlayerFromBattlefield(ObjectGuid guid)
 {
+    std::lock_guard<std::recursive_mutex> const guard(_scriptLock);
+
     if (Player* player = ObjectAccessor::FindPlayer(guid))
         if (player->GetZoneId() == GetZoneId() && !player->IsGameMaster()
             && !PlayersInWar[player->GetTeamId()].count(guid))
@@ -470,6 +476,8 @@ bool Battlefield::HasPlayer(Player* player) const
 // Called in WorldSession::HandleBfQueueInviteResponse
 void Battlefield::PlayerAcceptInviteToQueue(Player* player)
 {
+    std::lock_guard<std::recursive_mutex> const guard(_scriptLock);
+
     // Add player in queue
     PlayersInQueue[player->GetTeamId()].insert(player->GetGUID());
     // Send notification
@@ -479,6 +487,8 @@ void Battlefield::PlayerAcceptInviteToQueue(Player* player)
 // Called in WorldSession::HandleBfExitRequest
 void Battlefield::AskToLeaveQueue(Player* player)
 {
+    std::lock_guard<std::recursive_mutex> const guard(_scriptLock);
+
     // Remove player from queue
     PlayersInQueue[player->GetTeamId()].erase(player->GetGUID());
     // Send notification
@@ -488,6 +498,8 @@ void Battlefield::AskToLeaveQueue(Player* player)
 // Called in WorldSession::HandleHearthAndResurrect
 void Battlefield::PlayerAskToLeave(Player* player)
 {
+    std::lock_guard<std::recursive_mutex> const guard(_scriptLock);
+
     // Player leaving Wintergrasp, teleport to homebind position.
     player->TeleportTo(player->m_homebindMapId, player->m_homebindX, player->m_homebindY, player->m_homebindZ, player->GetOrientation());
 }
@@ -495,6 +507,8 @@ void Battlefield::PlayerAskToLeave(Player* player)
 // Called in WorldSession::HandleBfEntryInviteResponse
 void Battlefield::PlayerAcceptInviteToWar(Player* player)
 {
+    std::lock_guard<std::recursive_mutex> const guard(_scriptLock);
+
     if (!IsWarTime())
         return;
 
@@ -758,6 +772,8 @@ GraveyardStruct const* Battlefield::GetClosestGraveyard(Player* player)
 
 void Battlefield::AddPlayerToResurrectQueue(ObjectGuid /*npcGuid*/, ObjectGuid playerGuid)
 {
+    std::lock_guard<std::recursive_mutex> const guard(_scriptLock);
+
     Player* player = ObjectAccessor::FindPlayer(playerGuid);
     if (!player)
         return;
@@ -776,6 +792,8 @@ void Battlefield::RemovePlayerFromResurrectQueue(ObjectGuid playerGuid)
 
 void Battlefield::SendAreaSpiritHealerQueryOpcode(Player* player, ObjectGuid const& guid)
 {
+    std::lock_guard<std::recursive_mutex> const guard(_scriptLock);
+
     WorldPacket data(SMSG_AREA_SPIRIT_HEALER_TIME, 12);
     Milliseconds remaining = _scheduler.GetNextGroupOccurrence(BATTLEFIELD_TIMER_GROUP_RESURRECT);
     uint32 time = static_cast<uint32>(std::clamp(remaining,

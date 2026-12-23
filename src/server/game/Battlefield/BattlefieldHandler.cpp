@@ -97,7 +97,6 @@ void WorldSession::HandleBfQueueInviteResponse(WorldPacket& recvData)
     if (!bf)
         return;
 
-    ZoneScriptGuard const scriptGuard(bf);  // map-chunks MC23
     if (accepted)
         bf->PlayerAcceptInviteToQueue(_player);
 }
@@ -114,7 +113,6 @@ void WorldSession::HandleBfEntryInviteResponse(WorldPacket& recvData)
     if (!bf)
         return;
 
-    ZoneScriptGuard const scriptGuard(bf);  // map-chunks MC23
     if (accepted)
         bf->PlayerAcceptInviteToWar(_player);
     else
@@ -134,6 +132,5 @@ void WorldSession::HandleBfExitRequest(WorldPacket& recvData)
     if (!bf)
         return;
 
-    ZoneScriptGuard const scriptGuard(bf);  // map-chunks MC23
     bf->AskToLeaveQueue(_player);
 }

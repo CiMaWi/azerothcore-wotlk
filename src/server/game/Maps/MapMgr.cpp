@@ -18,6 +18,7 @@
 #include "MapMgr.h"
 #include "LightweightPerf.h"
 #include "Chat.h"
+#include "ChunkPass.h"
 #include "DatabaseEnv.h"
 #include "GridDefines.h"
 #include "GridTerrainLoader.h"
@@ -41,12 +42,6 @@
 #include <array>
 #include <chrono>
 #include <vector>
-
-// map-chunks MC29: defined in ChunkPass.cpp; declared here alone so that ChunkPass.h stays as it is
-namespace ChunkCrossMap
-{
-void RunWrites();
-}
 
 MapMgr::MapMgr()
 {

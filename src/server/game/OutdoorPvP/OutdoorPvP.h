@@ -202,10 +202,10 @@ public:
     typedef std::pair<ObjectGuid::LowType, GameObject*> GoScriptPair;
     typedef std::pair<ObjectGuid::LowType, Creature*> CreatureScriptPair;
 
-    virtual void FillInitialWorldStates(WorldPackets::WorldState::InitWorldStates& /*packet*/) {}
-
-    // called when a player triggers an area trigger
-    virtual bool HandleAreaTrigger(Player* player, uint32 trigger);
+    // map-chunks-2 MD9: the script's functions of these names under its lock, as ZoneScript's Call functions
+    void CallFillInitialWorldStates(WorldPackets::WorldState::InitWorldStates& packet);
+    bool CallHandleAreaTrigger(Player* player, uint32 trigger);
+    void CallHandleKill(Player* killer, Unit* killed);
 
     // called on custom spell
     virtual bool HandleCustomSpell(Player* player, uint32 spellId, GameObject* go);
@@ -216,19 +216,12 @@ public:
     // setup stuff
     virtual bool SetupOutdoorPvP() {return true;}
 
-    void OnGameObjectCreate(GameObject* go) override;
-    void OnGameObjectRemove(GameObject* go) override;
-    void OnCreatureCreate(Creature* creature) override;
-    void OnCreatureRemove(Creature* creature) override;
-
     // send world state update to all players present
     void SendUpdateWorldState(uint32 field, uint32 value);
 
     // called by OutdoorPvPMgr, updates the objectives and if needed, sends new worldstateui information
     virtual bool Update(uint32 diff);
 
-    // handle npc/player kill
-    virtual void HandleKill(Player* killer, Unit* killed);
     virtual void HandleKillImpl(Player* /*killer*/, Unit* /*killed*/) {}
 
     // checks if player is in range of a capture credit marker
@@ -247,8 +240,8 @@ public:
     OPvPCapturePointMap const& GetCapturePoints() const { return _capturePoints; }
     OPvPCapturePoint* GetCapturePoint(ObjectGuid::LowType spawnId) const;
 
-    // map-chunks MC23: taken by every call the core makes into the script (ZoneScriptGuard): OutdoorPvPMgr::_lock,
-    // one lock for every outdoor PvP script
+    // map-chunks MC23: every call the core makes into the script holds it (the Call functions, OutdoorPvPMgr):
+    // OutdoorPvPMgr::_lock, one lock for every outdoor PvP script
     std::recursive_mutex* GetScriptLock() override;
     // map-chunks MC23, `debug reach zonecheck`: the script's creature store holds this creature; the caller holds the
     // lock
@@ -258,6 +251,19 @@ public:
     }
 
 protected:
+    void OnGameObjectCreate(GameObject* go) override;
+    void OnGameObjectRemove(GameObject* go) override;
+    void OnCreatureCreate(Creature* creature) override;
+    void OnCreatureRemove(Creature* creature) override;
+
+    virtual void FillInitialWorldStates(WorldPackets::WorldState::InitWorldStates& /*packet*/) {}
+
+    // called when a player triggers an area trigger
+    virtual bool HandleAreaTrigger(Player* player, uint32 trigger);
+
+    // handle npc/player kill
+    virtual void HandleKill(Player* killer, Unit* killed);
+
     void BroadcastPacket(WorldPacket& data) const;
 
     virtual void SendRemoveWorldStates(Player* /*player*/) {} // world state stuff
