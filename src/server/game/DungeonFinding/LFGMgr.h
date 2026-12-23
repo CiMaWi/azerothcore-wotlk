@@ -506,6 +506,8 @@ namespace lfg
         // cs_lfg
         /// Get current player roles
         uint8 GetRoles(ObjectGuid guid);
+        /// Get the roles chosen so far in the group's running role check, nullptr without one (for mod-playerbots)
+        LfgRolesMap const* GetRoleCheckRoles(ObjectGuid gguid) const;
         /// Get current player comment (used for LFR)
         std::string const& GetComment(ObjectGuid gguid);
         /// Gets current lfg options
