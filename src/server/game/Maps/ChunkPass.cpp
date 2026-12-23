@@ -647,7 +647,7 @@ void ChunkPass::NoteFightWrite(Unit const& first, Unit const& second, char const
     LogFarFight("written in a task", how, first, FightArea(task, first), second, FightArea(task, second), task);
 }
 
-// MC29: declared where they are used alone (MapMgr.cpp, cs_debug.cpp), so ChunkPass.h stays as it is
+// MC29: declared where they are used alone (MapMgr.cpp, cs_chunks.cpp), so ChunkPass.h stays as it is
 namespace ChunkCrossMap
 {
 // On the world thread once every map has updated (MapMgr::Update): the writes WritePlayerSerial handed over
