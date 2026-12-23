@@ -58,7 +58,8 @@ constexpr Allowed AllowedPlaces[] = {
     {"outside:search_outside", "Map::SummonCreature|WorldObject::SummonCreature",
      "a summon's creation search once 1 cell beyond the widened area in an hour (MCL6 long run, one scripted summon); "
      "its cell write stayed inside the area; the search is centred on a unit beyond its chunk's 1-cell margin (one "
-     "acting in another subject's task, or moved there), as in the rows around it",
+     "acting in another subject's task, or moved there), as in the rows around it. A summon whose own cell lies "
+     "outside the area searches in the serial step, so a hit many cells out is a fault",
      "MCL6 follow-up"},
     {"outside:search_outside", "WorldObject::UpdateObjectVisibility|`anonymous namespace'::ShowOnCreate<Creature>",
      "the same summon's first visibility search (MCL6 long run): 1 cell beyond the widened area, a cell of the idle "

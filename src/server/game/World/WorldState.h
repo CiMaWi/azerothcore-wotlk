@@ -22,6 +22,8 @@
 #include "Player.h"
 #include "WorldStateDefines.h"
 #include <atomic>
+#include <mutex>
+#include <shared_mutex>
 
 enum WorldStateCondition
 {
@@ -310,6 +312,8 @@ class WorldState
     private:
         typedef std::map<uint32, uint64> WorldStatesMap;
         WorldStatesMap _worldstates;
+        // Map threads read the states (conditions) and may add one (a battle in the open world that ends)
+        mutable std::shared_mutex _worldstatesLock;
         void SendWorldstateUpdate(std::mutex& mutex, GuidVector const& guids, uint32 value, uint32 worldStateId);
         void StopSunsReachPhase(bool forward);
         void StartSunsReachPhase(bool initial = false);
