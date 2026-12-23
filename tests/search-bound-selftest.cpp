@@ -124,6 +124,33 @@ void Rule()
     Check(!own.refused && own.costBound == 0.0f, "a fight approach with its own limit keeps it");
     Check(CP::RuleFor(CP::Caller::FightApproach, 250.0f, true).refused, "its own limit does not lift the range");
 }
+
+// A creature's chase over the range (pathing-2 PB47a)
+void Refusals()
+{
+    CP::RangeRefusal chase;
+    chase.Update(60000);
+    Check(chase.MayAsk() && chase.IsAnswer(false) && chase.IsAnswer(true), "a chase never refused asks freely");
+
+    chase.Refuse();
+    Check(!chase.MayAsk(), "a refused chase does not ask at its next tick");
+    chase.Update(399);
+    Check(!chase.MayAsk(), "nor within 400 ms");
+    chase.Update(1);
+    Check(chase.MayAsk(), "it asks again after 400 ms");
+    Check(!chase.IsAnswer(false), "outside an instance the second refusal is a fault");
+    Check(chase.IsAnswer(true), "in an instance the engine's 10 s timer runs still");
+
+    chase.Refuse();
+    Check(!chase.MayAsk(), "each refusal begins the pause anew");
+    chase.Update(9599);
+    Check(chase.IsAnswer(true), "in an instance 9,999 ms after the first refusal is its answer still");
+    chase.Update(1);
+    Check(chase.MayAsk() && !chase.IsAnswer(true), "in an instance a refusal after 10 s is a fault");
+
+    chase.Clear();
+    Check(chase.MayAsk() && chase.IsAnswer(false), "a way found or a new chase begins anew");
+}
 }  // namespace
 
 int main()
@@ -132,6 +159,7 @@ int main()
     Range();
     Callers();
     Rule();
+    Refusals();
     std::cout << "search-bound: " << passed << " passed, " << failed << " failed\n";
     return failed ? 1 : 0;
 }

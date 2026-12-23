@@ -78,6 +78,7 @@ void ChaseMovementGenerator<T>::SetNewTarget(Unit* target)
     SetTarget(target);
     _fallbackPositioning = false;
     _toldBound = false;
+    _rangeRefusal.Clear();
     _lastTargetPosition.reset();
 }
 
@@ -128,9 +129,11 @@ bool ChaseMovementGenerator<T>::DispatchSplineToPosition(T* owner, float x, floa
         return !(pathType & PATHFIND_NOPATH);
     };
 
-    // Every chase search takes the search bound (SearchBound.h, pathing PA158); it meets it only by a fault, told once
-    // per target
+    // Every chase search takes the search bound (SearchBound.h, pathing PA158). A creature's first refusal at the range
+    // ends its chase below; what is refused after that is a fault, told once per target (pathing-2 PB47a)
+    bool const instance = owner->GetMap()->Instanceable();
     i_path->SetCaller(Acore::CornerPath::Caller::Chase, &_toldBound);
+    i_path->SetRefusalIsAnswer(cOwner && _rangeRefusal.IsAnswer(instance));
     bool pathFailed = !i_path->CalculatePath(x, y, z, forceDest) || !isPathUsable();
     bool usedFallback = false;
 
@@ -184,8 +187,18 @@ bool ChaseMovementGenerator<T>::DispatchSplineToPosition(T* owner, float x, floa
         if (cOwner)
         {
             cOwner->SetCannotReachTarget(GetTarget()->GetGUID());
+            bool const controlled = cOwner->IsPet() || cOwner->IsControlledByPlayer();
 
-            if (cOwner->IsPet() || cOwner->IsControlledByPlayer())
+            // A victim over the range is not reached within the engine's 10 s: the evade comes at the creature's next
+            // update (this generator still runs here). In an instance the timer stands; a pet goes back by its AI
+            if (i_path->GetCornerSearch().refused)
+            {
+                _rangeRefusal.Refuse();
+                if (!instance && !controlled)
+                    cOwner->GetCombatManager().ExpireEvadeTimer();
+            }
+
+            if (controlled)
                 cOwner->AttackStop();
         }
 
@@ -194,6 +207,7 @@ bool ChaseMovementGenerator<T>::DispatchSplineToPosition(T* owner, float x, floa
     }
 
     _fallbackPositioning = usedFallback;
+    _rangeRefusal.Clear();
 
     if (cutPath)
         i_path->ShortenPathUntilDist(targetPos, maxTarget);
@@ -336,6 +350,11 @@ bool ChaseMovementGenerator<T>::DoUpdate(T* owner, uint32 time_diff)
     if (m_currentMode == CHASE_MODE_DISTANCING)
         return true;
 
+    // a chase refused at the range asks again only after a pause
+    _rangeRefusal.Update(time_diff);
+    if (!_rangeRefusal.MayAsk())
+        return true;
+
     // if the target moved, we have to consider whether to adjust
     if (!_lastTargetPosition || target->GetPosition() != _lastTargetPosition.value() || mutualChase != _mutualChase || !owner->IsWithinLOSInMap(target))
     {
@@ -441,6 +460,7 @@ void ChaseMovementGenerator<Player>::DoInitialize(Player* owner)
     _lastTargetPosition.reset();
     _fallbackPositioning = false;
     _toldBound = false;
+    _rangeRefusal.Clear();
     owner->StopMoving();
     owner->AddUnitState(UNIT_STATE_CHASE);
 }
@@ -453,6 +473,7 @@ void ChaseMovementGenerator<Creature>::DoInitialize(Creature* owner)
     _lastTargetPosition.reset();
     _fallbackPositioning = false;
     _toldBound = false;
+    _rangeRefusal.Clear();
     i_recheckDistance.Reset(0);
     i_leashExtensionTimer.Reset(owner->GetAttackTime(BASE_ATTACK));
     owner->AddUnitState(UNIT_STATE_CHASE);

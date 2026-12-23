@@ -322,10 +322,13 @@ bool PathGenerator::CalculatePath(float x, float y, float z, float destX, float 
         _cornerSearch.bot = _cornerBot;
         _cornerSearch.caller = _caller;
         _cornerSearch.refused = true;
+        _cornerSearch.answer = _refusalIsAnswer;
         if (void (*const hook)(CornerSearch const&) = CornerSearchHook)
             hook(_cornerSearch);
 
-        TellBoundHit("refused at range", Acore::CornerPath::SEARCH_RANGE_YARDS, start, dest);
+        if (!_refusalIsAnswer)
+            TellBoundHit("refused at range", Acore::CornerPath::SEARCH_RANGE_YARDS, start, dest);
+
         return true;
     }
 

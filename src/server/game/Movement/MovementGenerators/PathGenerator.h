@@ -147,6 +147,9 @@ class PathGenerator
             _caller = caller;
             _toldBound = told;
         }
+        // A refusal at the range would be the caller's answer, not a fault (RangeRefusal): it is not told, and the
+        // count rows hold it apart
+        void SetRefusalIsAnswer(bool answer) { _refusalIsAnswer = answer; }
         void SetUseRaycast(bool useRaycast) { _useRaycast = useRaycast; }
         // Replace the active filter's exclude bitmask. Caller may pass
         // a single NavTerrain or an OR'd combination (NavTerrain values
@@ -271,6 +274,7 @@ class PathGenerator
                                       // the ground lookup puts the end on the ground (pathing PA155)
             Acore::CornerPath::Caller caller = Acore::CornerPath::Caller::Other;  // SetCaller's
             bool refused = false;  // over the bound's range: no search ran (status 0), the answer is no way (PA158)
+            bool answer = false;   // refused: the caller ends its chase on it (SetRefusalIsAnswer)
         };
         // A unit of the corner search: its world paths are corner searches. And whether the last CalculatePath's
         // answer is the world's: a vessel's deck answers by its own search, and a caller treats that answer as it
@@ -451,6 +455,7 @@ class PathGenerator
         float _costLimit = 0.0f;                          // SetPathCostLimit's cost; 0: none
         Acore::CornerPath::Caller _caller = Acore::CornerPath::Caller::Other;  // SetCaller's
         bool* _toldBound = nullptr;  // SetCaller's told mark; none: told every time (within the minute's budget)
+        bool _refusalIsAnswer = false;  // SetRefusalIsAnswer's
         float _ruleBound = 0.0f;     // the search bound's cost for this CalculatePath (SearchBound.h); 0: none
 
         dtQueryFilterExt _filter;  // use single filter for all movements, update it when needed
