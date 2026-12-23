@@ -79,6 +79,9 @@ void PetitionMgr::LoadSignatures()
 {
     uint32 oldMSTime = getMSTime();
 
+    // The ids go on from the highest petition's at each start, so signatures without a petition would count for a new one
+    CharacterDatabase.DirectExecute("DELETE ps FROM petition_sign ps LEFT JOIN petition p ON p.petition_id = ps.petition_id WHERE p.petition_id IS NULL");
+
     QueryResult result = CharacterDatabase.Query("SELECT petition_id, playerguid, player_account FROM petition_sign");
     if (!result)
     {
@@ -150,6 +153,7 @@ void PetitionMgr::RemovePetitionByOwnerAndType(ObjectGuid ownerGuid, uint8 type)
 
             // remove signatures
             SignatureStore.erase(itr->first);
+            PetitionIdToItemGuid.erase(itr->second.petitionId);
             PetitionStore.erase(itr++);
         }
         else
