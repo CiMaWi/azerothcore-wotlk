@@ -19,6 +19,7 @@
 #define BATTLEFIELD_MGR_H_
 
 #include "Battlefield.h"
+#include <thread>
 
 class Player;
 class GameObject;
@@ -56,6 +57,9 @@ public:
 
     void Update(uint32 diff);
 
+    /// True on the thread of Update, on which nothing runs while the maps update
+    [[nodiscard]] bool IsWorldThread() const { return _worldThread == std::this_thread::get_id(); }
+
     void HandleGossipOption(Player* player, ObjectGuid guid, uint32 gossipId);
 
     bool CanTalkTo(Player* player, Creature* creature, GossipMenuItems gso);
@@ -74,6 +78,8 @@ private:
     BattlefieldMap _battlefieldMap;
     // update interval
     uint32 _updateTimer;
+    // the thread of Update, stored by the first one, before any player is in
+    std::thread::id _worldThread;
 };
 
 #define sBattlefieldMgr BattlefieldMgr::instance()

@@ -124,6 +124,12 @@ bool BattlefieldMgr::IsWintergraspAttackerVictory()
 
 void BattlefieldMgr::Update(uint32 diff)
 {
+    _worldThread = std::this_thread::get_id();
+
+    // At once, not with the battlefield's own second: until then the leaver still stands in the raid
+    for (Battlefield* bf : _battlefieldSet)
+        bf->WorkOffRaidChanges();
+
     _updateTimer += diff;
     if (_updateTimer > BATTLEFIELD_OBJECTIVE_UPDATE_INTERVAL)
     {
