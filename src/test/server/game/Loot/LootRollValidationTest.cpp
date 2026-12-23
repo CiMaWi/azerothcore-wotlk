@@ -167,6 +167,9 @@ public:
         return roll;
     }
 
+    // The test is one thread: Group itself hands out no roll pointers
+    Rolls const& GetRolls() const { return RollId; }
+
     void ClearRollsForTest()
     {
         for (Roll* roll : RollId)

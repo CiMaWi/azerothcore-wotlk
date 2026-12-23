@@ -210,7 +210,7 @@ void WorldSession::HandlePetitionBuyOpcode(WorldPacket& recvData)
         LOG_DEBUG("network", "Invalid petition: {}", petition->petitionGuid.ToString());
 
         trans->Append("DELETE FROM petition WHERE petitionguid = {}", petition->petitionGuid.GetCounter());
-        trans->Append("DELETE FROM petition_sign WHERE petitionguid = {}", petition->petitionGuid.GetCounter());
+        trans->Append("DELETE FROM petition_sign WHERE petition_id = {}", petition->petitionId);
 
         // xinef: clear petition store
         sPetitionMgr->RemovePetition(petition->petitionGuid);
@@ -680,7 +680,9 @@ void WorldSession::HandleTurnInPetitionOpcode(WorldPacket& recvData)
         return;
     }
 
+    // Copied: adding the owner to the guild or arena team below removes the petition from the store
     ObjectGuid ownerGuid = petition->ownerGuid;
+    uint32 petitionId = petition->petitionId;
     uint8 type = petition->petitionType;
     std::string name = petition->petitionName;
 
@@ -814,11 +816,11 @@ void WorldSession::HandleTurnInPetitionOpcode(WorldPacket& recvData)
     CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
 
     CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_PETITION_BY_ID);
-    stmt->SetData(0, petition->petitionId);
+    stmt->SetData(0, petitionId);
     trans->Append(stmt);
 
     stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_PETITION_SIGNATURE_BY_ID);
-    stmt->SetData(0, petition->petitionId);
+    stmt->SetData(0, petitionId);
     trans->Append(stmt);
 
     CharacterDatabase.CommitTransaction(trans);
