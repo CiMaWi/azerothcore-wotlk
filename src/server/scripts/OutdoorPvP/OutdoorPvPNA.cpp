@@ -142,6 +142,12 @@ void OPvPCapturePointNA::DespawnCreatures(HalaaNPCS teamNPC)
                 _creatureTypes[_creatures[i]] = 0;
             }
         }
+
+        // A guard whose corpse is gone has no object above, and its saved time would bring it back in the other
+        // side's town
+        if (data)
+            sObjectMgr->RemoveCreatureFromGrid(spawnId, data);
+        _pvp->GetMap()->RemoveCreatureRespawnTime(spawnId);
     }
 }
 
