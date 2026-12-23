@@ -142,6 +142,12 @@ void OPvPCapturePointNA::DespawnCreatures(HalaaNPCS teamNPC)
                 _creatureTypes[_creatures[i]] = 0;
             }
         }
+
+        // A guard whose corpse is gone has no object above, and its saved time would bring it back in the other
+        // side's town
+        if (data)
+            sObjectMgr->RemoveCreatureFromGrid(spawnId, data);
+        _pvp->GetMap()->RemoveCreatureRespawnTime(spawnId);
     }
 }
 
@@ -153,6 +159,8 @@ void OPvPCapturePointNA::SpawnNPCsForTeam(HalaaNPCS teamNPC)
         CreatureData const* data = sObjectMgr->GetCreatureData(spawnId);
         if (data)
         {
+            // A new owner gets all its guards: one killed in an earlier attack must not wait for its old respawn time
+            _pvp->GetMap()->RemoveCreatureRespawnTime(spawnId);
             UpdateCreatureHalaa(spawnId, _pvp->GetMap(), data->posX, data->posY);
             _creatures[i] = spawnId;
             _creatureTypes[_creatures[i]] = i;
@@ -677,7 +685,8 @@ bool OPvPCapturePointNA::Update(uint32 diff)
         if (!factDiff)
             return false;
 
-        float maxDiff = _maxSpeed * diff * sWorld->getFloatConfig(CONFIG_OUTDOOR_PVP_CAPTURE_RATE);
+        // _maxSpeed is per second (the template's times), as the heads above
+        float maxDiff = (_maxSpeed * diff / OUTDOORPVP_OBJECTIVE_UPDATE_INTERVAL) * sWorld->getFloatConfig(CONFIG_OUTDOOR_PVP_CAPTURE_RATE);
 
         if (factDiff < 0)
         {
@@ -915,6 +924,8 @@ struct outdoorpvp_na_halaa_creatures : public ScriptedAI
                     c->AddObjectToRemoveList();
                     entry++;
                     sObjectMgr->RemoveCreatureFromGrid(c->GetSpawnId(), c->GetCreatureData());
+                    // The town starts neutral and empty: no guard killed before a restart comes back by itself
+                    c->GetMap()->RemoveCreatureRespawnTime(c->GetSpawnId());
                 }
             }
         }
