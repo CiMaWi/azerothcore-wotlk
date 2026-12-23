@@ -271,12 +271,6 @@ void Map::AddToGrid(Corpse* obj, Cell const& cell)
         grid->AddGridObject(cell.CellX(), cell.CellY(), obj);
 }
 
-// The farlink seed's checked write (ChunkPass::PlantFarLink); the creature is linked in the cell it stands in
-void ChunkPass::LinkSeedFar(Map& map, Creature* creature, int cellX, int cellY)
-{
-    map.AddToGrid(creature, Cell(CellCoord(cellX, cellY)));
-}
-
 template<class T>
 void Map::DeleteFromWorld(T* obj)
 {

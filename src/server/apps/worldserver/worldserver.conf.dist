@@ -1231,7 +1231,8 @@ PreventAFKLogout = 0
 #                     cleanup 1, weekly quests 7, monthly quests 30, arena points
 #                     Arena.AutoDistributeInterval, heroic and raid lockouts the map's period
 #                     (at least one world day). A frozen world that runs a few hours a day uses a
-#                     short world day so these resets keep their pace. Holidays keep the calendar.
+#                     short world day so these resets keep their pace. Holidays follow a
+#                     calendar of their own (.event calendar).
 #                     At 24 the calendar schedule is unchanged. At any other value each reset
 #                     follows the previous one by its period, the reset hours
 #                     (Battleground.Random.ResetHour, Calendar.DeleteOldEventsHour,
@@ -1490,8 +1491,7 @@ MapUpdate.ReachCounter = 1
 #                          N - 1 help tickets for the free threads of the MapUpdate.Threads pool,
 #                          largest task first; above 16 counts as 16; without the pool, one
 #                          thread. The time-per-cell sample, the link census and the object-kind
-#                          sample are not taken, and ".debug chunks seed" waits for a pass on
-#                          one thread)
+#                          sample are not taken)
 
 MapUpdate.Chunks = 0
 

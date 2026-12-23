@@ -10515,12 +10515,13 @@ void Player::RemovePetitionsAndSigns(ObjectGuid guid, uint32 type)
     }
     else
     {
-        CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_PETITION_BY_OWNER_AND_TYPE);
+        // The signatures first: their statement finds them through the petition's row
+        CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_PETITION_SIGNATURE_BY_OWNER_AND_TYPE);
         stmt->SetData(0, guid.GetCounter());
         stmt->SetData(1, uint8(type));
         trans->Append(stmt);
 
-        stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_PETITION_SIGNATURE_BY_OWNER_AND_TYPE);
+        stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_PETITION_BY_OWNER_AND_TYPE);
         stmt->SetData(0, guid.GetCounter());
         stmt->SetData(1, uint8(type));
         trans->Append(stmt);
@@ -16489,15 +16490,13 @@ void Player::_LoadBrewOfTheMonth(PreparedQueryResult result)
         lastEventId = fields[0].Get<uint32>();
     }
 
-    uint16 month = static_cast<uint16>(Acore::Time::GetMonth());
-    uint16 eventId = month;
-    if (eventId < 9)
-        eventId += 3;
-    else
-        eventId -= 9;
+    // The event calendar names the brew (34 October, 35 November ... 45 September), not the real month
+    Acore::EventCalendar::Phase const* phase = sGameEventMgr->GetCalendarPhase();
+    if (!phase)
+        return;
 
-    // Brew of the Month October (first in list)
-    eventId += 34;
+    uint16 const eventId = phase->Brew;
+    uint16 const month = (eventId - 34 + 9) % 12; // 0 January
 
     if (lastEventId != eventId && IsEventActive(eventId) && HasAchieved(2796 /* Brew of the Month*/))
     {

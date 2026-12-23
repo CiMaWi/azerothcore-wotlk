@@ -21,7 +21,6 @@
 #include "GameObject.h"
 #include "GameObjectAI.h"
 #include "GameObjectScript.h"
-#include "Group.h"
 #include "InstanceScript.h"
 #include "LFGMgr.h"
 #include "Map.h"
@@ -208,13 +207,7 @@ struct boss_ahune : public BossAI
         if (Creature* frozenCore = instance->GetCreature(DATA_FROZEN_CORE))
             Unit::Kill(me, frozenCore);
 
-        Map::PlayerList const& players = me->GetMap()->GetPlayers();
-        if (!players.IsEmpty())
-        {
-            if (Group* group = players.begin()->GetSource()->GetGroup())
-                if (group->isLFGGroup())
-                    sLFGMgr->FinishDungeon(group->GetGUID(), 286, me->GetMap());
-        }
+        sLFGMgr->FinishSeasonalDungeon(286, me->GetMap());
 
         _JustDied();
     }
