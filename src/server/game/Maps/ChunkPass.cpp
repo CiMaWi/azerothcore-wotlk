@@ -636,7 +636,6 @@ void ChunkPass::NoteFightWrite(Unit const& first, Unit const& second, char const
     LogFarFight("written in a task", how, first, FightArea(task, first), second, FightArea(task, second), task);
 }
 
-// MC29: declared where they are used alone (MapMgr.cpp, cs_chunks.cpp), so ChunkPass.h stays as it is
 namespace ChunkCrossMap
 {
 // On the world thread once every map has updated (MapMgr::Update): the writes WritePlayerSerial handed over
@@ -661,13 +660,6 @@ std::array<uint32, 3> ChunkPass::OutsideTotals()
 {
     return {outsideTotals[0].load(std::memory_order_relaxed), outsideTotals[1].load(std::memory_order_relaxed),
             outsideTotals[2].load(std::memory_order_relaxed)};
-}
-
-// MC19c: a far holder found in a task, kept with its stack (ReachCounter.cpp; the caller report writes them
-// to logs/reach-cleanup-far.tsv). Declared here alone: ReachCounter.h is included widely
-namespace ReachCounter
-{
-void KeepCleanupFar(Map const& map, WorldObject const& subject, WorldObject const& found);
 }
 
 namespace

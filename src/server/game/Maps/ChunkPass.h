@@ -51,10 +51,19 @@ class dtNavMeshQuery;
 // MapUpdater.h stays as it is); false without the pool, where the map's own thread runs every task
 bool ScheduleChunkHelp(Map& map, uint64 sequence, uint8 slot);
 
+// MC29: the writes to a player on another map that code in a task hands to the world thread
+namespace ChunkCrossMap
+{
+// On the world thread once every map has updated (MapMgr::Update): the writes WritePlayerSerial handed over
+void RunWrites();
+// The writes handed over since the start
+uint32 Total();
+}  // namespace ChunkCrossMap
+
 // A continent's pass in chunk order (map-chunks batch C; maps 0, 1, 530, 571): Map holds one per
 // continent from its first pass and Map::UpdateChunked (ChunkPass.cpp) runs it. Included by Map.cpp,
 // ChunkPass.cpp, MapGridManager.cpp, MapScripts.cpp, MapCollisionData.cpp, MapUpdater.cpp, PoolMgr.cpp, Player.cpp,
-// GameObject.cpp, ReachCounter.cpp, ObjectVisibilityContainer.cpp, GridNotifiers.cpp and cs_chunks.cpp only.
+// GameObject.cpp, ReachCounter.cpp, ReachCut.cpp, ObjectVisibilityContainer.cpp, GridNotifiers.cpp and cs_chunks.cpp only.
 // Every pass the assign puts each subject in the world in one place: a bot player and a listed object in the slice of
 // its position's chunk, a listed transport in the serial slice (MC.8); a real client's player is only counted, it
 // updates in the head. A task relinks and refreshes what lies near its chunk (P-d, P-e) and hands the rest to the tail

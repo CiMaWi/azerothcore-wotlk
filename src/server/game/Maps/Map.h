@@ -36,7 +36,7 @@
 #include "ObjectGuid.h"
 #include "PathGenerator.h"
 #include "Position.h"
-#include "ReachCounter.h"
+#include "ReachLimit.h"
 #include "SharedDefines.h"
 #include "SpawnData.h"
 #include "Timer.h"

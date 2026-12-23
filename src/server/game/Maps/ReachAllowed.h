@@ -83,7 +83,7 @@ struct Classified
 Classified Classify(Table table, std::vector<std::pair<std::string, std::uint64_t>> const& keys);
 }  // namespace ReachCheck
 
-// The checker's game side, declared here so that ReachCounter.h, which most of the core includes, stays unchanged
+// The checker's game side, declared here so that ReachLimit.h, which most of the core includes, stays unchanged
 namespace ReachCounter
 {
 // The far find would be cut by ChunkPass::LookupCut (defined beside it in ChunkPass.cpp, without its counts)

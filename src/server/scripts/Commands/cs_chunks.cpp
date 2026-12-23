@@ -68,12 +68,6 @@
 
 using namespace Acore::ChatCommands;
 
-// MC29: defined in ChunkPass.cpp; declared here alone so that ChunkPass.h stays as it is
-namespace ChunkCrossMap
-{
-uint32 Total();
-}
-
 namespace
 {
 // MC19: what `debug reach creaturetele` started, by the player's raw guid, for `debug reach creaturecheck`. The

@@ -671,12 +671,6 @@ void Map::UnlinkPlayer(Player* player)
     player->GetMapRef().unlink();
 }
 
-namespace ReachCounter
-{
-// Defined in ReachCounter.cpp; declared here so the widely included ReachCounter.h stays as it is (MC29)
-void RecordMapWide(std::vector<Player*> const& players);
-}  // namespace ReachCounter
-
 template <class Fn>
 void Map::ForEachPlayer(Fn&& fn) const
 {
