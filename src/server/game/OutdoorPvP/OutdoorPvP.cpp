@@ -351,7 +351,8 @@ bool OPvPCapturePoint::Update(uint32 diff)
         return false;
 
     TeamId ChallengerId = TEAM_NEUTRAL;
-    float maxDiff = (_maxSpeed * float(diff)) * sWorld->getFloatConfig(CONFIG_OUTDOOR_PVP_CAPTURE_RATE);
+    // _maxSpeed is per second (the template's times), as the heads above
+    float maxDiff = (_maxSpeed * float(diff) / OUTDOORPVP_OBJECTIVE_UPDATE_INTERVAL) * sWorld->getFloatConfig(CONFIG_OUTDOOR_PVP_CAPTURE_RATE);
 
     if (factDiff < 0.f)
     {
