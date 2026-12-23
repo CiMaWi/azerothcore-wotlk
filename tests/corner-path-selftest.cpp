@@ -117,10 +117,10 @@ constexpr double PENALTY = 40.0;
 constexpr double ON_LINE_SLACK = 0.004;
 // The ratchet on the moved copies (a tile a rounding step off its place, straight vertices a float or two off their
 // line): the red rows they may have per 10,000 random meshes of the default seed, counted and told, not a gate below
-// it. Set at PA149's count (2026-12-06: 49 rows on 46 meshes, the search's tolerance rules against sub-millimetre
+// it. Set at PB48b's count (2026-12-23: 42 rows; PA149 had 49: the search's tolerance rules against sub-millimetre
 // coincidences; the plain meshes and the hand cases stay a hard gate). Lower it to the new count whenever a run
 // shows fewer (the line "moved copies: N failed of M" names both); it is never raised without a decision.
-constexpr int MOVED_REDS_PER_10K = 49;
+constexpr int MOVED_REDS_PER_10K = 42;
 
 // The areas of MapDefines.h; flags == area, as on generated tiles.
 constexpr unsigned char GROUND = 0x01;
