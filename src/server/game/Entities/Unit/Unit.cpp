@@ -1057,6 +1057,12 @@ bool ShouldEngageForDamage(Unit const* attacker, Unit const* target, bool isPeri
     // Periodic damage must not create or refresh PvP combat.
     return !isPeriodicDamage || !attacker->IsControlledByPlayer() || !target->IsControlledByPlayer();
 }
+
+// A spell that needs an enemy target hits its own caster only when it was reflected
+bool IsOwnReflectedSpell(Unit const* attacker, Unit const* victim, SpellInfo const* spellInfo)
+{
+    return attacker == victim && spellInfo && (spellInfo->GetExplicitTargetMask() & TARGET_FLAG_UNIT_ENEMY);
+}
 }
 
 uint32 Unit::DealDamage(Unit* attacker, Unit* victim, uint32 damage, CleanDamage const* cleanDamage,
@@ -1240,8 +1246,11 @@ uint32 Unit::DealDamage(Unit* attacker, Unit* victim, uint32 damage, CleanDamage
         if (!attacker)
             return 0;
 
-        // prevent kill only if killed in duel and killed by opponent or opponent controlled creature
-        if (victim->ToPlayer()->duel->Opponent == attacker || victim->ToPlayer()->duel->Opponent->GetGUID() == attacker->GetOwnerGUID())
+        // prevent kill only if killed in duel and killed by opponent, opponent controlled creature
+        // or, once the duel runs, own reflected spell
+        if (victim->ToPlayer()->duel->Opponent == attacker || victim->ToPlayer()->duel->Opponent->GetGUID() == attacker->GetOwnerGUID() ||
+            (victim->ToPlayer()->duel->State == DUEL_STATE_IN_PROGRESS &&
+            IsOwnReflectedSpell(attacker, victim, spellProto)))
             damage = health - 1;
 
         duel_hasEnded = true;
