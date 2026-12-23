@@ -647,11 +647,6 @@ void ChunkPass::NoteFightWrite(Unit const& first, Unit const& second, char const
     LogFarFight("written in a task", how, first, FightArea(task, first), second, FightArea(task, second), task);
 }
 
-std::array<uint32, 2> ChunkPass::FarFightTotals()
-{
-    return {farFightTotals[0].load(std::memory_order_relaxed), farFightTotals[1].load(std::memory_order_relaxed)};
-}
-
 // MC29: declared where they are used alone (MapMgr.cpp, cs_debug.cpp), so ChunkPass.h stays as it is
 namespace ChunkCrossMap
 {

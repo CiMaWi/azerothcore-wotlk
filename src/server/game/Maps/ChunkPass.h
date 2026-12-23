@@ -332,8 +332,6 @@ public:
     // MCL6: a fight's write (a reference's start or end) made inside a task while one end stands outside the task's
     // widened area, where another task may write it: counted (count_chunk_far_fight_write, expected 0) and logged
     static void NoteFightWrite(Unit const& first, Unit const& second, char const* how);
-    // The far fights and such writes since the start, on every map, in this order
-    static std::array<uint32, 2> FarFightTotals();
     // For the far fight log: where unit stands from the task (in or outside its widened area; "" outside a task)
     static char const* FightArea(RunningTask const* task, Unit const& unit);
 
