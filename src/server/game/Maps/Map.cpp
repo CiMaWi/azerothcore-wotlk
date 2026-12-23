@@ -1346,11 +1346,7 @@ void Map::RemovePlayerFromMap(Player* player, bool remove)
 
     player->GetThreatMgr().RemoveMeFromThreatLists(); // pussywizard: multithreading crashfix
 
-    {
-        // MC16: the player signs off at its far links by id (ReachCounter::LookupWhole)
-        ReachCounter::LookupWhole const whole;
-        player->RemoveFromWorld();
-    }
+    player->RemoveFromWorld();
     SendRemoveTransports(player);
 
     if (player->IsInGrid())
@@ -1375,11 +1371,7 @@ void Map::AfterPlayerUnlinkFromMap()
 template<class T>
 void Map::RemoveFromMap(T* obj, bool remove)
 {
-    {
-        // MC16: the object signs off at its far owners and links by id (ReachCounter::LookupWhole)
-        ReachCounter::LookupWhole const whole;
-        obj->RemoveFromWorld();
-    }
+    obj->RemoveFromWorld();
 
     // A spawn whose cell link waits for the chunk order's tail (map-chunks MC10b) is in no cell: the link is dropped
     if (obj->IsInGrid() || !ChunkPass::CancelSpawn(*this, obj))
@@ -2529,11 +2521,7 @@ void Map::AddObjectToRemoveList(WorldObject* obj)
 {
     ASSERT(obj->GetMapId() == GetId() && obj->GetInstanceId() == GetInstanceId());
 
-    {
-        // MC16: the object signs off at its far owners and links by id (ReachCounter::LookupWhole)
-        ReachCounter::LookupWhole const whole;
-        obj->CleanupsBeforeDelete(false);  // remove or simplify at least cross referenced links
-    }
+    obj->CleanupsBeforeDelete(false);  // remove or simplify at least cross referenced links
 
     ReachCounter::Shared(ReachCounter::SharedRemoveList);
     ListGuard const guard(*this);
@@ -3398,6 +3386,22 @@ Transport* Map::GetTransport(ObjectGuid const& guid)
 
     GameObject* go = GetGameObject(guid);
     return go ? go->ToTransport() : nullptr;
+}
+
+Unit* Map::FindHolder(ObjectGuid const& guid)
+{
+    Unit* holder = nullptr;
+    if (guid.IsPlayer())
+    {
+        Player* const player = HashMapHolder<Player>::Find(guid);
+        if (player && player->IsInWorld() && player->GetMap() == this)
+            holder = player;
+    }
+    else if (guid.IsAnyTypeCreature())
+        holder = StoreFind<Creature>(guid);
+
+    ChunkPass::NoteFarHolder(*this, holder);
+    return holder;
 }
 
 // Not cut (MC16): not in MC16's list; the dynamic objects' far links are cut since MC18

@@ -341,14 +341,9 @@ void GameObject::RemoveFromOwner()
     if (!ownerGUID)
         return;
 
-    // MC19c: the owner keeps this object's guid at most (MC16): a far owner is looked up as in play, also while an
-    // outer sign-off holds the lookups whole (ReachCounter::LookupWhole). Inside a task it is not found, so its state
-    // stays its own task's, and the object lets go of it below
-    std::uint32_t const whole = ReachCounter::lookupWhole;
-    ReachCounter::lookupWhole = 0;
-    Unit* const owner = ObjectAccessor::GetUnit(*this, ownerGUID);
-    ReachCounter::lookupWhole = whole;
-    if (owner)
+    // MC19c: the owner keeps this object's guid at most, so it is no holder (Map::FindHolder): inside a chunk task a
+    // far owner is not found, its state stays its own task's, and the object lets go of it below
+    if (Unit* const owner = ObjectAccessor::GetUnit(*this, ownerGUID))
     {
         owner->RemoveGameObject(this, false);
         ASSERT(!GetOwnerGUID());

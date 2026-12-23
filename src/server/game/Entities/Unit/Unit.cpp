@@ -4684,35 +4684,6 @@ void Unit::_ApplyAura(AuraApplication* aurApp, uint8 effMask)
 }
 
 // removes aura application from lists and unapplies effects
-// MC19c: an aura's caster holds a link to it or its unit only for a single-target aura or a control or sight effect
-// (charm, possess, vehicle, bind sight); else it is known by id alone (MC16)
-static bool CasterHoldsLink(Aura const& aura)
-{
-    static constexpr AuraType Held[] = {SPELL_AURA_BIND_SIGHT,      SPELL_AURA_MOD_POSSESS, SPELL_AURA_MOD_CHARM,
-                                        SPELL_AURA_MOD_POSSESS_PET, SPELL_AURA_AOE_CHARM,   SPELL_AURA_CONTROL_VEHICLE};
-    return aura.IsSingleTarget() ||
-           std::any_of(std::begin(Held), std::end(Held), [&aura](AuraType type) { return aura.HasEffectType(type); });
-}
-
-// MC19c: while the unit signs off (ReachCounter::LookupWhole) a caster it knows by id alone is looked up as in play:
-// inside a task a far one is not found, so its state stays its own task's. A nested LookupWhole opens it again
-class LookupAsInPlay
-{
-public:
-    explicit LookupAsInPlay(bool asInPlay) : _whole(ReachCounter::lookupWhole)
-    {
-        if (asInPlay)
-            ReachCounter::lookupWhole = 0;
-    }
-
-    ~LookupAsInPlay() { ReachCounter::lookupWhole = _whole; }
-    LookupAsInPlay(LookupAsInPlay const&) = delete;
-    LookupAsInPlay& operator=(LookupAsInPlay const&) = delete;
-
-private:
-    std::uint32_t const _whole;
-};
-
 void Unit::_UnapplyAura(AuraApplicationMap::iterator& i, AuraRemoveMode removeMode)
 {
     AuraApplication* aurApp = i->second;
@@ -4729,8 +4700,8 @@ void Unit::_UnapplyAura(AuraApplicationMap::iterator& i, AuraRemoveMode removeMo
 
     ++m_removedAurasCount;
 
-    // MC19c: the caster, the effects and the scripts below meet a far caster known by id alone as in play
-    LookupAsInPlay const asInPlay(ReachCounter::lookupWhole && !CasterHoldsLink(*aura));
+    // Inside a chunk task a far caster is not found; an effect whose caster holds this unit by pointer finds it by name
+    // (Aura::FindHoldingCaster)
     Unit* caster = aura->GetCaster();
 
     // Remove all pointers from lists here to prevent possible pointer invalidation on spellcast/auraapply/auraremove
@@ -12482,7 +12453,7 @@ void Unit::RemoveFromWorld()
             ABORT();
         }
 
-        if (Unit* owner = GetOwner())
+        if (Unit* owner = GetMap()->FindHolder(GetOwnerGUID()))
         {
             if (owner->m_Controlled.find(this) != owner->m_Controlled.end())
             {
@@ -12502,9 +12473,6 @@ void Unit::CleanupBeforeRemoveFromMap(bool finalCleanup)
 {
     if (IsDuringRemoveFromWorld())
         return;
-
-    // MC16: the unit signs off at its far links by id (ReachCounter::LookupWhole)
-    ReachCounter::LookupWhole const whole;
 
     // This needs to be before RemoveFromWorld to make GetCaster() return a valid pointer on aura removal
     InterruptNonMeleeSpells(true);
@@ -14758,9 +14726,11 @@ void Unit::RemoveCharmedBy(Unit* charmer)
     if (!IsCharmed())
         return;
 
+    // The charmer holds this unit by pointer (m_Controlled)
+    Unit* const holder = GetMap()->FindHolder(GetCharmerGUID());
     if (!charmer)
-        charmer = GetCharmer();
-    if (charmer != GetCharmer()) // one aura overrides another?
+        charmer = holder;
+    if (charmer != holder) // one aura overrides another?
     {
         //        LOG_FATAL("entities.unit", "Unit::RemoveCharmedBy: this: {} true charmer: {} false charmer: {}",
         //            GetGUID().ToString(), GetCharmerGUID().ToString(), charmer->GetGUID().ToString());

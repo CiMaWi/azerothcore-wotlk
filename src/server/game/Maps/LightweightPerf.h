@@ -175,7 +175,7 @@ enum MapRow : std::size_t
     ChunkSearchOutside,
     ChunkFarRelocation,
     // MC16, one call per chunked pass each: total = the lookups by id a task's subject made of an object beyond its
-    // reach, which found nothing, and those made while an object signed off, which found it (expected 0)
+    // reach, which found nothing, and the far holders Map::FindHolder found in a task (expected 0)
     ChunkLookupCut,
     ChunkCleanupFar,
     // One call per chunked pass each (MC14, ReachCounter::BotShared), total = the writes inside a task to the bot

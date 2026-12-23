@@ -308,7 +308,7 @@ std::mutex outsideMutex;
 std::vector<Outside> outsides;
 std::uint64_t outsideLost = 0;
 
-// MC19c: one far find while signing off in a task, with its stack; written by the caller report
+// MC19c: one far holder found in a task (Map::FindHolder), with its stack; written by the caller report
 constexpr std::size_t CleanupFrames = 24;
 constexpr std::size_t MaxCleanupFar = 1000;
 
@@ -630,9 +630,8 @@ bool Far(WorldObject const& subject, WorldObject const& other)
 // A chunk phase's task runs on this thread (PhaseScope)
 thread_local bool phaseOpen = false;
 
-// MC16: the innermost Scope's subject, and the sign-off depth (LookupWhole)
+// MC16: the innermost Scope's subject
 thread_local WorldObject const* lookupSubject = nullptr;
-thread_local std::uint32_t lookupWhole = 0;
 
 bool PhaseScope::Enter()
 {
@@ -1848,7 +1847,7 @@ static std::string WriteOutside(std::string const& path)
     return Acore::StringFormat("reach: {} outside records written to {} ({} not kept)", records.size(), path, lost);
 }
 
-// MC19c: the far finds while signing off, one line each, every frame resolved, innermost first
+// MC19c: the far holders found in tasks, one line each, every frame resolved, innermost first
 static std::string WriteCleanupFar(std::string const& path)
 {
     std::vector<CleanupFar> records;

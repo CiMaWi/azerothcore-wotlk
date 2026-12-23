@@ -387,6 +387,10 @@ public:
     Transport* GetTransport(ObjectGuid const& guid);
     DynamicObject* GetDynamicObject(ObjectGuid const& guid);
     Pet* GetPet(ObjectGuid const& guid);
+    // The unit on the map that holds a pointer to the caller (its owner, charmer, an aura's caster, ..), near or far,
+    // also inside a chunk task: only to end that link, so no pointer to a departing object stays behind (map-chunks-2
+    // MD10). A far one found in a task is counted (count_chunk_cleanup_far, expected 0)
+    Unit* FindHolder(ObjectGuid const& guid);
 
     MapStoredObjectTypesContainer& GetObjectsStore() { return _objectsStore; }
 

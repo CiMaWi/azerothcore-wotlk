@@ -105,6 +105,9 @@ public:
     uint32 GetCastItemEntry() const { return m_castItemEntry; }
     ObjectGuid GetCasterGUID() const { return m_casterGuid; }
     Unit* GetCaster() const;
+    // The caster, near or far (Map::FindHolder), to end the link it holds by pointer: a single-target aura, or its
+    // charm, view or seat at the aura's end
+    Unit* FindHoldingCaster() const;
     WorldObject* GetOwner() const { return m_owner; }
     Unit* GetUnitOwner() const { ASSERT(GetType() == UNIT_AURA_TYPE); return (Unit*)m_owner; }
     DynamicObject* GetDynobjOwner() const { ASSERT(GetType() == DYNOBJ_AURA_TYPE); return (DynamicObject*)m_owner; }

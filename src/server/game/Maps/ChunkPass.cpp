@@ -199,7 +199,7 @@ SearchCell CellOf(CellCoord const& cell) { return {static_cast<int>(cell.x_coord
 
 // ChunkPass::OutsideTotals: the cell writes outside the widened area, clipped searches and far relocations, every map
 std::array<std::atomic<uint32>, 3> outsideTotals{};
-// ChunkPass::LookupTotals: the lookups cut and the far finds while signing off, every map
+// ChunkPass::LookupTotals: the lookups cut and the far holders found by name, every map
 std::array<std::atomic<uint32>, 2> lookupTotals{};
 // ChunkPass::EventSerialTotal: the game events tasks queued for the serial step, every map
 std::atomic<uint32> eventSerialTotal{0};
@@ -663,7 +663,7 @@ std::array<uint32, 3> ChunkPass::OutsideTotals()
             outsideTotals[2].load(std::memory_order_relaxed)};
 }
 
-// MC19c: a far find while signing off in a task, kept with its stack (ReachCounter.cpp; the caller report writes them
+// MC19c: a far holder found in a task, kept with its stack (ReachCounter.cpp; the caller report writes them
 // to logs/reach-cleanup-far.tsv). Declared here alone: ReachCounter.h is included widely
 namespace ReachCounter
 {
@@ -672,61 +672,52 @@ void KeepCleanupFar(Map const& map, WorldObject const& subject, WorldObject cons
 
 namespace
 {
-enum class LookupFate : uint8
-{
-    Whole,
-    CleanupFar,
-    Cut
-};
-
-// LookupCut's decision without its counts; task is set when a task of the map runs on this thread
-LookupFate FateOf(Map const& map, WorldObject const* found, ChunkPass::RunningTask const*& task)
+// The task of the map that runs on this thread when found lies beyond its subject's reach, else null
+ChunkPass::RunningTask const* TaskBeyondReach(Map const& map, WorldObject const* found)
 {
     // Off a subject (the world thread, the map's own timers) a lookup is whole at one flag test
     WorldObject const* const subject = ReachCounter::LookupSubject();
     if (!subject || !found)
-        return LookupFate::Whole;
+        return nullptr;
 
-    task = ChunkPass::TaskOn(map);
+    ChunkPass::RunningTask const* const task = ChunkPass::TaskOn(map);
     if (!task || subject->FindMap() != &map)
-        return LookupFate::Whole;
+        return nullptr;
 
     // MC.35: a transport is never cut
     if (GameObject const* const gameObject = found->ToGameObject(); gameObject && gameObject->IsTransport())
-        return LookupFate::Whole;
+        return nullptr;
 
-    if (!ReachCounter::Far(*subject, *found))
-        return LookupFate::Whole;
-
-    return ReachCounter::lookupWhole ? LookupFate::CleanupFar : LookupFate::Cut;
+    return ReachCounter::Far(*subject, *found) ? task : nullptr;
 }
 }  // namespace
 
 bool ChunkPass::LookupCut(Map const& map, WorldObject const* found)
 {
-    RunningTask const* task = nullptr;
-    LookupFate const fate = FateOf(map, found, task);
-    if (fate == LookupFate::Whole)
+    RunningTask const* const task = TaskBeyondReach(map, found);
+    if (!task)
         return false;
-
-    if (fate == LookupFate::CleanupFar)
-    {
-        ++task->pass._counts.cleanupFar;
-        lookupTotals[1].fetch_add(1, std::memory_order_relaxed);
-        ReachCounter::KeepCleanupFar(map, *ReachCounter::LookupSubject(), *found);
-        return false;
-    }
 
     ++task->pass._counts.lookupCut;
     lookupTotals[0].fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 
+void ChunkPass::NoteFarHolder(Map const& map, Unit const* holder)
+{
+    RunningTask const* const task = TaskBeyondReach(map, holder);
+    if (!task)
+        return;
+
+    ++task->pass._counts.cleanupFar;
+    lookupTotals[1].fetch_add(1, std::memory_order_relaxed);
+    ReachCounter::KeepCleanupFar(map, *ReachCounter::LookupSubject(), *holder);
+}
+
 // MC28: the checker files a far find's stack only when the lookup is not cut
 bool ReachCounter::LookupIsCut(Map const& map, WorldObject const* found)
 {
-    ChunkPass::RunningTask const* task = nullptr;
-    return FateOf(map, found, task) == LookupFate::Cut;
+    return TaskBeyondReach(map, found) != nullptr;
 }
 
 std::array<uint32, 2> ChunkPass::LookupTotals()
@@ -1568,7 +1559,7 @@ void ChunkPass::EndPass(Map const& map)
     // entries the slots' tables gave (MC12d); the grids created in a task (MC12f); the raw spawn-id store reads in a
     // task (MC12e); the models freed in the tail (MC12g); the reach counter's two checks (MC12h); the Detour queries
     // made for a task's thread and the map's own handed out in a task (MC32); the far relocations in a task (MC19);
-    // the lookups by id a task's subject made of a far object, cut and found while signing off (MC16)
+    // the lookups by id a task's subject made of a far object, cut, and the far holders found by name (MC16)
     rows[14].Add(map._listLockNested.exchange(0, std::memory_order_relaxed));
     rows[15].Add(_counts.slotsLeft);
     rows[16].Add(_counts.storeSlot);

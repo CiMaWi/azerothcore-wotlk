@@ -132,20 +132,6 @@ extern thread_local WorldObject const* lookupSubject;
 
 inline WorldObject const* LookupSubject() { return lookupSubject; }
 
-// MC16: open while an object signs off (its removal from the map or the world, its cleanup before delete, a game
-// object's or single-target aura's sign-off at its owner): its lookups stay whole, so the far owner is found; such a
-// far find in a task is counted (count_chunk_cleanup_far, expected 0 in play). Depths nest
-extern thread_local std::uint32_t lookupWhole;
-
-class LookupWhole
-{
-public:
-    LookupWhole() { ++lookupWhole; }
-    ~LookupWhole() { --lookupWhole; }
-    LookupWhole(LookupWhole const&) = delete;
-    LookupWhole& operator=(LookupWhole const&) = delete;
-};
-
 // The two checks against the running task's widened area; off a phase each is one flag test. A write to a cell outside
 // it is counted (count_chunk_cell_write_outside). A grid search that reaches outside it is clipped to it, counter on or
 // off: true, and limit is the area whose cells the search may read; counted with the cells lost

@@ -1430,7 +1430,7 @@ public:
     // MC16, the lookups by id a chunk task's subject made of an object beyond its reach (cut: they found nothing) and
     // the far finds while an object signed off (found), on every map, since the player's last `cutcheck <player>
     // clear` (since the start without one). Default: ok when a lookup was cut; none: ok when none was. The
-    // far finds while signing off are told, not judged: another case's sign-off counts here too. Reply
+    // far holders found by name are told, not judged: another case's sign-off counts here too. Reply
     // "FIXTURE check <name>: ok|gap, lookup cuts +<n> since clear, cleanup far +<n>"
     // MC21, a kill a group member makes from its own update (inside its chunk task on a continent): a
     // creature of the entry 3 yd from the killer, tapped by first (default: the killer), dies by Unit::Kill in the
@@ -1681,8 +1681,8 @@ public:
     }
 
     // MC16, the check of objectown: ok when its event ran and the far object is gone from the map. Reply "FIXTURE check
-    // <name>: ok|gap, object gone <0|1>, in task <0|1>, cleanup far +<n>" (the far finds while signing off since the
-    // despawn, on every map: 0, also in a task, when no other sign-off found a far one)
+    // <name>: ok|gap, object gone <0|1>, in task <0|1>, cleanup far +<n>" (the far holders found by name in a task
+    // since the despawn, on every map: expected 0)
     static bool HandleDebugReachObjectCheckCommand(ChatHandler* handler, PlayerIdentifier id)
     {
         Player* player = id.GetConnectedPlayer();

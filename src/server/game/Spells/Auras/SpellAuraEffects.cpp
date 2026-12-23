@@ -3708,7 +3708,7 @@ void AuraEffect::HandleModPossess(AuraApplication const* aurApp, uint8 mode, boo
 
     Unit* target = aurApp->GetTarget();
 
-    Unit* caster = GetCaster();
+    Unit* caster = apply ? GetCaster() : GetBase()->FindHoldingCaster();
 
     // no support for posession AI yet
     if (caster && caster->IsCreature())
@@ -3730,7 +3730,7 @@ void AuraEffect::HandleModPossessPet(AuraApplication const* aurApp, uint8 mode, 
     if (!(mode & AURA_EFFECT_HANDLE_REAL))
         return;
 
-    Unit* caster = GetCaster();
+    Unit* caster = apply ? GetCaster() : GetBase()->FindHoldingCaster();
     if (!caster || !caster->IsPlayer())
         return;
 
@@ -3783,7 +3783,7 @@ void AuraEffect::HandleModCharm(AuraApplication const* aurApp, uint8 mode, bool 
 
     Unit* target = aurApp->GetTarget();
 
-    Unit* caster = GetCaster();
+    Unit* caster = apply ? GetCaster() : GetBase()->FindHoldingCaster();
 
     if (apply)
         target->SetCharmedBy(caster, CHARM_TYPE_CHARM, aurApp);
@@ -3798,7 +3798,7 @@ void AuraEffect::HandleCharmConvert(AuraApplication const* aurApp, uint8 mode, b
 
     Unit* target = aurApp->GetTarget();
 
-    Unit* caster = GetCaster();
+    Unit* caster = apply ? GetCaster() : GetBase()->FindHoldingCaster();
 
     if (apply)
         target->SetCharmedBy(caster, CHARM_TYPE_CONVERT, aurApp);
@@ -3820,7 +3820,7 @@ void AuraEffect::HandleAuraControlVehicle(AuraApplication const* aurApp, uint8 m
     if (!target->IsVehicle())
         return;
 
-    Unit* caster = GetCaster();
+    Unit* caster = apply ? GetCaster() : GetBase()->FindHoldingCaster();
 
     if (!caster || caster == target)
         return;
@@ -5693,7 +5693,7 @@ void AuraEffect::HandleBindSight(AuraApplication const* aurApp, uint8 mode, bool
 
     Unit* target = aurApp->GetTarget();
 
-    Unit* caster = GetCaster();
+    Unit* caster = apply ? GetCaster() : GetBase()->FindHoldingCaster();
 
     if (!caster || !caster->IsPlayer())
         return;
