@@ -153,6 +153,8 @@ void OPvPCapturePointNA::SpawnNPCsForTeam(HalaaNPCS teamNPC)
         CreatureData const* data = sObjectMgr->GetCreatureData(spawnId);
         if (data)
         {
+            // A new owner gets all its guards: one killed in an earlier attack must not wait for its old respawn time
+            _pvp->GetMap()->RemoveCreatureRespawnTime(spawnId);
             UpdateCreatureHalaa(spawnId, _pvp->GetMap(), data->posX, data->posY);
             _creatures[i] = spawnId;
             _creatureTypes[_creatures[i]] = i;
