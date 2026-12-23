@@ -215,8 +215,6 @@ public:
 
     virtual void Update(const uint32, const uint32, bool thread = true);
 
-    // MapUpdate.Chunks as this map's last pass read it; 0 on every map but the four continents (map-chunks MC.12)
-    [[nodiscard]] uint32 GetChunksSwitch() const { return _chunksSwitch; }
     // This map's line of ".debug chunks status"
     [[nodiscard]] std::string GetChunkStatus() const;
     // The running chunk task's widened area in search cells; no task running: false
@@ -746,7 +744,7 @@ private:
     void DeleteFromWorld(T*);
 
     void UpdateNonPlayerObjects(uint32 const diff);
-    // Today's pass in list order: MapUpdate.Chunks 0, and every map but the four continents
+    // The pass in list order: every map but the four continents
     void UpdateWhole(uint32 const t_diff, uint32 const s_diff);
     // A continent's pass in chunk order (ChunkPass.cpp)
     void UpdateChunked(uint32 const t_diff, uint32 const s_diff);
@@ -830,7 +828,6 @@ private:
     std::unordered_set<Unit*> i_objectsForDelayedVisibility;
     // A continent's chunk order, made at its first chunked pass (destroyed in ~Map, where the type is complete)
     std::unique_ptr<ChunkPass> _chunkPass;
-    uint32 _chunksSwitch = 0;
 
     TimeTrackerSmall _redirectKickTimer;
     TimeTrackerSmall _lastAnnounceRedirectKickTimer;

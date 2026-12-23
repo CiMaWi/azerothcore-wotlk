@@ -412,7 +412,6 @@ public:
             { "status",         HandleDebugChunksStatusCommand,        rbac::RBAC_PERM_COMMAND_DEBUG_INFO,     Console::Yes},
             { "tasks",          HandleDebugChunksTasksCommand,         rbac::RBAC_PERM_COMMAND_DEBUG_INFO,     Console::Yes},
             { "handover",       HandleDebugChunksHandoverCommand,      rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
-            { "slots",          HandleDebugChunksSlotsCommand,         rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "tasklog",        debugChunksTaskLogCommandTable }
         };
         // Joins cs_debug.cpp's "debug" by name
@@ -428,8 +427,8 @@ public:
         return commandTable;
     }
 
-    // Per continent (maps 0, 1, 530, 571) the MapUpdate.Chunks value its last pass read; other maps keep the list
-    // order. A continent not loaded has no line
+    // Per continent (maps 0, 1, 530, 571) its last pass; other maps update in list order. A continent not loaded has
+    // no line
     static bool HandleDebugChunksStatusCommand(ChatHandler* handler)
     {
         std::vector<std::pair<uint32, std::string>> lines;
@@ -450,7 +449,7 @@ public:
         return true;
     }
 
-    // Per continent that has run in chunk order (maps 0, 1, 530, 571): its last chunked pass's tasks (MC.24), a total
+    // Per continent that has updated (maps 0, 1, 530, 571): its last pass's tasks (MC.24), a total
     // line, then per chunk row "column:subjects/bot players/us"
     static bool HandleDebugChunksTasksCommand(ChatHandler* handler)
     {
@@ -466,7 +465,7 @@ public:
             });
         if (maps.empty())
         {
-            handler->SendSysMessage("chunks tasks: no continent has run in chunk order");
+            handler->SendSysMessage("chunks tasks: no continent has updated yet");
             return true;
         }
 
@@ -506,30 +505,6 @@ public:
     {
         ChunkPass::SetTaskLog(false);
         handler->SendSysMessage("chunks tasklog: off");
-        return true;
-    }
-
-    // Test only (MC12c): "slots N" (1 to 16) lets a phase's chunk tasks take the slots 0 to N - 1 in turn on one
-    // thread, over MapUpdate.ChunkSlots; "slots 0" gives the choice back to the key. Each map reads it at its next
-    // assign; ".debug chunks status" prints the slots of a continent's last pass. Not saved: a start is the key's
-    static bool HandleDebugChunksSlotsCommand(ChatHandler* handler, Optional<uint32> slots)
-    {
-        if (slots)
-        {
-            if (*slots > Map::MaxChunkSlots)
-            {
-                handler->PSendSysMessage("chunks slots: 0 (the key) or 1 to {}", Map::MaxChunkSlots);
-                return false;
-            }
-
-            ChunkPass::SetSlots(*slots);
-        }
-
-        uint32 const seam = ChunkPass::SlotsSeam();
-        if (seam)
-            handler->PSendSysMessage("chunks slots: {}", seam);
-        else
-            handler->SendSysMessage("chunks slots: MapUpdate.ChunkSlots");
         return true;
     }
 
@@ -1176,8 +1151,8 @@ public:
         return ghost;
     }
 
-    // MC20, an offer the caster makes from its own update (inside its chunk task at MapUpdate.Chunks 1 or more) to a
-    // target on its map: res, Resurrection at the target's corpse (the target a ghost); summon, a summoning portal's
+    // MC20, an offer the caster makes from its own update (inside its chunk task on a continent) to a target
+    // on its map: res, Resurrection at the target's corpse (the target a ghost); summon, a summoning portal's
     // summon of the caster's selection, set to the target; summoneffect, that summon's effect handler run for the
     // target with no target selection (see FarOfferSummon); MC29: summoneffect may aim at a target on another map,
     // whom the world thread writes (ChunkCrossMap). Reply "REACH faroffer <caster>: ok, .."
@@ -1278,8 +1253,8 @@ public:
         return true;
     }
 
-    // MC29, a world-state event from inside a chunk task: the player's own event (inside its task at
-    // MapUpdate.Chunks 1 or more) raises the Magtheridon head for the player's team, as the head's object does when a
+    // MC29, a world-state event from inside a chunk task: the player's own event (inside its task on a
+    // continent) raises the Magtheridon head for the player's team, as the head's object does when a
     // quest turn-in summons it; its buff walks the players of Outland and of its instances on the world thread. The
     // event is noted in other's record (offerclear <other> first; offercheck <other> aura reads the buff). The head
     // stays raised until the server stops. Reply "REACH worldevent <player>: ok, .."
@@ -1454,10 +1429,10 @@ public:
 
     // MC16, the lookups by id a chunk task's subject made of an object beyond its reach (cut: they found nothing) and
     // the far finds while an object signed off (found), on every map, since the player's last `cutcheck <player>
-    // clear` (since the start without one). Default: ok when a lookup was cut; none: ok when none was (MapUpdate.Chunks
-    // 0). The far finds while signing off are told, not judged: another case's sign-off counts here too. Reply
+    // clear` (since the start without one). Default: ok when a lookup was cut; none: ok when none was. The
+    // far finds while signing off are told, not judged: another case's sign-off counts here too. Reply
     // "FIXTURE check <name>: ok|gap, lookup cuts +<n> since clear, cleanup far +<n>"
-    // MC21, a kill a group member makes from its own update (inside its chunk task at MapUpdate.Chunks 1 or more): a
+    // MC21, a kill a group member makes from its own update (inside its chunk task on a continent): a
     // creature of the entry 3 yd from the killer, tapped by first (default: the killer), dies by Unit::Kill in the
     // killer's event 1 s later. Each member of the killer's group gets a record: the KillRewarder rewards it got
     // (OnPlayerRewardKillRewarder), whether the creature's tap is its own after the kill, its distance now. Reply

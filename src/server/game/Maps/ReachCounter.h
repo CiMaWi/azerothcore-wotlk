@@ -67,7 +67,7 @@ extern std::atomic<bool> active;
 inline bool Enabled() { return active.load(std::memory_order_relaxed); }
 void Configure(bool on);
 char const* SiteName(std::size_t site);
-// The maps whose updates are counted: the four continents, never an instance
+// The maps that update in chunks (Map::Update) and are counted: the four continents, never an instance
 bool CountsMap(Map const* map);
 
 // Counts one lookup made while a subject updates (found may be null); out of line, called only while on
@@ -282,7 +282,7 @@ std::uint64_t TaskShared(SharedMember member, bool inScope);
 // farOnly: only the far ones
 std::uint64_t TaskPackets(bool farOnly);
 
-// The sampled pass (Map::Update): while the cell sample is on (SetCells), from here until the task ends, the
+// The sampled pass (Map::UpdateChunked on one thread): while the cell sample is on (SetCells), from here until the task ends, the
 // outermost subject scopes are timed per search cell and the pass is appended to chunk-times.csv in the logs folder.
 // Sample off or no open task buffer: it does nothing (no clock, no file)
 void SampleCells();

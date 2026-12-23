@@ -767,29 +767,9 @@ static void SampleDelayedVisibility(std::unordered_set<Unit*>& movers)
 
 void Map::Update(const uint32 t_diff, const uint32 s_diff, bool  /*thread*/)
 {
-    // MapUpdate.Chunks, read once at the start of the pass; only the four continents run in chunks (MC.12)
-    bool const wasChunked = _chunksSwitch != 0;
-    _chunksSwitch = ReachCounter::CountsMap(this) ? sWorld->getIntConfig(CONFIG_MAP_UPDATE_CHUNKS) : 0;
-    if (_chunksSwitch)
-    {
-        // Task times from before passes in list order say nothing about this one (MC.24)
-        if (!wasChunked && _chunkPass)
-            _chunkPass->VoidTimes();
-
-        // A switch from 0 (MC.34 checks a link only when an end changes its cell): the links made while the map ran
-        // whole were never checked, and a teleport ends fights but leaves combo points on their far holder. Every
-        // unit is noted once; the head's drain cuts what is far
-        if (!wasChunked)
-        {
-            for (auto const& reference : m_mapRefMgr)
-                if (Player const* player = reference.GetSource())
-                    _cellChanges.push_back(player->GetGUID());
-            for (auto const& [guid, creature] : TableOf<Creature>(_objectsStore))
-                _cellChanges.push_back(guid);
-        }
-
+    // The map decides: a continent updates in chunks (ChunkPass.cpp), every other map in list order
+    if (ReachCounter::CountsMap(this))
         UpdateChunked(t_diff, s_diff);
-    }
     else
         UpdateWhole(t_diff, s_diff);
 }
@@ -797,10 +777,8 @@ void Map::Update(const uint32 t_diff, const uint32 s_diff, bool  /*thread*/)
 // The serial sections are ChunkPass's static helpers (below), which the chunk order (ChunkPass.cpp) shares
 void Map::UpdateWhole(uint32 const t_diff, uint32 const s_diff)
 {
-    // Off, or on a map other than the four continents, the reach scopes below cost a flag test
-    ReachCounter::TaskScope reachTask(this);
     uint32 const players = m_mapRefMgr.getSize();
-    MapSectionClock clock(ChunkPass::OpenPass(*this, t_diff, players));
+    MapSectionClock clock(ChunkPass::OpenPass(players));
 
     if (t_diff)
         _mapCollisionData.GetDynamicTree().update(t_diff);
@@ -816,7 +794,6 @@ void Map::UpdateWhole(uint32 const t_diff, uint32 const s_diff)
             // Update session
             WorldSession* session = player->GetSession();
             MapSessionFilter updater(session);
-            ReachCounter::Scope reach(player);
             session->Update(s_diff, updater);
             clock.Lap(MAP_SECTION_SESSIONS);
         }
@@ -825,9 +802,7 @@ void Map::UpdateWhole(uint32 const t_diff, uint32 const s_diff)
     ChunkPass::EventsAndRespawns(*this, t_diff, clock);
 
     // The recheck update is also the perf sample (UpdateNonPlayerObjects): only it times unit phases and relocations
-    ChunkPass::Recheck const head = ChunkPass::RecheckHead(*this, t_diff, clock);
-    bool const sample = head.sample;
-    ReachCounter::LinkTally* const census = head.census;
+    bool const sample = ChunkPass::RecheckHead(*this, t_diff, clock).sample;
 
     // Update players
     for (m_mapRefIter = m_mapRefMgr.begin(); m_mapRefIter != m_mapRefMgr.end(); ++m_mapRefIter)
@@ -837,7 +812,7 @@ void Map::UpdateWhole(uint32 const t_diff, uint32 const s_diff)
         if (!player || !player->IsInWorld())
             continue;
 
-        UpdatePlayerSubject(player, s_diff, sample, census, clock);
+        UpdatePlayerSubject(player, s_diff, sample, nullptr, clock);
 
         if (_updatableObjectListRecheckTimer.Passed())
         {
@@ -866,15 +841,8 @@ void Map::UpdateWhole(uint32 const t_diff, uint32 const s_diff)
 
 // UpdateWhole's serial sections in their order, which the chunk order shares (ChunkPass.h): kept here, so an
 // upstream change to Map::Update lands where both orders read it
-bool ChunkPass::OpenPass(Map& map, uint32 t_diff, uint32 players)
+bool ChunkPass::OpenPass(uint32 players)
 {
-    // The pass that rechecks the update list is the perf sample (below): known here, before the timer moves, so the
-    // sessions' time also lands in their players' search cells. Not with chunk threads (MapUpdate.Chunks 2 or more,
-    // MC15a): a cell's time is taken on one thread, and the task times of several do not add up to the pass
-    if (ReachCounter::Enabled() && LightweightPerf::MapTimed() && map._chunksSwitch < 2 &&
-        map._updatableObjectListRecheckTimer.GetCurrent() + static_cast<time_t>(t_diff) >=
-            map._updatableObjectListRecheckTimer.GetInterval())
-        ReachCounter::SampleCells();
     bool const metrics = players && sMetric->IsEnabled();
     bool const timed = metrics || LightweightPerf::Enabled();
     if (timed)
@@ -910,9 +878,6 @@ ChunkPass::Recheck ChunkPass::RecheckHead(Map& map, uint32 t_diff, MapSectionClo
     map._updatableObjectListRecheckTimer.Update(t_diff);
     head.recheck = map._updatableObjectListRecheckTimer.Passed();
     head.sample = head.recheck && LightweightPerf::MapTimed();
-    // The census of stored links rides the sample (or the console switch); off, the flag test is all it costs. The
-    // tally is this thread's: with chunk threads each task takes the one of the thread that runs it (MC29)
-    head.census = ReachCounter::CensusDue(head.sample) ? ReachCounter::TaskTally() : nullptr;
     map.resetMarkedCells();
     clock.Lap(MAP_SECTION_MARK_CELLS);
     return head;
@@ -1122,7 +1087,6 @@ void Map::UpdateNonPlayerObjects(uint32 const diff)
         // The recheck pass is also the perf sample: only here are the cells near players marked, and one pass in
         // 30 s costs nothing
         bool const sampled = LightweightPerf::MapTimed();
-        ReachCounter::LinkTally* const census = ReachCounter::CensusDue(sampled) ? ReachCounter::TaskTally() : nullptr;
         std::array<LightweightPerf::Row, LightweightPerf::ObjectKindCount> kinds{};
         for (uint32 i = 0; i < _updatableObjectList.size();)
         {
@@ -1133,7 +1097,7 @@ void Map::UpdateNonPlayerObjects(uint32 const diff)
                 continue;
             }
 
-            UpdateObjectSubject(obj, diff, unseenInterval, census, true, sampled ? kinds.data() : nullptr);
+            UpdateObjectSubject(obj, diff, unseenInterval, nullptr, true, sampled ? kinds.data() : nullptr);
 
             if (!obj->IsUpdateNeeded())
             {
@@ -1150,14 +1114,13 @@ void Map::UpdateNonPlayerObjects(uint32 const diff)
     }
     else
     {
-        ReachCounter::LinkTally* const census = ReachCounter::CensusDue(false) ? ReachCounter::TaskTally() : nullptr;
         for (uint32 i = 0; i < _updatableObjectList.size(); ++i)
         {
             WorldObject* obj = _updatableObjectList[i];
             if (!obj->IsInWorld())
                 continue;
 
-            UpdateObjectSubject(obj, diff, unseenInterval, census, false, nullptr);
+            UpdateObjectSubject(obj, diff, unseenInterval, nullptr, false, nullptr);
         }
     }
 }
@@ -1557,8 +1520,8 @@ void Map::CreatureRelocation(Creature* creature, float x, float y, float z, floa
 
 void Map::NoteCellChange(Unit const& unit)
 {
-    // Only where the chunk pass runs (the continents at MapUpdate.Chunks 1 or more, MC.13): it drains the notes
-    if (!_chunksSwitch)
+    // Only where the chunk pass runs (the continents, MC.13): it drains the notes
+    if (!ReachCounter::CountsMap(this))
         return;
 
     uint8 const slot = ChunkPass::SlotOn(*this);

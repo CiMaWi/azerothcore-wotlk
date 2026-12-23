@@ -47,25 +47,12 @@ class WorldObject;
 class dtNavMesh;
 class dtNavMeshQuery;
 
-namespace ReachCounter
-{
-struct LinkTally;
-
-// MC12c, a chunk slot's reach rows (defined in ReachCounter.cpp beside the task buffer; declared here, since Map.h
-// includes ReachCounter.h): in a slot other than 0, the pair counters a task adds to this thread's pass buffer move
-// into the slot's buffer when the task ends, and the barrier adds the buffer back. Without a counting pass on this
-// thread they do nothing
-void BeginSlotTask();
-void EndSlotTask(uint8 slot);
-void MergeSlot(uint8 slot);
-}  // namespace ReachCounter
-
 // MC15a: a help ticket for a chunked phase of the map, pushed into the map update pool (defined in MapUpdater.cpp, so
 // MapUpdater.h stays as it is); false without the pool, where the map's own thread runs every task
 bool ScheduleChunkHelp(Map& map, uint64 sequence, uint8 slot);
 
-// A continent's pass in chunk order (map-chunks batch C; MapUpdate.Chunks not 0 on maps 0, 1, 530, 571): Map holds one
-// per continent from its first chunked pass and Map::UpdateChunked (ChunkPass.cpp) runs it. Included by Map.cpp,
+// A continent's pass in chunk order (map-chunks batch C; maps 0, 1, 530, 571): Map holds one per
+// continent from its first pass and Map::UpdateChunked (ChunkPass.cpp) runs it. Included by Map.cpp,
 // ChunkPass.cpp, MapGridManager.cpp, MapScripts.cpp, MapCollisionData.cpp, MapUpdater.cpp, PoolMgr.cpp, Player.cpp,
 // GameObject.cpp, ReachCounter.cpp, ObjectVisibilityContainer.cpp, GridNotifiers.cpp and cs_chunks.cpp only.
 // Every pass the assign puts each subject in the world in one place: a bot player and a listed object in the slice of
@@ -101,12 +88,11 @@ public:
         uint8 slot = 0;
     };
 
-    // H4: the pass that rechecks the update list (every 30 s) is the perf sample, and the census rides the sample
+    // H4: the pass that rechecks the update list (every 30 s) is the perf sample
     struct Recheck
     {
         bool recheck = false;
         bool sample = false;
-        ReachCounter::LinkTally* census = nullptr;
     };
 
     // The chunk task that runs on this thread (one per task in RunPhases, kept thread-local in ChunkPass.cpp): inside
@@ -144,10 +130,10 @@ public:
     void ChooseOffset();
 
     // The assign: each player and each listed object in the world, once; each slice's size goes into the current
-    // task table. chunks: the map's MapUpdate.Chunks, read at the start of its update, gives the pass's threads;
+    // task table. threads: what MapUpdate.Chunks gives (ChunkClaim::Threads), read at the start of the pass;
     // timed: the pass's section clock runs (OpenPass); recheck: the pass rechecks the update list, where a burst of
     // the task log begins (MC15b)
-    void BeginAssign(uint32 chunks, bool timed, bool recheck);
+    void BeginAssign(uint8 threads, bool timed, bool recheck);
     void AddPlayer(Player* player);
     // A transport, and (MC21) what a task must not update beside a far end it reads: a far-sight object, a unit a
     // real client's player looks through or steers, a companion beyond the reach of its owner, go to the serial slice
@@ -155,27 +141,22 @@ public:
 
     // Phases 0 to 3: task(chunk, slice) runs once for each chunk with a subject, as the RunningTask of the thread that
     // claimed it, and is timed into the current table; the slice is then emptied. On one thread a phase's tasks run
-    // by chunk row, then column, and take the slots 0 to Slots() - 1 in turn (MC12c). With threads (MC15a) they are
-    // claimed largest first (MC.24, ChunkClaim::Key): this thread in slot 0, a helper in its ticket's slot. The
-    // barrier ends each phase once every task has ended. task is called on several threads at once
+    // by chunk row, then column, in slot 0. With threads (MC15a) they are claimed largest first (MC.24,
+    // ChunkClaim::Key): this thread in slot 0, a helper in its ticket's slot. The barrier ends each phase once every
+    // task has ended. task is called on several threads at once
     template <class Task>
     void RunPhases(Map& map, Task&& task);
     // MC15a, a help ticket's run on a pool thread: tasks of the ticket's phase in the ticket's slot until none is left;
     // a ticket of a phase that ended (another sequence) or whose tasks are all claimed runs none
     static void Help(Map& map, uint64 sequence, uint8 slot);
-    // The threads one phase of this pass may use: 1 at MapUpdate.Chunks 0 or 1, else at most the switch
-    [[nodiscard]] uint8 Threads() const { return _threads; }
 
     // This map's task running on this thread; none outside the phases or on another map
     static RunningTask const* TaskOn(Map const& map);
     // MC12c: the slot of this map's task running on this thread; 0 outside its tasks. Slot 0's move lists and
     // delayed-visibility set are the map's own; slot k's are the map's chunk slot lists k - 1
     static uint8 SlotOn(Map const& map);
-    // The slots this pass's tasks take: ".debug chunks slots" when set, else MapUpdate.ChunkSlots, raised to the pass's
-    // threads, 1 to Map::MaxChunkSlots, read at the assign. On one thread the slots only rotate (MC12c's seam)
-    [[nodiscard]] uint8 Slots() const { return _slots; }
-    // MC12d: the object store table of this map's task running on this thread when the pass has more than one slot
-    // (slot k's is the map's chunk slot lists k - 1, slot 0's the pass's own); none outside its tasks or at one slot,
+    // MC12d: the object store table of this map's task running on this thread when the pass has more than one thread
+    // (slot k's is the map's chunk slot lists k - 1, slot 0's the pass's own); none outside its tasks or on one thread,
     // where the store is written directly. Map::ApplyChunkSlotStores empties the tables into the store and counts the
     // entries (count_chunk_store_slot)
     static MapStoredObjectTypesContainer* StoreTableOn(Map& map);
@@ -327,8 +308,8 @@ public:
     static bool CutsInTask(WorldObject const& object);
 
     // MCL6, fights across the reach (MC.4, MC17a): true when unit and other stand on one map whose pass runs chunked
-    // (MapUpdate.Chunks 1 or more) beyond the reach of each other (ReachCounter::Far). CombatManager starts no fight
-    // between such two (counted with the far fights) and acts on no reference between them
+    // (a continent) beyond the reach of each other (ReachCounter::Far). CombatManager starts no fight between such two
+    // (counted with the far fights) and acts on no reference between them
     static bool FarFight(Unit const& unit, Unit const& other);
     // MCL6, the bound for a reference across the reach that no cut ended: unit's far links are cut in the serial step,
     // never from a task (inside one unit waits in the tail's list, outside one in the map's notes, drained in the tail
@@ -367,8 +348,6 @@ public:
     // After L5: the count check (a mismatch is logged and counted in count_chunk_mismatch), the pass's count rows,
     // the mean time per subject, and the current task table becomes the previous one; the serial slice is emptied
     void EndPass(Map const& map);
-    // The first chunked pass after the switch was 0: no previous task times and no mean
-    void VoidTimes();
 
     // ".debug chunks status": the offset, the last pass's counts and longest task, the mismatches so far
     [[nodiscard]] std::string Status() const;
@@ -379,10 +358,6 @@ public:
     // ".debug chunks handover all|area", test only: all hands every relink and refresh of a task to the tail, so the
     // hand-over runs on ordinary traffic; each map reads it at its next assign
     static void SetHandOverAll(bool all);
-    // ".debug chunks slots N", test only: 1 to Map::MaxChunkSlots wins over MapUpdate.ChunkSlots, 0 gives it back;
-    // each map reads it at its next assign. SlotsSeam is the value set, 0 for none
-    static void SetSlots(uint32 slots);
-    static uint32 SlotsSeam();
     // ".debug chunks tasklog on|off" (MC15b): while on, each continent logs the 20 chunked passes from each recheck
     // pass on, one line per task, to chunk-tasks.csv in the logs folder; off, the start, no file is opened
     static void SetTaskLog(bool on);
@@ -394,7 +369,7 @@ public:
     // UpdateWhole's serial sections, which the chunk order shares: defined in Map.cpp beside UpdateWhole, so an
     // upstream change to them lands in one place. As Map's friend they reach its private members without Map.h.
     // OpenPass returns whether the pass is timed (the section clock's switch)
-    static bool OpenPass(Map& map, uint32 t_diff, uint32 players);
+    static bool OpenPass(uint32 players);
     static void EventsAndRespawns(Map& map, uint32 t_diff, MapSectionClock& clock);
     static Recheck RecheckHead(Map& map, uint32 t_diff, MapSectionClock& clock);
     static void SendAndScripts(Map& map, MapSectionClock& clock);
@@ -556,8 +531,8 @@ private:
     template <class T>
     void HandOver(Map const& map, ChunkGrid::Chunk chunk, std::vector<T*>& moves, std::vector<T*>& tail);
     // MC12c, after each phase on the coordinator (RunPhases), once its tasks have all ended: what a slot other than 0
-    // still holds after its tasks' drains joins the tail's lists (count_chunk_slot_left), and each slot's section and
-    // reach rows go back to the coordinator's rows
+    // still holds after its tasks' drains joins the tail's lists (count_chunk_slot_left), and each slot's section
+    // rows go back to the coordinator's rows
     void SlotBarrier(Map& map);
     bool RefreshesInTask(Map const& map, Unit const& unit, ChunkGrid::Chunk chunk) const;
     static bool GridsLoadedAround(Map const& map, WorldObject const& player);
@@ -594,12 +569,12 @@ private:
     static constexpr uint8 MaxSlots = 16;  // Map::MaxChunkSlots, checked in ChunkPass.cpp
     PhaseState _running;
     // MC15b: the list lock's contended takes; the pass's section clock runs; where its tail began; the passes the
-    // task log's burst has left and the Chunks it latched
+    // task log's burst has left and the threads it began with
     ChunkClaim::WaitCount _listLockWaits;
     bool _timed = false;
     std::chrono::steady_clock::time_point _tailStart;
     uint32 _burstLeft = 0;
-    uint32 _burstChunks = 0;
+    uint8 _burstThreads = 0;
     std::array<MapSectionStats, MaxSlots> _slotSections{};
     std::atomic<uint32> _ticketsLate{0};
     std::atomic<uint32> _slotsRan{0};
@@ -613,7 +588,7 @@ private:
     uint64 _mismatches = 0;
     bool _inPhases = false;
     bool _handOverAll = false;
-    uint8 _slots = 1;
+    // The threads one phase of this pass may use, each in a slot of its own (BeginAssign)
     uint8 _threads = 1;
 };
 

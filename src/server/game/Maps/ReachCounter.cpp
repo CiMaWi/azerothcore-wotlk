@@ -256,22 +256,6 @@ thread_local Buffer taskBuffer;
 thread_local Buffer* currentTask = nullptr;
 thread_local WorldObject const* currentSubject = nullptr;
 
-// MC12c, a chunk slot's reach rows (ChunkPass.h): the pair counters of the pass buffer at the start of the slot task
-// running on this thread, and per slot (index slot - 1) what its tasks added since the last barrier. The hits, the
-// census and the sampled cells stay in the pass buffer
-struct SlotRows
-{
-    std::array<std::uint64_t, SiteCount> calls{};
-    std::array<std::uint64_t, SiteCount> distant{};
-    std::array<std::uint64_t, SharedCount> sharedCalls{};
-    std::array<std::uint64_t, SharedCount> sharedInScope{};
-    std::uint64_t packets = 0;
-    std::uint64_t packetsFar = 0;
-};
-
-thread_local SlotRows slotTaskStart;
-thread_local std::array<SlotRows, Map::MaxChunkSlots> slotRows;
-
 // MC15e: each open subject scope's subject as it entered (index = the task's depth then), so an outside search names
 // where its subject started its update and the outermost subject (the task's own) whose update led to it
 struct Entered
@@ -1127,71 +1111,6 @@ void TaskScope::End()
         else
             lostHits += hit.count;
     }
-}
-
-void BeginSlotTask()
-{
-    if (!currentTask)
-        return;
-
-    Buffer const& buffer = *currentTask;
-    slotTaskStart.calls = buffer.calls;
-    slotTaskStart.distant = buffer.distant;
-    slotTaskStart.sharedCalls = buffer.sharedCalls;
-    slotTaskStart.sharedInScope = buffer.sharedInScope;
-    slotTaskStart.packets = buffer.packets;
-    slotTaskStart.packetsFar = buffer.packetsFar;
-}
-
-void EndSlotTask(std::uint8_t slot)
-{
-    if (!currentTask)
-        return;
-
-    Buffer& buffer = *currentTask;
-    SlotRows& rows = slotRows[slot - 1];
-    for (std::size_t site = 0; site < SiteCount; ++site)
-    {
-        rows.calls[site] += buffer.calls[site] - slotTaskStart.calls[site];
-        rows.distant[site] += buffer.distant[site] - slotTaskStart.distant[site];
-    }
-    for (std::size_t member = 0; member < SharedCount; ++member)
-    {
-        rows.sharedCalls[member] += buffer.sharedCalls[member] - slotTaskStart.sharedCalls[member];
-        rows.sharedInScope[member] += buffer.sharedInScope[member] - slotTaskStart.sharedInScope[member];
-    }
-    rows.packets += buffer.packets - slotTaskStart.packets;
-    rows.packetsFar += buffer.packetsFar - slotTaskStart.packetsFar;
-
-    buffer.calls = slotTaskStart.calls;
-    buffer.distant = slotTaskStart.distant;
-    buffer.sharedCalls = slotTaskStart.sharedCalls;
-    buffer.sharedInScope = slotTaskStart.sharedInScope;
-    buffer.packets = slotTaskStart.packets;
-    buffer.packetsFar = slotTaskStart.packetsFar;
-}
-
-void MergeSlot(std::uint8_t slot)
-{
-    SlotRows& rows = slotRows[slot - 1];
-    if (currentTask)
-    {
-        Buffer& buffer = *currentTask;
-        for (std::size_t site = 0; site < SiteCount; ++site)
-        {
-            buffer.calls[site] += rows.calls[site];
-            buffer.distant[site] += rows.distant[site];
-        }
-        for (std::size_t member = 0; member < SharedCount; ++member)
-        {
-            buffer.sharedCalls[member] += rows.sharedCalls[member];
-            buffer.sharedInScope[member] += rows.sharedInScope[member];
-        }
-        buffer.packets += rows.packets;
-        buffer.packetsFar += rows.packetsFar;
-    }
-
-    rows = SlotRows();
 }
 
 bool Scope::Enter(WorldObject const* subject, WorldObject const*& previous)
