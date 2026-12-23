@@ -23,7 +23,7 @@ namespace GameTime
     using namespace std::chrono;
 
     Seconds const StartTime = GetEpochTime();
-    TimePoint const StartSteadyPoint = steady_clock::now();
+    TimePoint const StartSteadyPoint = Acore::Time::SteadyNow();
 
     Seconds GameTime = GetEpochTime();
     Milliseconds GameMSTime = 0ms;
@@ -65,7 +65,7 @@ namespace GameTime
     {
         GameTime = GetEpochTime();
         GameMSTime = GetTimeMS();
-        GameTimeSystemPoint = system_clock::now();
-        GameTimeSteadyPoint = steady_clock::now();
+        GameTimeSystemPoint = Acore::Time::SystemNow();
+        GameTimeSteadyPoint = Acore::Time::SteadyNow();
     }
 }
