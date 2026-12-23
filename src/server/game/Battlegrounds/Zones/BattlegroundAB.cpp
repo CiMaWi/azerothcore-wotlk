@@ -72,14 +72,7 @@ void BattlegroundAB::PostUpdateImpl(uint32 diff)
                     {
                         uint8 node = eventId - BG_AB_EVENT_CAPTURE_STABLE;
                         TeamId teamId = _capturePointInfo[node]._state == BG_AB_NODE_STATE_ALLY_CONTESTED ? TEAM_ALLIANCE : TEAM_HORDE;
-                        DeleteBanner(node);
-                        _capturePointInfo[node]._ownerTeamId = teamId;
-                        _capturePointInfo[node]._state = teamId == TEAM_ALLIANCE ? BG_AB_NODE_STATE_ALLY_OCCUPIED : BG_AB_NODE_STATE_HORDE_OCCUPIED;
-                        _capturePointInfo[node]._captured = true;
-
-                        CreateBanner(node, false);
-                        NodeOccupied(node);
-                        SendNodeUpdate(node);
+                        OccupyNode(node, teamId);
 
                         if (teamId == TEAM_ALLIANCE)
                         {
@@ -264,6 +257,18 @@ void BattlegroundAB::SendNodeUpdate(uint8 node)
 
     UpdateWorldState(WORLD_STATE_BATTLEGROUND_AB_OCCUPIED_BASES_ALLIANCE, _controlledPoints[TEAM_ALLIANCE]);
     UpdateWorldState(WORLD_STATE_BATTLEGROUND_AB_OCCUPIED_BASES_HORDE, _controlledPoints[TEAM_HORDE]);
+}
+
+void BattlegroundAB::OccupyNode(uint8 node, TeamId teamId)
+{
+    DeleteBanner(node);
+    _capturePointInfo[node]._ownerTeamId = teamId;
+    _capturePointInfo[node]._state = teamId == TEAM_ALLIANCE ? BG_AB_NODE_STATE_ALLY_OCCUPIED : BG_AB_NODE_STATE_HORDE_OCCUPIED;
+    _capturePointInfo[node]._captured = true;
+
+    CreateBanner(node, false);
+    NodeOccupied(node);
+    SendNodeUpdate(node);
 }
 
 void BattlegroundAB::NodeOccupied(uint8 node)
