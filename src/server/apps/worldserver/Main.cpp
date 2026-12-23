@@ -91,7 +91,7 @@ class FreezeDetector
 {
 public:
     FreezeDetector(Acore::Asio::IoContext& ioContext, uint32 maxCoreStuckTime)
-        : _timer(ioContext), _worldLoopCounter(0), _lastChangeMsTime(getMSTime()), _maxCoreStuckTimeInMs(maxCoreStuckTime) { }
+        : _timer(ioContext), _worldLoopCounter(0), _lastChangeTime(std::chrono::steady_clock::now()), _maxCoreStuckTime(maxCoreStuckTime) { }
 
     static void Start(std::shared_ptr<FreezeDetector> const& freezeDetector)
     {
@@ -104,8 +104,9 @@ public:
 private:
     boost::asio::steady_timer _timer;
     uint32 _worldLoopCounter;
-    uint32 _lastChangeMsTime;
-    uint32 _maxCoreStuckTimeInMs;
+    // Real time: the server's clock depends on the world thread this watches
+    TimePoint _lastChangeTime;
+    Milliseconds _maxCoreStuckTime;
 };
 
 void SignalHandler(boost::system::error_code const& error, int signalNumber);
@@ -594,6 +595,20 @@ void WorldUpdateLoop()
     if (!halfMaxCoreStuckTime)
         halfMaxCoreStuckTime = std::numeric_limits<uint32>::max();
 
+    bool const fastForward = sConfigMgr->GetOption<bool>("FastForward", false);
+    if (fastForward)
+    {
+        // The server's clock would stand still
+        if (!minUpdateDiff)
+        {
+            LOG_ERROR("server.worldserver", "FastForward needs a MinWorldUpdateTime above 0, using 1");
+            minUpdateDiff = 1;
+        }
+
+        LOG_WARN("server.worldserver", "FastForward is on: game time runs as fast as the world updates, {} ms per tick", minUpdateDiff);
+        Acore::Time::StartFastForward();
+    }
+
     LoginDatabase.WarnAboutSyncQueries(true);
     CharacterDatabase.WarnAboutSyncQueries(true);
     WorldDatabase.WarnAboutSyncQueries(true);
@@ -613,7 +628,11 @@ void WorldUpdateLoop()
             if (sleepTime >= halfMaxCoreStuckTime)
                 LOG_ERROR("server.worldserver", "WorldUpdateLoop() waiting for {} ms with MaxCoreStuckTime set to {} ms", sleepTime, maxCoreStuckTime);
             // sleep until enough time passes that we can update all timers
-            std::this_thread::sleep_for(Milliseconds(sleepTime));
+            if (fastForward)
+                Acore::Time::FastForward(Milliseconds(sleepTime));
+            else
+                std::this_thread::sleep_for(Milliseconds(sleepTime));
+
             continue;
         }
 
@@ -648,22 +667,23 @@ void FreezeDetector::Handler(std::weak_ptr<FreezeDetector> freezeDetectorRef, bo
     {
         if (std::shared_ptr<FreezeDetector> freezeDetector = freezeDetectorRef.lock())
         {
-            uint32 curtime = getMSTime();
+            TimePoint const now = std::chrono::steady_clock::now();
 
             uint32 worldLoopCounter = World::m_worldLoopCounter;
             if (freezeDetector->_worldLoopCounter != worldLoopCounter)
             {
-                freezeDetector->_lastChangeMsTime = curtime;
+                freezeDetector->_lastChangeTime = now;
                 freezeDetector->_worldLoopCounter = worldLoopCounter;
             }
             // possible freeze
             else
             {
-                uint32 msTimeDiff = getMSTimeDiff(freezeDetector->_lastChangeMsTime, curtime);
-                if (msTimeDiff > freezeDetector->_maxCoreStuckTimeInMs)
+                Milliseconds const stuckTime =
+                    std::chrono::duration_cast<Milliseconds>(now - freezeDetector->_lastChangeTime);
+                if (stuckTime > freezeDetector->_maxCoreStuckTime)
                 {
-                    LOG_ERROR("server.worldserver", "World Thread hangs for {} ms, forcing a crash!", msTimeDiff);
-                    ABORT("World Thread hangs for {} ms, forcing a crash!", msTimeDiff);
+                    LOG_ERROR("server.worldserver", "World Thread hangs for {} ms, forcing a crash!", stuckTime.count());
+                    ABORT("World Thread hangs for {} ms, forcing a crash!", stuckTime.count());
                 }
             }
 

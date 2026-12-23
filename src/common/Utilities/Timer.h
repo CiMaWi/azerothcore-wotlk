@@ -72,11 +72,25 @@ namespace Acore::Time
 
 AC_COMMON_API struct tm* localtime_r(time_t const* time, struct tm* result);
 
+namespace Acore::Time
+{
+    /// The server's clocks. Everything the game world depends on reads these (or the functions below), never
+    /// std::chrono or time() directly: they equal the real clocks unless the server fast-forwards.
+    /// Timeouts and measurements of real work (network, database, profiling) read std::chrono.
+    AC_COMMON_API TimePoint SteadyNow();
+    AC_COMMON_API SystemTimePoint SystemNow();
+
+    /// From this call on the server's clocks only follow real time for a few milliseconds per world tick and are moved
+    /// by FastForward(). It cannot be undone. World thread only.
+    AC_COMMON_API void StartFastForward();
+    AC_COMMON_API void FastForward(Milliseconds time);
+}
+
 inline TimePoint GetApplicationStartTime()
 {
     using namespace std::chrono;
 
-    static const TimePoint ApplicationStartTime = steady_clock::now();
+    static const TimePoint ApplicationStartTime = Acore::Time::SteadyNow();
 
     return ApplicationStartTime;
 }
@@ -85,7 +99,7 @@ inline Milliseconds GetTimeMS()
 {
     using namespace std::chrono;
 
-    return duration_cast<milliseconds>(steady_clock::now() - GetApplicationStartTime());
+    return duration_cast<milliseconds>(Acore::Time::SteadyNow() - GetApplicationStartTime());
 }
 
 inline Milliseconds GetMSTimeDiff(Milliseconds oldMSTime, Milliseconds newMSTime)
@@ -104,7 +118,7 @@ inline uint32 getMSTime()
 {
     using namespace std::chrono;
 
-    return uint32(duration_cast<milliseconds>(steady_clock::now() - GetApplicationStartTime()).count());
+    return uint32(duration_cast<milliseconds>(Acore::Time::SteadyNow() - GetApplicationStartTime()).count());
 }
 
 inline uint32 getMSTimeDiff(uint32 oldMSTime, uint32 newMSTime)
@@ -141,7 +155,7 @@ inline Milliseconds GetMSTimeDiffToNow(Milliseconds oldMSTime)
 inline Seconds GetEpochTime()
 {
     using namespace std::chrono;
-    return duration_cast<Seconds>(system_clock::now().time_since_epoch());
+    return duration_cast<Seconds>(Acore::Time::SystemNow().time_since_epoch());
 }
 
 struct IntervalTimer
