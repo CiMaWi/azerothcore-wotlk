@@ -359,7 +359,11 @@ bool PointMovementGenerator<T>::DoUpdate(T* unit, uint32 diff)
         if (i_orientation > 0.0f)
             init.SetFacing(i_orientation);
 
-        init.Launch();
+        // No way from here (a floor moved under the order): the way ordered before must not go on
+        if (_cornerPath && m_precomputedPath.empty())
+            unit->StopMoving();
+        else
+            init.Launch();
     }
 
     // If finalized but we were stalled (paused) keep generator active so Finalize() won't be called
