@@ -48,7 +48,7 @@ constexpr Allowed AllowedPlaces[] = {
      "the earned packet to the guild's members: a packet only (packet_far)", "MC34b"},
     {"uncut_lookup:find_connected_player", "Player::SendLoot",
      "the tapper's identity only: whether it is online and whether it is the looter", "MC29"},
-    {"uncut_lookup:find_connected_player", "`anonymous namespace'::SocialOf",
+    {"uncut_lookup:find_connected_player", "QuestGroupDetail::SocialOf",
      "the dungeon board's roster: a member beyond the reach gives its class only (DungeonAsk::SeatSeenBy)", "MC29"},
     {"uncut_lookup:find_connected_player", "GroupPurposeMgr::RosterOf",
      "who a member is (WhoIs): its session and AI kind, fixed at login; the random bots' lists, written on the world "
