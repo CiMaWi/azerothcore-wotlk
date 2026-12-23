@@ -316,7 +316,7 @@ bool ChunkPass::QueueGridLoad(Map const& map, uint16 gridX, uint16 gridY)
     if (std::none_of(loads.begin(), loads.end(), same))
     {
         loads.push_back({gridX, gridY});
-        ++task->pass._counts.serialQueued;
+        ++task->pass._counts[LightweightPerf::ChunkSerialQueued];
     }
 
     return true;
@@ -328,7 +328,7 @@ bool ChunkPass::HoldScript(Map const& map)
     if (!task)
         return false;
 
-    ++task->pass._counts.serialQueued;
+    ++task->pass._counts[LightweightPerf::ChunkSerialQueued];
     return true;
 }
 
@@ -341,25 +341,25 @@ void ChunkPass::QueueWork(Map const& map, std::function<void()> work)
 void ChunkPass::AppendWork(std::function<void()> work)
 {
     _work.push_back(std::move(work));
-    ++_counts.serialQueued;
+    ++_counts[LightweightPerf::ChunkSerialQueued];
 }
 
 void ChunkPass::NoteGridLoaded(Map const& map)
 {
     if (RunningTask const* task = TaskOn(map))
-        ++task->pass._counts.phaseGridLoads;
+        ++task->pass._counts[LightweightPerf::ChunkPhaseGridLoaded];
 }
 
 void ChunkPass::NoteGridCreated(Map const& map)
 {
     if (RunningTask const* task = TaskOn(map))
-        ++task->pass._counts.phaseGridCreated;
+        ++task->pass._counts[LightweightPerf::ChunkPhaseGridCreated];
 }
 
 void ChunkPass::NoteModelDeferred(Map const& map)
 {
     if (RunningTask const* task = TaskOn(map))
-        ++task->pass._counts.modelDeferred;
+        ++task->pass._counts[LightweightPerf::ChunkModelDeferred];
 }
 
 // MC32: counted to the task running on this thread, whichever map's mesh it asks for (a task may reach another map)
@@ -368,7 +368,7 @@ dtNavMeshQuery const* ChunkPass::ThreadNavQuery(std::shared_ptr<dtNavMesh> const
     bool made = false;
     dtNavMeshQuery const* const query = OwnNavQuery(mesh, made);
     if (made && runningTask)
-        ++runningTask->pass._counts.navQueryMade;
+        ++runningTask->pass._counts[LightweightPerf::ChunkNavQueryMade];
 
     return query;
 }
@@ -378,7 +378,7 @@ dtNavMeshQuery const* ChunkPass::ThreadNavQuery(std::shared_ptr<dtNavMesh const>
     bool made = false;
     dtNavMeshQuery const* const query = OwnNavQuery(mesh, made);
     if (made && runningTask)
-        ++runningTask->pass._counts.navQueryMade;
+        ++runningTask->pass._counts[LightweightPerf::ChunkNavQueryMade];
 
     return query;
 }
@@ -386,14 +386,14 @@ dtNavMeshQuery const* ChunkPass::ThreadNavQuery(std::shared_ptr<dtNavMesh const>
 void ChunkPass::NoteSharedNavQuery()
 {
     if (runningTask)
-        ++runningTask->pass._counts.phaseSharedNavQuery;
+        ++runningTask->pass._counts[LightweightPerf::ChunkPhaseSharedNavQuery];
 }
 
 void ChunkPass::NoteCellWriteOutside(Map const& map)
 {
     if (RunningTask const* task = TaskOn(map))
     {
-        ++task->pass._counts.cellWriteOutside;
+        ++task->pass._counts[LightweightPerf::ChunkCellWriteOutside];
         outsideTotals[0].fetch_add(1, std::memory_order_relaxed);
     }
 }
@@ -402,7 +402,7 @@ void ChunkPass::NoteSearchOutside(Map const& map)
 {
     if (RunningTask const* task = TaskOn(map))
     {
-        ++task->pass._counts.searchOutside;
+        ++task->pass._counts[LightweightPerf::ChunkSearchOutside];
         outsideTotals[1].fetch_add(1, std::memory_order_relaxed);
     }
 }
@@ -424,7 +424,7 @@ void ChunkPass::NoteRelocation(WorldObject const& object, float x, float y)
     if (!MovesFarInTask(object, x, y))
         return;
 
-    ++TaskOn(*object.FindMap())->pass._counts.farRelocation;
+    ++TaskOn(*object.FindMap())->pass._counts[LightweightPerf::ChunkFarRelocation];
     outsideTotals[2].fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -434,7 +434,7 @@ void ChunkPass::NoteEventSerial(Map const& map)
     if (!task)
         return;
 
-    ++task->pass._counts.eventSerial;
+    ++task->pass._counts[LightweightPerf::ChunkEventSerial];
     eventSerialTotal.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -456,7 +456,7 @@ bool ChunkPass::PlayerOutOfTask(Map const& map, Player const& player)
 void ChunkPass::WritePlayerSerial(Map& map, ObjectGuid player, std::function<void(Player&)> write)
 {
     if (RunningTask const* const task = TaskOn(map))
-        ++task->pass._counts.farOfferSerial;
+        ++task->pass._counts[LightweightPerf::ChunkFarOfferSerial];
     farOfferTotals[0].fetch_add(1, std::memory_order_relaxed);
 
     map.RunSerial(
@@ -485,7 +485,7 @@ void ChunkPass::NoteFarWrite(Player const& player)
     if (!task || !PlayerOutOfTask(task->map, player))
         return;
 
-    ++task->pass._counts.farWrite;
+    ++task->pass._counts[LightweightPerf::ChunkFarWrite];
     farOfferTotals[1].fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -583,9 +583,9 @@ void ChunkPass::NoteFarFightRefused(Unit const& unit, Unit const& other, char co
     Map const* const map = unit.FindMap();
     RunningTask const* const task = map ? TaskOn(*map) : nullptr;
     if (task)
-        ++task->pass._counts.farFight;
+        ++task->pass._counts[LightweightPerf::ChunkFarFight];
     else if (map && map->_chunkPass)
-        ++map->_chunkPass->_counts.farFight;
+        ++map->_chunkPass->_counts[LightweightPerf::ChunkFarFight];
 
     farFightTotals[0].fetch_add(1, std::memory_order_relaxed);
     LogFarFight("refused", how, unit, FightArea(task, unit), other, FightArea(task, other), task);
@@ -604,12 +604,12 @@ void ChunkPass::CutFarFightInTail(Unit const& unit, Unit const& other, char cons
     {
         Map::ListGuard const guard(*map);
         task->pass._cutsTail.push_back(unit.GetGUID());
-        ++task->pass._counts.farFight;
+        ++task->pass._counts[LightweightPerf::ChunkFarFight];
     }
     else
     {
         map->_cellChanges.push_back(unit.GetGUID());
-        ++map->_chunkPass->_counts.farFight;
+        ++map->_chunkPass->_counts[LightweightPerf::ChunkFarFight];
     }
 
     farFightTotals[0].fetch_add(1, std::memory_order_relaxed);
@@ -631,7 +631,7 @@ void ChunkPass::NoteFightWrite(Unit const& first, Unit const& second, char const
     if (firstIn && secondIn)
         return;
 
-    ++task->pass._counts.farFightWrite;
+    ++task->pass._counts[LightweightPerf::ChunkFarFightWrite];
     farFightTotals[1].fetch_add(1, std::memory_order_relaxed);
     LogFarFight("written in a task", how, first, FightArea(task, first), second, FightArea(task, second), task);
 }
@@ -690,7 +690,7 @@ bool ChunkPass::LookupCut(Map const& map, WorldObject const* found)
     if (!task)
         return false;
 
-    ++task->pass._counts.lookupCut;
+    ++task->pass._counts[LightweightPerf::ChunkLookupCut];
     lookupTotals[0].fetch_add(1, std::memory_order_relaxed);
     return true;
 }
@@ -701,7 +701,7 @@ void ChunkPass::NoteFarHolder(Map const& map, Unit const* holder)
     if (!task)
         return;
 
-    ++task->pass._counts.cleanupFar;
+    ++task->pass._counts[LightweightPerf::ChunkCleanupFar];
     lookupTotals[1].fetch_add(1, std::memory_order_relaxed);
     ReachCounter::KeepCleanupFar(map, *ReachCounter::LookupSubject(), *holder);
 }
@@ -729,7 +729,7 @@ void ChunkPass::FreeDeferredModels(Map& map)
 void ChunkPass::NoteScriptRun(Map const& map)
 {
     if (RunningTask const* task = TaskOn(map))
-        ++task->pass._counts.phaseScripts;
+        ++task->pass._counts[LightweightPerf::ChunkPhaseScriptRun];
 }
 
 void ChunkPass::NoteRawSpawnStore(Map const& map)
@@ -739,7 +739,7 @@ void ChunkPass::NoteRawSpawnStore(Map const& map)
     if (!task)
         return;
 
-    ++task->pass._counts.phaseRawSpawnStore;
+    ++task->pass._counts[LightweightPerf::ChunkPhaseRawSpawnStore];
 
     // The getter's caller (frame 0 is this function, 1 the getter), logged once per caller as an offset into the
     // executable, so the code location resolves from its symbols: a core reader is a fault, a module's is MC14's
@@ -770,19 +770,21 @@ void ChunkPass::NoteRawSpawnStore(Map const& map)
               map.GetId(), task->map.GetId(), task->phase, task->slot, caller ? caller - base : 0);
 }
 
-static_assert(ChunkPass::BotSharedRows == ReachCounter::BotSharedCount);
+// The members' rows lie in ReachCounter's order
+static_assert(LightweightPerf::ChunkBotSharedContext - LightweightPerf::ChunkBotSharedAiMap + 1 ==
+              ReachCounter::BotSharedCount);
 
 void ChunkPass::NoteBotShared(std::size_t member)
 {
     RunningTask const* const task = runningTask;
-    if (!task || member >= BotSharedRows)
+    if (!task || member >= ReachCounter::BotSharedCount)
         return;
 
-    ++task->pass._counts.botShared[member];
+    ++task->pass._counts[static_cast<LightweightPerf::MapRow>(LightweightPerf::ChunkBotSharedAiMap + member)];
     if (member == ReachCounter::BotSharedContext)
         return;
 
-    static std::array<std::atomic<bool>, BotSharedRows> logged{};
+    static std::array<std::atomic<bool>, ReachCounter::BotSharedCount> logged{};
     if (logged[member].exchange(true, std::memory_order_relaxed))
         return;
 
@@ -863,7 +865,7 @@ void ChunkPass::QueueSpawn(Map const& map, WorldObject const* object, std::funct
     Map::ListGuard const guard(map);
     std::size_t const index = pass._spawns.size();
     pass._spawns.push_back(object);
-    ++pass._counts.deferredSpawns;
+    ++pass._counts[LightweightPerf::ChunkDeferredSpawn];
     pass.AppendWork(
         [&pass, mapOf = &map, index, link = std::move(link)]()
         {
@@ -927,6 +929,9 @@ bool ChunkPass::HasPoolStep(PoolStep step) const
     return std::find(_poolSteps.begin(), _poolSteps.end(), step) != _poolSteps.end();
 }
 
+// The writes' rows lie in SerialWrite's order
+static_assert(LightweightPerf::ChunkPhaseZoneWide == LightweightPerf::ChunkPhasePoolStep + 2);
+
 void ChunkPass::NoteSerialWrite(Map const& map, SerialWrite write)
 {
     static constexpr std::array<ReachCounter::SharedMember, 3> Members{
@@ -934,7 +939,7 @@ void ChunkPass::NoteSerialWrite(Map const& map, SerialWrite write)
     std::size_t const index = static_cast<std::size_t>(write);
     ReachCounter::Shared(Members[index]);
     if (RunningTask const* task = TaskOn(map))
-        ++task->pass._counts.phaseWrites[index];
+        ++task->pass._counts[static_cast<LightweightPerf::MapRow>(LightweightPerf::ChunkPhasePoolStep + index)];
 }
 
 void ChunkPass::AddPlayerCell(WorldObject const& player)
@@ -977,7 +982,7 @@ void ChunkPass::BalanceCollision(Map& map)
 {
     uint32 const before = BIHRebuildCount;
     map.Balance();
-    _counts.collisionBalance = BIHRebuildCount - before;
+    _counts[LightweightPerf::ChunkCollisionBalance] += BIHRebuildCount - before;
 }
 
 void ChunkPass::BeginAssign(uint8 threads, bool timed, bool recheck)
@@ -1094,7 +1099,7 @@ void ChunkPass::RunStoredPhases(Map& map)
         std::size_t const tickets = ChunkClaim::Tickets(tasks, _threads);
         for (std::size_t slot = 1; slot <= tickets; ++slot)
             if (ScheduleChunkHelp(map, sequence, static_cast<uint8>(slot)))
-                ++_counts.tickets;
+                ++_counts[LightweightPerf::ChunkTickets];
 
         // This thread claims in slot 0 until none is left. Then it waits for the tasks other threads claimed; it never
         // waits for a ticket to start
@@ -1133,7 +1138,7 @@ void ChunkPass::RunTask(Map& map, std::size_t position, uint8 slot, bool helper)
     _counts.tasks += static_cast<uint32>(slice.players.size() + slice.objects.size());
     _slotsRan.fetch_or(1u << slot, std::memory_order_relaxed);
     if (helper)
-        ++_counts.helperTasks;
+        ++_counts[LightweightPerf::ChunkHelperTasks];
 
     uint32 const rebuildsBefore = BIHRebuildCount;
     // MC15b: the task log's thread CPU time, read only while the pass logs
@@ -1164,7 +1169,7 @@ void ChunkPass::RunTask(Map& map, std::size_t position, uint8 slot, bool helper)
     }
     // The coordinator counts its own over the phases (CountRebuilds)
     if (helper)
-        _counts.phaseRebuilds += BIHRebuildCount - rebuildsBefore;
+        _counts[LightweightPerf::ChunkPhaseCollisionRebuild] += BIHRebuildCount - rebuildsBefore;
 
     slice.players.clear();
     slice.objects.clear();
@@ -1184,7 +1189,7 @@ void ChunkPass::Help(Map& map, uint64 sequence, uint8 slot)
 
     // MC15b, before the claimed task's Finish (past it the coordinator may leave): the ticket claimed, and the first
     // ticket of the phase to claim gives the phase's wake
-    ++pass._counts.ticketsClaimed;
+    ++pass._counts[LightweightPerf::ChunkTicketsClaimed];
     if (pass._running.clocked && !pass._running.woken.exchange(true, std::memory_order_relaxed))
         pass._running.wakeNs = NsOf(std::chrono::steady_clock::now() - pass._running.published);
 
@@ -1209,7 +1214,7 @@ bool ChunkPass::DefersModelMove(Map const& map)
     if (!task || task->pass._threads < 2)
         return false;
 
-    ++task->pass._counts.modelMoveQueued;
+    ++task->pass._counts[LightweightPerf::ChunkModelMoveQueued];
     return true;
 }
 
@@ -1315,7 +1320,7 @@ void ChunkPass::DrainCuts(Map& map)
         {
             Map::ListGuard const guard(map);
             _cutsTail.push_back(guid);
-            ++_counts.cutTail;
+            ++_counts[LightweightPerf::ChunkCutTail];
         }
     }
 
@@ -1439,7 +1444,7 @@ void ChunkPass::SlotBarrier(Map& map)
             !lists.objectsForDelayedVisibility.empty())
         {
             // An entry queued after its task's drain: the tail handles it, after what the tasks handed over
-            ++_counts.slotsLeft;
+            ++_counts[LightweightPerf::ChunkSlotLeft];
             {
                 Map::ListGuard const guard(map);
                 _creaturesTail.insert(_creaturesTail.end(), lists.creaturesToMove.begin(), lists.creaturesToMove.end());
@@ -1487,9 +1492,9 @@ void ChunkPass::SlotBarrier(Map& map)
 
 void ChunkPass::HandBack(Map& map)
 {
-    _counts.relinkTail =
+    _counts[LightweightPerf::ChunkRelinkTail] +=
         static_cast<uint32>(_creaturesTail.size() + _gameObjectsTail.size() + _dynamicObjectsTail.size());
-    _counts.visibilityTail = static_cast<uint32>(_visibilityTail.size());
+    _counts[LightweightPerf::ChunkVisibilityTail] += static_cast<uint32>(_visibilityTail.size());
     // Ahead of what the tail queued itself, in the order the entries were added
     map._creaturesToMove.insert(map._creaturesToMove.begin(), _creaturesTail.begin(), _creaturesTail.end());
     map._gameObjectsToMove.insert(map._gameObjectsToMove.begin(), _gameObjectsTail.begin(), _gameObjectsTail.end());
@@ -1509,13 +1514,13 @@ void ChunkPass::EndPass(Map const& map)
     _serial.clear();
     ++_passes;
     // MC15a: a ticket that comes after this pass counts in the next one
-    _counts.ticketsLate = _ticketsLate.exchange(0, std::memory_order_relaxed);
+    _counts[LightweightPerf::ChunkTicketsLate] += _ticketsLate.exchange(0, std::memory_order_relaxed);
     _lastSlotsRan = _slotsRan.exchange(0, std::memory_order_relaxed);
 
     uint32 const tasks = _counts.tasks;
-    bool const mismatch = tasks + _counts.serial + _counts.real != _counts.world;
-    if (mismatch)
+    if (tasks + _counts.serial + _counts.real != _counts.world)
     {
+        ++_counts[LightweightPerf::ChunkMismatch];
         ++_mismatches;
         // Logged at the map's 1st, 2nd, 4th, 8th ... mismatch
         if (!(_mismatches & (_mismatches - 1)))
@@ -1530,84 +1535,37 @@ void ChunkPass::EndPass(Map const& map)
         LOG_ERROR("maps", "Map {} chunk pass: {} grid loads and {} calls still queued after the tail", mapId,
                   _gridLoads.size(), _work.size());
 
-    // A call on every chunked pass in each row, so "0" is told apart from "no chunked pass"
-    static_assert(LightweightPerf::ChunkModelMoveQueued == LightweightPerf::ChunkMismatch + 36);
-    std::array<LightweightPerf::Row, 37> rows{};
-    rows[0].Add(mismatch ? 1 : 0);
-    rows[1].Add(_counts.playersLeft);
-    rows[2].Add(_counts.relinkTail);
-    rows[3].Add(_counts.visibilityTail);
-    rows[4].Add(_counts.serialQueued);
-    rows[5].Add(_counts.phaseGridLoads);
-    rows[6].Add(_counts.phaseScripts);
-    rows[7].Add(_counts.phaseWrites[static_cast<std::size_t>(SerialWrite::PoolStep)]);
-    rows[8].Add(_counts.phaseWrites[static_cast<std::size_t>(SerialWrite::SpawnGroup)]);
-    rows[9].Add(_counts.phaseWrites[static_cast<std::size_t>(SerialWrite::ZoneWide)]);
-    rows[10].Add(_counts.deferredSpawns);
-    rows[11].Add(_counts.collisionBalance);
-    rows[12].Add(_counts.phaseRebuilds);
-    rows[13].Add(_counts.serialRebuilds);
-    // The nests since the last chunked pass, on any thread (MC12a); the slots left at a barrier (MC12c); the store
-    // entries the slots' tables gave (MC12d); the grids created in a task (MC12f); the raw spawn-id store reads in a
-    // task (MC12e); the models freed in the tail (MC12g); the reach counter's two checks (MC12h); the Detour queries
-    // made for a task's thread and the map's own handed out in a task (MC32); the far relocations in a task (MC19);
-    // the lookups by id a task's subject made of a far object, cut, and the far holders found by name (MC16)
-    rows[14].Add(map._listLockNested.exchange(0, std::memory_order_relaxed));
-    rows[15].Add(_counts.slotsLeft);
-    rows[16].Add(_counts.storeSlot);
-    constexpr std::size_t gridCreated = LightweightPerf::ChunkPhaseGridCreated - LightweightPerf::ChunkMismatch;
-    constexpr std::size_t rawSpawnStore = LightweightPerf::ChunkPhaseRawSpawnStore - LightweightPerf::ChunkMismatch;
-    constexpr std::size_t modelDeferred = LightweightPerf::ChunkModelDeferred - LightweightPerf::ChunkMismatch;
-    constexpr std::size_t cellWrite = LightweightPerf::ChunkCellWriteOutside - LightweightPerf::ChunkMismatch;
-    constexpr std::size_t searchOutside = LightweightPerf::ChunkSearchOutside - LightweightPerf::ChunkMismatch;
-    constexpr std::size_t farRelocation = LightweightPerf::ChunkFarRelocation - LightweightPerf::ChunkMismatch;
-    constexpr std::size_t lookupCut = LightweightPerf::ChunkLookupCut - LightweightPerf::ChunkMismatch;
-    constexpr std::size_t sharedNavQuery = LightweightPerf::ChunkPhaseSharedNavQuery - LightweightPerf::ChunkMismatch;
-    constexpr std::size_t navQueryMade = LightweightPerf::ChunkNavQueryMade - LightweightPerf::ChunkMismatch;
-    // MC14: the bot module's structures written in a task, one row each from ChunkBotSharedAiMap on
-    constexpr std::size_t botShared = LightweightPerf::ChunkBotSharedAiMap - LightweightPerf::ChunkMismatch;
-    // MC15a: the tasks helpers ran, the tickets pushed, the late ones taken above, the model moves left to the tail
-    constexpr std::size_t helperTasks = LightweightPerf::ChunkHelperTasks - LightweightPerf::ChunkMismatch;
-    rows[gridCreated].Add(_counts.phaseGridCreated);
-    rows[rawSpawnStore].Add(_counts.phaseRawSpawnStore);
-    rows[modelDeferred].Add(_counts.modelDeferred);
-    rows[cellWrite].Add(_counts.cellWriteOutside);
-    rows[searchOutside].Add(_counts.searchOutside);
-    rows[farRelocation].Add(_counts.farRelocation);
-    rows[lookupCut].Add(_counts.lookupCut);
-    rows[lookupCut + 1].Add(_counts.cleanupFar);
-    rows[sharedNavQuery].Add(_counts.phaseSharedNavQuery);
-    rows[navQueryMade].Add(_counts.navQueryMade);
-    for (std::size_t member = 0; member < BotSharedRows; ++member)
-        rows[botShared + member].Add(_counts.botShared[member]);
+    // The nests since the last chunked pass, on any thread (MC12a)
+    _counts[LightweightPerf::ChunkListLockNested] += map._listLockNested.exchange(0, std::memory_order_relaxed);
 
-    rows[helperTasks].Add(_counts.helperTasks);
-    rows[helperTasks + 1].Add(_counts.tickets);
-    rows[helperTasks + 2].Add(_counts.ticketsLate);
-    rows[helperTasks + 3].Add(_counts.modelMoveQueued);
-    LightweightPerf::MergeMapRows(mapId, LightweightPerf::ChunkMismatch, rows.data(), rows.size());
+    // A call on every chunked pass in each count row, so "0" is told apart from "no chunked pass". A Time row is filled
+    // from its own source: chunk_helper_cpu by the helpers' MapScope, the waits here
+    std::array<LightweightPerf::Row, LightweightPerf::ChunkRowCount> rows{};
+    for (std::size_t row = 0; row < LightweightPerf::ChunkRowCount; ++row)
+        if (LightweightPerf::ChunkExpects[row] != LightweightPerf::CounterExpect::Time)
+            rows[row].Add(_counts.rows[row]);
 
-    // MC15b: the tickets that claimed a task (a call per chunked pass), then the waits: calls = waits, total and
-    // maximum in ns. A wait row without a wait is left out of a take: at one thread none has one
-    static_assert(LightweightPerf::ChunkPassMutexWait == LightweightPerf::ChunkTicketsClaimed + 4);
-    std::array<LightweightPerf::Row, 5> waits{};
-    waits[0].Add(_counts.ticketsClaimed);
-    auto const fill = [](LightweightPerf::Row& row, uint64 calls, uint64 total, uint64 maximum)
+    // MC15b, the waits: calls = waits, total and maximum in ns. A wait row without a wait is left out of a take: at one
+    // thread none has one
+    auto const fill = [&rows](LightweightPerf::MapRow id, uint64 calls, uint64 total, uint64 maximum)
     {
+        LightweightPerf::Row& row = rows[id - LightweightPerf::ChunkMismatch];
         row.calls = calls;
         row.total = total;
         row.maximum = maximum;
     };
-    fill(waits[1], _counts.barrierWait.calls, _counts.barrierWait.total, _counts.barrierWait.maximum);
-    fill(waits[2], _counts.helperWake.calls, _counts.helperWake.total, _counts.helperWake.maximum);
+    fill(LightweightPerf::ChunkBarrierWait, _counts.barrierWait.calls, _counts.barrierWait.total,
+         _counts.barrierWait.maximum);
+    fill(LightweightPerf::ChunkHelperWake, _counts.helperWake.calls, _counts.helperWake.total,
+         _counts.helperWake.maximum);
     uint64 calls = 0;
     uint64 total = 0;
     uint64 maximum = 0;
     _listLockWaits.Drain(calls, total, maximum);
-    fill(waits[3], calls, total, maximum);
+    fill(LightweightPerf::ChunkListLockWait, calls, total, maximum);
     _running.claims.DrainWaits(calls, total, maximum);
-    fill(waits[4], calls, total, maximum);
-    LightweightPerf::MergeMapRows(mapId, LightweightPerf::ChunkTicketsClaimed, waits.data(), waits.size());
+    fill(LightweightPerf::ChunkPassMutexWait, calls, total, maximum);
+    LightweightPerf::MergeMapRows(mapId, LightweightPerf::ChunkMismatch, rows.data(), rows.size());
 
     // MC17a: the far links the drains cut, per named link family, and the units cut in the tail
     std::array<LightweightPerf::Row, CutFamilies> cuts{};
@@ -1615,27 +1573,6 @@ void ChunkPass::EndPass(Map const& map)
         if (ReachCounter::LinkFamilyName(family))
             cuts[family].Add(_counts.cut[family]);
     LightweightPerf::MergeMapRows(mapId, LightweightPerf::CutRows, cuts.data(), cuts.size());
-    LightweightPerf::Row cutTail;
-    cutTail.Add(_counts.cutTail);
-    LightweightPerf::MergeMapRows(mapId, LightweightPerf::ChunkCutTail, &cutTail, 1);
-    // MC23: the game events the tasks queued for the serial step
-    LightweightPerf::Row eventSerial;
-    eventSerial.Add(_counts.eventSerial);
-    LightweightPerf::MergeMapRows(mapId, LightweightPerf::ChunkEventSerial, &eventSerial, 1);
-    // MC20: the writes to a player out of a task, queued for the serial step and made in the task
-    LightweightPerf::Row farOfferSerial;
-    farOfferSerial.Add(_counts.farOfferSerial);
-    LightweightPerf::MergeMapRows(mapId, LightweightPerf::ChunkFarOfferSerial, &farOfferSerial, 1);
-    LightweightPerf::Row farWrite;
-    farWrite.Add(_counts.farWrite);
-    LightweightPerf::MergeMapRows(mapId, LightweightPerf::ChunkFarWrite, &farWrite, 1);
-    // MCL6: the fights across the reach refused or cut in the serial step, and the fight writes a task made outside
-    // its widened area (expected 0)
-    std::array<LightweightPerf::Row, 2> farFights{};
-    farFights[0].Add(_counts.farFight);
-    farFights[1].Add(_counts.farFightWrite);
-    LightweightPerf::MergeMapRows(mapId, LightweightPerf::ChunkFarFight, farFights.data(), farFights.size());
-
     // MC15b: a burst's pass logs its tasks
     if (_burstLeft)
     {
@@ -1711,7 +1648,9 @@ std::string ChunkPass::Status() const
         "{} helper tasks {} | chunks per phase {}/{}/{}/{} | slices {} serial {} real {} world {} | mismatches {} | "
         "longest task {} | far fights {} written in a task {}",
         _offset.x, _offset.y, _offsetChoices, _offsetChanges, _offsetScore, _passes, _threads,
-        ran.empty() ? "none" : ran, _counts.tickets, _counts.ticketsLate, static_cast<uint32>(_counts.helperTasks),
+        ran.empty() ? "none" : ran, static_cast<uint32>(_counts[LightweightPerf::ChunkTickets]),
+        static_cast<uint32>(_counts[LightweightPerf::ChunkTicketsLate]),
+        static_cast<uint32>(_counts[LightweightPerf::ChunkHelperTasks]),
         _counts.phaseChunks[0], _counts.phaseChunks[1],
         _counts.phaseChunks[2], _counts.phaseChunks[3], static_cast<uint32>(_counts.tasks), _counts.serial,
         _counts.real, _counts.world, _mismatches, task, farFightTotals[0].load(std::memory_order_relaxed),

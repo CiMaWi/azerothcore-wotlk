@@ -22,6 +22,7 @@
 #include "ChunkGrid.h"
 #include "Define.h"
 #include "GridDefines.h"
+#include "LightweightPerf.h"
 #include "MapSectionStats.h"
 #include "ObjectGuid.h"
 #include <algorithm>
@@ -170,7 +171,7 @@ public:
     // entries (count_chunk_store_slot)
     static MapStoredObjectTypesContainer* StoreTableOn(Map& map);
     MapStoredObjectTypesContainer& SlotZeroStore() { return _slotZeroStore; }
-    void CountStoreApplied(uint32 entries) { _counts.storeSlot += entries; }
+    void CountStoreApplied(uint32 entries) { _counts[LightweightPerf::ChunkStoreSlot] += entries; }
     // Map::GetRunningChunkArea: the chunk's widened area in search cells
     void WidenedArea(ChunkGrid::Chunk chunk, ChunkGrid::Span& x, ChunkGrid::Span& y) const;
     // MC10a, inside one of this map's tasks (else false and nothing queued): Map::EnsureGridLoaded's caller has created
@@ -254,7 +255,6 @@ public:
     // MC14: a write to one of the bot module's structures inside a chunk task (ReachCounter::BotShared, rows
     // count_botshared_<name>); the first one per structure kept to the world thread is logged with the task
     static void NoteBotShared(std::size_t member);
-    static constexpr std::size_t BotSharedRows = 6;  // ReachCounter::BotSharedCount, checked there
     // L2, after the transports: the queued grid loads (each with the collision tree's balance), then the queued work
     void ApplySerial(Map& map);
 
@@ -337,7 +337,7 @@ public:
     void NotePlayerLeft()
     {
         if (_inPhases)
-            ++_counts.playersLeft;
+            ++_counts[LightweightPerf::ChunkPlayerLeft];
     }
 
     // H9 (MC11), the head's last act: every dirty node of the map's dynamic collision tree rebuilt, counted in
@@ -349,8 +349,8 @@ public:
     // helpers' tasks added theirs to the phases' count already (MC15a)
     void CountRebuilds(uint32 phases, uint32 serial)
     {
-        _counts.phaseRebuilds += phases;
-        _counts.serialRebuilds = serial;
+        _counts[LightweightPerf::ChunkPhaseCollisionRebuild] += phases;
+        _counts[LightweightPerf::ChunkSerialCollisionRebuild] += serial;
     }
     [[nodiscard]] std::vector<WorldObject*> const& SerialSlice() const { return _serial; }
     // L5, before the relinks: what the tasks handed over goes back to the map's lists
@@ -437,7 +437,7 @@ private:
     };
 
     // One pass's counts: the subjects the tasks, the serial slice and the head updated add up to those in the world.
-    // A TaskCount is written inside the tasks, a uint32 by the map's own thread only
+    // A TaskCount is written inside the tasks too, a uint32 by the map's own thread only
     struct Counts
     {
         std::array<uint32, ChunkGrid::PhaseCount> phaseChunks{};  // chunks with a subject per phase
@@ -445,44 +445,17 @@ private:
         TaskCount tasks;                                          // subjects in the slices the phases ran
         uint32 serial = 0;                                        // the serial slice
         uint32 real = 0;                                          // real clients' players
-        TaskCount playersLeft;                                    // players that left the map in the phases
-        uint32 relinkTail = 0;                                    // move-list entries the tasks handed over
-        uint32 visibilityTail = 0;                                // queued units the tasks handed over
-        TaskCount serialQueued;    // grid loads, RunSerial calls and immediate script starts the tasks queued
-        TaskCount phaseGridLoads;  // grid object loads inside a task (NoteGridLoaded)
-        TaskCount phaseScripts;    // script schedule runs inside a task (NoteScriptRun)
-        std::array<TaskCount, 3> phaseWrites{};  // NoteSerialWrite inside a task, by SerialWrite
-        TaskCount deferredSpawns;                // spawns whose cell link the tasks queued (QueueSpawn)
-        uint32 collisionBalance = 0;             // dynamic collision tree nodes rebuilt in H9 (BalanceCollision)
-        TaskCount phaseRebuilds;                 // ... rebuilt by the tasks' threads in the phases (expected 0)
-        uint32 serialRebuilds = 0;               // ... rebuilt in L1, by the reads of the serial slice's updates
-        uint32 slotsLeft = 0;                    // slots that held an entry at a barrier (expected 0)
-        uint32 storeSlot = 0;                    // object store entries the slots' tables gave the store (MC12d)
-        TaskCount phaseRawSpawnStore;            // raw spawn-id store reads inside a task (MC12e, expected 0)
-        TaskCount phaseGridCreated;              // grids created inside a task (MC12f, expected 0)
-        TaskCount modelDeferred;                 // collision models released inside a task, freed in the tail (MC12g)
-        TaskCount cellWriteOutside;              // cells written outside the task's widened area (MC12h)
-        TaskCount searchOutside;                 // grid searches reading cells outside it (MC12h)
-        TaskCount farRelocation;                 // relocations in a task beyond the reach (MC19, expected 0)
-        TaskCount lookupCut;                     // lookups by id in a task that found a far one: nothing (MC16)
-        TaskCount cleanupFar;                    // far holders found by name in a task (MC16, expected 0)
-        TaskCount navQueryMade;                  // Detour queries made for a thread in a task (MC32)
-        TaskCount phaseSharedNavQuery;           // the map's own query handed out in a task (MC32, expected 0)
-        std::array<TaskCount, BotSharedRows> botShared{};  // the bot module's structures written in a task (MC14)
-        TaskCount helperTasks;                             // tasks helper threads ran (MC15a)
-        uint32 tickets = 0;                                // help tickets pushed (MC15a)
-        uint32 ticketsLate = 0;                            // tickets that claimed nothing, as EndPass took them
-        TaskCount modelMoveQueued;                         // model moves left to the tail (DefersModelMove)
-        TaskCount ticketsClaimed;                          // tickets whose first claim took a task (MC15b)
+        // The rows' counts (LIGHTWEIGHT_CHUNK_ROWS), by row from ChunkMismatch on; a Time row's stays 0
+        std::array<TaskCount, LightweightPerf::ChunkRowCount> rows{};
         WaitSum barrierWait;  // per phase with tasks and threads: the end of this thread's last task to the barrier
         WaitSum helperWake;   // per phase a ticket claimed in: the publish to the first ticket's claim
         std::array<TaskCount, CutFamilies> cut{};  // far links the drains ended, by link family (MC17a)
-        TaskCount cutTail;  // units whose far end lay outside their task's widened area: cut in the tail (MC17a)
-        TaskCount eventSerial;  // game events a task started or stopped, run in the serial step (MC23)
-        TaskCount farOfferSerial;  // writes to a player out of the task, run in the serial step (MC20)
-        TaskCount farWrite;        // writes to a player out of the task made in it (MC20, expected 0)
-        TaskCount farFight;        // fights across the reach refused or cut in the serial step (MCL6)
-        TaskCount farFightWrite;   // fight writes in a task to a unit outside its widened area (MCL6, expected 0)
+
+        TaskCount& operator[](LightweightPerf::MapRow row) { return rows[row - LightweightPerf::ChunkMismatch]; }
+        TaskCount const& operator[](LightweightPerf::MapRow row) const
+        {
+            return rows[row - LightweightPerf::ChunkMismatch];
+        }
     };
 
     // MC15a, the phase the tasks run in: its claims, its tasks in claim order, and what a helper needs to run one.

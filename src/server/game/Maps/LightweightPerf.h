@@ -21,6 +21,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <string>
 
 namespace LightweightPerf
@@ -108,6 +109,121 @@ enum UnitGroup : std::size_t
     UnitGroupCount
 };
 
+// The chunked pass's rows (map-chunks), one entry per row: id, row name, expected value. Every Zero and Readout row
+// gets one call per chunked pass (ChunkPass::EndPass), so "0" is told apart from "no chunked pass"; total = the count
+// (Zero: a fault count). A Time row is filled from its own source: calls = waits or runs, total = ns
+#define LIGHTWEIGHT_CHUNK_ROWS(X) \
+    /* map-chunks MC9d: the passes whose subjects did not add up */ \
+    X(ChunkMismatch, "count_chunk_mismatch", Zero) \
+    /* MC9e: the players that left the map while the phases ran */ \
+    X(ChunkPlayerLeft, "count_chunk_player_left", Readout) \
+    /* MC9e: the move-list entries the tasks handed to the tail */ \
+    X(ChunkRelinkTail, "count_chunk_relink_tail", Readout) \
+    /* MC9e: the queued units the tasks handed to the tail */ \
+    X(ChunkVisibilityTail, "count_chunk_visibility_tail", Readout) \
+    /* MC10a: the grid loads, RunSerial calls and immediate script starts the tasks queued for the tail */ \
+    X(ChunkSerialQueued, "count_chunk_serial_queued", Readout) \
+    /* MC10a: grid object loads inside a task */ \
+    X(ChunkPhaseGridLoaded, "count_chunk_phase_grid_loaded", Zero) \
+    /* MC10a: script schedule runs inside a task */ \
+    X(ChunkPhaseScriptRun, "count_chunk_phase_script_run", Zero) \
+    /* MC10b: pool steps inside a task */ \
+    X(ChunkPhasePoolStep, "count_chunk_phase_pool_step", Zero) \
+    /* MC10b: spawn-group spawns and despawns inside a task */ \
+    X(ChunkPhaseSpawnGroup, "count_chunk_phase_spawn_group", Zero) \
+    /* MC10b: zone-wide visible list changes inside a task */ \
+    X(ChunkPhaseZoneWide, "count_chunk_phase_zone_wide", Zero) \
+    /* MC10b: spawns whose cell link a task queued for the tail */ \
+    X(ChunkDeferredSpawn, "count_chunk_deferred_spawn", Readout) \
+    /* MC11: dynamic collision tree nodes rebuilt before the phases (H9) */ \
+    X(ChunkCollisionBalance, "count_chunk_collision_balance", Readout) \
+    /* MC11: ... by reads in the phases */ \
+    X(ChunkPhaseCollisionRebuild, "count_chunk_phase_collision_rebuild", Zero) \
+    /* MC11: ... by reads in the serial slice's updates (L1) */ \
+    X(ChunkSerialCollisionRebuild, "count_chunk_serial_collision_rebuild", Readout) \
+    /* MC12a: the list lock taken while holding one, since the last chunked pass, on any thread */ \
+    X(ChunkListLockNested, "count_chunk_list_lock_nested", Zero) \
+    /* MC12c: the slots that left a barrier with an entry */ \
+    X(ChunkSlotLeft, "count_chunk_slot_left", Zero) \
+    /* MC12d: the object store changes kept in a slot's table */ \
+    X(ChunkStoreSlot, "count_chunk_store_slot", Readout) \
+    /* MC12f: the grids created in a phase */ \
+    X(ChunkPhaseGridCreated, "count_chunk_phase_grid_created", Zero) \
+    /* MC12g: the collision models whose free waited for the tail */ \
+    X(ChunkModelDeferred, "count_chunk_model_deferred", Readout) \
+    /* MC12e: the raw spawn-id store reads in a phase */ \
+    X(ChunkPhaseRawSpawnStore, "count_chunk_phase_raw_spawn_store", Zero) \
+    /* MC32: the nav queries a phase shared */ \
+    X(ChunkPhaseSharedNavQuery, "count_chunk_phase_shared_nav_query", Zero) \
+    /* MC32: the nav queries made for a task's thread */ \
+    X(ChunkNavQueryMade, "count_chunk_nav_query_made", Readout) \
+    /* MC12h: cell writes outside the task's widened area */ \
+    X(ChunkCellWriteOutside, "count_chunk_cell_write_outside", Zero) \
+    /* MC12h: the grid searches clipped to the task's widened area */ \
+    X(ChunkSearchOutside, "count_chunk_search_outside", Readout) \
+    /* MC19: the relocations inside a task beyond the reach or outside its widened area */ \
+    X(ChunkFarRelocation, "count_chunk_far_relocation", Zero) \
+    /* MC16: the lookups by id a task's subject made of an object beyond its reach, which found nothing */ \
+    X(ChunkLookupCut, "count_chunk_lookup_cut", Readout) \
+    /* MC16: the far holders Map::FindHolder found in a task */ \
+    X(ChunkCleanupFar, "count_chunk_cleanup_far", Zero) \
+    /* MC14: the writes inside a task to the bot module's structures kept to the world thread (ReachCounter::BotShared, \
+     in its members' order) */ \
+    X(ChunkBotSharedAiMap, "count_botshared_ai_map", Zero) \
+    X(ChunkBotSharedMgrMap, "count_botshared_mgr_map", Zero) \
+    X(ChunkBotSharedHolderBots, "count_botshared_holder_bots", Zero) \
+    X(ChunkBotSharedPlayers, "count_botshared_players", Zero) \
+    X(ChunkBotSharedTravelMgr, "count_botshared_travel_mgr", Zero) \
+    /* MC14: the shared value context's values built in a task under its lock */ \
+    X(ChunkBotSharedContext, "count_botshared_shared_context", Readout) \
+    /* MC15a: the tasks helper threads ran */ \
+    X(ChunkHelperTasks, "count_chunk_helper_tasks", Readout) \
+    /* MC15a: the help tickets pushed */ \
+    X(ChunkTickets, "count_chunk_tickets", Readout) \
+    /* MC15a: the tickets that found every task of their phase claimed (one that runs after its pass ended counts in \
+     the next) */ \
+    X(ChunkTicketsLate, "count_chunk_tickets_late", Readout) \
+    /* MC15a: game object model moves a task left to the tail because other threads run tasks of its map */ \
+    X(ChunkModelMoveQueued, "count_chunk_model_move_queued", Readout) \
+    /* MC15a: calls = the helper runs that ran a task, total = their thread CPU (ns). The map's cpu row holds the same \
+     time without a call, so cpu / task is the number of threads the map's updates used */ \
+    X(ChunkHelperCpu, "chunk_helper_cpu", Time) \
+    /* MC15b: the tickets that claimed a task */ \
+    X(ChunkTicketsClaimed, "count_chunk_tickets_claimed", Readout) \
+    /* MC15b: the coordinator's wait at the barriers */ \
+    X(ChunkBarrierWait, "chunk_barrier_wait", Time) \
+    /* MC15b: the helpers' wake from a phase's publish to their first claim */ \
+    X(ChunkHelperWake, "chunk_helper_wake", Time) \
+    /* MC15b: the contended takes of the list lock */ \
+    X(ChunkListLockWait, "chunk_list_lock_wait", Time) \
+    /* MC15b: the contended takes of the pass mutex */ \
+    X(ChunkPassMutexWait, "chunk_pass_mutex_wait", Time) \
+    /* MC17a: the units whose cut of far links (Map::NoteCellChange) found a far end outside their task's widened \
+     area and cut in the tail */ \
+    X(ChunkCutTail, "count_chunk_cut_tail", Readout) \
+    /* MC23: the game events a task's SmartScript started or stopped, run in the serial step */ \
+    X(ChunkEventSerial, "count_chunk_event_serial", Readout) \
+    /* MC20: the writes to a player out of a task (an offer, a failed escort, an area's kill credit) the task queued \
+     for the serial step */ \
+    X(ChunkFarOfferSerial, "count_chunk_far_offer_serial", Readout) \
+    /* MC20: such writes made inside a task */ \
+    X(ChunkFarWrite, "count_chunk_far_write", Zero) \
+    /* MCL6: the fights across the reach refused or cut in the serial step */ \
+    X(ChunkFarFight, "count_chunk_far_fight", Readout) \
+    /* MCL6: a fight's writes made inside a task to a unit outside the task's widened area */ \
+    X(ChunkFarFightWrite, "count_chunk_far_fight_write", Zero)
+
+// What a chunked pass's row is expected to read
+enum class CounterExpect
+{
+    Zero,
+    Readout,
+    Time
+};
+
+#define LIGHTWEIGHT_CHUNK_ID(id, name, expect) id,
+#define LIGHTWEIGHT_CHUNK_EXPECT(id, name, expect) CounterExpect::expect,
+
 enum MapRow : std::size_t
 {
     Task = MapSectionCount,
@@ -134,92 +250,8 @@ enum MapRow : std::size_t
     // Pair counters (calls = all, total = hits): updates with a non-zero work mask, AI checks with live
     WorkMaskUpdates,
     LiveAiChecks,
-    // One call per chunked pass (map-chunks MC9d), total = the passes whose subjects did not add up
-    ChunkMismatch,
-    // One call per chunked pass each (MC9e), total = the players that left the map while the phases ran, the
-    // move-list entries and the queued units the tasks handed to the tail
-    ChunkPlayerLeft,
-    ChunkRelinkTail,
-    ChunkVisibilityTail,
-    // One call per chunked pass each (MC10a), total = the grid loads, RunSerial calls and immediate script starts the
-    // tasks queued for the tail, and the grid object loads and script schedule runs inside a task (expected 0)
-    ChunkSerialQueued,
-    ChunkPhaseGridLoaded,
-    ChunkPhaseScriptRun,
-    // One call per chunked pass each (MC10b), total = the pool steps, spawn-group spawns and despawns and changes of
-    // the zone-wide visible list inside a task (expected 0), and the spawns whose cell link a task queued for the tail
-    ChunkPhasePoolStep,
-    ChunkPhaseSpawnGroup,
-    ChunkPhaseZoneWide,
-    ChunkDeferredSpawn,
-    // One call per chunked pass each (MC11), total = the dynamic collision tree nodes rebuilt before the phases (H9),
-    // by reads in the phases (expected 0) and by reads in the serial slice's updates (L1)
-    ChunkCollisionBalance,
-    ChunkPhaseCollisionRebuild,
-    ChunkSerialCollisionRebuild,
-    // One call per chunked pass each (batch D: MC12a fills the first, MC12c to MC12h the others), total = the list
-    // lock taken while holding one (expected 0), the slots that left a barrier, the object store changes kept in a
-    // slot's table, the grids created in a phase, the collision models whose free waited for the tail, the raw
-    // spawn-id store reads in a phase, the nav queries a phase shared, the nav queries made, the cell writes
-    // outside the task's widened area (expected 0) and the grid searches clipped to it; MC19: the
-    // relocations inside a task beyond the reach or outside its widened area (expected 0)
-    ChunkListLockNested,
-    ChunkSlotLeft,
-    ChunkStoreSlot,
-    ChunkPhaseGridCreated,
-    ChunkModelDeferred,
-    ChunkPhaseRawSpawnStore,
-    ChunkPhaseSharedNavQuery,
-    ChunkNavQueryMade,
-    ChunkCellWriteOutside,
-    ChunkSearchOutside,
-    ChunkFarRelocation,
-    // MC16, one call per chunked pass each: total = the lookups by id a task's subject made of an object beyond its
-    // reach, which found nothing, and the far holders Map::FindHolder found in a task (expected 0)
-    ChunkLookupCut,
-    ChunkCleanupFar,
-    // One call per chunked pass each (MC14, ReachCounter::BotShared), total = the writes inside a task to the bot
-    // module's structures kept to the world thread (expected 0), and the shared value context's values built in a
-    // task under its lock (a readout)
-    ChunkBotSharedAiMap,
-    ChunkBotSharedMgrMap,
-    ChunkBotSharedHolderBots,
-    ChunkBotSharedPlayers,
-    ChunkBotSharedTravelMgr,
-    ChunkBotSharedContext,
-    // One call per chunked pass each (MC15a), total = the tasks helper threads ran, the help tickets pushed, the
-    // tickets that found every task of their phase claimed (one that runs after its pass ended counts in the next),
-    // and the game object model moves a task left to the tail because other threads run tasks of its map
-    ChunkHelperTasks,
-    ChunkTickets,
-    ChunkTicketsLate,
-    ChunkModelMoveQueued,
-    // MC15a: calls = the helper runs that ran a task, total = their thread CPU (ns). The map's cpu row holds the same
-    // time without a call, so cpu / task is the number of threads the map's updates used
-    ChunkHelperCpu,
-    // Reserved for MC15b: the tickets that claimed a task (one call per chunked pass); the coordinator's wait at the
-    // barriers, the helpers' wake from a phase's publish to their first claim, and the contended takes of the list
-    // lock and the pass mutex (calls = waits, total = ns)
-    ChunkTicketsClaimed,
-    ChunkBarrierWait,
-    ChunkHelperWake,
-    ChunkListLockWait,
-    ChunkPassMutexWait,
-    // MC17a, one call per chunked pass: total = the units whose cut of far links (Map::NoteCellChange) found a far
-    // end outside their task's widened area and cut in the tail
-    ChunkCutTail,
-    // MC23, one call per chunked pass: total = the game events a task's SmartScript started or stopped, run in the
-    // serial step
-    ChunkEventSerial,
-    // MC20, one call per chunked pass: total = the writes to a player out of a task (an offer, a failed escort, an
-    // area's kill credit) the task queued for the serial step
-    ChunkFarOfferSerial,
-    // MC20, one call per chunked pass: total = such writes made inside a task (expected 0)
-    ChunkFarWrite,
-    // MCL6, one call per chunked pass each: total = the fights across the reach refused or cut in the serial step,
-    // and a fight's writes made inside a task to a unit outside the task's widened area (expected 0)
-    ChunkFarFight,
-    ChunkFarFightWrite,
+    // The chunked pass's rows (LIGHTWEIGHT_CHUNK_ROWS)
+    LIGHTWEIGHT_CHUNK_ROWS(LIGHTWEIGHT_CHUNK_ID)
     // Pair counters per ReachCounter::Site (calls = lookups made while a subject updates, total = far ones)
     ReachRows,
     // Census per ReachCounter link family (calls = links seen, total = far ones, maximum = farthest far one in yd)
@@ -233,6 +265,14 @@ enum MapRow : std::size_t
     CutRows,
     MapRowCount = CutRows + LinkFamilyCount
 };
+
+inline constexpr std::size_t ChunkRowCount = ReachRows - ChunkMismatch;
+// By row, from ChunkMismatch on
+inline constexpr CounterExpect ChunkExpects[] = {LIGHTWEIGHT_CHUNK_ROWS(LIGHTWEIGHT_CHUNK_EXPECT)};
+static_assert(std::size(ChunkExpects) == ChunkRowCount);
+
+#undef LIGHTWEIGHT_CHUNK_ID
+#undef LIGHTWEIGHT_CHUNK_EXPECT
 
 bool Enabled();
 void Configure(bool enabled);
