@@ -50,6 +50,10 @@ constexpr Allowed AllowedPlaces[] = {
      "the tapper's identity only: whether it is online and whether it is the looter", "MC29"},
     {"uncut_lookup:find_connected_player", "`anonymous namespace'::SocialOf",
      "the dungeon board's roster: a member beyond the reach gives its class only (DungeonAsk::SeatSeenBy)", "MC29"},
+    {"uncut_lookup:find_connected_player", "GroupPurposeMgr::RosterOf",
+     "who a member is (WhoIs): its session and AI kind, fixed at login; the random bots' lists, written on the world "
+     "thread; its master pointer, compared with the member and never followed",
+     "MD4d"},
     {"uncut_lookup:transport", Any, "MC.35: a transport is never cut, its passengers ride it at any distance", "MC16"},
     {"outside:search_clip", Any,
      "a search centred beyond its chunk (a unit acting in another subject's task, or moved there) lost its outermost 1 "
