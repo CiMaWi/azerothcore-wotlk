@@ -128,7 +128,8 @@ void PointMovementGenerator<T>::DoInitialize(T* unit)
             i_y += 0.2f * std::sin(unit->GetOrientation());
         }
 
-        init.MoveTo(i_x, i_y, i_z, SearchesGround(unit));
+        // The caller states the place: without a way a creature goes there in a line (a player as before)
+        init.MoveTo(i_x, i_y, i_z, SearchesGround(unit), !unit->IsPlayer());
     }
     if (speed > 0.0f)
         init.SetVelocity(speed);
@@ -184,7 +185,7 @@ void PointMovementGenerator<T>::OrderToPoint(T* unit, Movement::MoveSplineInit& 
 {
     if (!_cornerPath && !_generatePath)
     {
-        init.MoveTo(i_x, i_y, i_z, SearchesGround(unit));
+        init.MoveTo(i_x, i_y, i_z, SearchesGround(unit), !unit->IsPlayer());
         return;
     }
 
