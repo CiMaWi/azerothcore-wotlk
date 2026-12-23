@@ -19,6 +19,12 @@ Engine C++ under `src/` outside `src/server/scripts/` and `src/test/`.
   target narrowing (e.g. `ToCreature()` for movement actions), guards and hook registration. Explain deliberate
   differences; raise siblings that look wrong rather than copying them.
 
+## Map threads
+
+Tasks of one continent run at once. What a map thread touches is near its object, goes to `Map::RunSerial`, or goes
+through its owner's accessor, which takes the lock itself (e.g. `ZoneScript`'s `Call...` functions). The full rule is
+R9 in the wow-bots hub's `.claude/docs/architecture.md`.
+
 ## Optional features
 
 An optional (non-retail-default) feature ships behind a real switch defaulting to off (usually a `CONFIG_*` plus a

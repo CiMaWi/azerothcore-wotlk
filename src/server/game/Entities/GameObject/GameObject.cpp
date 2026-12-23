@@ -367,10 +367,7 @@ void GameObject::AddToWorld()
     if (!IsInWorld())
     {
         if (m_zoneScript)
-        {
-            ZoneScriptGuard const scriptGuard(m_zoneScript);  // map-chunks MC23: tasks of one map create at once
-            m_zoneScript->OnGameObjectCreate(this);
-        }
+            m_zoneScript->CallOnGameObjectCreate(this);
 
         ReachCounter::Shared(ReachCounter::SharedObjectStoreInsert);
         GetMap()->StoreInsert<GameObject>(GetGUID(), this);
@@ -401,10 +398,7 @@ void GameObject::RemoveFromWorld()
         sScriptMgr->OnGameObjectRemoveWorld(this);
 
         if (m_zoneScript)
-        {
-            ZoneScriptGuard const scriptGuard(m_zoneScript);  // map-chunks MC23
-            m_zoneScript->OnGameObjectRemove(this);
-        }
+            m_zoneScript->CallOnGameObjectRemove(this);
 
         RemoveFromOwner();
 
@@ -2507,10 +2501,7 @@ void GameObject::EventInform(uint32 eventId)
         AI()->EventInform(eventId);
 
     if (m_zoneScript)
-    {
-        ZoneScriptGuard const scriptGuard(m_zoneScript);  // map-chunks MC23
-        m_zoneScript->ProcessEvent(this, eventId);
-    }
+        m_zoneScript->CallProcessEvent(this, eventId);
 }
 
 uint32 GameObject::GetScriptId() const

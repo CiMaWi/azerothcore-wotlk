@@ -675,6 +675,24 @@ std::recursive_mutex* OutdoorPvP::GetScriptLock()
     return &sOutdoorPvPMgr->_lock;
 }
 
+void OutdoorPvP::CallFillInitialWorldStates(WorldPackets::WorldState::InitWorldStates& packet)
+{
+    std::lock_guard<std::recursive_mutex> const guard(sOutdoorPvPMgr->_lock);
+    FillInitialWorldStates(packet);
+}
+
+bool OutdoorPvP::CallHandleAreaTrigger(Player* player, uint32 trigger)
+{
+    std::lock_guard<std::recursive_mutex> const guard(sOutdoorPvPMgr->_lock);
+    return HandleAreaTrigger(player, trigger);
+}
+
+void OutdoorPvP::CallHandleKill(Player* killer, Unit* killed)
+{
+    std::lock_guard<std::recursive_mutex> const guard(sOutdoorPvPMgr->_lock);
+    HandleKill(killer, killed);
+}
+
 void OutdoorPvP::OnGameObjectCreate(GameObject* go)
 {
     GoScriptPair sp(go->GetGUID().GetCounter(), go);

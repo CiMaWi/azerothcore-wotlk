@@ -248,7 +248,7 @@ void ZoneLocksUpdate(Player* player, std::chrono::steady_clock::time_point end)
         {
             {
                 ZoneScriptGuard const scriptGuard(script);
-                script->HandleAreaTrigger(player, 0);
+                script->CallHandleAreaTrigger(player, 0);
                 sOutdoorPvPMgr->HandleDropFlag(player, 0);
             }
             sOutdoorPvPMgr->HandlePlayerLeaveZone(player, zone);
