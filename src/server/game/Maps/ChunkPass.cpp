@@ -566,7 +566,7 @@ void LogFarFight(char const* what, char const* how, Unit const& unit, char const
         return;
 
     WorldObject const* const subject = ReachCounter::LookupSubject();
-    LOG_INFO("maps", "Map {} chunk far fight: {} ({}) {} yd apart, {} | {} | subject {} | {}", unit.GetMapId(), what,
+    LOG_ERROR("maps", "Map {} chunk far fight: {} ({}) {} yd apart, {} | {} | subject {} | {}", unit.GetMapId(), what,
              how, static_cast<uint32>(unit.GetExactDist2d(&other)), FightEnd(unit, unitArea),
              FightEnd(other, otherArea), subject ? subject->GetGUID().ToString() : std::string("none"),
              task ? Acore::StringFormat("slot {} phase {}", task->slot, task->phase) : std::string("serial"));
