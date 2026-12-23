@@ -924,6 +924,8 @@ struct outdoorpvp_na_halaa_creatures : public ScriptedAI
                     c->AddObjectToRemoveList();
                     entry++;
                     sObjectMgr->RemoveCreatureFromGrid(c->GetSpawnId(), c->GetCreatureData());
+                    // The town starts neutral and empty: no guard killed before a restart comes back by itself
+                    c->GetMap()->RemoveCreatureRespawnTime(c->GetSpawnId());
                 }
             }
         }
