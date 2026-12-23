@@ -1491,8 +1491,7 @@ MapUpdate.ReachCounter = 1
 #                          N - 1 help tickets for the free threads of the MapUpdate.Threads pool,
 #                          largest task first; above 16 counts as 16; without the pool, one
 #                          thread. The time-per-cell sample, the link census and the object-kind
-#                          sample are not taken, and ".debug chunks seed" waits for a pass on
-#                          one thread)
+#                          sample are not taken)
 
 MapUpdate.Chunks = 0
 

@@ -52,6 +52,11 @@ if(TARGET modules)
     target_link_libraries(unit_tests modules)
 endif()
 
+# A module may call the content scripts (mod-ale asks for Halaa's owner), as in the worldserver
+if(TARGET scripts)
+    target_link_libraries(unit_tests scripts)
+endif()
+
 add_test(
         NAME
         unit
