@@ -686,6 +686,8 @@ void Battlefield::RejoinWar(Player* player)
     {
         player->GetSession()->SendBfEntered(BattleId);
         PlayersInWar[player->GetTeamId()].insert(player->GetGUID());
+        // The zone's entry may have kicked one not yet back in the war; untracked, its leaving would go unnoticed
+        Players[player->GetTeamId()].insert(player->GetGUID());
         OnPlayerJoinWar(player);
     }
 }
