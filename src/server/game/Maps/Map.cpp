@@ -399,6 +399,10 @@ bool Map::AddPlayerToMap(Player* player)
 
     player->UpdateObjectVisibility(false);
 
+    // A player base keeps its vehicle kit across the map change; re-seat the passengers it was carrying.
+    if (Vehicle* vehicle = player->GetVehicleKit())
+        vehicle->Reset();
+
     if (player->IsAlive())
         ConvertCorpseToBones(player->GetGUID());
 
@@ -495,10 +499,17 @@ bool Map::AddToMap(T* obj, bool checkTransport)
     //obj->SetMap(this);
     obj->AddToWorld();
 
-    if (checkTransport)
-        if (!(obj->IsGameObject() && obj->ToGameObject()->IsTransport())) // dont add transport to transport ;d
-            if (Transport* transport = GetTransportForPos(obj->GetPhaseMask(), obj->GetPositionX(), obj->GetPositionY(), obj->GetPositionZ(), obj))
-                transport->AddPassenger(obj, true);
+    // Searches the cells around the spawn, so it waits with the link
+    auto board = [this, obj, checkTransport]()
+    {
+        if (checkTransport)
+            if (!(obj->IsGameObject() && obj->ToGameObject()->IsTransport())) // dont add transport to transport ;d
+                if (Transport* transport = GetTransportForPos(obj->GetPhaseMask(), obj->GetPositionX(), obj->GetPositionY(), obj->GetPositionZ(), obj))
+                    transport->AddPassenger(obj, true);
+    };
+
+    if (!linkInTail)
+        board();
 
     InitializeObject(obj);
 
@@ -509,7 +520,7 @@ bool Map::AddToMap(T* obj, bool checkTransport)
     }
 
     // Removed from the map before the tail, it is dropped (ChunkPass::CancelSpawn)
-    auto link = [this, obj, cell]()
+    auto link = [this, obj, cell, board]()
     {
         // Linked once, in the cell of its position now: a move before the tail kept its cell or queued a move-list
         // entry, relinked in L5
@@ -522,6 +533,7 @@ bool Map::AddToMap(T* obj, bool checkTransport)
         AddToGrid(obj, linkCell);
         if (obj->IsInWorld())
         {
+            board();
             ShowOnCreate(obj);
             return;
         }
@@ -1136,14 +1148,17 @@ void Map::AddObjectToPendingUpdateList(WorldObject* obj)
         return;
 
     UpdatableMapObject* mapUpdatableObject = dynamic_cast<UpdatableMapObject*>(obj);
+    // Asked for every object of every visibility check, so without the lock first
     if (!mapUpdatableObject || mapUpdatableObject->GetUpdateState() != UpdatableMapObject::UpdateState::NotUpdating)
         return;
 
+    // Several chunk tasks can add one object that is visible in its whole zone: tested again and changed under the lock
+    ListGuard const guard(*this);
+    if (mapUpdatableObject->GetUpdateState() != UpdatableMapObject::UpdateState::NotUpdating)
+        return;
+
     ReachCounter::Shared(ReachCounter::SharedUpdateListAdd);
-    {
-        ListGuard const guard(*this);
-        _pendingAddUpdatableObjectList.insert(obj);
-    }
+    _pendingAddUpdatableObjectList.insert(obj);
     mapUpdatableObject->SetUpdateState(UpdatableMapObject::UpdateState::PendingAdd);
 }
 
@@ -1941,14 +1956,14 @@ static inline bool IsInWMOInterior(uint32 mogpFlags)
     return (mogpFlags & 0x2000) != 0;
 }
 
-bool Map::GetAreaInfo(uint32 phaseMask, float x, float y, float z, uint32& flags, int32& adtId, int32& rootId, int32& groupId) const
+bool Map::GetAreaInfo(uint32 phaseMask, float x, float y, float z, uint32& flags, int32& adtId, int32& rootId, int32& groupId, bool withObjects) const
 {
     float check_z = z;
     VMAP::AreaAndLiquidData vdata;
     VMAP::AreaAndLiquidData ddata;
 
     bool hasVmapAreaInfo = _mapCollisionData.GetStaticTree().GetAreaAndLiquidData(x, y, z, {}, vdata) && vdata.areaInfo.has_value();
-    bool hasDynamicAreaInfo = _mapCollisionData.GetDynamicTree().GetAreaAndLiquidData(x, y, z, phaseMask, {}, ddata) && ddata.areaInfo.has_value();
+    bool hasDynamicAreaInfo = withObjects && _mapCollisionData.GetDynamicTree().GetAreaAndLiquidData(x, y, z, phaseMask, {}, ddata) && ddata.areaInfo.has_value();
     auto useVmap = [&] { check_z = vdata.floorZ; groupId = vdata.areaInfo->groupId; adtId = vdata.areaInfo->adtId; rootId = vdata.areaInfo->rootId; flags = vdata.areaInfo->mogpFlags; };
     auto useDyn = [&] { check_z = ddata.floorZ; groupId = ddata.areaInfo->groupId; adtId = ddata.areaInfo->adtId; rootId = ddata.areaInfo->rootId; flags = ddata.areaInfo->mogpFlags; };
     if (hasVmapAreaInfo)
@@ -1980,12 +1995,12 @@ bool Map::GetAreaInfo(uint32 phaseMask, float x, float y, float z, uint32& flags
     return false;
 }
 
-uint32 Map::GetAreaId(uint32 phaseMask, float x, float y, float z) const
+uint32 Map::GetAreaId(uint32 phaseMask, float x, float y, float z, bool withObjects) const
 {
     uint32 mogpFlags;
     int32 adtId, rootId, groupId;
     float vmapZ = z;
-    bool hasVmapArea = GetAreaInfo(phaseMask, x, y, vmapZ, mogpFlags, adtId, rootId, groupId);
+    bool hasVmapArea = GetAreaInfo(phaseMask, x, y, vmapZ, mogpFlags, adtId, rootId, groupId, withObjects);
 
     uint32 gridAreaId    = 0;
     float  gridMapHeight = INVALID_HEIGHT;
@@ -2016,9 +2031,9 @@ uint32 Map::GetAreaId(uint32 phaseMask, float x, float y, float z) const
     return areaId;
 }
 
-uint32 Map::GetZoneId(uint32 phaseMask, float x, float y, float z) const
+uint32 Map::GetZoneId(uint32 phaseMask, float x, float y, float z, bool withObjects) const
 {
-    uint32 areaId = GetAreaId(phaseMask, x, y, z);
+    uint32 areaId = GetAreaId(phaseMask, x, y, z, withObjects);
     if (AreaTableEntry const* area = sAreaTableStore.LookupEntry(areaId))
         if (area->zone)
             return area->zone;
@@ -2026,9 +2041,9 @@ uint32 Map::GetZoneId(uint32 phaseMask, float x, float y, float z) const
     return areaId;
 }
 
-void Map::GetZoneAndAreaId(uint32 phaseMask, uint32& zoneid, uint32& areaid, float x, float y, float z) const
+void Map::GetZoneAndAreaId(uint32 phaseMask, uint32& zoneid, uint32& areaid, float x, float y, float z, bool withObjects) const
 {
-    areaid = zoneid = GetAreaId(phaseMask, x, y, z);
+    areaid = zoneid = GetAreaId(phaseMask, x, y, z, withObjects);
     if (AreaTableEntry const* area = sAreaTableStore.LookupEntry(areaid))
         if (area->zone)
             zoneid = area->zone;
@@ -3471,6 +3486,9 @@ void Map::ForceCreatureRespawn(ObjectGuid::LowType spawnId)
 {
     time_t now = GameTime::GetGameTime().count();
     SaveCreatureRespawnTime(spawnId, now);
+
+    // Scripts and SmartAI force respawns inside chunk tasks
+    ListGuard const guard(*this);
     _forcedCreatureRespawns.insert(spawnId);
 }
 

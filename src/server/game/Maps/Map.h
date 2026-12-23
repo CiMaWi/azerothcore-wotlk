@@ -85,6 +85,7 @@ class MotionTransport;
 class PathGenerator;
 class WorldSession;
 class SpawnedPoolData;
+class Vehicle;
 
 enum WeatherState : uint32;
 
@@ -276,10 +277,12 @@ public:
     void GetFullTerrainStatusForPosition(uint32 phaseMask, float x, float y, float z, float collisionHeight, PositionFullTerrainStatus& data, Optional<uint8> reqLiquidType = {});
     LiquidData const GetLiquidData(uint32 phaseMask, float x, float y, float z, float collisionHeight, Optional<uint8> ReqLiquidType);
 
-    [[nodiscard]] bool GetAreaInfo(uint32 phaseMask, float x, float y, float z, uint32& mogpflags, int32& adtId, int32& rootId, int32& groupId) const;
-    [[nodiscard]] uint32 GetAreaId(uint32 phaseMask, float x, float y, float z) const;
-    [[nodiscard]] uint32 GetZoneId(uint32 phaseMask, float x, float y, float z) const;
-    void GetZoneAndAreaId(uint32 phaseMask, uint32& zoneid, uint32& areaid, float x, float y, float z) const;
+    // withObjects false: from the terrain and the static models alone, as MapMgr's lookups by map id need it. Their
+    // caller can be another map's thread, and the spawned objects' tree is this map's own threads' to read
+    [[nodiscard]] bool GetAreaInfo(uint32 phaseMask, float x, float y, float z, uint32& mogpflags, int32& adtId, int32& rootId, int32& groupId, bool withObjects = true) const;
+    [[nodiscard]] uint32 GetAreaId(uint32 phaseMask, float x, float y, float z, bool withObjects = true) const;
+    [[nodiscard]] uint32 GetZoneId(uint32 phaseMask, float x, float y, float z, bool withObjects = true) const;
+    void GetZoneAndAreaId(uint32 phaseMask, uint32& zoneid, uint32& areaid, float x, float y, float z, bool withObjects = true) const;
 
     [[nodiscard]] float GetWaterLevel(float x, float y) const;
     [[nodiscard]] bool IsInWater(uint32 phaseMask, float x, float y, float z, float collisionHeight) const;
@@ -373,7 +376,8 @@ public:
 
     void UpdateIteratorBack(Player* player);
 
-    TempSummon* SummonCreature(uint32 entry, Position const& pos, SummonPropertiesEntry const* properties = nullptr, uint32 duration = 0, WorldObject* summoner = nullptr, uint32 spellId = 0, uint32 vehId = 0, bool visibleBySummonerOnly = false);
+    // boardOn/boardSeat seat the summon before it enters the map, so its create block carries the seat.
+    TempSummon* SummonCreature(uint32 entry, Position const& pos, SummonPropertiesEntry const* properties = nullptr, uint32 duration = 0, WorldObject* summoner = nullptr, uint32 spellId = 0, uint32 vehId = 0, bool visibleBySummonerOnly = false, Vehicle* boardOn = nullptr, int8 boardSeat = -1);
     GameObject* SummonGameObject(uint32 entry, float x, float y, float z, float ang, float rotation0, float rotation1, float rotation2, float rotation3, uint32 respawnTime, bool checkTransport = true);
     GameObject* SummonGameObject(uint32 entry, Position const& pos, float rotation0 = 0.0f, float rotation1 = 0.0f, float rotation2 = 0.0f, float rotation3 = 0.0f, uint32 respawnTime = 100, bool checkTransport = true);
     void SummonCreatureGroup(uint8 group, std::list<TempSummon*>* list = nullptr);

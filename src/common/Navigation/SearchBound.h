@@ -38,9 +38,13 @@ enum class Caller : std::uint8_t
     StuckCheck,
     Flee,
     Charge,
-    RandomWalk
+    RandomWalk,
+    PointOrder,  // an order to a point (PointMovementGenerator)
+    MoveTo,      // a bot's MoveTo (SearchForBestPath)
+    Corpse,      // a bot's walk back to its corpse
+    Loot         // a bot's walk to its loot
 };
-inline constexpr std::size_t CALLER_COUNT = std::size_t(Caller::RandomWalk) + 1;
+inline constexpr std::size_t CALLER_COUNT = std::size_t(Caller::Loot) + 1;
 
 // The dearest way a travel walk's search takes, in yards of cost, for a straight distance in yards (not the fight's:
 // that is FIGHT_COST_BOUND_YARDS, flat)
@@ -94,6 +98,14 @@ constexpr char const* CallerWord(Caller caller)
             return "charge";
         case Caller::RandomWalk:
             return "random walk";
+        case Caller::PointOrder:
+            return "point order";
+        case Caller::MoveTo:
+            return "move to";
+        case Caller::Corpse:
+            return "corpse";
+        case Caller::Loot:
+            return "loot";
     }
 
     return "unknown";

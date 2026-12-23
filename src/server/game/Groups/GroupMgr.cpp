@@ -101,6 +101,31 @@ void GroupMgr::RemoveGroup(Group* group)
     GroupStore.erase(group->GetGUID().GetCounter());
 }
 
+void GroupMgr::QueueEndRoll(ObjectGuid::LowType groupLowGuid, ObjectGuid lootSourceGuid)
+{
+    if (!groupLowGuid || lootSourceGuid.IsEmpty())
+        return;
+
+    std::scoped_lock lock(_pendingEndRollsLock);
+    _pendingEndRolls.push_back({ groupLowGuid, lootSourceGuid });
+}
+
+void GroupMgr::ProcessPendingEndRolls()
+{
+    std::vector<PendingEndRoll> pending;
+    {
+        std::scoped_lock lock(_pendingEndRollsLock);
+        if (_pendingEndRolls.empty())
+            return;
+
+        pending.swap(_pendingEndRolls);
+    }
+
+    for (PendingEndRoll const& entry : pending)
+        if (Group* group = GetGroupByGUID(entry.GroupLowGuid))
+            group->EndRoll(entry.LootSourceGuid);
+}
+
 void GroupMgr::LoadGroups()
 {
     {
@@ -112,12 +137,10 @@ void GroupMgr::LoadGroups()
         // Delete all groups with less than 2 members
         CharacterDatabase.DirectExecute("DELETE FROM `groups` WHERE guid NOT IN (SELECT guid FROM group_member GROUP BY guid HAVING COUNT(guid) > 1)");
 
-        // Delete invalid lfg_data: rows of groups that are gone or no dungeon finder group. A finder group is any group
-        // with GROUPTYPE_LFG: a premade one joins unrestricted (LFGMgr::MakeNewGroup, ConvertToLFG(false): type 8),
-        // and dropping its row loses its dungeon, so after a restart its members cannot log in inside it
-        // (MapMgr::PlayerCannotEnter, inLfgDungeonMap) nor take the finder's teleport out (dungeons WD9d)
-        CharacterDatabase.DirectExecute("DELETE lfg_data FROM lfg_data LEFT JOIN `groups` "
-                                        "ON lfg_data.guid = groups.guid "
+        // Delete invalid lfg_data. GROUPTYPE_LFG (8) is a flag: premade Dungeon Finder groups are saved
+        // without GROUPTYPE_LFG_RESTRICTED (4), so matching exactly 12 dropped their dungeon on restart.
+        CharacterDatabase.DirectExecute("DELETE lfg_data FROM lfg_data "
+                                        "LEFT JOIN `groups` ON lfg_data.guid = groups.guid "
                                         "WHERE groups.guid IS NULL OR (groups.groupType & 8) = 0");
         // CharacterDatabase.DirectExecute("DELETE `groups` FROM `groups` LEFT JOIN lfg_data ON groups.guid = lfg_data.guid WHERE groups.groupType=12 AND lfg_data.guid IS NULL"); // group should be left so binds are cleared when disbanded
 

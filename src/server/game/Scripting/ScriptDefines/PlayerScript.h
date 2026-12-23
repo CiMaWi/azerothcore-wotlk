@@ -240,6 +240,7 @@ enum PlayerHook
     PLAYERHOOK_ON_BEFORE_TRAIN_SPELL,
     PLAYERHOOK_ON_AFTER_WORLDPORT,
     PLAYERHOOK_ON_BEFORE_SWAP_ITEM,
+    PLAYERHOOK_ON_GET_QUEST_MIN_LEVEL,
     PLAYERHOOK_END
 };
 
@@ -1020,6 +1021,18 @@ public:
      * @param dst The position dstItem leaves
      */
     virtual void OnPlayerBeforeSwapItem(Player* /*player*/, Item* /*srcItem*/, Item* /*dstItem*/, uint16 /*src*/, uint16 /*dst*/) {}
+
+    /**
+     * @brief This hook is called when the minimum level of a quest is checked for a player, and can change it.
+     *
+     * It is used both when the player takes the quest (Player::SatisfyQuestLevel) and when a quest giver decides
+     * whether to offer it (Player::CanSeeStartQuest).
+     *
+     * @param player Contains information about the Player
+     * @param quest Contains information about the Quest
+     * @param minLevel The quest's minimum level (Quest::GetMinLevel), to raise or lower for this player
+     */
+    virtual void OnPlayerGetQuestMinLevel(Player const* /*player*/, Quest const* /*quest*/, uint32& /*minLevel*/) {}
 };
 
 #endif

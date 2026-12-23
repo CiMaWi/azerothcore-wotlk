@@ -26,6 +26,7 @@
 #include "SharedDefines.h"
 #include <functional>
 #include <mutex>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -159,6 +160,11 @@ public:
     Loot* getLoot();
     void targetObjectBuildLink();
 
+    void DisallowNeed(ObjectGuid playerGuid) { _disallowedNeedPlayers.insert(playerGuid); }
+    [[nodiscard]] bool CanPlayerNeed(ObjectGuid playerGuid) const { return !_disallowedNeedPlayers.contains(playerGuid); }
+    [[nodiscard]] bool IsVoteAllowed(ObjectGuid playerGuid, uint8 choice) const;
+    [[nodiscard]] std::unordered_set<ObjectGuid> const& GetDisallowedNeedPlayers() const { return _disallowedNeedPlayers; }
+
     ObjectGuid itemGUID;
     uint32 itemid;
     int32  itemRandomPropId;
@@ -173,6 +179,9 @@ public:
     uint8 totalPass;
     uint8 itemSlot;
     uint8 rollVoteMask;
+
+private:
+    std::unordered_set<ObjectGuid> _disallowedNeedPlayers;
 };
 
 /** request member stats checken **/
@@ -207,8 +216,8 @@ public:
     bool   LoadGroupFromDB(Field* field);
     void   LoadMemberFromDB(ObjectGuid::LowType guidLow, uint8 memberFlags, uint8 subgroup, uint8 roles);
     bool   AddInvite(Player* player);
-    void   RemoveInvite(Player* player);
-    void   RemoveAllInvites();
+    void   RemoveInvite(Player* player, bool sendCancel = false);
+    void   RemoveAllInvites(bool sendCancel = false);
     bool   AddLeaderInvite(Player* player);
     bool   AddMember(Player* player, uint8 roles = 0);
     bool   RemoveMember(ObjectGuid guid, RemoveMethod const& method = GROUP_REMOVEMETHOD_DEFAULT, ObjectGuid kicker = ObjectGuid::Empty, char const* reason = nullptr);
@@ -310,12 +319,14 @@ public:
     void GroupLoot(Loot* loot, WorldObject* pLootedObject);
     void NeedBeforeGreed(Loot* loot, WorldObject* pLootedObject);
     void MasterLoot(Loot* loot, WorldObject* pLootedObject);
+    [[nodiscard]] bool IsMasterLootCandidate(Player const* player, WorldObject const* lootSource) const;
     // The caller holds _rollLock
     Rolls::iterator GetRoll(ObjectGuid Guid);
     // A roll taken out of RollId (DetachRoll) is settled and deleted, outside _rollLock
     void CountTheRoll(Roll* roll);
     bool CountRollVote(ObjectGuid playerGUID, ObjectGuid Guid, uint8 Choise);
     void EndRoll(Loot* loot);
+    void EndRoll(ObjectGuid lootSourceGuid);
     void RemovePlayerFromRolls(ObjectGuid guid);
 
     // A roll's fields copied under the roll lock: readable while another thread finishes and deletes the roll. The
@@ -330,8 +341,18 @@ public:
         // CountRollVote's own test: the roll is valid and its loot, if it has one, still holds items
         bool Countable = false;
         Roll::PlayerVote PlayerVote;
+        std::unordered_set<ObjectGuid> DisallowedNeedPlayers;
+
+        // Roll::IsVoteAllowed on the copy
+        [[nodiscard]] bool IsVoteAllowed(ObjectGuid playerGuid, uint8 choice) const
+        {
+            return choice < MAX_ROLL_TYPE && (RollVoteMask & (1 << choice)) &&
+                   (choice != ROLL_NEED || !DisallowedNeedPlayers.contains(playerGuid));
+        }
     };
     [[nodiscard]] std::vector<RollSnapshot> GetRollSnapshots() const;
+    // Whether an item of this loot is being rolled for
+    [[nodiscard]] bool HasOpenRoll(Loot const* loot, uint32 itemSlot) const;
 
     // related to disenchant rolls
     void ResetMaxEnchantingLevel();
@@ -380,6 +401,7 @@ protected:
 
     void AddMemberWithGuid(ObjectGuid guid);
     void ForcedDisband(bool hideDestroy = false);
+    void FinishRolls(std::function<bool(Loot const*)> const& ends);
 
     MemberSlotList      m_memberSlots;
     GroupRefMgr     m_memberMgr;

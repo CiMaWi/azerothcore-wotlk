@@ -36,6 +36,7 @@
 #include "UpdateData.h"
 #include "UpdateMask.h"
 #include "ObjectVisibilityContainer.h"
+#include <atomic>
 #include <memory>
 #include <set>
 #include <sstream>
@@ -274,7 +275,7 @@ protected:
 
     uint16 _fieldNotifyFlags;
 
-    virtual void AddToObjectUpdate() = 0;
+    virtual bool AddToObjectUpdate() = 0;
     virtual void RemoveFromObjectUpdate() = 0;
     void AddToObjectUpdateIfNeeded();
 
@@ -453,29 +454,30 @@ protected:
 private:
     void SetMapUpdateListOffset(std::size_t const offset)
     {
-        ASSERT(_mapUpdateState == Updating, "Attempted to set update list offset when object is not in map update list");
+        ASSERT(GetUpdateState() == Updating, "Attempted to set update list offset when object is not in map update list");
         _mapUpdateListOffset = offset;
     }
 
     size_t GetMapUpdateListOffset() const
     {
-        ASSERT(_mapUpdateState == Updating, "Attempted to get update list offset when object is not in map update list");
+        ASSERT(GetUpdateState() == Updating, "Attempted to get update list offset when object is not in map update list");
         return _mapUpdateListOffset;
     }
 
     void SetUpdateState(UpdateState state)
     {
-        _mapUpdateState = state;
+        _mapUpdateState.store(state, std::memory_order_relaxed);
     }
 
     UpdateState GetUpdateState() const
     {
-        return _mapUpdateState;
+        return _mapUpdateState.load(std::memory_order_relaxed);
     }
 
 private:
     std::size_t _mapUpdateListOffset;
-    UpdateState _mapUpdateState;
+    // Written under the map's list lock or in its serial steps; read by any chunk task without it
+    std::atomic<UpdateState> _mapUpdateState;
     // The map time an unseen creature has not been given yet, because it updates at most once per
     // MapUpdate.UnseenCreatureInterval. Kept only while the object is on the map's update list
     uint32 _pendingUpdateDiff = 0;
@@ -645,8 +647,8 @@ public:
     void ClearZoneScript();
     [[nodiscard]] ZoneScript* GetZoneScript() const { return m_zoneScript; }
 
-    TempSummon* SummonCreature(uint32 id, Position const& pos, TempSummonType spwtype = TEMPSUMMON_MANUAL_DESPAWN, uint32 despwtime = 0, uint32 vehId = 0, SummonPropertiesEntry const* properties = nullptr, bool visibleBySummonerOnly = false) const;
-    TempSummon* SummonCreature(uint32 id, float x, float y, float z, float ang = 0, TempSummonType spwtype = TEMPSUMMON_MANUAL_DESPAWN, uint32 despwtime = 0, SummonPropertiesEntry const* properties = nullptr, bool visibleBySummonerOnly = false);
+    TempSummon* SummonCreature(uint32 id, Position const& pos, TempSummonType spwtype = TEMPSUMMON_MANUAL_DESPAWN, uint32 despwtime = 0, uint32 vehId = 0, SummonPropertiesEntry const* properties = nullptr, bool visibleBySummonerOnly = false, Vehicle* boardOn = nullptr, int8 boardSeat = -1) const;
+    TempSummon* SummonCreature(uint32 id, float x, float y, float z, float ang = 0, TempSummonType spwtype = TEMPSUMMON_MANUAL_DESPAWN, uint32 despwtime = 0, SummonPropertiesEntry const* properties = nullptr, bool visibleBySummonerOnly = false, Vehicle* boardOn = nullptr, int8 boardSeat = -1);
     GameObject* SummonGameObject(uint32 entry, float x, float y, float z, float ang, float rotation0, float rotation1, float rotation2, float rotation3, uint32 respawnTime, bool checkTransport = true, GOSummonType summonType = GO_SUMMON_TIMED_OR_CORPSE_DESPAWN);
     Creature*   SummonTrigger(float x, float y, float z, float ang, uint32 dur, bool setLevel = false, CreatureAI * (*GetAI)(Creature*) = nullptr);
     void SummonCreatureGroup(uint8 group, std::list<TempSummon*>* list = nullptr);
@@ -672,7 +674,7 @@ public:
     void UpdatePositionData();
     [[nodiscard]] bool IsPositionDataUpdatePending() const { return _updatePositionData; }
 
-    void AddToObjectUpdate() override;
+    bool AddToObjectUpdate() override;
     void RemoveFromObjectUpdate() override;
 
     //relocation and visibility system functions

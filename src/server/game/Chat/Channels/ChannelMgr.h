@@ -23,6 +23,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <string_view>
 
 #define MAX_CHANNEL_PASS_STR 31
 
@@ -41,8 +42,12 @@ public:
 
     Channel* GetJoinChannel(std::string const& name, uint32 channel_id);
     Channel* GetChannel(std::string const& name, Player* p, bool pkt = true);
+    // Keeps the channel, see the definition
+    void LeftChannel(std::string const& name);
     // A copy taken under the managers' lock (map-chunks MC33): map threads iterate it while others add channels
     [[nodiscard]] ChannelMap GetChannels() const;
+    static bool MatchesBuiltInChannelPattern(std::string_view name, std::string_view pattern);
+    static bool IsBuiltInChannelName(std::string_view name);
     static void LoadChannels();
 
     static void LoadChannelRights();

@@ -16,6 +16,7 @@
  */
 
 #include "ChannelMgr.h"
+#include "DBCStores.h"
 #include "Log.h"
 #include "Player.h"
 #include "StringConvert.h"
@@ -66,6 +67,9 @@ void ChannelMgr::LoadChannels()
         Field* fields = result->Fetch();
 
         uint32 channelDBId = fields[0].Get<uint32>();
+        if (channelDBId > ChannelMgr::_channelIdMax)
+            ChannelMgr::_channelIdMax = channelDBId;
+
         std::string channelName = fields[1].Get<std::string>();
         TeamId team = TeamId(fields[2].Get<uint32>());
         std::string password = fields[5].Get<std::string>();
@@ -75,6 +79,12 @@ void ChannelMgr::LoadChannels()
         {
             LOG_ERROR("server.loading", "Failed to load channel '{}' from database - invalid utf8 sequence? Deleted.", channelName);
             toDelete.emplace_back(channelName, team);
+            continue;
+        }
+
+        if (IsBuiltInChannelName(channelName))
+        {
+            LOG_WARN("server.loading", "Skipping saved custom channel '{}' from database - matches a built-in channel pattern.", channelName);
             continue;
         }
 
@@ -104,8 +114,6 @@ void ChannelMgr::LoadChannels()
             } while (banResult->NextRow());
         }
 
-        if (channelDBId > ChannelMgr::_channelIdMax)
-            ChannelMgr::_channelIdMax = channelDBId;
         ++count;
     } while (result->NextRow());
 
@@ -121,10 +129,63 @@ void ChannelMgr::LoadChannels()
     LOG_INFO("server.loading", " ");
 }
 
+bool ChannelMgr::MatchesBuiltInChannelPattern(std::string_view name, std::string_view pattern)
+{
+    if (name.empty() || pattern.empty())
+        return false;
+
+    std::wstring wname;
+    std::wstring wpattern;
+    if (!Utf8toWStr(name, wname) || !Utf8toWStr(pattern, wpattern))
+        return false;
+
+    wstrToLower(wname);
+    wstrToLower(wpattern);
+
+    std::size_t placeholder = wpattern.find(L"%s");
+    if (placeholder == std::wstring::npos)
+        return wname == wpattern;
+
+    std::wstring_view prefix(wpattern.data(), placeholder);
+    std::wstring_view suffix(wpattern.data() + placeholder + 2, wpattern.size() - placeholder - 2);
+    if (prefix.empty() && suffix.empty())
+        return false;
+
+    if (wname.size() < prefix.size() + suffix.size())
+        return false;
+
+    std::wstring_view wnameView(wname);
+    return wnameView.starts_with(prefix) && wnameView.ends_with(suffix);
+}
+
+bool ChannelMgr::IsBuiltInChannelName(std::string_view name)
+{
+    if (name.empty())
+        return false;
+
+    for (uint32 i = 0; i < sChatChannelsStore.GetNumRows(); ++i)
+    {
+        ChatChannelsEntry const* entry = sChatChannelsStore.LookupEntry(i);
+        if (!entry)
+            continue;
+
+        for (uint8 locale = 0; locale < TOTAL_LOCALES; ++locale)
+        {
+            char const* pattern = entry->pattern[locale];
+            if (pattern && *pattern && MatchesBuiltInChannelPattern(name, pattern))
+                return true;
+        }
+    }
+
+    return false;
+}
+
 Channel* ChannelMgr::GetJoinChannel(std::string const& name, uint32 channelId)
 {
     std::wstring wname;
-    Utf8toWStr(name, wname);
+    if (!Utf8toWStr(name, wname))
+        return nullptr;
+
     wstrToLower(wname);
 
     std::lock_guard<std::mutex> const lock(_lock);
@@ -136,6 +197,9 @@ Channel* ChannelMgr::GetJoinChannel(std::string const& name, uint32 channelId)
         channels[wname] = nchan;
         return nchan;
     }
+
+    if (i->second->GetChannelId() != channelId)
+        return nullptr;
 
     return i->second;
 }
@@ -173,6 +237,12 @@ ChannelMgr::ChannelMap ChannelMgr::GetChannels() const
 {
     std::lock_guard<std::mutex> const lock(_lock);
     return channels;
+}
+
+// Upstream frees an empty custom channel here (#28741). Ours keeps it until shutdown (map-chunks MC33): map threads hold
+// Channel pointers they got under the managers' lock (GetChannel, GetChannels), so none may be deleted while they run
+void ChannelMgr::LeftChannel(std::string const& /*name*/)
+{
 }
 
 std::mutex ChannelMgr::_lock;

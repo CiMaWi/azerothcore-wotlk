@@ -16,6 +16,7 @@
  */
 
 #include "GridNotifiers.h"
+#include "ChunkPass.h"
 #include "LightweightPerf.h"
 #include "Map.h"
 #include "ObjectAccessor.h"
@@ -82,8 +83,20 @@ void VisibleNotifier::SendToSelf()
         if (hasClient)
             i_data.AddOutOfRangeGUID(obj->GetGUID());
 
+        // A teleport leaves behind players outside the running chunk task's area (map-chunks): what they see is their
+        // own task's to change meanwhile, so they lose sight of this one in the pass's serial step
         if (Player* objPlayer = obj->ToPlayer())
-            objPlayer->UpdateVisibilityOf(&i_player);
+        {
+            if (ChunkPass::CutsInTask(*objPlayer))
+                objPlayer->UpdateVisibilityOf(&i_player);
+            else
+                objPlayer->GetMap()->RunSerial(
+                    [objPlayer, player = &i_player]()
+                    {
+                        if (objPlayer->IsInWorld() && player->IsInWorld())
+                            objPlayer->UpdateVisibilityOf(player);
+                    });
+        }
 
         // Clean up references
         itr = i_player.GetObjectVisibilityContainer().UnlinkVisibilityFromPlayer(obj, itr);
