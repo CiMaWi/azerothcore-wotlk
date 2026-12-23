@@ -553,7 +553,7 @@ void BattlegroundIC::HandleKillPlayer(Player* player, Player* killer)
 
     // we must end the battleground
     if (factionReinforcements[player->GetTeamId()] < 1)
-        EndBattleground(killer->GetTeamId());
+        EndBattleground(GetOtherTeamId(player->GetTeamId()));  // the killer may be the victim itself
 }
 
 void BattlegroundIC::EventPlayerClickedOnFlag(Player* player, GameObject* gameObject)
