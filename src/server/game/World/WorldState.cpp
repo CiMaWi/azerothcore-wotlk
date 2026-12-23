@@ -180,14 +180,19 @@ void WorldState::LoadWorldStates()
 // Setting a worldstate will save it to DB
 void WorldState::setWorldState(uint32 index, uint64 timeValue)
 {
+    bool isNew = false;
+    {
+        std::unique_lock const guard(_worldstatesLock);
+        isNew = _worldstates.insert_or_assign(index, timeValue).second;
+    }
+
     // Crossrealm nodes must not persist worldstates: their CharacterDatabase is
     // the routing proxy and the write would land in an arbitrary realm DB. The
-    // in-memory value still has to be updated so read-modify-write users
+    // in-memory value above still has to be updated so read-modify-write users
     // (e.g. the Wintergrasp clock) keep working.
     if (!sToCloud9Sidecar->IsCrossrealm())
     {
-        auto const& it = _worldstates.find(index);
-        if (it != _worldstates.end())
+        if (!isNew)
         {
             CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_WORLDSTATE);
             stmt->SetData(0, uint32(timeValue));
@@ -202,13 +207,12 @@ void WorldState::setWorldState(uint32 index, uint64 timeValue)
             CharacterDatabase.Execute(stmt);
         }
     }
-
-    _worldstates[index] = timeValue;
 }
 
 uint64 WorldState::getWorldState(uint32 index) const
 {
-    auto const& itr = _worldstates.find(index);
+    std::shared_lock const guard(_worldstatesLock);
+    auto const itr = _worldstates.find(index);
     return itr != _worldstates.end() ? itr->second : 0;
 }
 
