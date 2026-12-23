@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -278,6 +279,9 @@ struct Answer
     double endPrice = 0.0;
     // Which end was reached: its index in the caller's list (0 for FindPath and FindRegion). -1 unless FOUND or SHORT.
     int end = -1;
+    // A search round walls (Walls): this way was found by asking again without them, so it may cross them. False
+    // for every answer without a way.
+    bool ignoredWalls = false;
     Counters counters;
 };
 
@@ -546,6 +550,34 @@ struct Region
 // or as a narrow annulus, and the occupants keep the ends of several walks apart.
 Answer FindRegion(dtNavMesh const& mesh, Settings const& settings, Place const& start, Region const& region,
                   Pieces const* pieces = nullptr, Rims const* rims = nullptr);
+
+// Ground a caller wants its way to go round where another way leads (pathing-instances PI4).
+struct Walls
+{
+    // Whether the polygon with this centre (the mean of its vertices, Detour's order) is a wall. Asked on the caller's
+    // thread, for one polygon as often as the search meets it. Empty: no walls.
+    std::function<bool(float const* centre)> wall;
+    // Polygon flags the filter leaves out that the last ask lets pass. 0: there is no last ask.
+    unsigned short spare = 0;
+    // The pieces of the floor with `spare` let pass, asked for only when the last ask comes. Empty: none are used.
+    std::function<Pieces const*()> sparePieces;
+};
+
+// FindPath and FindRegion round walls. The question is asked up to three times, each time only where the one before
+// found no way:
+//   1. a walled polygon is no floor (rule 1), also for the start and the ends;
+//   2. without the walls, all of them: the only way is still a way, and so is one from or to a walled place;
+//   3. without the walls and with the flags of Walls::spare let pass, when there are any.
+// The first way found is the answer; ignoredWalls says that it is not the first ask's. Without one:
+//   - the last ask's answer, except that a region's SHORT is given up for a FOUND only: it leads to the nearest point
+//     that is reached round the walls;
+//   - a search that gives up (LIMIT) ends the asking, as nothing is known then.
+// Settings::maxNodes bounds each ask; the counters are the sum of all. pieces are those of the floor without walls:
+// what they hold apart is apart with walls too, and neither they nor any question asked of them knows of walls.
+Answer FindPath(dtNavMesh const& mesh, Settings const& settings, Walls const& walls, Place const& start,
+                Place const& goal, Pieces const* pieces = nullptr, Rims const* rims = nullptr);
+Answer FindRegion(dtNavMesh const& mesh, Settings const& settings, Walls const& walls, Place const& start,
+                  Region const& region, Pieces const* pieces = nullptr, Rims const* rims = nullptr);
 
 // Why the search does not take a place (Status::BAD_INPUT), for a caller's log.
 enum class PlaceFault : std::uint8_t
