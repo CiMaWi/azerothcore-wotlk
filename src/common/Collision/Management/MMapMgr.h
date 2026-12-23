@@ -53,7 +53,7 @@ namespace MMAP
     static char const* const EVENTS_FILE_NAME_FORMAT = "{}/mmaps/{:03}.events";
     static char const* const MAP_FILE_NAME_FORMAT = "{}/mmaps/{:03}.mmap";
     static char const* const TILE_FILE_NAME_FORMAT = "{}/mmaps/{:03}{:02}{:02}.mmtile";
-    // a vessel's tile: one navmesh per collision model (display id), written by mmaps_generator --vessels
+    // a vessel's tile: one navmesh per collision model (display id), written by the hub's tools/nav/vessel-navmesh.js
     static char const* const VESSEL_TILE_FILE_NAME_FORMAT = "{}/mmaps/vessels/{:05}.mmtile";
     // The node pool of a query (MMapMgr::CreateNavMeshQuery). No search runs on Detour's pools since the corner
     // search took every unit (pathing PA115d3); of the surface calls only Detour's floods take nodes from it
