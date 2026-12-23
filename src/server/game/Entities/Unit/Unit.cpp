@@ -9250,8 +9250,8 @@ float Unit::SpellTakenCritChance(Unit const* caster, SpellInfo const* spellProto
                             // Flash of light
                             if (spellProto->SpellFamilyFlags[0] & 0x40000000)
                             {
-                                // Sacred Shield
-                                if (AuraEffect const* aura = GetAuraEffect(58597, 1, GetGUID()))
+                                // Sacred Shield, the healer's own
+                                if (AuraEffect const* aura = GetAuraEffect(58597, 1, caster->GetGUID()))
                                     crit_chance += aura->GetAmount();
                                 break;
                             }
