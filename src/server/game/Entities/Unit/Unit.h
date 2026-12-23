@@ -331,6 +331,7 @@ struct CleanDamage
 
     uint32 absorbed_damage;
     uint32 mitigated_damage;
+    uint32 periodic_absorbed{0}; // the absorbed part of a periodic tick: for OnDamageTaken only, no rage comes from it
 
     WeaponAttackType attackType;
     MeleeHitOutcome hitOutCome;
