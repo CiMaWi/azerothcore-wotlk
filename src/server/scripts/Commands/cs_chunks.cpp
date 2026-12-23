@@ -1634,8 +1634,8 @@ public:
     // MC16, a test's despawn of a creature that owns a game object beyond its reach: a creature of the entry (default
     // the invisible trigger 12999), summoned 3 yd beside the player for 60 s, summons here (the world thread) a scriptless
     // spell focus (ObjectOwnEntry) 650 yd away, its own (Unit::AddGameObject); an event in the creature's own queue,
-    // run by Creature::Update in its task, despawns it, and its sign-off deletes the far object it owns by guid
-    // (Unit::RemoveAllGameObjects) under the removal guard (count_chunk_cleanup_far +1 in a task). Its own creature,
+    // run by Creature::Update in its task, despawns it, and its sign-off hands the far object it owns by guid to
+    // the pass's serial step, which deletes it (Unit::RemoveAllGameObjects; no far find is counted). Its own creature,
     // so bots side by side never share one. Reply "REACH objectown <name>: ok, object far <yd> yd"
     static bool HandleDebugReachObjectOwnCommand(ChatHandler* handler, PlayerIdentifier id, Optional<uint32> entry)
     {
@@ -1707,7 +1707,7 @@ public:
 
     // MC16, the check of objectown: ok when its event ran and the far object is gone from the map. Reply "FIXTURE check
     // <name>: ok|gap, object gone <0|1>, in task <0|1>, cleanup far +<n>" (the far finds while signing off since the
-    // despawn, on every map: 1 when it ran in a task, MapUpdate.Chunks >= 1, and no other sign-off found a far one)
+    // despawn, on every map: 0, also in a task, when no other sign-off found a far one)
     static bool HandleDebugReachObjectCheckCommand(ChatHandler* handler, PlayerIdentifier id)
     {
         Player* player = id.GetConnectedPlayer();

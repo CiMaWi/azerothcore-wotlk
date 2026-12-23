@@ -862,6 +862,20 @@ bool ChunkPass::DefersShow(Map const& map, int cellX, int cellY)
                     !Grid::AtMostOutside(cellX, cellY, task->chunk, task->pass._offset, RefreshCells));
 }
 
+GameObject* ChunkPass::FindInTaskArea(Map& map, ObjectGuid const& guid)
+{
+    GameObject* const gameObject = map.StoreFind<GameObject>(guid);
+    RunningTask const* const task = TaskOn(map);
+    if (!gameObject || !task)
+        return gameObject;
+
+    // Only the position of another task's object is read. The object is freed in the tail at the earliest, and its task
+    // moves it only inside its own widened area, which shares no cell with this one: an old and a new coordinate read
+    // together still lie in that area, so the answer does not depend on when it is read
+    SearchCell const cell = CellOf(*gameObject);
+    return Grid::InWidened(cell.x, cell.y, task->chunk, task->pass._offset) ? gameObject : nullptr;
+}
+
 void ChunkPass::QueueSpawn(Map const& map, WorldObject const* object, std::function<void()> link)
 {
     RunningTask const* const task = TaskOn(map);

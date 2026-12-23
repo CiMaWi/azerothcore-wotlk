@@ -3335,6 +3335,8 @@ template void Map::StoreRemove<Creature>(ObjectGuid const&);
 template void Map::StoreRemove<GameObject>(ObjectGuid const&);
 template void Map::StoreRemove<DynamicObject>(ObjectGuid const&);
 template void Map::StoreRemove<Corpse>(ObjectGuid const&);
+// ChunkPass::FindInTaskArea
+template GameObject* Map::StoreFind<GameObject>(ObjectGuid const&);
 
 // On the coordinator, outside the tasks (each barrier, the tail's start): slot 0's table, then slots 1 to 16, into
 // the store; within one table an entry's last write wins. Across the tables every removal goes first, then the inserts

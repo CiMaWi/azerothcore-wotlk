@@ -280,6 +280,9 @@ public:
     // RefreshCells outside the chunk (every spawn DefersSpawn defers, too) is shown and noticed in L2, where its
     // searches are not clipped, as the refresh of a unit there is
     static bool DefersShow(Map const& map, int cellX, int cellY);
+    // A game object by id if this thread may write it: outside a chunk task any, inside one only an object in the
+    // task's widened area. Not a lookup of the reach rule (LookupCut): nothing is cut by distance or counted
+    static GameObject* FindInTaskArea(Map& map, ObjectGuid const& guid);
 
     enum class PoolKind : uint8
     {

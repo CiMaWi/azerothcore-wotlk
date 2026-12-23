@@ -6512,6 +6512,8 @@ bool Unit::RemoveDynObject(uint32 spellId)
     return result;
 }
 
+// Unlike RemoveAllGameObjects no far object is left to the serial step here: a dynamic object holds its caster's
+// pointer, so the link is cut when the two come out of each other's reach (ReachCounter)
 void Unit::RemoveAllDynObjects()
 {
     while (!m_dynObj.empty())
@@ -6640,15 +6642,30 @@ void Unit::RemoveGameObjectsByType(GameobjectTypes type, bool del)
 
 void Unit::RemoveAllGameObjects()
 {
-    while(!m_gameObj.empty())
+    auto const deleteOwned = [](GameObject* go)
     {
-        GameObject* go = ObjectAccessor::GetGameObject(*this, *m_gameObj.begin());
-        if (go)
+        go->SetOwnerGUID(ObjectGuid::Empty);
+        go->SetRespawnTime(0);
+        go->Delete();
+    };
+
+    while (!m_gameObj.empty())
+    {
+        Map* map = GetMap();
+        ObjectGuid const guid = m_gameObj.front();
+        if (GameObject* go = ChunkPass::FindInTaskArea(*map, guid))
+            deleteOwned(go);
+        else
         {
-            go->SetOwnerGUID(ObjectGuid::Empty);
-            go->SetRespawnTime(0);
-            go->Delete();
+            // Inside a chunk task an object outside the task's area may be updating on another thread: it is deleted in
+            // the pass's serial step, where it is looked up again. This unit may be gone by then
+            map->RunSerial([map, guid, deleteOwned]()
+            {
+                if (GameObject* go = map->GetGameObject(guid))
+                    deleteOwned(go);
+            });
         }
+
         m_gameObj.erase(m_gameObj.begin());
     }
 }
