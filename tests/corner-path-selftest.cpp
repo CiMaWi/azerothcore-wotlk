@@ -23,8 +23,10 @@
 //      vertices of real tiles lie from their twin), and the same questions are held against the same reference;
 //   7. a fold (a border edge linked to two floors that lie over each other) with the way worked out by hand, and
 //      a field of real size (3600 cells, open and with pillars and ponds, as one tile and as 64) with a bound on the
-//      nodes the search makes for each question, so that its work cannot grow back unseen.
-//   8. searches of every size in turn on one thread and on four, against the same question on a new thread: the memory
+//      nodes the search makes for each question, so that its work cannot grow back unseen;
+//   8. walls (Walls, pathing-instances PI4): cases by hand, and on the random meshes the answer round walls held
+//      against the plain search on the same mesh with the walled polygons painted as no floor;
+//   9. searches of every size in turn on one thread and on four, against the same question on a new thread: the memory
 //      a thread keeps between its searches changes no answer.
 // Run by the hub's tools/selftests.js (tests/selftests.json), which asks for 10,000 random meshes.
 //
@@ -4140,10 +4142,133 @@ struct RandomTally
     int listedHeavy = 0;
     int listedHeavyShort = 0;   // of those: SHORT where the region's own answer is FOUND
     int listedHeavyDearer = 0;  // FOUND more than a yard dearer than the region's own
+    // the questions round walls: green, red, and what the answers were: a way of another cost than without walls, a
+    // way that ignored them, a region's SHORT round them, no way
+    int wallGreen = 0;
+    int wallRed = 0;
+    int wallDearer = 0;
+    int wallIgnored = 0;
+    int wallShort = 0;
+    int wallNoWay = 0;
 };
 
 constexpr int RANDOM_QUESTIONS = 8;  // per mesh; the last two outward
+constexpr int RANDOM_WALLS = 4;      // per mesh: questions round walls, every second one to a region
 constexpr int RANDOM_REGIONS = 2;    // per mesh: FindRegion's questions
+
+// The mean of a polygon's vertices: what a wall is asked with (Walls::wall).
+std::array<float, 3> CentreOf(BuiltMesh const& mesh, dtPolyRef ref)
+{
+    dtMeshTile const* tile = nullptr;
+    dtPoly const* poly = PolyOf(*mesh.nav, ref, &tile);
+    std::array<float, 3> centre = {0.0f, 0.0f, 0.0f};
+    for (int i = 0; poly && i < poly->vertCount; ++i)
+        for (std::size_t axis = 0; axis < 3; ++axis)
+            centre[axis] += tile->verts[poly->verts[i] * 3 + axis] / static_cast<float>(poly->vertCount);
+    return centre;
+}
+
+// The plain search's answers to a question round walls: with the walled polygons painted as no floor, and without
+// walls. What the search round walls answers must be the first where that is a way, else the second.
+std::string JudgeWalls(Answer const& got, Answer const& painted, Answer const& plain,
+                       std::vector<dtPolyRef> const& walled, Region const* region)
+{
+    std::string const told = std::string(Name(got.status)) + " " + Num(got.cost) +
+                             (got.ignoredWalls ? " ignored" : "") + ", painted " + Name(painted.status) + " " +
+                             Num(painted.cost) + ", plain " + Name(plain.status) + " " + Num(plain.cost);
+    bool const round =
+        painted.status == Status::FOUND || (painted.status == Status::SHORT && plain.status != Status::FOUND);
+    Answer const& want = round ? painted : plain;
+    bool const way = want.status == Status::FOUND || want.status == Status::SHORT;
+    if (got.status != want.status)
+        return "another status: " + told;
+    if (got.ignoredWalls != (way && !round))
+        return "ignoredWalls is wrong: " + told;
+    if (round)
+        for (dtPolyRef ref : got.polys)
+            if (std::find(walled.begin(), walled.end(), ref) != walled.end())
+                return "crosses a wall: " + told;
+    if (want.status == Status::FOUND && std::fabs(got.cost - want.cost) > 0.01)
+        return "another cost: " + told;
+    if (want.status == Status::SHORT)
+    {
+        // several points may lie equally near the centre: the distance is the same
+        auto const off = [region](Answer const& a)
+        { return std::hypot(a.points.back().pos[0] - region->centre[0], a.points.back().pos[2] - region->centre[2]); };
+        if (std::fabs(off(got) - off(want)) > 0.01)
+            return "ends " + Num(off(got)) + " yd off the centre, not " + Num(off(want)) + ": " + told;
+    }
+    return "";
+}
+
+// Questions round walls on one random mesh, from numbers of their own: a disc round a polygon's centre is walled.
+void AskRandomWalls(Options const& options, std::string const& label, std::uint64_t seed, BuiltMesh const& mesh,
+                    RandomTally& tally)
+{
+    std::vector<dtPolyRef> floor;
+    for (dtPolyRef ref : mesh.polys)
+        if (Passes(mesh, FilterKind::BOTS, ref))
+            floor.push_back(ref);
+    if (floor.empty())
+        return;
+    Rng rng(seed ^ 0x2545f4914f6cdd1dull);
+    Settings settings;
+    settings.filter = &FilterOf(FilterKind::BOTS);
+    settings.waterFlags = WATER;
+    Pieces const pieces = BuildPieces(*mesh.nav, *settings.filter);
+    Rims const rims = BuildRims(*mesh.nav);
+    for (int q = 0; q < RANDOM_WALLS; ++q)
+    {
+        std::array<float, 3> const middle = CentreOf(mesh, floor[rng.Below(Size(floor))]);
+        double const radius = 1.0 + 14.0 * rng.Unit();
+        Walls walls;
+        walls.wall = [middle, radius](float const* centre)
+        { return std::hypot(centre[0] - middle[0], centre[2] - middle[2]) <= radius; };
+        std::vector<dtPolyRef> walled;
+        for (std::vector<dtPolyRef> const* list : {&mesh.polys, &mesh.cons})
+            for (dtPolyRef ref : *list)
+                if (walls.wall(CentreOf(mesh, ref).data()))
+                    walled.push_back(ref);
+
+        Place const start = RandomPlace(rng, mesh, floor[rng.Below(Size(floor))]);
+        Place const goal = RandomPlace(rng, mesh, floor[rng.Below(Size(floor))]);
+        Region region;
+        std::copy(goal.pos, goal.pos + 3, region.centre);
+        region.greatest = 0.5 + 3.0 * rng.Unit();
+        region.below = region.above = 2.0;
+        bool const toRegion = q % 2 != 0;
+        Pieces const* handed = rng.Chance(50) ? &pieces : nullptr;
+        // the second ask is the plain search with the pieces handed in; painted polygons have other pieces
+        auto const plainly = [&](Pieces const* its)
+        {
+            return toRegion ? FindRegion(*mesh.nav, settings, start, region, its, &rims)
+                            : FindPath(*mesh.nav, settings, start, goal, its, &rims);
+        };
+        Answer const got = toRegion ? FindRegion(*mesh.nav, settings, walls, start, region, handed, &rims)
+                                    : FindPath(*mesh.nav, settings, walls, start, goal, handed, &rims);
+        Answer const plain = plainly(handed);
+        std::vector<unsigned short> flags;
+        for (dtPolyRef ref : walled)
+        {
+            flags.push_back(PolyOf(*mesh.nav, ref)->flags);
+            mesh.nav->setPolyFlags(ref, 0);
+        }
+        Answer const painted = plainly(nullptr);
+        for (std::size_t i = 0; i < walled.size(); ++i)
+            mesh.nav->setPolyFlags(walled[i], flags[i]);
+
+        std::string const why = JudgeWalls(got, painted, plain, walled, &region);
+        tally.wallDearer += got.status == Status::FOUND && !got.ignoredWalls && got.cost > plain.cost + 0.01 ? 1 : 0;
+        tally.wallIgnored += got.ignoredWalls ? 1 : 0;
+        tally.wallShort += got.status == Status::SHORT && !got.ignoredWalls ? 1 : 0;
+        tally.wallNoWay += got.points.empty() ? 1 : 0;
+        if (why.empty())
+            ++tally.wallGreen;
+        else if (++tally.wallRed <= options.reds)
+            tally.reds.push_back(label + ", walls " + std::to_string(q) + (toRegion ? " (region" : " (goal") +
+                                 (handed ? ", with the pieces): " : "): ") + why);
+    }
+}
 
 // One random mesh and its questions: the reference's answers, read by the judge, and the search's against them.
 void AskRandom(Options const& options, int index, RandomTally& tally)
@@ -4169,6 +4294,8 @@ void AskRandom(Options const& options, int index, RandomTally& tally)
         std::cout << label << " of seed " << options.seed << ", origin (" << mesh.origin[0] << ", " << mesh.origin[1]
                   << ", " << mesh.origin[2] << "):\n"
                   << made.plan;
+
+    AskRandomWalls(options, label, seed, mesh, tally);
 
     Rng rng(seed ^ 0x5851f42d4c957f2dull);
     static constexpr double PENALTIES[5] = {40.0, 40.0, 15.0, 6.0, 0.0};
@@ -6824,6 +6951,143 @@ int Run(Options const& options)
         }
     }
 
+    // ----- walls (Walls, pathing-instances PI4), on the pond (two ways round it) and the magma field. From (10, 22)
+    // to (50, 22) the way over the pond's north side is 45.61 yd, over its south side 51.24, through the water 80.
+    {
+        BuiltMesh const& field = *pond.mesh;
+        auto const cell = [&field, &pond](int c, int r, float x, float z)
+        { return At(field, pond.cell[static_cast<std::size_t>(c)][static_cast<std::size_t>(r)], x, z); };
+        Place const west = cell(0, 1, 10, 22);
+        Place const east = cell(3, 1, 50, 22);
+        double const north = 2.0 * std::hypot(10.0, 8.0) + 20.0;
+        double const south = 2.0 * std::hypot(10.0, 12.0) + 20.0;
+        Settings settings;
+        settings.filter = &FilterOf(FilterKind::BOTS);
+        // a box on the plan
+        auto const box = [](BuiltMesh const& mesh, double x0, double z0, double x1, double z1)
+        {
+            Walls walls;
+            walls.wall = [&mesh, x0, z0, x1, z1](float const* centre)
+            {
+                XZ const at = mesh.MapOf(centre);
+                return at.x > x0 && at.x < x1 && at.z > z0 && at.z < z1;
+            };
+            return walls;
+        };
+        auto const judge = [](std::string const& name, Answer const& a, Status want, double cost, bool ignored)
+        {
+            Check(a.status == want && a.ignoredWalls == ignored && std::fabs(a.cost - cost) <= 0.01,
+                  "walls/" + name + ": " + Name(a.status) + " " + Num(a.cost) + (a.ignoredWalls ? ", ignored" : "") +
+                      "; wants " + Name(want) + " " + Num(cost) + (ignored ? ", ignored" : ""));
+        };
+        Region round;
+        std::copy(east.pos, east.pos + 3, round.centre);
+        round.greatest = 2.0;
+        round.below = round.above = 2.0;
+        struct WallCase
+        {
+            char const* name;
+            Walls walls;
+            double cost;
+            bool ignored;
+        };
+        std::vector<WallCase> const cases = {
+            {"none", Walls(), north, false},
+            {"the north side, gone round", box(field, 0, 30, 60, 40), south, false},
+            {"both sides, through the water", box(field, 20, -1, 40, 10), north, false},
+            {"all between, the only way by the second ask", box(field, 20, 0, 40, 40), north, true},
+            {"the start inside", box(field, 0, 10, 20, 30), north, true},
+            {"the end inside", box(field, 40, 10, 60, 30), north, true},
+            {"everything", box(field, 0, 0, 60, 40), north, true},
+        };
+        Pieces const joined = BuildPieces(*field.nav, *settings.filter);
+        for (WallCase const& c : cases)
+            for (Pieces const* pieces : {static_cast<Pieces const*>(nullptr), &joined})
+            {
+                std::string const name = std::string(c.name) + (pieces ? ", with the pieces" : "");
+                judge(name, FindPath(*field.nav, settings, c.walls, west, east, pieces), Status::FOUND, c.cost,
+                      c.ignored);
+                // the region's end is 2 yd before the goal; one in a walled polygon has no end round the walls
+                judge(name + ", a region", FindRegion(*field.nav, settings, c.walls, west, round, pieces),
+                      Status::FOUND, c.cost - 2.0, c.ignored);
+            }
+        {
+            // a steep start (Settings::startFilter) inside a wall is walled like any other
+            BuiltMesh const& m = *magma.mesh;
+            dtQueryFilter const steep = MakeFilter(GROUND | WATER | STEEP, MAGMA | SLIME);
+            Settings from = settings;
+            from.startFilter = &steep;
+            Place const start = At(m, magma.steep, 34, 10);
+            Place const goal = At(m, magma.fel, 50, 10);
+            judge("a steep start", FindPath(*m.nav, from, box(m, 25, 20, 35, 30), start, goal), Status::FOUND, 16.0,
+                  false);
+            judge("a steep start inside", FindPath(*m.nav, from, box(m, 30, 0, 35, 20), start, goal), Status::FOUND,
+                  16.0, true);
+        }
+        {
+            // a search that gives up is not asked again
+            Settings few = settings;
+            few.maxNodes = 1;
+            Answer const a = FindPath(*field.nav, few, box(field, 0, 30, 60, 40), west, east);
+            Check(a.status == Status::LIMIT && !a.ignoredWalls && a.counters.nodesMade <= 2,
+                  "walls/the node limit: " + std::string(Name(a.status)) + ", " + std::to_string(a.counters.nodesMade) +
+                      " nodes");
+        }
+        {
+            // the pieces' answer knows no walls: a walled field stays one piece, and what is apart costs no search
+            BuiltMesh const& m = *magma.mesh;
+            Pieces const pieces = BuildPieces(*m.nav, *settings.filter);
+            Walls const between = box(m, 25, 20, 35, 30);
+            Place const start = At(m, magma.fwl, 5, 5);
+            Place const land = At(m, magma.j1, 70, 5);
+            Answer const over = FindPath(*m.nav, settings, between, start, At(m, magma.fel, 50, 5), &pieces);
+            Check(over.status == Status::FOUND && over.ignoredWalls && pieces.Same(start.ref, over.polys.back()),
+                  "walls/the field's only way: the pieces hold its two halves joined, and the second ask finds it");
+            Answer const apart = FindPath(*m.nav, settings, between, start, land, &pieces);
+            Check(apart.status == Status::NO_CONNECTION && !apart.ignoredWalls && !apart.counters.nodesMade &&
+                      pieces.Apart(start.ref, land.ref),
+                  "walls/land that no way joins: no connection, from the pieces alone");
+
+            // the last ask: the slime strip between the field and the land, asked for its pieces only then
+            dtQueryFilter const wide = MakeFilter(GROUND | WATER | SLIME, MAGMA | STEEP);
+            Pieces const widePieces = BuildPieces(*m.nav, wide);
+            int asked = 0;
+            Walls spare = between;
+            spare.spare = SLIME;
+            spare.sparePieces = [&asked, &widePieces]
+            {
+                ++asked;
+                return &widePieces;
+            };
+            Place const near = At(m, magma.fel, 50, 5);
+            judge("a goal without the spare ground", FindPath(*m.nav, settings, spare, start, near, &pieces),
+                  Status::FOUND, over.cost, true);
+            Check(asked == 0, "walls/the spare ground's pieces are not asked for while a way is found without it");
+            judge("the spare ground, by the last ask", FindPath(*m.nav, settings, spare, near, land, &pieces),
+                  Status::FOUND, 20.0, true);
+            Check(asked == 1, "walls/the spare ground's pieces are asked for once");
+            judge("magma is not spared by slime's flag",
+                  FindPath(*m.nav, settings, spare, start, At(m, magma.isle, 95, 5), &pieces), Status::NO_CONNECTION,
+                  0.0, false);
+
+            // a region apart from the start, whose nearest point lies behind the wall: the nearest point before it
+            Region isle;
+            std::copy(m.origin, m.origin + 3, isle.centre);
+            isle.centre[0] += 95.0f;
+            isle.centre[2] += 5.0f;
+            isle.greatest = 2.0;
+            isle.below = isle.above = 2.0;
+            for (Pieces const* handed : {static_cast<Pieces const*>(nullptr), &pieces})
+            {
+                Answer const a = FindRegion(*m.nav, settings, between, start, isle, handed);
+                XZ const end = a.points.empty() ? XZ{0.0, 0.0} : m.MapOf(a.points.back().pos);
+                Check(a.status == Status::SHORT && !a.ignoredWalls && Dist(end, {25.0, 5.0}) <= 0.01,
+                      std::string("walls/a region apart: short before the wall") + (handed ? ", with the pieces" : "") +
+                          ": " + Name(a.status) + ", end (" + Num(end.x) + ", " + Num(end.z) + ")");
+            }
+        }
+    }
+
     // ----- regions (FindRegion, pathing PA.40): a walk ends anywhere in a region round its target, found by the
     // search. A field of 40 x 40 yd in cells of 10 yd, far from the map's origin: cell (2, 2) is a block (a counter:
     // its middle is off the mesh), (1, 1) a pond, and over (0, 3) lies a deck at h = 6, reached by a ramp in place of
@@ -7318,8 +7582,14 @@ int Run(Options const& options)
               << "region's end is found " << tally.listedHeavyShort << ", a yard or more dearer "
               << tally.listedHeavyDearer << ", other "
               << (tally.listedHeavy - tally.listedHeavyShort - tally.listedHeavyDearer) << ")\n";
-    passed += green + tally.green + tally.nudgedGreen + tally.regionGreen + tally.gridGreen + tally.listedGreen;
-    failed += red + tally.red + (movedOver ? tally.nudgedRed : 0) + tally.regionRed + tally.gridRed + tally.listedRed;
+    std::cout << "corner-path: random questions round walls: " << tally.wallGreen << " green, " << tally.wallRed
+              << " red of " << (tally.wallGreen + tally.wallRed) << " (a longer way round " << tally.wallDearer
+              << ", walls ignored " << tally.wallIgnored << ", short of a region round them " << tally.wallShort
+              << ", no way " << tally.wallNoWay << ")\n";
+    passed += green + tally.green + tally.nudgedGreen + tally.regionGreen + tally.gridGreen + tally.listedGreen +
+              tally.wallGreen;
+    failed += red + tally.red + (movedOver ? tally.nudgedRed : 0) + tally.regionRed + tally.gridRed + tally.listedRed +
+              tally.wallRed;
     std::cout << "corner-path: " << passed << " passed, " << failed << " failed\n";
     return failed || harnessFailed ? 1 : 0;
 }
