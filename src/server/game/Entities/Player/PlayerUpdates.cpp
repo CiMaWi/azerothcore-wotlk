@@ -20,6 +20,7 @@
 #include "CellImpl.h"
 #include "Channel.h"
 #include "ChannelMgr.h"
+#include "DynamicVisibility.h"
 #include "Formulas.h"
 #include "GameTime.h"
 #include "GridNotifiers.h"
@@ -1690,7 +1691,10 @@ void Player::UpdateVisibilityForPlayer(bool mapChange)
     Cell::VisitFarVisibleObjects(GetSightPosition().GetPositionX(), GetSightPosition().GetPositionY(), GetMap(), notifier, VISIBILITY_DISTANCE_GIGANTIC);
     notifier.SendToSelf();
 
-    if (mapChange)
+    // Objects seen from elsewhere than the last notified position: a return there (a teleport away and back) must look
+    // again, or this player sees nothing around it and the creatures beside it leave the map's update list
+    if (mapChange || m_last_notify_position.GetExactDistSq(*this) >=
+                         DynamicVisibilityMgr::GetReqMoveDistSq(GetMap()->GetEntry()->map_type))
         m_last_notify_position.Relocate(-5000.0f, -5000.0f, -5000.0f, 0.0f);
 }
 

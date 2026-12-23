@@ -19,6 +19,7 @@
 #define SCRIPT_OBJECT_UNIT_SCRIPT_H_
 
 #include "ScriptObject.h"
+#include "SharedDefines.h"
 #include <vector>
 
 enum UnitHook
@@ -44,6 +45,7 @@ enum UnitHook
     UNITHOOK_ON_UNIT_EXIT_COMBAT,
     UNITHOOK_ON_UNIT_DEATH,
     UNITHOOK_ON_UNIT_SET_SHAPESHIFT_FORM,
+    UNITHOOK_ON_DAMAGE_TAKEN,
     UNITHOOK_END
 };
 
@@ -110,6 +112,18 @@ public:
     virtual void OnUnitExitCombat(Unit* /*unit*/) { }
     virtual void OnUnitDeath(Unit* /*unit*/, Unit* /*killer*/) { }
     virtual void OnUnitSetShapeshiftForm(Unit* /*unit*/, uint8 /*form*/) { }
+
+    /**
+     * @brief This hook runs in Unit::DealDamage after OnDamage, also when an absorb took the whole hit
+     *
+     * @param attacker Can be nullptr
+     * @param victim The unit that takes the damage; its health is the health before it
+     * @param damage The damage after OnDamage, without the absorbed part
+     * @param absorbed The part of the hit the victim's absorbs took
+     * @param schoolMask The hit's schools
+     * @param damageType The hit's type
+     */
+    virtual void OnDamageTaken(Unit* /*attacker*/, Unit* /*victim*/, uint32 /*damage*/, uint32 /*absorbed*/, SpellSchoolMask /*schoolMask*/, DamageEffectType /*damageType*/) { }
 };
 
 #endif
