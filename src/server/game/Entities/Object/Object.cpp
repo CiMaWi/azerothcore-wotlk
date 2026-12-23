@@ -2405,8 +2405,23 @@ TempSummon* Map::SummonCreature(uint32 entry, Position const& pos, SummonPropert
 
     // call MoveInLineOfSight for nearby players and creatures; players are visited
     // first (grid typelist order) so aggressive summons prefer them over pets/totems
-    Acore::AIRelocationNotifier notifier(*summon, true);
-    Cell::VisitObjects(summon, notifier, GetVisibilityRange());
+    auto noticed = [this](Creature& creature)
+    {
+        Acore::AIRelocationNotifier notifier(creature, true);
+        Cell::VisitObjects(&creature, notifier, GetVisibilityRange());
+    };
+
+    // A summon outside the running chunk task's area is linked and shown in the pass's serial tail (AddToMap); those
+    // around it, who belong to other tasks, notice it right after that
+    if (summon->IsInGrid())
+        noticed(*summon);
+    else
+        RunSerial(
+            [this, noticed, guid = summon->GetGUID()]()
+            {
+                if (Creature* creature = GetCreature(guid))
+                    noticed(*creature);
+            });
 
     return summon;
 }

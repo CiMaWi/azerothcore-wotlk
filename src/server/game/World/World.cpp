@@ -1787,7 +1787,7 @@ void World::SaveSessionEnd(bool finished)
     stmt->SetData(0, uint32(GameTime::GetUptime().count()));
     stmt->SetData(1, uint16(sWorldSessionMgr->GetMaxPlayerCount()));
     if (finished)
-        stmt->SetData(2, uint32(std::time(nullptr)));
+        stmt->SetData(2, uint32(GetEpochTime().count()));
     else
         stmt->SetData(2);
     stmt->SetData(3, uint8(_sessionOutcome->Type));

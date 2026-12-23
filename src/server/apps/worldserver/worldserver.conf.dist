@@ -1131,6 +1131,22 @@ EnableLoginAfterDC = 1
 MinWorldUpdateTime = 1
 
 #
+#    FastForward
+#        Description: Run the game world as fast as the machine can compute it, for automated tests without
+#                     players. The world loop does not sleep between two world updates; it moves the server's
+#                     clock forward by the time it would have slept. Every timer, cooldown, date and log line
+#                     follows that clock, so a fight plays out as at normal speed.
+#                     Each world update covers MinWorldUpdateTime milliseconds (at least 1), however long it takes
+#                     to compute. Set it to the update time the tested server normally reaches.
+#                     The server's date runs ahead of the real date and returns to it at the next start, so do not
+#                     use this with characters that you want to keep. Client connections are not supported.
+#                     Read only at startup.
+#        Default:     0 - (Disabled, the server runs in real time)
+#                     1 - (Enabled)
+
+FastForward = 0
+
+#
 #    UpdateUptimeInterval
 #        Description: Update realm uptime period (in minutes).
 #        Default:     10 - (10 minutes)

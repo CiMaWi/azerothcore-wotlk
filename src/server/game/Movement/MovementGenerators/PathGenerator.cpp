@@ -1379,10 +1379,25 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
     if (timed)
         began = std::chrono::steady_clock::now();
 
+    CP::Walls walls;
+    if (_walls)
+    {
+        walls.wall = [this](float const* centre) { return _walls(centre[2], centre[0], centre[1]); };
+        // the last ask's: the magma a bot's floor leaves out; not from a top that moved, which is a floor alone
+        if (_cornerBot && !(kinds & NAV_MAGMA) && !island.start.ref)
+        {
+            walls.spare = NAV_MAGMA;
+            walls.sparePieces = [this, kinds] { return &_cornerTables->Floor(uint16(kinds | NAV_MAGMA)); };
+        }
+    }
+
+    // without walls each is the plain search
     CP::Answer const answer =
-        region ? CP::FindRegion(*_navMesh, settings, start, CornerRegionOf(*region, island.rise, _navMeshQuery, floor),
+        region ? CP::FindRegion(*_navMesh, settings, walls, start,
+                                CornerRegionOf(*region, island.rise, _navMeshQuery, floor),
                                 &_cornerTables->Floor(kinds), &_cornerTables->rims)
-               : CP::FindPath(*_navMesh, settings, start, goal, &_cornerTables->Floor(kinds), &_cornerTables->rims);
+               : CP::FindPath(*_navMesh, settings, walls, start, goal, &_cornerTables->Floor(kinds),
+                              &_cornerTables->rims);
 
     _cornerSearch.source = _source;
     _cornerSearch.region = region != nullptr;
@@ -1393,6 +1408,7 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
     _cornerSearch.nodes = answer.counters.nodesMade;
     _cornerSearch.mapYards = float(answer.mapLength);
     _cornerSearch.cost = float(answer.cost);
+    _cornerSearch.ignoredWalls = answer.ignoredWalls;
     _cornerSearch.endFloor = answer.points.empty() ? 0.0f : answer.points.back().pos[1] + island.rise;
     if (timed)
     {
