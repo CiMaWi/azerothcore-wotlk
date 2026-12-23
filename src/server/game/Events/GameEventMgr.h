@@ -19,6 +19,7 @@
 #define ACORE_GAMEEVENT_MGR_H
 
 #include "Common.h"
+#include "EventCalendar.h"
 #include "ObjectGuid.h"
 #include "SharedDefines.h"
 #include <map>
@@ -124,7 +125,14 @@ public:
     void LoadEventVendors();
     [[nodiscard]] uint32 GetHolidayEventId(uint32 holidayId) const;
     [[nodiscard]] uint8 GetHolidayMainStage(uint32 holidayId) const;
+
+    // The holiday rotation (EventCalendar.h). It moves in StartSystem only, so what it says holds until the next start
+    [[nodiscard]] Acore::EventCalendar::State const& GetCalendarState() const { return _calendar; }
+    [[nodiscard]] Acore::EventCalendar::Phase const* GetCalendarPhase() const { return Acore::EventCalendar::Find(_calendar.PhaseId); }
+    // Stores the phase the next start goes on with; the running one stays
+    void SetNextCalendarState(uint32 phaseId, uint32 elapsedSeconds);
 private:
+    void AdvanceCalendar();
     void LoadEvents();
     void LoadEventSaveData();
     void LoadEventPrerequisiteData();
@@ -193,6 +201,8 @@ private:
     GameEventNPCFlagMap _gameEventNPCFlags;
     ActiveEvents _activeEvents;
     bool _isSystemInit;
+    Acore::EventCalendar::State _calendar;
+    std::map<uint16, bool> _calendarOverrides; // governed events a command started or stopped, until the next start
     GameEventSeasonalQuestsMap _gameEventSeasonalQuestsMap;
     HolidayMainStageMap _holidayMainStages;
 public:

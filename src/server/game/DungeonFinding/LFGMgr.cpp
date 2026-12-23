@@ -2513,6 +2513,47 @@ namespace lfg
         }
     }
 
+    bool LFGMgr::CanMeetSeasonalBoss(Player const* player, uint32 dungeonId)
+    {
+        LFGDungeonData const* dungeon = GetLFGDungeon(dungeonId);
+        return dungeon && player->GetGroup() && player->GetLevel() >= dungeon->minlevel && IsSeasonActive(dungeonId);
+    }
+
+    /**
+       A holiday boss's reward is a hidden daily quest. The finder gives it to who queued for the boss; who came
+       another way gets the same quest here, so a character gets it once a day whichever way it came.
+
+       @param[in]     dungeonId The boss's seasonal dungeon
+       @param[in]     map The map the boss died on
+    */
+    void LFGMgr::FinishSeasonalDungeon(uint32 dungeonId, Map const* map)
+    {
+        Map::PlayerList const& players = map->GetPlayers();
+        if (players.IsEmpty())
+            return;
+
+        if (Group const* group = players.begin()->GetSource()->GetGroup())
+            if (group->isLFGGroup())
+                FinishDungeon(group->GetGUID(), dungeonId, map);
+
+        LFGDungeonData const* dungeon = GetLFGDungeon(dungeonId);
+        if (!dungeon || !IsSeasonActive(dungeonId))
+            return;
+
+        for (auto const& reference : players)
+        {
+            Player* player = reference.GetSource();
+            if (player->IsGameMaster() || player->GetLevel() < dungeon->minlevel ||
+                player->HasPlayerFlag(PLAYER_FLAGS_NO_PLAY_TIME))
+                continue;
+
+            LfgReward const* reward = GetRandomDungeonReward(dungeonId, player->GetLevel());
+            Quest const* quest = reward ? sObjectMgr->GetQuestTemplate(reward->firstQuest) : nullptr;
+            if (quest && player->CanRewardQuest(quest, false))
+                player->RewardQuest(quest, 0, nullptr, false, true);
+        }
+    }
+
     // --------------------------------------------------------------------------//
     // Auxiliar Functions
     // --------------------------------------------------------------------------//
