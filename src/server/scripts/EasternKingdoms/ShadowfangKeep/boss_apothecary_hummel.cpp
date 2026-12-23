@@ -17,7 +17,6 @@
 
 #include "CreatureScript.h"
 #include "GridNotifiersImpl.h"
-#include "Group.h"
 #include "LFGMgr.h"
 #include "Player.h"
 #include "ScriptedCreature.h"
@@ -224,17 +223,7 @@ public:
             _JustDied();
             me->RemoveUnitFlag(UNIT_FLAG_NOT_SELECTABLE);
 
-            Map::PlayerList const& players = me->GetMap()->GetPlayers();
-            if (!players.IsEmpty())
-            {
-                if (Group* group = players.begin()->GetSource()->GetGroup())
-                {
-                    if (group->isLFGGroup())
-                    {
-                        sLFGMgr->FinishDungeon(group->GetGUID(), 288, me->GetMap());
-                    }
-                }
-            }
+            sLFGMgr->FinishSeasonalDungeon(288, me->GetMap());
         }
 
         void UpdateAI(uint32 diff) override
