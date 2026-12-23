@@ -200,7 +200,7 @@ SearchCell CellOf(WorldObject const& subject)
 // The area tests take cells unclipped: a position off the map's cells lies outside every area near it
 SearchCell CellOf(CellCoord const& cell) { return {static_cast<int>(cell.x_coord), static_cast<int>(cell.y_coord)}; }
 
-// ChunkPass::OutsideTotals: the cell writes, grid searches and far relocations outside the widened area, every map
+// ChunkPass::OutsideTotals: the cell writes outside the widened area, clipped searches and far relocations, every map
 std::array<std::atomic<uint32>, 3> outsideTotals{};
 // ChunkPass::LookupTotals: the lookups cut and the far finds while signing off, every map
 std::array<std::atomic<uint32>, 2> lookupTotals{};
@@ -853,6 +853,13 @@ bool ChunkPass::DefersSpawn(Map const& map, int cellX, int cellY)
 {
     RunningTask const* const task = TaskOn(map);
     return task && (task->pass._handOverAll || !Grid::InWidened(cellX, cellY, task->chunk, task->pass._offset));
+}
+
+bool ChunkPass::DefersShow(Map const& map, int cellX, int cellY)
+{
+    RunningTask const* const task = TaskOn(map);
+    return task && (task->pass._handOverAll ||
+                    !Grid::AtMostOutside(cellX, cellY, task->chunk, task->pass._offset, RefreshCells));
 }
 
 void ChunkPass::QueueSpawn(Map const& map, WorldObject const* object, std::function<void()> link)

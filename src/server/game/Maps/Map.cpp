@@ -447,6 +447,22 @@ void ShowOnCreate(T* obj)
         if (Vehicle* vehicle = obj->ToCreature()->GetVehicleKit())
             vehicle->Reset();
 }
+
+// A spawn whose showing waited for the tail, found again by id: it may have left the map since
+template <class T>
+T* FindSpawn(Map& map, ObjectGuid guid)
+{
+    if constexpr (std::is_same_v<T, Corpse>)
+        return map.GetCorpse(guid);
+    else if constexpr (std::is_same_v<T, GameObject>)
+        return map.GetGameObject(guid);
+    else if constexpr (std::is_same_v<T, DynamicObject>)
+        return map.GetDynamicObject(guid);
+    else if (guid.IsPet())
+        return map.GetPet(guid);
+    else
+        return map.GetCreature(guid);
+}
 }  // namespace
 
 template<class T>
@@ -509,7 +525,17 @@ bool Map::AddToMap(T* obj, bool checkTransport)
 
     if (!linkInTail)
     {
-        ShowOnCreate(obj);
+        // Linked, but so far outside its chunk that the task's searches around it are clipped: shown in the tail
+        if (ChunkPass::DefersShow(*this, static_cast<int>(cellCoord.x_coord), static_cast<int>(cellCoord.y_coord)))
+            RunSerial(
+                [this, guid = obj->GetGUID()]()
+                {
+                    if (T* const spawn = FindSpawn<T>(*this, guid))
+                        ShowOnCreate(spawn);
+                });
+        else
+            ShowOnCreate(obj);
+
         return true;
     }
 

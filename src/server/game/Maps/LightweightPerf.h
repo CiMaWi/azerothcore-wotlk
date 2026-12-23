@@ -160,9 +160,9 @@ enum MapRow : std::size_t
     // One call per chunked pass each (batch D: MC12a fills the first, MC12c to MC12h the others), total = the list
     // lock taken while holding one (expected 0), the slots that left a barrier, the object store changes kept in a
     // slot's table, the grids created in a phase, the collision models whose free waited for the tail, the raw
-    // spawn-id store reads in a phase, the nav queries a phase shared, the nav queries made, and the cell writes
-    // and grid searches outside the task's widened area (expected 0); MC19: the relocations inside a task beyond the
-    // reach or outside its widened area (expected 0)
+    // spawn-id store reads in a phase, the nav queries a phase shared, the nav queries made, the cell writes
+    // outside the task's widened area (expected 0) and the grid searches clipped to it; MC19: the
+    // relocations inside a task beyond the reach or outside its widened area (expected 0)
     ChunkListLockNested,
     ChunkSlotLeft,
     ChunkStoreSlot,

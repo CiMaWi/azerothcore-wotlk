@@ -146,11 +146,12 @@ public:
     LookupWhole& operator=(LookupWhole const&) = delete;
 };
 
-// Batch D2's two check sites (map-chunks MC12h fills the bodies; until then they count nothing): a write to a cell
-// and a grid search's cell area, each outside the running task's widened area (count_chunk_cell_write_outside,
-// count_chunk_search_outside). Off a phase: one flag test
+// The two checks against the running task's widened area; off a phase each is one flag test. A write to a cell outside
+// it is counted (count_chunk_cell_write_outside). A grid search that reaches outside it is clipped to it, counter on or
+// off: true, and limit is the area whose cells the search may read; counted with the cells lost
+// (count_chunk_search_outside)
 void RecordCellWrite(Map const& map, int cellX, int cellY);
-void RecordSearchArea(Map const& map, CellArea const& area);
+bool ClipSearchArea(Map const& map, CellArea const& area, ChunkGrid::Area& limit);
 
 inline void CheckCellWrite(Map const& map, int cellX, int cellY)
 {
@@ -158,10 +159,9 @@ inline void CheckCellWrite(Map const& map, int cellX, int cellY)
         RecordCellWrite(map, cellX, cellY);
 }
 
-inline void CheckSearchArea(Map const& map, CellArea const& area)
+inline bool ClipSearch(Map const& map, CellArea const& area, ChunkGrid::Area& limit)
 {
-    if (PhaseOpen())
-        RecordSearchArea(map, area);
+    return PhaseOpen() && ClipSearchArea(map, area, limit);
 }
 
 // The entity whose update makes the lookups. Scopes nest: an inner one names its subject until it ends. Without

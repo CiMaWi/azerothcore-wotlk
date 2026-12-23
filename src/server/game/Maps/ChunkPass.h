@@ -210,8 +210,8 @@ public:
     static dtNavMeshQuery const* ThreadNavQuery(std::shared_ptr<dtNavMesh> const& mesh);
     static dtNavMeshQuery const* ThreadNavQuery(std::shared_ptr<dtNavMesh const> const& mesh);
     static void NoteSharedNavQuery();
-    // MC12h, the reach counter's two checks: a cell written (linked, unlinked, far-visible list) and a grid search's
-    // cell area read outside the running task's widened area (count_chunk_cell_write_outside,
+    // MC12h, the reach counter's two checks: a cell written (linked, unlinked, far-visible list) outside the running
+    // task's widened area (count_chunk_cell_write_outside) and a grid search clipped to it (Cell::Visit;
     // count_chunk_search_outside); counted when the hit is filed (reach counter on), never fatal
     static void NoteCellWriteOutside(Map const& map);
     static void NoteSearchOutside(Map const& map);
@@ -221,8 +221,8 @@ public:
     // made in the task (NoteRelocation before the move, count_chunk_far_relocation, expected 0)
     static bool MovesFarInTask(WorldObject const& object, float x, float y);
     static void NoteRelocation(WorldObject const& object, float x, float y);
-    // The cell writes and grid searches outside the widened area and the far relocations counted since the start,
-    // on every map, in this order (a test verb reads them before and after its move)
+    // The cell writes outside the widened area, the grid searches clipped to it and the far relocations since the
+    // start, on every map, in this order (a test verb reads them before and after its move)
     static std::array<uint32, 3> OutsideTotals();
     // MC16, a lookup by id (Map::GetCreature, GetGameObject, GetPet, GetCorpse, ObjectAccessor::GetPlayer on the map,
     // the spawn-id lookups) that found found: true, so the lookup gives nothing, when a task of the map runs on this
@@ -276,6 +276,10 @@ public:
     static void QueueSpawn(Map const& map, WorldObject const* object, std::function<void()> link);
     static bool SpawnPending(Map const& map, WorldObject const* object);
     static bool CancelSpawn(Map const& map, WorldObject const* object);
+    // Map::AddToMap and Map::SummonCreature inside one of this map's tasks: a spawn whose search cell lies more than
+    // RefreshCells outside the chunk (every spawn DefersSpawn defers, too) is shown and noticed in L2, where its
+    // searches are not clipped, as the refresh of a unit there is
+    static bool DefersShow(Map const& map, int cellX, int cellY);
 
     enum class PoolKind : uint8
     {

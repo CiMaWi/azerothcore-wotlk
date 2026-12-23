@@ -105,11 +105,15 @@ static_assert(LinkFamilyMax == LightweightPerf::LinkFamilyCount);
 
 // Far packets are filed in the hit table under this site, one past the lookups
 constexpr std::size_t SitePacketFar = SiteCount;
-// Cell writes and search areas outside the running task's widened area (map-chunks MC12h), two sites after it
+// Cell writes outside the running task's widened area, and searches clipped to it by more than ReachCheck::SmallClip
+// cells (map-chunks MC12h)
 constexpr std::size_t SiteCellWrite = SiteCount + 1;
 constexpr std::size_t SiteSearchOutside = SiteCount + 2;
 // MC29: a map-wide player walk inside a task that meets a player beyond the reach (Map::ForEachPlayer)
 constexpr std::size_t SiteMapWide = SiteCount + 3;
+// Searches clipped by at most ReachCheck::SmallClip cells: a site of its own, as the table of allowed places knows
+// sites and functions, not how many cells were lost
+constexpr std::size_t SiteSearchClip = SiteCount + 4;
 
 constexpr char const* SharedNames[] = {"shared_object_store_insert",
                                        "shared_object_store_erase",
@@ -745,9 +749,9 @@ static void KeepOutside(Map const& map, Buffer const& task, std::size_t site, Ch
         ++outsideLost;
 }
 
-// A cell write or search area outside the widened area: filed with its code location (the frames), not fatal;
-// beyond = the farthest cell's distance past the area. Counted only with the reach counter on, on a map thread inside
-// a task scope
+// A cell write outside the widened area or a search clipped to it: filed with its code location (the frames), not
+// fatal; beyond = the farthest cell's distance past the area (a search's cells lost). Counted only with the reach
+// counter on, on a map thread inside a task scope
 static void FileOutside(Map const& map, std::size_t site, ChunkGrid::Span const& x, ChunkGrid::Span const& y,
                         CellArea const& area, int beyond)
 {
@@ -801,24 +805,23 @@ void RecordCellWrite(Map const& map, int cellX, int cellY)
                 std::max(Beyond(x, cellX, cellX), Beyond(y, cellY, cellY)));
 }
 
-void RecordSearchArea(Map const& map, CellArea const& area)
+bool ClipSearchArea(Map const& map, CellArea const& area, ChunkGrid::Area& limit)
 {
-    if (!Enabled())
-        return;
-
-    ChunkGrid::Span x;
-    ChunkGrid::Span y;
-    if (!map.GetRunningChunkArea(x, y))
-        return;
+    if (!map.GetRunningChunkArea(limit.x, limit.y))
+        return false;
 
     int const lowX = std::min<int>(area.low_bound.x_coord, area.high_bound.x_coord);
     int const highX = std::max<int>(area.low_bound.x_coord, area.high_bound.x_coord);
     int const lowY = std::min<int>(area.low_bound.y_coord, area.high_bound.y_coord);
     int const highY = std::max<int>(area.low_bound.y_coord, area.high_bound.y_coord);
-    if (lowX >= x.lo && highX <= x.hi && lowY >= y.lo && highY <= y.hi)
-        return;
+    int const beyond = std::max(Beyond(limit.x, lowX, highX), Beyond(limit.y, lowY, highY));
+    if (!beyond)
+        return false;
 
-    FileOutside(map, SiteSearchOutside, x, y, area, std::max(Beyond(x, lowX, highX), Beyond(y, lowY, highY)));
+    if (Enabled())
+        FileOutside(map, beyond <= ReachCheck::SmallClip ? SiteSearchClip : SiteSearchOutside, limit.x, limit.y, area,
+                    beyond);
+    return true;
 }
 
 void Configure(bool on)
@@ -837,6 +840,8 @@ char const* SiteName(std::size_t site)
         return "cell_write_outside";
     if (site == SiteSearchOutside)
         return "search_outside";
+    if (site == SiteSearchClip)
+        return "search_clip";
     if (site == SiteMapWide)
         return "map_wide";
     return site == SitePacketFar ? "packet_far" : "unknown";
@@ -2175,7 +2180,8 @@ std::vector<std::string> CheckReport(std::string const& tsvPath)
         std::lock_guard<std::mutex> guard(tableMutex);
         for (auto const& [key, hit] : table)
             if ((hit.flags & HitInPhase) && (hit.site < SiteCount || hit.site == SiteCellWrite ||
-                                             hit.site == SiteSearchOutside || hit.site == SiteMapWide))
+                                             hit.site == SiteSearchOutside || hit.site == SiteSearchClip ||
+                                             hit.site == SiteMapWide))
                 hits.push_back(hit);
         unfiled = lostHits;
     }

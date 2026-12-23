@@ -735,8 +735,8 @@ public:
 
     // MC19, the check of creaturetele: ok when its event ran, the creature stood within 5 yd of the point at its next
     // update (it walks home once the cut ends its fight, so its place now tells little) and no far relocation, cell
-    // write or grid search outside a task's widened area was counted since the event's call. Reply "FIXTURE check
-    // <name>: ok|gap, arrived <yd> yd, in task <0|1>, moved in task <0|1>, far reloc <n>, search_outside <n>,
+    // write outside a task's widened area or search clipped to it was counted since the event's call. Reply "FIXTURE
+    // check <name>: ok|gap, arrived <yd> yd, in task <0|1>, moved in task <0|1>, far reloc <n>, search_outside <n>,
     // cell_write_outside <n>, now <yd> yd" (arrived -1: not updated since)
     static bool HandleDebugReachCreatureCheckCommand(ChatHandler* handler, PlayerIdentifier id)
     {
