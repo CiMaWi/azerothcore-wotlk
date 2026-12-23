@@ -113,6 +113,19 @@ std::unordered_map<std::uint64_t, std::array<uint32, 2>> lookupsAtClear;
 // MC16, objectown's game object: a scriptless spell focus (a forge), no encounter object
 constexpr uint32 ObjectOwnEntry = 1685;
 
+// map-chunks-2 MD13: what the player's event of `debug reach keepguid` found, by its raw guid, for `keepguid <player>
+// check`. The event fills it in on a map thread, so it is locked
+struct KeepGuidRecord
+{
+    bool ran = false;     // the event ran
+    bool inTask = false;  // ... inside a chunk task of the player's map
+    uint32 kept = 0;      // of charm, guardian and minion: the far unit was not found and its guid stayed
+    uint32 dropped = 0;   // ... the guid of a unit that is nowhere was dropped
+};
+
+std::mutex keepGuidLock;
+std::unordered_map<std::uint64_t, KeepGuidRecord> keepGuids;
+
 // MC23: what `debug reach zonesummon` started, by the player's raw guid, for `debug reach zonecheck`. The creature's
 // event fills it in on a map thread, so it is locked
 struct ZoneSummonRecord
@@ -385,6 +398,7 @@ public:
             { "release",        HandleDebugReachReleaseCommand,        rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "eventclear",     HandleDebugReachEventClearCommand,     rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "ground",         HandleDebugReachGroundCommand,         rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "keepguid",       HandleDebugReachKeepGuidCommand,       rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "lookups",        HandleDebugReachLookupsCommand,        rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "objectcheck",    HandleDebugReachObjectCheckCommand,    rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "objectown",      HandleDebugReachObjectOwnCommand,      rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
@@ -1603,6 +1617,92 @@ public:
         bool const ok = mode ? !cuts : cuts > 0;
         handler->PSendSysMessage("FIXTURE check {}: {}, lookup cuts +{} since clear, cleanup far +{}",
                                  player->GetName(), ok ? "ok" : "gap", cuts, cleanupFar);
+        return true;
+    }
+
+    // map-chunks-2 MD13, the guids Unit::GetCharm, GetGuardianPet and GetFirstMinion keep or drop: an invisible trigger
+    // is summoned 650 yd away for 10 s, and an event of the player, run by its update in its task, puts that guid and
+    // then one of no unit in each of the three places, asks, and puts the player's own back. Reply "REACH keepguid
+    // <name>: ok, unit far <yd> yd". check: ok when the event ran in a task, the three far guids stayed and the three
+    // others went. Reply "FIXTURE check <name>: ok|gap, in task <0|1>, far guids kept <n>/3, gone guids dropped <n>/3"
+    static bool HandleDebugReachKeepGuidCommand(ChatHandler* handler, PlayerIdentifier id, Optional<std::string> mode)
+    {
+        Player* player = id.GetConnectedPlayer();
+        if (!player || !player->IsInWorld() || (mode && *mode != "check"))
+        {
+            handler->SendErrorMessage("reach keepguid: an online player, then optionally check");
+            return false;
+        }
+
+        std::uint64_t const raw = player->GetGUID().GetRawValue();
+        if (mode)
+        {
+            KeepGuidRecord record;
+            {
+                std::lock_guard<std::mutex> const guard(keepGuidLock);
+                record = keepGuids[raw];
+            }
+            bool const ok = record.ran && record.inTask && record.kept == 3 && record.dropped == 3;
+            handler->PSendSysMessage("FIXTURE check {}: {}, in task {}, far guids kept {}/3, gone guids dropped {}/3",
+                                     player->GetName(), ok ? "ok" : "gap", record.inTask ? 1 : 0, record.kept,
+                                     record.dropped);
+            return true;
+        }
+
+        // 650 yd towards the map's middle: beyond the reach (8 search cells, 533 yd)
+        float const x = player->GetPositionX() + (player->GetPositionX() > 0.0f ? -650.0f : 650.0f);
+        Creature* const creature = player->SummonCreature(12999, x, player->GetPositionY(), player->GetPositionZ(),
+                                                          0.0f, TEMPSUMMON_TIMED_DESPAWN, 10 * IN_MILLISECONDS);
+        if (!creature)
+        {
+            handler->SendErrorMessage("REACH keepguid {}: error, no creature", player->GetName());
+            return false;
+        }
+
+        {
+            std::lock_guard<std::mutex> const guard(keepGuidLock);
+            keepGuids[raw] = KeepGuidRecord();
+        }
+
+        ObjectGuid const farGuid = creature->GetGUID();
+        ObjectGuid const goneGuid =
+            ObjectGuid::Create<HighGuid::Unit>(12999, player->GetMap()->GenerateLowGuid<HighGuid::Unit>());
+        // The event belongs to the player and goes with it, so it may hold the player
+        player->m_Events.AddEventAtOffset(
+            [player, raw, farGuid, goneGuid]()
+            {
+                ObjectGuid const charm = player->GetCharmGUID();
+                ObjectGuid const pet = player->GetPetGUID();
+                ObjectGuid const minion = player->GetMinionGUID();
+                KeepGuidRecord record;
+                record.ran = true;
+                record.inTask = ChunkPass::TaskOn(*player->GetMap()) != nullptr;
+                for (ObjectGuid const& guid : {farGuid, goneGuid})
+                {
+                    player->SetGuidValue(UNIT_FIELD_CHARM, guid);
+                    player->SetPetGUID(guid);
+                    player->SetMinionGUID(guid);
+                    bool const none = !player->GetCharm() && !player->GetGuardianPet() && !player->GetFirstMinion();
+                    for (ObjectGuid const& left :
+                         {player->GetCharmGUID(), player->GetPetGUID(), player->GetMinionGUID()})
+                    {
+                        if (guid == farGuid)
+                            record.kept += none && left == farGuid ? 1 : 0;
+                        else
+                            record.dropped += none && !left ? 1 : 0;
+                    }
+                }
+                player->SetGuidValue(UNIT_FIELD_CHARM, charm);
+                player->SetPetGUID(pet);
+                player->SetMinionGUID(minion);
+
+                std::lock_guard<std::mutex> const guard(keepGuidLock);
+                keepGuids[raw] = record;
+            },
+            Milliseconds(100));
+
+        handler->PSendSysMessage("REACH keepguid {}: ok, unit far {:.0f} yd", player->GetName(),
+                                 player->GetExactDist2d(creature));
         return true;
     }
 

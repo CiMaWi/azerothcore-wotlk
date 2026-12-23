@@ -7717,13 +7717,33 @@ Player* Unit::GetAffectingPlayer() const
     return nullptr;
 }
 
+namespace
+{
+// GetFirstMinion, GetGuardianPet and GetCharm drop the guid of a unit they no longer find. One that is still on the map
+// was only cut at the reach (ChunkPass::LookupCut) and keeps it; its link ends where the far links are cut
+// (map-chunks-2 MD13). Nothing of the unit is read, so it is not counted
+bool KeepsGuid(Unit const& unit, ObjectGuid const& guid)
+{
+    if (guid.IsPlayer())
+    {
+        Player const* const player = HashMapHolder<Player>::Find(guid);
+        return player && player->IsInWorld() && player->FindMap() == unit.GetMap();
+    }
+
+    return guid.IsAnyTypeCreature() && unit.GetMap()->StoreFind<Creature>(guid);
+}
+}  // namespace
+
 Minion* Unit::GetFirstMinion() const
 {
     if (ObjectGuid pet_guid = GetMinionGUID())
     {
-        if (Creature* pet = ObjectAccessor::GetCreatureOrPetOrVehicle(*this, pet_guid))
-            if (pet->HasUnitTypeMask(UNIT_MASK_MINION))
-                return (Minion*)pet;
+        Creature* pet = ObjectAccessor::GetCreatureOrPetOrVehicle(*this, pet_guid);
+        if (pet && pet->HasUnitTypeMask(UNIT_MASK_MINION))
+            return (Minion*)pet;
+
+        if (!pet && KeepsGuid(*this, pet_guid))
+            return nullptr;
 
         LOG_ERROR("entities.unit", "Unit::GetFirstMinion: Minion {} not exist.", pet_guid.ToString());
         const_cast<Unit*>(this)->SetMinionGUID(ObjectGuid::Empty);
@@ -7736,9 +7756,12 @@ Guardian* Unit::GetGuardianPet() const
 {
     if (ObjectGuid pet_guid = GetPetGUID())
     {
-        if (Creature* pet = ObjectAccessor::GetCreatureOrPetOrVehicle(*this, pet_guid))
-            if (pet->HasUnitTypeMask(UNIT_MASK_GUARDIAN))
-                return (Guardian*)pet;
+        Creature* pet = ObjectAccessor::GetCreatureOrPetOrVehicle(*this, pet_guid);
+        if (pet && pet->HasUnitTypeMask(UNIT_MASK_GUARDIAN))
+            return (Guardian*)pet;
+
+        if (!pet && KeepsGuid(*this, pet_guid))
+            return nullptr;
 
         LOG_FATAL("entities.unit", "Unit::GetGuardianPet: Guardian {} not exist.", pet_guid.ToString());
         const_cast<Unit*>(this)->SetPetGUID(ObjectGuid::Empty);
@@ -7758,6 +7781,9 @@ Unit* Unit::GetCharm() const
     {
         if (Unit* pet = ObjectAccessor::GetUnit(*this, charm_guid))
             return pet;
+
+        if (KeepsGuid(*this, charm_guid))
+            return nullptr;
 
         LOG_ERROR("entities.unit", "Unit::GetCharm: Charmed creature {} not exist.", charm_guid.ToString());
         const_cast<Unit*>(this)->SetGuidValue(UNIT_FIELD_CHARM, ObjectGuid::Empty);
