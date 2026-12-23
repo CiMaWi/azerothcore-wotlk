@@ -25,7 +25,9 @@
 //     ends there. A way of the lowest cost bends at a vertex only round something: so a way may turn at a vertex only
 //     where its fan spans more than a half turn, or goes all round it and holds water and dry floor that do not
 //     part along one straight line. No turn is made at a vertex on a straight wall, in a room's corner, on a
-//     straight shore or on a tile's border with floor all round (Fan).
+//     straight shore or on a tile's border with floor all round (Fan). A doorway's end that lies
+//     outside the wedge and is taken as on its side (ON_LINE; Cut::besideA) is a place to turn always: the line to
+//     it passes something on the wrong side, and the way may bend at the end round that.
 //   - A root is a place where the way has turned: the start, a vertex, the far end of a connection. It is known by
 //     its place on the map and by its run: the polygons of one kind (water or dry) that follow each other in the
 //     vertex's fan, so two floors, and the wet and the dry side of a shore vertex, are roots of their own, and a
@@ -60,7 +62,10 @@
 //     layer and at no higher cost, lies on no way that is cheaper than every other: it is dropped, and the way may
 //     still turn at the doorway's ends. So the roots that see one stretch of floor do not each cross it. Where
 //     polygons without area go round a vertex (a riser's pieces) every polygon is a run of its own and the vertex a
-//     root in each; the search once crossed a flight of stairs from every one of them.
+//     root in each; the search once crossed a flight of stairs from every one of them. The rule leans on the turn at
+//     every end taken by ON_LINE: the window that holds such an end covers a window from which the end is seen
+//     exactly, and what only the second would see behind the doorway is seen from that turn (pathing-2 PB48a: a wall
+//     that bent by 0.0003 yd in a yard hid its own end, and the way went round by twice the length).
 //   - The open list's order never goes back (_floor, Floored). A node stands in the list no lower than the node it was
 //     made from, and a root costs no less than that order allows. On a mesh that lies flat on the map this changes
 //     nothing: along a way the cost and its estimate only grow. Where floor lies over itself on the map (a polygon
@@ -140,18 +145,19 @@ constexpr double ON_EDGE = 1e-6;
 // (PA149's rounded random meshes). And a root that near a doorway's line, beside its ends, sees the doorway edge-on:
 // entered at the nearer end, a ray along the line, or from the side the doorway faces the thin wedge between its
 // ends (Clip); as a thin wedge entered at the root it would hold every place in front of the root, also those of
-// another floor before the doorway. One rule so: a place within ON_LINE of a line (an edge's, a
-// wedge side's, a doorway's) is on it, unless it lies within ON_LINE of the point the line is drawn from (the root,
-// a doorway's end); and the way so drawn may pass a wall by ON_LINE at most. What stays exact (AT) is identity, not
-// lines: a place within ON_LINE of the root beside a side (Beside), a root at a vertex, at a doorway's end or in a
-// doorway (a root just off it sees the doorway as a near half turn, the same answer), a cut down to a point, the
-// entry along a ray, the side in front of the root. A vertex comes from the mesh as it is, so one place is one
-// double, and two corners a float apart are two corners (a hairpin round two doorway ends 0.004 yd apart on two
-// floors: PA149). WELD takes a border vertex on its line from further off. Four tests near lines keep their
-// tolerances from before PA149, not proven at ON_LINE: a spoke is plain only if no other edge of its polygon passes
-// within AT of its vertex (Look); a root within AT of an interval's line sees it flat (RegionThrough); a window came
-// in by an edge whose line holds both its ends within ON_EDGE (the entry in Expand), and two windows lie on one
-// doorway line when both ends of one lie within ON_EDGE of the other's (Leave).
+// another floor before the doorway. One rule so: a place within ON_LINE of a line (an edge's, a wedge side's, a
+// doorway's) is on it, unless it lies within ON_LINE of the point the line is drawn from (the root, a doorway's end);
+// and the way so drawn may pass a wall by about ON_LINE (each vertex a wedge's side is taken to turns the side by that
+// much at most, and the way may turn there). What stays exact (AT) is identity, not lines: a place within ON_LINE of
+// the root beside a side (Beside), a root at a vertex, at a doorway's end or in a doorway (a root just off it sees the
+// doorway as a near half turn, the same answer), a cut down to a point, the entry along a ray, the side in front of the
+// root. A vertex comes from the mesh as it is, so one place is one double, and two corners a float apart are two
+// corners (a hairpin round two doorway ends 0.004 yd apart on two floors: PA149). WELD takes a border vertex on its
+// line from further off. Four tests near lines keep their tolerances from before PA149, not proven at ON_LINE: a spoke
+// is plain only if no other edge of its polygon passes within AT of its vertex (Look); a root within AT of an
+// interval's line sees it flat (RegionThrough); a window came in by an edge whose line holds both its ends within
+// ON_EDGE (the entry in Expand), and two windows lie on one doorway line when both ends of one lie within ON_EDGE of
+// the other's (Leave).
 constexpr double ON_LINE = 0.004;
 constexpr double FULL_TURN = 6.283185307179586;
 constexpr double HALF_TURN = 3.141592653589793;
@@ -359,7 +365,10 @@ bool Holds(Wedge const& wedge, Vec root, Vec p)
     return Dot(wedge.left, wedge.right) <= 0.0 || Dot(d, wedge.right) >= wedge.from - AT;
 }
 
-// A doorway cut to a wedge: what is left of it, the wedge behind it, and whether each end is the doorway's own.
+// A doorway cut to a wedge: what is left of it, the wedge behind it, and whether each end is the doorway's own. An
+// own end may lie outside the wedge and be taken as on its side (ON_LINE); the line from the root to it then passes
+// what bounds the wedge there on the wrong side. It is `beside` where it is out on its own hand (a to the left, b to
+// the right), and `across` where it is out on the other.
 struct Cut
 {
     Vec a;
@@ -367,6 +376,10 @@ struct Cut
     Wedge wedge;
     bool ownA = false;
     bool ownB = false;
+    bool besideA = false;
+    bool besideB = false;
+    bool acrossA = false;
+    bool acrossB = false;
 };
 
 // pa is the doorway's end on the left as the root sees it, pb the one on the right. False when the wedge misses it,
@@ -377,6 +390,10 @@ bool Clip(Vec pa, Vec pb, Vec root, Wedge const& wedge, Cut& cut)
     double t1 = 1.0;
     int by0 = 0;
     int by1 = 0;
+    bool besideA = false;
+    bool besideB = false;
+    bool acrossA = false;
+    bool acrossB = false;
     Vec const da = pa - root;
     Vec const db = pb - root;
     if (!wedge.full)
@@ -388,6 +405,10 @@ bool Clip(Vec pa, Vec pb, Vec root, Wedge const& wedge, Cut& cut)
         // entry, is exact
         double const slack[3][2] = {
             {Beside(da, wedge), Beside(db, wedge)}, {Beside(da, wedge), Beside(db, wedge)}, {AT, AT}};
+        besideA = sides[0][0] < -AT;
+        besideB = sides[1][1] < -AT;
+        acrossA = sides[1][0] < -AT;
+        acrossB = sides[0][1] < -AT;
         int const rules = wedge.ray || Dot(wedge.left, wedge.right) > 0.0 ? 3 : 2;
         for (int i = 0; i < rules; ++i)
         {
@@ -423,6 +444,10 @@ bool Clip(Vec pa, Vec pb, Vec root, Wedge const& wedge, Cut& cut)
     }
     cut.ownA = by0 == 0;
     cut.ownB = by1 == 0;
+    cut.besideA = cut.ownA && besideA;
+    cut.besideB = cut.ownB && besideB;
+    cut.acrossA = cut.ownA && acrossA;
+    cut.acrossB = cut.ownB && acrossB;
     cut.a = t0 <= 0.0 ? pa : t0 >= 1.0 ? pb : Along(pa, pb, t0);
     cut.b = t1 >= 1.0 ? pb : t1 <= 0.0 ? pa : Along(pa, pb, t1);
     bool const point = Dist(cut.a, cut.b) <= AT;
@@ -2496,9 +2521,12 @@ private:
     // fan round that vertex spans more than a full turn on the map (floors over each other: a ramp that comes down
     // past the floor it ends on), the row round the vertex may bend the way by more than a half turn, so such a
     // root sees all round. `through` is the window that came to the doorway, NONE when it was not opened: `step` is
-    // then put down as a link of this way's chain.
+    // then put down as a link of this way's chain. `beside` and `across` (Cut): the bend at the end stands for one
+    // round what the line to it has passed on the wrong side. So a ring's bound (Reach) does not hold. Where that lies
+    // on the other hand (`across`), the way goes on round the end on this hand and bends to the other: the root sees
+    // all round.
     void Turn(std::uint32_t& through, Node const& step, View const& view, Door const& door, End const& end, bool left,
-              Root const& from, double cost, std::uint32_t had)
+              Root const& from, double cost, std::uint32_t had, bool beside, bool across)
     {
         Vec const d = end.at - from.at;
         double const length = Length(d);
@@ -2515,10 +2543,10 @@ private:
         // go on to either hand
         bool const stepped = Dist(end.at, at.at) > AT;
         std::uint32_t const sector = SectorOf(door, at);
-        bool const all = stepped || (sector != NONE && _sectors[sector].spiral);
+        bool const all = stepped || across || (sector != NONE && _sectors[sector].spiral);
         // round a ring only as far as the turn saves entries
         dtPolyRef last = 0;
-        if (!all && !from.mirror && end.poly == view.ref && !Reach(view, end, door, left, last))
+        if (!all && !beside && !from.mirror && end.poly == view.ref && !Reach(view, end, door, left, last))
             return;
         double const price = Floored(cost + reach, at.at, door.wet, had);
         std::uint32_t const made = MakeRoot(sector == NONE ? door.to : _sectors[sector].first, at.at, price,
@@ -2774,14 +2802,16 @@ private:
                             Toll(door.wet, Layer(root.had, next.pens))
                       : DistToSegment(root.at, cut.a, cut.b);
         // A window that brings nothing new to its doorway is not opened. A way may still turn at its ends: whether
-        // such a turn is worth a root is the root's own question (MakeRoot).
+        // such a turn is worth a root is the root's own question (MakeRoot). At an end taken by ON_LINE only it
+        // may turn whatever the fan says: Reached leans on it.
         std::uint32_t made = NONE;
         if (!Reached(view.ref, next, door.a.at, door.b.at))
             made = Push(next, cost + ahead);
-        if (cut.ownA && Turns(view, door.a))
-            Turn(made, next, view, door, door.a, true, root, cost, Layer(root.had, next.pens));
-        if (cut.ownB && Turns(view, door.b))
-            Turn(made, next, view, door, door.b, false, root, cost, Layer(root.had, next.pens));
+        std::uint32_t const had = Layer(root.had, next.pens);
+        if (cut.ownA && (cut.besideA || cut.acrossA || Turns(view, door.a)))
+            Turn(made, next, view, door, door.a, true, root, cost, had, cut.besideA, cut.acrossA);
+        if (cut.ownB && (cut.besideB || cut.acrossB || Turns(view, door.b)))
+            Turn(made, next, view, door, door.b, false, root, cost, had, cut.besideB, cut.acrossB);
     }
 
     Spent SpentOf(Node const& node) const
@@ -2803,6 +2833,11 @@ private:
     // doorway's own end, where the other window has turned (Leave). Where it does not bend, it is the other
     // window's own straight piece. The windows through a doorway in the other direction are held against it too:
     // a point of the doorway lies in both polygons.
+    //
+    // That holds for lines that are exact. A window also holds a doorway's end that lies up to ON_LINE outside its
+    // wedge, and the stretch before it: the line to p may then pass a wall's corner on the wrong side, and the bend in
+    // p goes round that corner and cannot be cut short. So the other window has turned at such an end whatever the
+    // end's fan is (Leave, Turn): what lies behind p round that corner is seen from the turn.
     //
     // The same holds for a whole stretch that several windows cover between them. Only stretches that reach one of
     // the window's ends are taken off it, so what is left is one stretch.

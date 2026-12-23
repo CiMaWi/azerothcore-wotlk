@@ -20,7 +20,8 @@
 //   6. random meshes from a logged seed, and the invariant on them: the search's cost is the reference's within
 //      0.01 yd, and it finds a way exactly when the reference does. Every mesh of several tiles is built a second
 //      time with one tile a rounding step off its place (0.000125 to 0.00095 yd, as about a quarter of the border
-//      vertices of real tiles lie from their twin), and the same questions are held against the same reference;
+//      vertices of real tiles lie from their twin), and the same questions are held against the same reference. With
+//      each mesh goes one long wall that is not quite straight (MakeBent), against the reference on that same mesh;
 //   7. a fold (a border edge linked to two floors that lie over each other) with the way worked out by hand, and
 //      a field of real size (3600 cells, open and with pillars and ponds, as one tile and as 64) with a bound on the
 //      nodes the search makes for each question, so that its work cannot grow back unseen.
@@ -2634,6 +2635,100 @@ EdgeOnMesh MakeEdgeOn()
     return m;
 }
 
+// A wall that bends into the floor by less than ON_LINE (pathing-2 PB48a, a wall beside a dungeon's stairs). It runs
+// up from a (0, 10) to its corner c (299, 40), a hair less steeply on past d (309, 41), where it is straight and a
+// doorway ends, to its end e (359, 46). The line from a through c passes d by 0.0033 yd, so the search takes the
+// doorway at d as seen whole from a, d with it. The line from a through d passes e by 0.0161 yd: from a the wall's end
+// is hidden, from c it is not. So the one cheapest way to g turns at c and at e. The other way goes round the hole h.
+//
+//   z=80  +-----------------------+------+--------------+-----------+--------------+
+//         |                       |      |              |           |      t1      |
+//   z=60  |                       |      |              |     f     +-----+--------+
+//         |          s            |  d1  |      d2      |           |     |        |
+//   z=46  |                       |      |              e           |  h  |   t2   |
+//   z=41  |                       |      d              |           |     |        |
+//   z=40  |                       c      (wall c-d-e)   |           |     |        |
+//   z=30  |     (wall a-c)               +              |         . +-----+        |
+//   z=20  |                              +--------------+-----------+-----+--------+
+//   z=10  a                             320     g          w           u
+//        x=0                     299    309            359         390   400      420
+struct HiddenEndMesh
+{
+    std::unique_ptr<BuiltMesh> mesh;
+    int s, d1, d2, f, g, t1, t2, u, w;
+};
+
+HiddenEndMesh MakeHiddenEnd()
+{
+    MeshPlan plan("hidden end", 512, 0.0f, 0.0f, 0.0f);
+    HiddenEndMesh m;
+    m.s = plan.Poly({{0, 10, 0}, {0, 80, 0}, {299, 80, 0}, {299, 40, 0}});
+    m.d1 = plan.Poly({{299, 40, 0}, {299, 80, 0}, {309, 80, 0}, {309, 41, 0}});
+    m.d2 = plan.Poly({{309, 41, 0}, {309, 80, 0}, {359, 80, 0}, {359, 46, 0}});
+    m.f = plan.Poly({{359, 20, 0}, {359, 46, 0}, {359, 80, 0}, {390, 80, 0}, {390, 60, 0}, {390, 30, 0}});
+    m.g = plan.Poly({{320, 20, 0}, {320, 30, 0}, {359, 46, 0}, {359, 20, 0}});
+    m.t1 = plan.Poly({{390, 60, 0}, {390, 80, 0}, {420, 80, 0}, {420, 60, 0}, {400, 60, 0}});
+    m.t2 = plan.Poly({{400, 20, 0}, {400, 30, 0}, {400, 60, 0}, {420, 60, 0}, {420, 20, 0}});
+    m.u = plan.Poly({{390, 20, 0}, {390, 30, 0}, {400, 30, 0}, {400, 20, 0}});
+    m.w = plan.Poly({{359, 20, 0}, {390, 30, 0}, {390, 20, 0}});
+    m.mesh = plan.Build();
+    return m;
+}
+
+constexpr int BENT_LINE = 24;
+
+// Moves the mesh's vertices on the line z = BENT_LINE off it: those at xs[i] by off[i] yards.
+void BendLine(BuiltMesh const& mesh, std::vector<int> const& xs, std::vector<double> const& off)
+{
+    dtNavMesh const& nav = *mesh.nav;
+    for (int t = 0; t < nav.getMaxTiles(); ++t)
+    {
+        dtMeshTile const* tile = nav.getTile(t);
+        if (!tile || !tile->header)
+            continue;
+        for (int v = 0; v < tile->header->vertCount; ++v)
+        {
+            float* at = &tile->verts[v * 3];
+            if (at[2] != mesh.origin[2] + static_cast<float>(BENT_LINE))
+                continue;
+            auto const x = std::find(xs.begin(), xs.end(), static_cast<int>(at[0] - mesh.origin[0]));
+            if (x != xs.end())
+                at[2] = static_cast<float>(at[2] + off[static_cast<std::size_t>(x - xs.begin())]);
+        }
+    }
+}
+
+// Two walls of MakeBent's kind, a few thousandths of a yard off the line z = 24, where the end taken by ON_LINE is a
+// corner of its own (pathing-2 PB48b). Below the line lie three cells, above it the second and the third:
+//
+//   z=40          +------+-------------+
+//                 |  u1  |     u2      |     `hand`: xs 8, 9, 13, 118, d2 is water. From a (8, 24) the line to v2
+//                 passes
+//   z=24  a-------v1-----v2------------b     v1 by 0.0005 yd above it, and v2 lies on the other hand of the wedge: from
+//         |  d0   |  d1  |     d2      |     v2 the way to b in u2 bends back to the left.
+//   z=8   +-------+------+-------------+     `ring`: xs 13, 37, 40, 89, u2 is water. The way from a to b in u2 bends at
+//                                            v2, round which floor goes on; it saves no entry there.
+struct BentPairMesh
+{
+    std::unique_ptr<BuiltMesh> mesh;
+    int d0, d1, d2, u1, u2;
+};
+
+BentPairMesh MakeBentPair(std::string name, std::vector<int> const& xs, std::vector<double> const& off, bool wetAbove)
+{
+    MeshPlan plan(std::move(name), 512, 0.0f, 0.0f, 0.0f);
+    BentPairMesh m;
+    m.d0 = plan.Rect(xs[0], 8, xs[1], BENT_LINE);
+    m.d1 = plan.Rect(xs[1], 8, xs[2], BENT_LINE);
+    m.d2 = plan.Rect(xs[2], 8, xs[3], BENT_LINE, 0, wetAbove ? GROUND : WATER);
+    m.u1 = plan.Rect(xs[1], BENT_LINE, xs[2], 40);
+    m.u2 = plan.Rect(xs[2], BENT_LINE, xs[3], 40, 0, wetAbove ? WATER : GROUND);
+    m.mesh = plan.Build();
+    if (m.mesh)
+        BendLine(*m.mesh, xs, off);
+    return m;
+}
+
 // A field with a block the bots' filter leaves out (magma and steep ground), a strip of slime that parts the field
 // from the land j1/j2, and an island:
 //
@@ -3393,6 +3488,73 @@ RandomMesh MakeRandom(std::uint64_t seed, bool describe, bool nudged = false)
     return made;
 }
 
+// A long wall that is not quite straight (pathing-2 PB48a: MakeHiddenEnd's shape, drawn at random). Two rows of cells
+// lie along one line, z = 24, above and below it; the cells on one side of a stretch of it are left out, so it is a
+// wall there and floor on both sides elsewhere. A column is a yard to 150 yards wide. After the build every vertex on
+// the line is moved off it by about the search's ON_LINE, or by a slope of that much from one vertex to the next: so a
+// line along the wall passes one vertex within ON_LINE on the wrong side and the next, far on, by more. A moved vertex
+// is the corner of all its cells, so the mesh has no gap and the reference is exact on it.
+RandomMesh MakeBent(std::uint64_t seed, bool describe)
+{
+    static constexpr float ORIGINS[3][3] = {{0.0f, 0.0f, 0.0f}, {4096.0f, -64.0f, -8192.0f}, {-1024.0f, 40.0f, 512.0f}};
+    static constexpr double MOST[4] = {0.002, 0.0035, 0.006, 0.012};
+    Rng rng(seed);
+    RandomMesh made;
+    made.tiles = 1;
+    float const* origin = ORIGINS[rng.Below(3)];
+    MeshPlan plan("bent wall", 512, origin[0], origin[1], origin[2]);
+    std::vector<int> xs = {0};
+    int const columns = 4 + rng.Below(5);
+    for (int c = 0; c < columns; ++c)
+    {
+        int const roll = rng.Below(100);
+        int const width = roll < 35 ? 1 + rng.Below(4) : roll < 65 ? 5 + rng.Below(20) : 30 + rng.Below(121);
+        if (xs.back() + width >= 510)
+            break;
+        xs.push_back(xs.back() + width);
+    }
+    int const above = BENT_LINE + 2 + rng.Below(20);
+    int const below = BENT_LINE - 2 - rng.Below(20);
+    // the wall: some columns in a row, where the row above or below the line is left out; a column elsewhere now and
+    // then too
+    int const count = Size(xs) - 1;
+    int const first = rng.Below(std::max(1, count / 2));
+    int const last = first + 1 + rng.Below(count - first);
+    bool const wallUp = rng.Chance(50);
+    for (int c = 0; c < count; ++c)
+        for (bool const up : {false, true})
+        {
+            int const roll = rng.Below(100);
+            bool const wall = up == wallUp && c >= first && c < last;
+            if (up != wallUp || (!wall && roll < 88))
+                plan.Rect(xs[c], up ? BENT_LINE : below, xs[c + 1], up ? above : BENT_LINE, 0,
+                          roll < 12 ? WATER : GROUND);
+        }
+    made.mesh = plan.Build();
+    if (!made.mesh)
+        return made;
+    // each vertex by its own draw, or all along two lines that meet in one of them, its corner: the vertex next to it
+    // is then a step within ON_LINE beside the line that comes to the corner, and those far on lie by up to a yard more
+    std::vector<double> off;
+    double const most = MOST[rng.Below(4)];
+    int const corner = 1 + rng.Below(std::max(1, count - 1));
+    bool const bend = rng.Chance(60);
+    double const slope = std::min(most * rng.Unit() / (xs[corner] - xs[corner - 1]), 1.0 / xs.back());
+    double const side = rng.Chance(50) ? 1.0 : -1.0;
+    double const jitter = !bend ? most : rng.Chance(50) ? 0.0 : 0.0005;
+    for (int x : xs)
+        off.push_back((bend ? side * slope * std::abs(x - xs[corner]) : 0.0) + (2.0 * rng.Unit() - 1.0) * jitter);
+    BendLine(*made.mesh, xs, off);
+    if (describe)
+    {
+        made.plan = plan.Describe() + "  the vertices on z = " + std::to_string(BENT_LINE) + ", yards off it:";
+        for (std::size_t i = 0; i < xs.size(); ++i)
+            made.plan += " (" + std::to_string(xs[i]) + ") " + std::to_string(off[i]);
+        made.plan += "\n";
+    }
+    return made;
+}
+
 // A place in or on the polygon: inside it, on a vertex, or on an edge.
 Place RandomPlace(Rng& rng, BuiltMesh const& mesh, dtPolyRef ref)
 {
@@ -4101,6 +4263,10 @@ struct RandomTally
     int nudgedMeshes = 0;           // meshes built a second time with a tile off its place
     int nudgedGreen = 0;            // the same questions on them, against the plain mesh's reference
     int nudgedRed = 0;
+    int bentMeshes = 0;  // long walls that are not quite straight (MakeBent), and their questions
+    int bentGreen = 0;
+    int bentRed = 0;
+    int bentTurning = 0;  // the reference's way turns on the bent line
     // the questions again under AT_MOST, HALVING, GOAL_FREE: against the reference under that rule; and on how many
     // the reference's answer costs less than under the flat rule, and is another way
     int ruleGreen[3] = {0, 0, 0};
@@ -4515,6 +4681,78 @@ void AskRandom(Options const& options, int index, RandomTally& tally)
             tally.Fault(label + ": the reference: " + references[k]->Faults().front());
     if (references[1]->Folds())
         tally.Fault(label + ": two doorways of a polygon share a stretch of an edge, a fold");
+}
+
+constexpr int BENT_QUESTIONS = 6;  // per bent wall; the last one outward
+
+// One long wall that is not quite straight and its questions: the search's answers against the reference's, on the same
+// mesh. Many places lie on the wall's vertices, where a line along it starts.
+void AskBent(Options const& options, int index, RandomTally& tally)
+{
+    bool const tell = options.replay >= 0;
+    std::uint64_t const seed =
+        (options.seed * 0x9e3779b97f4a7c15ull + static_cast<std::uint64_t>(index)) ^ 0x6a09e667f3bcc909ull;
+    RandomMesh const made = MakeBent(seed, tell);
+    std::string const label = "bent wall " + std::to_string(index);
+    if (!made.mesh)
+    {
+        tally.Fault(label + ": it could not be built");
+        return;
+    }
+    ++tally.bentMeshes;
+    BuiltMesh const& mesh = *made.mesh;
+    if (tell)
+        std::cout << label << " of seed " << options.seed << ", origin (" << mesh.origin[0] << ", " << mesh.origin[1]
+                  << ", " << mesh.origin[2] << "):\n"
+                  << made.plan;
+    Rng rng(seed ^ 0x5851f42d4c957f2dull);
+    auto const onLine = [](XZ at) { return std::fabs(at.z - BENT_LINE) < 0.1; };
+    auto const place = [&]()
+    {
+        dtPolyRef const ref = mesh.polys[static_cast<std::size_t>(rng.Below(Size(mesh.polys)))];
+        std::vector<XZ> corners = Corners(mesh, ref);
+        corners.erase(std::remove_if(corners.begin(), corners.end(), [&onLine](XZ at) { return !onLine(at); }),
+                      corners.end());
+        return !corners.empty() && rng.Chance(40)
+                   ? PlaceOf(mesh, ref, corners[static_cast<std::size_t>(rng.Below(Size(corners)))])
+                   : RandomPlace(rng, mesh, ref);
+    };
+    Reference reference(mesh, FilterKind::ALL);
+    static constexpr double PENALTIES[3] = {40.0, 6.0, 0.0};
+    double const penalty = PENALTIES[rng.Below(3)];
+    for (int q = 0; q < BENT_QUESTIONS; ++q)
+    {
+        Case c;
+        c.name = label + ", question " + std::to_string(q);
+        c.mesh = &mesh;
+        c.filter = FilterKind::ALL;
+        c.penalty = penalty;
+        c.outward = q + 1 == BENT_QUESTIONS;
+        // each vertex a line is taken on turns it by up to ON_LINE, so it may pass those before by that much again
+        c.apart = 3.0 * ON_LINE_SLACK;
+        c.start = place();
+        for (int e = c.outward ? 1 + rng.Below(3) : 1; e > 0; --e)
+            c.ends.push_back(place());
+        Answer const want = reference.Solve(c.start, c.ends, penalty);
+        if (want.status == Status::FOUND)
+        {
+            std::string const own = JudgeAgainstReference(c, want, want);
+            if (!own.empty())
+                tally.Fault(c.name + ": the reference's own way: " + own);
+            bool turning = false;
+            for (std::size_t i = 1; i + 1 < want.points.size(); ++i)
+                turning = turning || onLine(mesh.MapOf(want.points[i].pos));
+            tally.bentTurning += turning ? 1 : 0;
+        }
+        Answer const got = Ask(c);
+        std::string const why = JudgeAgainstReference(c, want, got);
+        if (tell)
+            Tell(c, want, got, why);
+        if (why.empty())
+            ++tally.bentGreen;
+        else if (++tally.bentRed <= options.reds)
+            tally.reds.push_back(c.name + (c.outward ? " (outward): " : " (to a goal): ") + why);
+    }
 }
 
 // A field of 60 x 60 cells of 4 yd, as one tile or as tiles of 32 yd, open or with pillars and ponds on about an
@@ -5288,8 +5526,16 @@ int Run(Options const& options)
     meshes.push_back(flight.mesh.get());
     SpiralMesh const spiral = MakeSpiral();
     EdgeOnMesh const edgeOn = MakeEdgeOn();
+    HiddenEndMesh const hiddenEnd = MakeHiddenEnd();
     meshes.push_back(spiral.mesh.get());
     meshes.push_back(edgeOn.mesh.get());
+    meshes.push_back(hiddenEnd.mesh.get());
+    BentPairMesh const bentHand =
+        MakeBentPair("bent, the other hand", {8, 9, 13, 118}, {0.000065, -0.000501, -0.000122, 0.000245}, false);
+    BentPairMesh const bentRing =
+        MakeBentPair("bent, a ring", {13, 37, 40, 89}, {0.003778, -0.003352, -0.001348, 0.00604}, true);
+    meshes.push_back(bentHand.mesh.get());
+    meshes.push_back(bentRing.mesh.get());
     for (BuiltMesh const* mesh : meshes)
         if (!mesh)
         {
@@ -5798,6 +6044,25 @@ int Run(Options const& options)
                 .Turns({{10, 10}}));
     }
 
+    // round the end of a wall that a place on the wall sees only from its corner on (pathing-2 PB48a), and back
+    {
+        BuiltMesh const& m = *hiddenEnd.mesh;
+        Place const onWall = At(m, hiddenEnd.s, 0, 10);
+        Place const behind = At(m, hiddenEnd.g, 330, 25);
+        double const length = std::sqrt(90301.0) + std::sqrt(3636.0) + std::sqrt(1282.0);
+        add(Way("hidden end/along the bent wall and round its end", m, onWall, behind).Costs(length));
+        add(Way("hidden end/round the wall's end and back along it", m, behind, onWall).Costs(length));
+    }
+
+    // along a wall whose vertices lie a hair off its line, where the end a line is taken to is a corner of its own
+    // (pathing-2 PB48b)
+    add(Way("bent wall/on past a vertex that lies on the other hand", *bentHand.mesh,
+            At(*bentHand.mesh, bentHand.d0, 8.0f, 24.000065f), At(*bentHand.mesh, bentHand.u2, 118.0f, 24.000245f))
+            .Costs(110.0));
+    add(Way("bent wall/round a vertex with floor all round it, into water", *bentRing.mesh,
+            At(*bentRing.mesh, bentRing.d0, 13.0f, 24.003778f), At(*bentRing.mesh, bentRing.u2, 89.0f, 24.00604f))
+            .Costs(76.0 + 40.0, 1));
+
     // a doorway edge-on: from c round r through b into the sliver s, to a place on the wall line and one off it;
     // and back (PA.44)
     {
@@ -6168,10 +6433,16 @@ int Run(Options const& options)
     // ----- the random meshes: the reference's ways are ways, and the meshes hold what the search must cope with
     RandomTally tally;
     if (options.replay >= 0)
+    {
         AskRandom(options, options.replay, tally);
+        AskBent(options, options.replay, tally);
+    }
     else
         for (int index = 0; index < options.meshes; ++index)
+        {
             AskRandom(options, index, tally);
+            AskBent(options, index, tally);
+        }
     Check(tally.faults == 0, "random meshes: " + std::to_string(tally.faults) +
                                  " faults; every mesh is to be built and read, and the judge takes every way of the "
                                  "reference");
@@ -6181,6 +6452,7 @@ int Run(Options const& options)
               "random meshes: several tiles, doorways over part of an edge and ending inside one, straight vertices");
         Check(tally.wet && tally.leftOut && tally.floors && tally.flat && tally.connections,
               "random meshes: water, polygons left out, two floors, polygons without area, connections");
+        Check(tally.bentTurning > tally.bentMeshes / 2, "bent walls: ways that turn on the bent line");
         Check(tally.ways && tally.noWay && tally.badInput,
               "random questions: with a way, without one, and with bad input");
         Check(tally.turning && tally.entering && tally.overBorders && tally.overConnections,
@@ -7655,6 +7927,10 @@ int Run(Options const& options)
                  " straight vertices rounded: "
               << tally.nudgedGreen << " green, " << tally.nudgedRed << " red of "
               << (tally.nudgedGreen + tally.nudgedRed) << "\n";
+    std::cout << "corner-path: the questions on " << tally.bentMeshes
+              << " long walls that are not quite straight: " << tally.bentGreen << " green, " << tally.bentRed
+              << " red of " << (tally.bentGreen + tally.bentRed) << " (the reference's way turns on the bent line on "
+              << tally.bentTurning << ")\n";
     // the moved copies' ratchet: a replayed mesh tells its reds as failures; a run of many meshes may have
     // MOVED_REDS_PER_10K per 10,000 of them, rounded down
     int const movedCeiling = options.replay >= 0 ? 0 : MOVED_REDS_PER_10K * tally.meshes / 10000;
@@ -7689,8 +7965,10 @@ int Run(Options const& options)
               << "region's end is found " << tally.listedHeavyShort << ", a yard or more dearer "
               << tally.listedHeavyDearer << ", other "
               << (tally.listedHeavy - tally.listedHeavyShort - tally.listedHeavyDearer) << ")\n";
-    passed += green + tally.green + tally.nudgedGreen + tally.regionGreen + tally.gridGreen + tally.listedGreen;
-    failed += red + tally.red + (movedOver ? tally.nudgedRed : 0) + tally.regionRed + tally.gridRed + tally.listedRed;
+    passed += green + tally.green + tally.nudgedGreen + tally.bentGreen + tally.regionGreen + tally.gridGreen +
+              tally.listedGreen;
+    failed += red + tally.red + tally.bentRed + (movedOver ? tally.nudgedRed : 0) + tally.regionRed + tally.gridRed +
+              tally.listedRed;
     std::cout << "corner-path: " << passed << " passed, " << failed << " failed\n";
     return failed || harnessFailed ? 1 : 0;
 }
