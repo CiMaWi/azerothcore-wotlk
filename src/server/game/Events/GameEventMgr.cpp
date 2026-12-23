@@ -19,6 +19,7 @@
 #include "BattlegroundMgr.h"
 #include "Chat.h"
 #include "DisableMgr.h"
+#include "EventFloor.h"
 #include "GameObjectAI.h"
 #include "GameTime.h"
 #include "HolidayDateCalculator.h"
@@ -1457,6 +1458,10 @@ void GameEventMgr::GameEventSpawn(int16 eventId)
         return;
     }
 
+    // a positive event's objects stand from here on: the path search leaves out the floor under them
+    if (eventId > 0)
+        Acore::EventFloor::SetRunning(uint32(eventId), true);
+
     for (GuidLowList::iterator itr = GameEventCreatureGuids[internal_event_id].begin(); itr != GameEventCreatureGuids[internal_event_id].end(); ++itr)
     {
         // Add to correct cell
@@ -1529,6 +1534,10 @@ void GameEventMgr::GameEventUnspawn(int16 eventId)
                        internal_event_id, GameEventCreatureGuids.size());
         return;
     }
+
+    // a positive event's objects go: the floor under them is floor again
+    if (eventId > 0)
+        Acore::EventFloor::SetRunning(uint32(eventId), false);
 
     for (GuidLowList::iterator itr = GameEventCreatureGuids[internal_event_id].begin(); itr != GameEventCreatureGuids[internal_event_id].end(); ++itr)
     {

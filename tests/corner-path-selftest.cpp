@@ -25,7 +25,11 @@
 //      a field of real size (3600 cells, open and with pillars and ponds, as one tile and as 64) with a bound on the
 //      nodes the search makes for each question, so that its work cannot grow back unseen.
 //   8. searches of every size in turn on one thread and on four, against the same question on a new thread: the memory
-//      a thread keeps between its searches changes no answer.
+//      a thread keeps between its searches changes no answer;
+//   9. event floor (EventFloor.h, pathing-2 PB36): floor that a running game event closes, as cases by hand and on
+//      random meshes: with no event running every answer is the plain mesh's, with it running the answer is the one
+//      of a mesh without that floor and without the pockets it cuts off, a start or a goal there takes the nearest open
+//      floor beside it, and no trip is refused.
 // Run by the hub's tools/selftests.js (tests/selftests.json), which asks for 10,000 random meshes.
 //
 // Arguments: --seed N (the seed of the random meshes; it is printed), --meshes N (how many), --mesh K (only random
@@ -49,6 +53,7 @@
 #include <map>
 #include <memory>
 #include <queue>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -57,9 +62,11 @@
 
 #include "CornerPath.h"
 #include "DetourAlloc.h"
+#include "DetourCommon.h"
 #include "DetourNavMesh.h"
 #include "DetourNavMeshBuilder.h"
 #include "DetourNavMeshQuery.h"
+#include "EventFloor.h"
 #include "FloorGrid.h"
 #include "MapHeights.h"
 
@@ -4859,8 +4866,372 @@ void CheckLines()
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Event floor (EventFloor.h)
+// ---------------------------------------------------------------------------------------------------------------
+
+struct EventTally
+{
+    int questions = 0;
+    int open = 0;     // with no event running: another answer than the plain mesh's
+    int closed = 0;   // with it running: another answer than the mesh without that floor
+    int places = 0;   // a place on closed floor that is not the nearest open one
+    int moved = 0;    // places asked on closed floor
+    int behind = 0;   // of them, with nearer open floor behind a wall
+    int pockets = 0;  // polygons of floor that the closed floor cuts off
+    int refused = 0;  // ways found with the floor open and refused with it closed, on a mesh without a one-way link
+    int found = 0;    // ways found while floor was closed
+    int dearer = 0;   // of them, longer than with the floor open
+    int noWay = 0;    // ways the closed floor took
+    std::vector<std::string> reds;
+};
+
+dtQueryFilter const& EventFlags()
+{
+    static dtQueryFilter const flags = MakeFilter(GROUND | WATER | Acore::EventFloor::FLAG, MAGMA | SLIME | STEEP);
+    return flags;
+}
+
+// The distance of the open floor beside the closed ground that `at` lies on, by looking at every polygon: of the
+// nearest that meets that ground within `reach` of the point, and below 0 when none does.
+double NearestOpenDistance(BuiltMesh const& mesh, dtNavMeshQuery const& query, std::vector<dtPolyRef> const& closed,
+                           dtPolyRef at, float const* point, double reach = 1e9)
+{
+    auto const distance = [&query, point](dtPolyRef ref)
+    {
+        float on[3];
+        return dtStatusFailed(query.closestPointOnPoly(ref, point, on, nullptr)) ? 1e9 : double(dtVdist(on, point));
+    };
+    auto const isClosed = [&closed](dtPolyRef ref)
+    { return std::find(closed.begin(), closed.end(), ref) != closed.end(); };
+    std::vector<dtPolyRef> patch = {at};
+    double best = -1.0;
+    for (std::size_t i = 0; i < patch.size(); ++i)
+        for (dtPolyRef ref : mesh.polys)
+        {
+            if (!Linked(mesh, patch[i], ref))
+                continue;
+            double const off = distance(ref);
+            if (off > reach)
+                continue;
+            if (isClosed(ref))
+            {
+                if (std::find(patch.begin(), patch.end(), ref) == patch.end())
+                    patch.push_back(ref);
+                continue;
+            }
+            dtMeshTile const* tile = nullptr;
+            dtPoly const* poly = PolyOf(*mesh.nav, ref, &tile);
+            if (!EventFlags().passFilter(ref, tile, poly))
+                continue;
+            best = best < 0.0 ? off : std::min(best, off);
+        }
+    return best;
+}
+
+// One random mesh: some of its ground becomes event floor of event 7 or 8, and 7 runs.
+void AskEventFloor(std::uint64_t seed, int index, EventTally& tally)
+{
+    namespace EF = Acore::EventFloor;
+
+    RandomMesh const made = MakeRandom(seed, false);
+    if (!made.mesh)
+        return;
+    BuiltMesh const& mesh = *made.mesh;
+    Query const query = QueryOf(mesh);
+    Rng rng(seed ^ 0x2545f4914f6cdd1dull);
+    std::vector<dtPolyRef> floor;
+    for (dtPolyRef ref : mesh.polys)
+        if (Passes(mesh, FilterKind::BOTS, ref))
+            floor.push_back(ref);
+    if (floor.empty() || !query)
+        return;
+
+    struct Question
+    {
+        Place start, goal;
+        Answer plain;
+    };
+    Rims const rims = BuildRims(*mesh.nav);
+    auto const ask = [&](dtQueryFilter const& filter, Place const& start, Place const& goal, Pieces const* pieces)
+    {
+        Settings settings;
+        settings.filter = &filter;
+        settings.waterFlags = WATER;
+        settings.maxNodes = 2000000;
+        return FindPath(*mesh.nav, settings, start, goal, pieces, &rims);
+    };
+    Pieces const plainPieces = BuildPieces(*mesh.nav, FilterOf(FilterKind::BOTS));
+    std::vector<Question> questions(4);
+    for (Question& q : questions)
+    {
+        q.start = RandomPlace(rng, mesh, floor[rng.Below(Size(floor))]);
+        q.goal = RandomPlace(rng, mesh, floor[rng.Below(Size(floor))]);
+        q.plain = ask(FilterOf(FilterKind::BOTS), q.start, q.goal, &plainPieces);
+    }
+
+    EF::Table table(EventFlags());
+    EF::EventSet seven;
+    seven.Set(7);
+    std::vector<dtPolyRef> closed;
+    for (dtPolyRef ref : floor)
+    {
+        if (Wet(mesh, ref) || !rng.Chance(30))
+            continue;
+        mesh.nav->setPolyFlags(ref, EF::FLAG);
+        EF::EventSet events;
+        int const roll = rng.Below(4);
+        if (roll != 1)
+            events.Set(7);
+        if (roll == 1 || roll == 2)
+            events.Set(8);
+        Check(table.Add(*mesh.nav, ref, events), "event floor: a polygon of the kind is taken");
+        if (roll != 1)
+            closed.push_back(ref);
+    }
+    EF::Filter const quiet(EventFlags(), &table, EF::EventSet());
+    EF::Filter const running(EventFlags(), &table, seven);
+    // the pockets are closed too
+    for (std::vector<dtPolyRef> const* list : {&mesh.polys, &mesh.cons})
+        for (dtPolyRef ref : *list)
+            if (running.Closes(*mesh.nav, ref) && std::find(closed.begin(), closed.end(), ref) == closed.end())
+            {
+                closed.push_back(ref);
+                ++tally.pockets;
+            }
+    std::vector<unsigned short> flagsOf;
+    for (dtPolyRef ref : closed)
+        flagsOf.push_back(PolyOf(*mesh.nav, ref)->flags);
+    // Where every link leads both ways, no trip is refused: what the closed ground parts, all but one is pocket
+    bool bothWays = mesh.cons.empty();
+    for (dtPolyRef one : mesh.polys)
+        for (dtPolyRef other : mesh.polys)
+            bothWays = bothWays && Linked(mesh, one, other) == Linked(mesh, other, one);
+    // the pieces as the server builds them: the event floor open
+    Pieces const pieces = BuildPieces(*mesh.nav, EventFlags());
+    for (std::size_t i = 0; i < questions.size(); ++i)
+    {
+        Question const& q = questions[i];
+        std::string const label = "event floor, mesh " + std::to_string(index) + ", question " + std::to_string(i);
+        ++tally.questions;
+        std::string const differs = Difference(q.plain, ask(quiet, q.start, q.goal, &pieces));
+        if (!differs.empty())
+        {
+            ++tally.open;
+            tally.reds.push_back(label + ", no event: " + differs);
+        }
+
+        Place ends[2] = {q.start, q.goal};
+        bool placed = true;
+        for (Place& place : ends)
+        {
+            bool const under = std::find(closed.begin(), closed.end(), place.ref) != closed.end();
+            tally.moved += under ? 1 : 0;
+            float const asked[3] = {place.pos[0], place.pos[1], place.pos[2]};
+            dtPolyRef const was = place.ref;
+            bool const out = running.LeaveClosed(*mesh.nav, *query, asked, place.ref, place.pos);
+            double const want = under ? NearestOpenDistance(mesh, *query, closed, was, asked) : 0.0;
+            double const got = dtVdist(asked, place.pos);
+            // The nearest of all may lie behind a wall, where only farther closed ground leads to it. What the closed
+            // ground within less than the answer's distance meets is never nearer than the answer.
+            double const inside =
+                under && out ? NearestOpenDistance(mesh, *query, closed, was, asked, got - 0.001) : -1.0;
+            tally.behind += out && got > want + 0.001 ? 1 : 0;
+            bool const right = got >= want - 0.001 && inside < 0.0 && !running.Closes(*mesh.nav, place.ref) &&
+                               (under || place.ref == was);
+            if (out != (want >= 0.0) || (out && !right))
+            {
+                ++tally.places;
+                tally.reds.push_back(label + ": a place " + Num(got) + " yd off, the nearest open floor is " +
+                                     Num(want) + " yd off");
+            }
+            placed = placed && out;
+        }
+        if (!placed)
+            continue;
+        Answer const round = ask(running, ends[0], ends[1], &pieces);
+        for (dtPolyRef ref : closed)
+            mesh.nav->setPolyFlags(ref, 0);
+        Answer const painted = ask(EventFlags(), ends[0], ends[1], nullptr);
+        for (std::size_t k = 0; k < closed.size(); ++k)
+            mesh.nav->setPolyFlags(closed[k], flagsOf[k]);
+        bool crosses = false;
+        for (dtPolyRef ref : round.polys)
+            crosses = crosses || running.Closes(*mesh.nav, ref);
+        if (crosses || round.status != painted.status || std::fabs(round.cost - painted.cost) > 0.01)
+        {
+            ++tally.closed;
+            tally.reds.push_back(label + ", event running: " + Name(round.status) + " " + Num(round.cost) +
+                                 (crosses ? ", over closed floor" : "") + ", without that floor " +
+                                 Name(painted.status) + " " + Num(painted.cost));
+        }
+        if (bothWays && q.plain.status == Status::FOUND && round.status != Status::FOUND)
+        {
+            ++tally.refused;
+            tally.reds.push_back(label + ": a trip is refused: " + Name(round.status));
+        }
+        tally.found += round.status == Status::FOUND ? 1 : 0;
+        tally.noWay += round.status != Status::FOUND && q.plain.status == Status::FOUND ? 1 : 0;
+        tally.dearer += round.status == Status::FOUND && q.plain.status == Status::FOUND &&
+                                round.cost > q.plain.cost + 0.01
+                            ? 1
+                            : 0;
+    }
+}
+
+// By hand on the pond's field (two dry ways round it; from (10, 22) to (50, 22) the north side is 45.61 yd, the south
+// side 51.24): an object of event 3 on the north side, 20 x 10 yd in two polygons.
+void CheckEventCases()
+{
+    namespace EF = Acore::EventFloor;
+
+    PondMesh const pond = MakePond();
+    BuiltMesh const& field = *pond.mesh;
+    Query const query = QueryOf(field);
+    auto const cell = [&](int c, int r) { return pond.cell[static_cast<std::size_t>(c)][static_cast<std::size_t>(r)]; };
+    auto const ref = [&](int c, int r) { return field.polys[static_cast<std::size_t>(cell(c, r))]; };
+    Place const west = At(field, cell(0, 1), 10, 22);
+    Place const east = At(field, cell(3, 1), 50, 22);
+    double const north = 2.0 * std::hypot(10.0, 8.0) + 20.0;
+    double const south = 2.0 * std::hypot(10.0, 12.0) + 20.0;
+
+    EF::Table table(EventFlags());
+    EF::EventSet three;
+    three.Set(3);
+    EF::EventSet both = three;
+    both.Set(200);
+    Check(!table.Add(*field.nav, ref(1, 2), three) && !table.PolygonCount(), "event floor: plain ground is not taken");
+    field.nav->setPolyFlags(ref(1, 2), EF::FLAG);
+    field.nav->setPolyFlags(ref(2, 2), EF::FLAG);
+    Check(table.Add(*field.nav, ref(1, 2), three) && table.Add(*field.nav, ref(2, 2), both) &&
+              table.PolygonCount() == 2,
+          "event floor: two polygons are taken");
+    Pieces const pieces = BuildPieces(*field.nav, EventFlags());
+    auto const way = [&](std::string const& name, dtQueryFilter const& filter, Place const& from, Place const& to,
+                         double cost)
+    {
+        Settings settings;
+        settings.filter = &filter;
+        settings.waterFlags = WATER;
+        for (Pieces const* handed : {static_cast<Pieces const*>(nullptr), &pieces})
+        {
+            Answer const a = FindPath(*field.nav, settings, from, to, handed);
+            Check(a.status == Status::FOUND && std::fabs(a.cost - cost) <= 0.01,
+                  "event floor/" + name + ": " + Name(a.status) + " " + Num(a.cost) + ", wants " + Num(cost));
+        }
+    };
+
+    // the running events are the world's own state: set and cleared as GameEventMgr does
+    way("no event runs", EF::Filter(EventFlags(), &table), west, east, north);
+    EF::SetRunning(4, true);
+    way("another event runs", EF::Filter(EventFlags(), &table), west, east, north);
+    EF::SetRunning(3, true);
+    EF::Filter const closed(EventFlags(), &table);
+    way("the event runs", closed, west, east, south);
+    way("a mesh without a table", EF::Filter(EventFlags(), nullptr), west, east, north);
+    EF::SetRunning(3, false);
+    way("a search made while it ran keeps its world", closed, west, east, south);
+    way("the event has ended", EF::Filter(EventFlags(), &table), west, east, north);
+    EF::SetRunning(200, true);
+    EF::Filter const half(EventFlags(), &table);
+    Check(half.Closes(*field.nav, ref(2, 2)) && !half.Closes(*field.nav, ref(1, 2)),
+          "event floor/one of a polygon's two events closes it, and no other polygon");
+    EF::SetRunning(200, false);
+    EF::SetRunning(4, false);
+    EF::SetRunning(EF::MAX_EVENTS, true);
+    Check(EF::Running() == EF::EventSet(), "event floor/no event is left running");
+
+    // start and goal under the object: the open floor beside it, west and east
+    Place start = At(field, cell(1, 2), 25, 38);
+    Place goal = At(field, cell(2, 2), 35, 38);
+    float const startAt[3] = {start.pos[0], start.pos[1], start.pos[2]};
+    float const goalAt[3] = {goal.pos[0], goal.pos[1], goal.pos[2]};
+    Check(closed.LeaveClosed(*field.nav, *query, startAt, start.ref, start.pos) && start.ref == ref(0, 2) &&
+              Dist(field.MapOf(start.pos), {20.0, 38.0}) <= 0.001,
+          "event floor/a start under the object leaves it to the west");
+    Check(closed.LeaveClosed(*field.nav, *query, goalAt, goal.ref, goal.pos) && goal.ref == ref(3, 2) &&
+              Dist(field.MapOf(goal.pos), {40.0, 38.0}) <= 0.001,
+          "event floor/a goal under the object is the floor east of it");
+    way("from under the object to under it", closed, start, goal, 2.0 * std::hypot(0.0, 28.0) + 20.0);
+    Place same = west;
+    Check(closed.LeaveClosed(*field.nav, *query, west.pos, same.ref, same.pos) && same.ref == west.ref &&
+              Dist(field.MapOf(same.pos), {10.0, 22.0}) <= 0.0,
+          "event floor/a place on open floor stays");
+
+    // a pocket: the event closes all round the north-west corner, which then is ground under the object
+    {
+        PondMesh const ring = MakePond();
+        EF::Table cut(EventFlags());
+        auto const at = [&ring](int c, int r)
+        {
+            return ring.mesh->polys[static_cast<std::size_t>(
+                ring.cell[static_cast<std::size_t>(c)][static_cast<std::size_t>(r)])];
+        };
+        for (dtPolyRef poly : {at(0, 1), at(1, 2)})
+        {
+            ring.mesh->nav->setPolyFlags(poly, EF::FLAG);
+            cut.Add(*ring.mesh->nav, poly, three);
+        }
+        EF::Filter const parted(EventFlags(), &cut, three);
+        Check(parted.Closes(*ring.mesh->nav, at(0, 2)) && !parted.Closes(*ring.mesh->nav, at(2, 2)) &&
+                  !parted.Closes(*ring.mesh->nav, at(0, 0)) && !parted.Closes(*ring.mesh->nav, at(1, 1)),
+              "event floor/the corner the object cuts off is closed, the larger floor is not");
+        Check(!EF::Filter(EventFlags(), &cut, EF::EventSet()).Closing(), "event floor/no pocket without the event");
+    }
+
+    // closed ground that no floor meets
+    WallMesh const wall = MakeWall();
+    EF::Table all(EventFlags());
+    for (dtPolyRef poly : wall.mesh->polys)
+    {
+        wall.mesh->nav->setPolyFlags(poly, EF::FLAG);
+        all.Add(*wall.mesh->nav, poly, three);
+    }
+    Query const wallQuery = QueryOf(*wall.mesh);
+    Place shut = At(*wall.mesh, wall.wl, 5, 5);
+    float const shutAt[3] = {shut.pos[0], shut.pos[1], shut.pos[2]};
+    Check(!EF::Filter(EventFlags(), &all, three).LeaveClosed(*wall.mesh->nav, *wallQuery, shutAt, shut.ref, shut.pos) &&
+              !shut.ref,
+          "event floor/closed ground without floor beside it has no place");
+
+    // files that do not fit the mesh leave no table
+    for (char const* text : {"", "events 2 0 x 0 0", "events 1 1 x 0 0", "events 1 0 x 0 3",
+                             "events 1 0 x 1 1\ntile 0000 9 1\n1 3"})
+    {
+        std::istringstream in(text);
+        std::string fault;
+        EF::Table table2 = table;
+        Check(!table2.Load(in, *field.nav, 0, fault) && !fault.empty() && !table2.PolygonCount(),
+              std::string("event floor/refused: ") + text);
+    }
+}
+
+void CheckEventFloor(Options const& options)
+{
+    CheckEventCases();
+    if (options.replay >= 0)
+        return;
+    EventTally tally;
+    int const meshes = std::min(options.meshes, 4000);
+    for (int i = 0; i < meshes; ++i)
+        AskEventFloor(options.seed * 0x9e3779b97f4a7c15ull + static_cast<std::uint64_t>(i), i, tally);
+    std::cout << "corner-path: event floor: " << tally.questions << " questions on " << meshes
+              << " random meshes: with no event another answer than the plain mesh's " << tally.open
+              << ", with it another than without that floor " << tally.closed << "; places on closed floor "
+              << tally.moved << " (nearer floor behind a wall " << tally.behind << "), not the nearest open floor "
+              << tally.places << "; polygons in pockets " << tally.pockets << ", trips refused " << tally.refused
+              << " (while closed: ways "
+              << tally.found << ", of them longer " << tally.dearer << ", taken away " << tally.noWay << ")\n";
+    for (std::size_t i = 0; i < tally.reds.size() && i < 10; ++i)
+        std::cout << "red: " << tally.reds[i] << "\n";
+    Check(tally.reds.empty(), "event floor: " + std::to_string(tally.reds.size()) + " random questions are red");
+    Check(meshes < 1000 || (tally.moved && tally.found && tally.dearer && tally.noWay),
+          "event floor: the random questions meet no closed floor, no longer way or no way taken");
+}
+
 int Run(Options const& options)
 {
+    CheckEventFloor(options);
     WallMesh const wall = MakeWall();
     PondMesh const pond = MakePond();
     RiverMesh const river = MakeRiver();

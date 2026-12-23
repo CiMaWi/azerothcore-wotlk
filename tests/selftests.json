@@ -8,6 +8,7 @@
       ],
       "sources": [
         "src/common/Navigation/CornerPath.cpp",
+        "src/common/Navigation/EventFloor.cpp",
         "src/common/Navigation/FloorGrid.cpp",
         "deps/recastnavigation/Detour/Source/DetourAlloc.cpp",
         "deps/recastnavigation/Detour/Source/DetourAssert.cpp",

@@ -25,6 +25,7 @@
 #include <bitset>
 #include <cctype>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <system_error>
 #include <unordered_map>
@@ -220,11 +221,20 @@ namespace MMAP
         return false;
     }
 
+    static dtQueryFilter CornerFloorFilter()
+    {
+        dtQueryFilter filter;
+        filter.setIncludeFlags(CORNER_FLOOR_INCLUDE);
+        filter.setExcludeFlags(CORNER_FLOOR_EXCLUDE);
+        return filter;
+    }
+
     MeshTables::MeshTables(dtNavMesh const& mesh, uint32 mapId)
         : mapId(mapId),
           rims(Acore::CornerPath::BuildRims(mesh)),
           floors(mesh, NAV_KINDS),
-          cornerFloor(floors.Of(CORNER_FLOOR_INCLUDE))
+          cornerFloor(floors.Of(CORNER_FLOOR_INCLUDE)),
+          events(CornerFloorFilter())
     {
     }
 
@@ -272,6 +282,18 @@ namespace MMAP
         tables->tileCount = tileCount;
         if (!tileCount)
             return tables;
+
+        std::ifstream events(
+            Acore::StringFormat(EVENTS_FILE_NAME_FORMAT, sConfigMgr->GetOption<std::string>("DataDir", "."), mapId));
+        std::string fault;
+        if (!events)
+            LOG_DEBUG("maps", "MMAP: map {:03} has no event floor", mapId);
+        else if (tables->events.Load(events, *navMesh, mapId, fault))
+            LOG_INFO("maps", "MMAP: map {:03}: game events close {} floor polygons", mapId,
+                     tables->events.PolygonCount());
+        else
+            LOG_ERROR("maps", "MMAP: map {:03}: its events file is refused, ways lead through event objects: {}", mapId,
+                      fault);
 
         LOG_INFO("maps",
                  "MMAP: map {:03} holds all its {} tiles ({} ms); corner tables over {} floor polygons, {} KiB "
