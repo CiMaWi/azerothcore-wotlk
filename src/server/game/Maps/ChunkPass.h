@@ -204,9 +204,9 @@ public:
     // MC32, the Detour queries inside a phase (ReachCounter::PhaseOpen): MMapData's two accessors hand out the calling
     // thread's own query on the mesh (a vessel's mesh included), made at the thread's first request for that mesh
     // (count_chunk_nav_query_made) and freed when the thread ends; the entry holds the mesh, so it outlives the query.
-    // The map's own queries serve the head, the tail and the maps updated whole. Null under the navshared seed: the
-    // accessor then hands out the map's own, counted (NoteSharedNavQuery, count_chunk_phase_shared_nav_query,
-    // expected 0 in play)
+    // The map's own queries serve the head, the tail and the maps updated whole. Null when there is no mesh or
+    // no query could be made: the accessor then hands out the map's own, counted (NoteSharedNavQuery,
+    // count_chunk_phase_shared_nav_query, expected 0)
     static dtNavMeshQuery const* ThreadNavQuery(std::shared_ptr<dtNavMesh> const& mesh);
     static dtNavMeshQuery const* ThreadNavQuery(std::shared_ptr<dtNavMesh const> const& mesh);
     static void NoteSharedNavQuery();
@@ -251,8 +251,6 @@ public:
     // and written at once, or for a player out of the task in the map's serial step (still on map)
     static void FailIncompleteQuest(Map& map, Player& player, uint32 questId);
     static std::array<uint32, 2> FarOfferTotals();
-    // The farlink seed's write, defined in Map.cpp beside the checked AddToGrid it calls
-    static void LinkSeedFar(Map& map, Creature* creature, int cellX, int cellY);
     // MC12g, the tail's start: the models the tasks released are freed (no task runs, so no ray holds one)
     void FreeDeferredModels(Map& map);
     // MC15a, GameObject::UpdateModelPosition inside one of this map's tasks while other threads run its tasks: true,
@@ -303,24 +301,6 @@ public:
     };
 
     static void NoteSerialWrite(Map const& map, SerialWrite write);
-
-    // ".debug chunks seed", test only. ArmSeed (console): "gridload" with a grid as Cell::GridX/GridY, "script",
-    // "pool", "spawn" or "bones" on a map; false for a wrong kind or grid. The map's next chunk-order pass takes it
-    // (TakeSeed, at the assign), its first task performs it (PlantSeed; the script, a gossip close, needs a task with
-    // a bot player as its source; pool steps the first spawned pool member on the map; spawn summons a creature one
-    // cell beyond the task's widened area; bones registers a corpse of a made-up owner at the task's first subject
-    // and turns it into bones, MC12b; store summons a creature as spawn does and looks it up at once, in the store and,
-    // from the phase's next task of another slot, by guid, MC12d; model replaces the collision model of the first
-    // game object with one in a task's slice, whose old model the tail frees, MC12g), and after L4 ReportSeed stores
-    // and logs in which phase it was queued and whether the tail applied it. MC32: navquery asks the accessor twice in
-    // a task (one pointer, the thread's, not the map's own read in the head); navshared calculates a path, built in
-    // the head with the map's own query, in its source's task while the accessor hands out the map's own, then asks
-    // the accessor once: each ask is counted shared, so a path object that kept its query would count none
-    static bool ArmSeed(std::string const& kind, uint32 mapId, uint32 gridX, uint32 gridY);
-    static std::string SeedResult();
-    void TakeSeed(Map& map);
-    void PlantSeed(Map& map, Slice const& slice);
-    void ReportSeed(Map& map);
 
     // P-d: the move lists' entries whose old and new cell lie in the chunk's widened area are relinked; the others
     // go to the tail with their move state unchanged, so one reset or moved again later is still the tail's
@@ -551,73 +531,6 @@ private:
         bool operator==(PoolStep const&) const = default;
     };
 
-    enum class SeedKind : uint8
-    {
-        None,
-        GridLoad,
-        Script,
-        Pool,
-        Spawn,
-        Bones,
-        Store,
-        Model,
-        FarLink,
-        FarSearch,
-        NavQuery,
-        NavShared,
-        Lookup,
-        Farsight
-    };
-
-    // An armed ".debug chunks seed"; phase -1 until a task performs it
-    struct Seed
-    {
-        SeedKind kind = SeedKind::None;
-        uint32 mapId = 0;
-        uint16 gridX = 0;
-        uint16 gridY = 0;
-        int phase = -1;
-        ChunkGrid::Chunk chunk{};
-        bool loadedBefore = false;  // gridload: the grid was loaded when the task asked for it
-        bool queued = false;        // still pending right after the task's call
-        PoolStep pool{};            // pool: the member stepped (id 0: none spawned on the map)
-        uint32 poolId = 0;
-        bool applied = false;  // pool: the tail ran its step
-        ObjectGuid spawn;      // spawn: the summoned creature
-        int cellX = 0;         // spawn: its search cell
-        int cellY = 0;
-        bool foundBefore = false;    // spawn: a grid search found it right after the summon
-        ObjectGuid corpseOwner;      // bones: the corpse's made-up owner
-        uint8 slot = 0;              // store: the slot of the task that summoned
-        bool foundByTask = false;    // store: Map::GetCreature found it right after the summon
-        bool inStoreBefore = false;  // store: the store itself held it right after the summon
-        bool nextProbed = false;     // store: a later task of the phase in another slot looked it up
-        bool foundByNext = false;    // store: ... and found it
-        bool modelTaken = false;     // model: a task took the seed (set under the map's list lock)
-        uint32 modelEntry = 0;       // model: the game object's entry
-        GameObjectModel const* oldModel = nullptr;  // model: the replaced model, compared only, never read
-        bool modelFreed = false;                    // model: FreeDeferredModels freed it
-        uint32 farCounted = 0;                      // farlink, farsearch: the counter's rise in the call
-        dtNavMeshQuery const* mapQuery = nullptr;   // navquery, navshared: the map's own, read in the head (compared)
-        bool sameQuery = false;                     // navquery: the two asks gave one pointer
-        bool threadQuery = false;                   // navquery: ... and not the map's own
-        uint32 navMade = 0;                         // navquery: queries made by the two asks
-        std::size_t threadMeshes = 0;               // navquery: meshes the thread holds a query on
-        Player const* pathSource = nullptr;         // navshared: the path's source, chosen in the head (compared only)
-        bool pathRan = false;                       // navshared: the path was calculated
-        uint32 sharedByPath = 0;                    // navshared: the shared count's rise in the calculation
-        uint32 sharedByAsk = 0;                     // navshared: ... in the one ask
-        ObjectGuid nearSpawn;                       // lookup: the creature summoned beside the task's subject
-        bool nearFound = false;                     // lookup: the task's subject found it by guid
-        bool farFound = false;                      // lookup: ... the spawn seed's creature, beyond its reach
-        bool farWhole = false;                      // lookup: ... that one while a sign-off held the lookups whole
-        uint32 lookupCuts = 0;                      // lookup: the cut count's rise in the task's three asks
-        uint32 cleanupFar = 0;                      // lookup: the sign-off count's rise
-        bool tailFound = false;                     // lookup: the tail found the far one, its subject the near one
-        bool tailProbed = false;                    // lookup: the tail asked; the next head reports
-        uint8 farsightWaits = 0;                    // farsight: the tails that found the object not yet assigned
-    };
-
     static std::size_t IndexOf(ChunkGrid::Chunk chunk)
     {
         return static_cast<std::size_t>(chunk.row * Grid::MaxChunksPerAxis + chunk.column);
@@ -643,33 +556,9 @@ private:
     void SlotBarrier(Map& map);
     bool RefreshesInTask(Map const& map, Unit const& unit, ChunkGrid::Chunk chunk) const;
     static bool GridsLoadedAround(Map const& map, WorldObject const& player);
-    static bool HoldsSeedScript(Map const& map);
     bool HasPoolStep(PoolStep step) const;
     // QueueWork's append; the caller holds the map's list lock
     void AppendWork(std::function<void()> work);
-    void NotePoolStepApplied(PoolStep step);
-    bool PlantPoolStep(Map& map);
-    bool PlantSpawn(Map& map, ChunkGrid::Chunk chunk, Slice const& slice);
-    std::string SpawnSeedResult(Map& map) const;
-    bool PlantBones(Map& map, Slice const& slice);
-    std::string BonesSeedResult(Map& map) const;
-    void ProbeStoreSeed(Map& map);
-    std::string StoreSeedResult(Map& map) const;
-    bool PlantModel(Map& map, Slice const& slice);
-    std::string ModelSeedResult() const;
-    bool PlantFarLink(Map& map, ChunkGrid::Chunk chunk, Slice const& slice);
-    bool PlantFarSearch(Map& map, ChunkGrid::Chunk chunk, Slice const& slice);
-    std::string FarSeedResult(Map& map) const;
-    bool PlantNavQuery(Map& map, Slice const& slice);
-    std::string NavQuerySeedResult() const;
-    bool PlantLookup(Map& map, ChunkGrid::Chunk chunk, Slice const& slice);
-    // The lookup seed's asks outside a task, its subject the near creature: whether the far one is found
-    bool LookupSeedFinds(Map& map) const;
-    // The next head's ask; then the result is stored, both creatures unsummoned and the seed ended
-    void LookupSeedHead(Map& map);
-    // MC21: a far-sight object beside the slice's first player; its result once a head assigned it
-    bool PlantFarsight(Map& map, Slice const& slice);
-    std::string FarsightSeedResult(Map& map);
 
     std::vector<Slice> _slices;
     std::vector<WorldObject*> _serial;
@@ -687,7 +576,6 @@ private:
     std::vector<std::function<void()>> _work;
     std::vector<WorldObject const*> _spawns;
     std::vector<PoolStep> _poolSteps;
-    Seed _seed;
     // MC12d: slot 0's object store table while a pass has more than one slot (StoreTableOn)
     MapStoredObjectTypesContainer _slotZeroStore;
     // Task times (MC.24), one entry per chunk: this pass's and the previous pass's; the mean of the previous pass

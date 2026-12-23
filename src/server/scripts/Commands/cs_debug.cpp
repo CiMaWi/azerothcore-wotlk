@@ -135,7 +135,7 @@ struct ZoneSummonRecord
 std::mutex zoneSummonLock;
 std::unordered_map<std::uint64_t, ZoneSummonRecord> zoneSummons;
 
-// MC23, zonesummon's creatures: an invisible trigger (the chunk seeds' creature), no script of its own
+// MC23, zonesummon's creatures: an invisible trigger, no script of its own
 constexpr uint32 ZoneSummonEntry = 12999;
 constexpr uint32 ZoneSummonCount = 2;
 
@@ -432,8 +432,7 @@ public:
             { "zonesummon",     HandleDebugReachZoneSummonCommand,     rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "farkill",        HandleDebugReachFarKillCommand,        rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "rewardcheck",    HandleDebugReachRewardCheckCommand,    rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
-            { "viewpoint",      HandleDebugReachViewpointCommand,      rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
-            { "seedcheck",      HandleDebugReachSeedCheckCommand,      rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes}
+            { "viewpoint",      HandleDebugReachViewpointCommand,      rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes}
         };
         static ChatCommandTable debugChunksTaskLogCommandTable =
         {
@@ -446,7 +445,6 @@ public:
             { "tasks",          HandleDebugChunksTasksCommand,         rbac::RBAC_PERM_COMMAND_DEBUG_INFO,     Console::Yes},
             { "handover",       HandleDebugChunksHandoverCommand,      rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "slots",          HandleDebugChunksSlotsCommand,         rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
-            { "seed",           HandleDebugChunksSeedCommand,          rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "tasklog",        debugChunksTaskLogCommandTable }
         };
         static ChatCommandTable debugCommandTable =
@@ -1685,44 +1683,6 @@ public:
         return true;
     }
 
-    // Test only (MC10a, MC10b): "gridload <map> <gridX> <gridY>" (the grid as .gps prints it), "script <map>", "pool
-    // <map>" or "spawn <map>" arms one action that the first task of the map's next chunk-order pass performs: it asks
-    // for the grid, starts an immediate script, steps a pool or summons a creature beyond its widened area, which must
-    // wait for the tail. Without arguments the last result, e.g. "gridload map 0 grid 30,40: queued in phase 1, applied
-    // in the tail (task 3,2; grid loaded)"; until a pass reports, "armed ...". "store <map>" (MC12d) summons as spawn
-    // does and reports whether the summoning task found it by guid, whether the store held it before the barrier and
-    // after, and whether the phase's next task of another slot found it. "model <map>" (MC12g) replaces a game
-    // object's collision model in a task and reports whether the tail freed the old one. "farlink <map>" (MC12h) links
-    // a creature into a cell outside the task's widened area, "farsearch <map>" runs a grid search centred there; the
-    // reach counter counts each once (count_chunk_cell_write_outside, count_chunk_search_outside). "navquery <map>"
-    // (MC32) asks the nav query accessor twice in a task: one pointer, the thread's own, not the map's; "navshared
-    // <map>" calculates a path made in the head while the accessor hands out the map's own query, which counts each
-    // ask (count_chunk_phase_shared_nav_query): the path's re-take, then one ask. "farsight <map>" (MC21) puts a
-    // far-sight object beside a task's first player and reports whether a later head listed it in the serial slice
-    static bool HandleDebugChunksSeedCommand(ChatHandler* handler, Optional<std::string> kind, Optional<uint32> mapId,
-                                             Optional<uint32> gridX, Optional<uint32> gridY)
-    {
-        if (!kind)
-        {
-            handler->PSendSysMessage("chunks seed: {}", ChunkPass::SeedResult());
-            return true;
-        }
-
-        bool const gridLoad = *kind == "gridload";
-        if (!mapId || (gridLoad && (!gridX || !gridY)) ||
-            !ChunkPass::ArmSeed(*kind, *mapId, gridX.value_or(0), gridY.value_or(0)))
-        {
-            handler->SendSysMessage(
-                "chunks seed: gridload <map> <gridX> <gridY> | script <map> | pool <map> | spawn <map> | "
-                "bones <map> | store <map> | model <map> | farlink <map> | farsearch <map> | navquery <map> | "
-                "navshared <map> | lookup <map> | farsight <map> | listlock <map>");
-            return false;
-        }
-
-        handler->PSendSysMessage("chunks seed: {}", ChunkPass::SeedResult());
-        return true;
-    }
-
     // The far lookups counted under MapUpdate.ReachCounter, ranked by count; the whole table goes to the logs folder
     static bool HandleDebugReachCallersCommand(ChatHandler* handler)
     {
@@ -1748,7 +1708,7 @@ public:
     // instead: CombatManager refuses a fight across the reach (count_chunk_far_fight +1)
     static bool HandleDebugReachSeedLinkCommand(ChatHandler* handler, uint32 mapId, Optional<std::string> mode)
     {
-        // The chunk seeds' trigger creature (ChunkPass.cpp SeedCreature)
+        // A World Invisible Trigger
         static constexpr uint32 Trigger = 12999;
         static constexpr int Cells = 12;
         static constexpr uint32 Lasts = 10 * MINUTE * IN_MILLISECONDS;
@@ -3006,23 +2966,6 @@ public:
         return true;
     }
 
-    // MC21, a seed's last result as a check: ok when it is the kind's ("<kind> map ..: ok, ..") and passed. Reply
-    // "FIXTURE check <name>: ok|gap, <result>"
-    static bool HandleDebugReachSeedCheckCommand(ChatHandler* handler, PlayerIdentifier id, std::string kind)
-    {
-        Player* const player = id.GetConnectedPlayer();
-        if (!player)
-        {
-            handler->SendErrorMessage("reach seedcheck: an online player, then a seed kind");
-            return false;
-        }
-
-        std::string const result = ChunkPass::SeedResult();
-        bool const ok = result.starts_with(kind + " map ") && result.find(": ok, ") != std::string::npos;
-        handler->PSendSysMessage("FIXTURE check {}: {}, {}", player->GetName(), ok ? "ok" : "gap", result);
-        return true;
-    }
-
     static bool HandleDebugReachLookupsCommand(ChatHandler* handler, PlayerIdentifier id, Optional<std::string> mode)
     {
         Player* player = id.GetConnectedPlayer();
@@ -3045,7 +2988,7 @@ public:
     }
 
     // MC16, a test's despawn of a creature that owns a game object beyond its reach: a creature of the entry (default
-    // the chunk seeds' 12999), summoned 3 yd beside the player for 60 s, summons here (the world thread) a scriptless
+    // the invisible trigger 12999), summoned 3 yd beside the player for 60 s, summons here (the world thread) a scriptless
     // spell focus (ObjectOwnEntry) 650 yd away, its own (Unit::AddGameObject); an event in the creature's own queue,
     // run by Creature::Update in its task, despawns it, and its sign-off deletes the far object it owns by guid
     // (Unit::RemoveAllGameObjects) under the removal guard (count_chunk_cleanup_far +1 in a task). Its own creature,
