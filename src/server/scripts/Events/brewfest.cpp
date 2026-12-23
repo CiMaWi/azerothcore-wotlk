@@ -24,7 +24,6 @@
 #include "GameTime.h"
 #include "GridNotifiers.h"
 #include "GridNotifiersImpl.h"
-#include "Group.h"
 #include "LFGMgr.h"
 #include "PassiveAI.h"
 #include "ScriptedCreature.h"
@@ -1500,8 +1499,7 @@ struct npc_coren_direbrew : public ScriptedAI
             return true;
         }
 
-        Group const* group = player->GetGroup();
-        return group && sLFGMgr->GetDungeon(group->GetGUID()) == lfg::LFG_DUNGEON_COREN_DIREBREW;
+        return sLFGMgr->CanMeetSeasonalBoss(player, lfg::LFG_DUNGEON_COREN_DIREBREW);
     }
 
     void Reset() override
@@ -1590,17 +1588,7 @@ struct npc_coren_direbrew : public ScriptedAI
         _events.Reset();
         _summons.DespawnAll();
 
-        Map::PlayerList const& players = me->GetMap()->GetPlayers();
-        if (!players.IsEmpty())
-        {
-            if (Group* group = players.begin()->GetSource()->GetGroup())
-            {
-                if (group->isLFGGroup())
-                {
-                    sLFGMgr->FinishDungeon(group->GetGUID(), 287, me->GetMap());
-                }
-            }
-        }
+        sLFGMgr->FinishSeasonalDungeon(287, me->GetMap());
     }
 
     void SummonSister(uint32 entry)

@@ -56,3 +56,14 @@ TEST(WorldDayDailyStreak, FourHourDayIsNotJudgedInRealDays)
     // 30000 s before the reset: two world days passed, the streak restarts (real-day constants say Keep)
     EXPECT_EQ(DailyStreakStep(Reset - 30000, Reset, day), DailyStreak::Restart);
 }
+
+TEST(WorldDayHolidayMail, NextDayFollowsTheWorldDay)
+{
+    using Acore::WorldDay::HolidayMailDelay;
+    EXPECT_EQ(HolidayMailDelay(86400, DaySeconds(24.0f)), 86400u);
+    EXPECT_EQ(HolidayMailDelay(86400, DaySeconds(4.0f)), 14400u);
+    EXPECT_EQ(HolidayMailDelay(86400, DaySeconds(0.05f)), 180u);
+    // the elders' six hours and a quest without a wait
+    EXPECT_EQ(HolidayMailDelay(21600, DaySeconds(4.0f)), 21600u);
+    EXPECT_EQ(HolidayMailDelay(0, DaySeconds(4.0f)), 0u);
+}
