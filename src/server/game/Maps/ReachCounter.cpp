@@ -19,23 +19,13 @@
 #include "ReachAllowed.h"
 #include "ReachCounter.h"
 
-#include "AbstractFollower.h"
 #include "BoundingIntervalHierarchyWrapper.h"
 #include "ChunkPass.h"
-#include "CombatManager.h"
-#include "Creature.h"
-#include "CreatureGroups.h"
-#include "DBCStructure.h"
-#include "DynamicObject.h"
 #include "GameTime.h"
 #include "GridDefines.h"
-#include "Group.h"
-#include "GroupReference.h"
 #include "LightweightPerf.h"
 #include "Log.h"
 #include "Map.h"
-#include "MotionMaster.h"
-#include "MovementGenerator.h"
 #include "Object.h"
 #include "ObjectAccessor.h"
 #include "Pet.h"
@@ -43,14 +33,9 @@
 #include "Player.h"
 #include "ReachTrace.h"
 #include "Spell.h"
-#include "SpellAuras.h"
 #include "SpellInfo.h"
 #include "StringFormat.h"
-#include "TemporarySummon.h"
-#include "ThreatManager.h"
 #include "Unit.h"
-#include "Vehicle.h"
-#include "WorldSession.h"
 
 #include <algorithm>
 #include <array>
@@ -101,15 +86,18 @@ constexpr char const* SiteNames[] = {"creature",
                                      "spawned_gameobject"};
 static_assert(std::size(SiteNames) == SiteCount);
 static_assert(SiteCount == LightweightPerf::ReachSiteCount);
-static_assert(LinkFamilyMax == LightweightPerf::LinkFamilyCount);
 
 // Far packets are filed in the hit table under this site, one past the lookups
 constexpr std::size_t SitePacketFar = SiteCount;
-// Cell writes and search areas outside the running task's widened area (map-chunks MC12h), two sites after it
+// Cell writes outside the running task's widened area, and searches clipped to it by more than ReachCheck::SmallClip
+// cells (map-chunks MC12h)
 constexpr std::size_t SiteCellWrite = SiteCount + 1;
 constexpr std::size_t SiteSearchOutside = SiteCount + 2;
 // MC29: a map-wide player walk inside a task that meets a player beyond the reach (Map::ForEachPlayer)
 constexpr std::size_t SiteMapWide = SiteCount + 3;
+// Searches clipped by at most ReachCheck::SmallClip cells: a site of its own, as the table of allowed places knows
+// sites and functions, not how many cells were lost
+constexpr std::size_t SiteSearchClip = SiteCount + 4;
 
 constexpr char const* SharedNames[] = {"shared_object_store_insert",
                                        "shared_object_store_erase",
@@ -137,18 +125,6 @@ constexpr char const* SharedNames[] = {"shared_object_store_insert",
 static_assert(std::size(SharedNames) == SharedCount);
 static_assert(SharedCount == LightweightPerf::SharedMemberCount);
 static_assert(LightweightPerf::PacketFar == LightweightPerf::SharedRows + SharedCount);
-
-constexpr char const* CoreLinkNames[] = {
-    "link_victim",    "link_attacker",    "link_combat_pve",  "link_combat_pvp",   "link_threat",    "link_owner",
-    "link_charmer",   "link_charmed",     "link_controlled",  "link_pet",          "link_totem",     "link_guardian",
-    "link_vehicle",   "link_single_aura", "link_aura_caster", "link_dynobj",       "link_gameobj",   "link_follow",
-    "link_formation", "link_combo",       "link_summoner",    "link_group_member", "link_selection", "link_viewpoint",
-    "link_area_aura", "link_duel",        "link_trade",
-};
-static_assert(std::size(CoreLinkNames) == LinkFamilyCoreCount);
-static_assert(LinkFamilyCoreCount <= LinkFamilyMax);
-
-constexpr std::size_t MaxLinkWalkers = 8;
 
 using Frames = std::array<std::uintptr_t, FrameCount>;
 // MC28, a hit's flags: made inside a chunk phase (the checker reads only those); the far find is a transport
@@ -252,22 +228,6 @@ thread_local Buffer taskBuffer;
 thread_local Buffer* currentTask = nullptr;
 thread_local WorldObject const* currentSubject = nullptr;
 
-// MC12c, a chunk slot's reach rows (ChunkPass.h): the pair counters of the pass buffer at the start of the slot task
-// running on this thread, and per slot (index slot - 1) what its tasks added since the last barrier. The hits, the
-// census and the sampled cells stay in the pass buffer
-struct SlotRows
-{
-    std::array<std::uint64_t, SiteCount> calls{};
-    std::array<std::uint64_t, SiteCount> distant{};
-    std::array<std::uint64_t, SharedCount> sharedCalls{};
-    std::array<std::uint64_t, SharedCount> sharedInScope{};
-    std::uint64_t packets = 0;
-    std::uint64_t packetsFar = 0;
-};
-
-thread_local SlotRows slotTaskStart;
-thread_local std::array<SlotRows, Map::MaxChunkSlots> slotRows;
-
 // MC15e: each open subject scope's subject as it entered (index = the task's depth then), so an outside search names
 // where its subject started its update and the outermost subject (the task's own) whose update led to it
 struct Entered
@@ -320,7 +280,7 @@ std::mutex outsideMutex;
 std::vector<Outside> outsides;
 std::uint64_t outsideLost = 0;
 
-// MC19c: one far find while signing off in a task, with its stack; written by the caller report
+// MC19c: one far holder found in a task (Map::FindHolder), with its stack; written by the caller report
 constexpr std::size_t CleanupFrames = 24;
 constexpr std::size_t MaxCleanupFar = 1000;
 
@@ -365,14 +325,6 @@ std::array<std::uint64_t, LinkFamilyMax> allowedLinks{};
 std::array<float, LinkFamilyMax> allowedLinksFarthest{};
 // Per family: 0 not known yet, 1 the table allows it whole, 2 checked
 std::array<std::atomic<std::uint8_t>, LinkFamilyMax> familyState{};
-
-// Module families and walkers: written at module init before the first map update, published by the counts; read
-// by the census and the snapshot
-std::mutex registryMutex;
-std::array<std::string, LinkFamilyMax - LinkFamilyCoreCount> moduleLinkNames;
-std::atomic<std::size_t> linkFamilies{LinkFamilyCoreCount};
-std::array<LinkWalker, MaxLinkWalkers> linkWalkers{};
-std::atomic<std::size_t> linkWalkerCount{0};
 
 std::mutex tableMutex;
 std::map<Key, Hit> table;
@@ -541,37 +493,6 @@ bool FamilyAllowed(std::size_t family)
     return state == 1;
 }
 
-// MC28: a far link met inside a phase, by the census or by the cut's walk (one it keeps for the tail), noted for its
-// map's recheck after the pass's last drain; off a phase nothing
-void NoteFarLink(WorldObject const& subject, std::size_t family, WorldObject const& other, float yards)
-{
-    Buffer* const task = currentTask;
-    if (!task || !PhaseOpen() || family >= LinkFamilyMax)
-        return;
-
-    if (FamilyAllowed(family))
-    {
-        ++task->allowedFar[family];
-        task->allowedFarthest[family] = std::max(task->allowedFarthest[family], yards);
-        task->allowedUsed = true;
-        return;
-    }
-
-    std::uint64_t const guid = subject.GetGUID().GetRawValue();
-    for (std::size_t i = 0; i < task->farLinkCount; ++i)
-        if (task->farLinks[i].guid == guid && task->farLinks[i].family == family)
-            return;
-
-    if (task->farLinkCount == TaskLinks)
-    {
-        ++task->farLinksLost;
-        return;
-    }
-
-    task->farLinks[task->farLinkCount++] = {guid, task->mapId, static_cast<std::uint32_t>(family),
-                                            static_cast<std::uint8_t>(other.GetTypeId()), other.GetEntry()};
-}
-
 // A task buffer's far links into the pending list, its allowed families' counts into the totals
 void MergeLinks(Buffer const& buffer)
 {
@@ -631,29 +552,36 @@ void WriteCells(Buffer const& buffer, std::uint64_t passNs, std::uint64_t taskNs
 }
 }  // namespace
 
-bool Far(WorldObject const& subject, WorldObject const& other)
+// MC28: a far link met inside a phase, by the census or by the cut's walk (one it keeps for the tail), noted for its
+// map's recheck after the pass's last drain; off a phase nothing
+void NoteFarLink(WorldObject const& subject, std::size_t family, WorldObject const& other, float yards)
 {
-    CellCoord const from = Acore::ComputeCellCoord(subject.GetPositionX(), subject.GetPositionY());
-    CellCoord const to = Acore::ComputeCellCoord(other.GetPositionX(), other.GetPositionY());
-    return ChunkGrid::Default::Far(static_cast<int>(from.x_coord), static_cast<int>(from.y_coord),
-                                   static_cast<int>(to.x_coord), static_cast<int>(to.y_coord));
+    Buffer* const task = currentTask;
+    if (!task || !PhaseOpen() || family >= LinkFamilyMax)
+        return;
+
+    if (FamilyAllowed(family))
+    {
+        ++task->allowedFar[family];
+        task->allowedFarthest[family] = std::max(task->allowedFarthest[family], yards);
+        task->allowedUsed = true;
+        return;
+    }
+
+    std::uint64_t const guid = subject.GetGUID().GetRawValue();
+    for (std::size_t i = 0; i < task->farLinkCount; ++i)
+        if (task->farLinks[i].guid == guid && task->farLinks[i].family == family)
+            return;
+
+    if (task->farLinkCount == TaskLinks)
+    {
+        ++task->farLinksLost;
+        return;
+    }
+
+    task->farLinks[task->farLinkCount++] = {guid, task->mapId, static_cast<std::uint32_t>(family),
+                                            static_cast<std::uint8_t>(other.GetTypeId()), other.GetEntry()};
 }
-
-// A chunk phase's task runs on this thread (PhaseScope)
-thread_local bool phaseOpen = false;
-
-// MC16: the innermost Scope's subject, and the sign-off depth (LookupWhole)
-thread_local WorldObject const* lookupSubject = nullptr;
-thread_local std::uint32_t lookupWhole = 0;
-
-bool PhaseScope::Enter()
-{
-    bool const previous = phaseOpen;
-    phaseOpen = true;
-    return previous;
-}
-
-void PhaseScope::Leave(bool previous) { phaseOpen = previous; }
 
 void KeepCleanupFar(Map const& map, WorldObject const& subject, WorldObject const& found)
 {
@@ -745,9 +673,9 @@ static void KeepOutside(Map const& map, Buffer const& task, std::size_t site, Ch
         ++outsideLost;
 }
 
-// A cell write or search area outside the widened area: filed with its code location (the frames), not fatal;
-// beyond = the farthest cell's distance past the area. Counted only with the reach counter on, on a map thread inside
-// a task scope
+// A cell write outside the widened area or a search clipped to it: filed with its code location (the frames), not
+// fatal; beyond = the farthest cell's distance past the area (a search's cells lost). Counted only with the reach
+// counter on, on a map thread inside a task scope
 static void FileOutside(Map const& map, std::size_t site, ChunkGrid::Span const& x, ChunkGrid::Span const& y,
                         CellArea const& area, int beyond)
 {
@@ -801,24 +729,23 @@ void RecordCellWrite(Map const& map, int cellX, int cellY)
                 std::max(Beyond(x, cellX, cellX), Beyond(y, cellY, cellY)));
 }
 
-void RecordSearchArea(Map const& map, CellArea const& area)
+bool ClipSearchArea(Map const& map, CellArea const& area, ChunkGrid::Area& limit)
 {
-    if (!Enabled())
-        return;
-
-    ChunkGrid::Span x;
-    ChunkGrid::Span y;
-    if (!map.GetRunningChunkArea(x, y))
-        return;
+    if (!map.GetRunningChunkArea(limit.x, limit.y))
+        return false;
 
     int const lowX = std::min<int>(area.low_bound.x_coord, area.high_bound.x_coord);
     int const highX = std::max<int>(area.low_bound.x_coord, area.high_bound.x_coord);
     int const lowY = std::min<int>(area.low_bound.y_coord, area.high_bound.y_coord);
     int const highY = std::max<int>(area.low_bound.y_coord, area.high_bound.y_coord);
-    if (lowX >= x.lo && highX <= x.hi && lowY >= y.lo && highY <= y.hi)
-        return;
+    int const beyond = std::max(Beyond(limit.x, lowX, highX), Beyond(limit.y, lowY, highY));
+    if (!beyond)
+        return false;
 
-    FileOutside(map, SiteSearchOutside, x, y, area, std::max(Beyond(x, lowX, highX), Beyond(y, lowY, highY)));
+    if (Enabled())
+        FileOutside(map, beyond <= ReachCheck::SmallClip ? SiteSearchClip : SiteSearchOutside, limit.x, limit.y, area,
+                    beyond);
+    return true;
 }
 
 void Configure(bool on)
@@ -837,6 +764,8 @@ char const* SiteName(std::size_t site)
         return "cell_write_outside";
     if (site == SiteSearchOutside)
         return "search_outside";
+    if (site == SiteSearchClip)
+        return "search_clip";
     if (site == SiteMapWide)
         return "map_wide";
     return site == SitePacketFar ? "packet_far" : "unknown";
@@ -945,7 +874,7 @@ void RecordPacket(Player const* target, std::uint32_t opcode)
 }
 
 // MC29: Map::ForEachPlayer's copy inside a task, filed once per walk with its farthest player beyond the reach of the
-// subject. Map.cpp declares it, so ReachCounter.h (included widely) stays as it is
+// subject
 void RecordMapWide(std::vector<Player*> const& players)
 {
     Buffer* const task = currentTask;
@@ -1124,71 +1053,6 @@ void TaskScope::End()
     }
 }
 
-void BeginSlotTask()
-{
-    if (!currentTask)
-        return;
-
-    Buffer const& buffer = *currentTask;
-    slotTaskStart.calls = buffer.calls;
-    slotTaskStart.distant = buffer.distant;
-    slotTaskStart.sharedCalls = buffer.sharedCalls;
-    slotTaskStart.sharedInScope = buffer.sharedInScope;
-    slotTaskStart.packets = buffer.packets;
-    slotTaskStart.packetsFar = buffer.packetsFar;
-}
-
-void EndSlotTask(std::uint8_t slot)
-{
-    if (!currentTask)
-        return;
-
-    Buffer& buffer = *currentTask;
-    SlotRows& rows = slotRows[slot - 1];
-    for (std::size_t site = 0; site < SiteCount; ++site)
-    {
-        rows.calls[site] += buffer.calls[site] - slotTaskStart.calls[site];
-        rows.distant[site] += buffer.distant[site] - slotTaskStart.distant[site];
-    }
-    for (std::size_t member = 0; member < SharedCount; ++member)
-    {
-        rows.sharedCalls[member] += buffer.sharedCalls[member] - slotTaskStart.sharedCalls[member];
-        rows.sharedInScope[member] += buffer.sharedInScope[member] - slotTaskStart.sharedInScope[member];
-    }
-    rows.packets += buffer.packets - slotTaskStart.packets;
-    rows.packetsFar += buffer.packetsFar - slotTaskStart.packetsFar;
-
-    buffer.calls = slotTaskStart.calls;
-    buffer.distant = slotTaskStart.distant;
-    buffer.sharedCalls = slotTaskStart.sharedCalls;
-    buffer.sharedInScope = slotTaskStart.sharedInScope;
-    buffer.packets = slotTaskStart.packets;
-    buffer.packetsFar = slotTaskStart.packetsFar;
-}
-
-void MergeSlot(std::uint8_t slot)
-{
-    SlotRows& rows = slotRows[slot - 1];
-    if (currentTask)
-    {
-        Buffer& buffer = *currentTask;
-        for (std::size_t site = 0; site < SiteCount; ++site)
-        {
-            buffer.calls[site] += rows.calls[site];
-            buffer.distant[site] += rows.distant[site];
-        }
-        for (std::size_t member = 0; member < SharedCount; ++member)
-        {
-            buffer.sharedCalls[member] += rows.sharedCalls[member];
-            buffer.sharedInScope[member] += rows.sharedInScope[member];
-        }
-        buffer.packets += rows.packets;
-        buffer.packetsFar += rows.packetsFar;
-    }
-
-    rows = SlotRows();
-}
-
 bool Scope::Enter(WorldObject const* subject, WorldObject const*& previous)
 {
     if (!currentTask)
@@ -1280,10 +1144,6 @@ std::uint64_t TaskPackets(bool farOnly)
     return farOnly ? task->packetsFar : task->packets;
 }
 
-std::atomic<bool> censusOn{false};
-
-void SetCensus(bool on) { censusOn.store(on, std::memory_order_relaxed); }
-
 std::atomic<bool> cellsOn{false};
 
 void SetCells(bool on) { cellsOn.store(on, std::memory_order_relaxed); }
@@ -1300,523 +1160,6 @@ LinkTally* TaskTally()
         task->linksUsed = true;
     }
     return &task->links;
-}
-
-std::size_t RegisterLinkFamily(char const* name)
-{
-    std::lock_guard<std::mutex> guard(registryMutex);
-    std::size_t const family = linkFamilies.load(std::memory_order_relaxed);
-    if (!name || family >= LinkFamilyMax)
-        return LinkFamilyMax;
-
-    moduleLinkNames[family - LinkFamilyCoreCount] = name;
-    linkFamilies.store(family + 1, std::memory_order_release);
-    return family;
-}
-
-char const* LinkFamilyName(std::size_t family)
-{
-    if (family < LinkFamilyCoreCount)
-        return CoreLinkNames[family];
-    if (family < linkFamilies.load(std::memory_order_acquire))
-        return moduleLinkNames[family - LinkFamilyCoreCount].c_str();
-    return nullptr;
-}
-
-void RegisterLinkWalker(LinkWalker walker)
-{
-    std::lock_guard<std::mutex> guard(registryMutex);
-    std::size_t const count = linkWalkerCount.load(std::memory_order_relaxed);
-    if (!walker || count >= MaxLinkWalkers)
-        return;
-
-    linkWalkers[count] = walker;
-    linkWalkerCount.store(count + 1, std::memory_order_release);
-}
-
-void CountLink(LinkTally& tally, std::size_t family, WorldObject const& subject, WorldObject const* other)
-{
-    if (!other || other == &subject || family >= LinkFamilyMax)
-        return;
-
-    // A link to another map is no reach; only an end on the subject's own map is read further
-    Map const* const map = subject.FindMap();
-    if (!map || other->FindMap() != map)
-        return;
-
-    ++tally.seen[family];
-    if (!Far(subject, *other))
-        return;
-
-    ++tally.distant[family];
-    float const dx = other->GetPositionX() - subject.GetPositionX();
-    float const dy = other->GetPositionY() - subject.GetPositionY();
-    float const yards = std::sqrt(dx * dx + dy * dy);
-    tally.farthest[family] = std::max(tally.farthest[family], yards);
-    NoteFarLink(subject, family, *other, yards);
-}
-
-namespace
-{
-std::mutex cutLogMutex;
-std::array<CutRecord, 256> cutLog{};
-std::size_t cutLogCount = 0;  // cuts logged since the start; the ring holds the last cutLog.size()
-
-void LogCut(Unit const& unit, WorldObject const& other, std::size_t family)
-{
-    float const dx = other.GetPositionX() - unit.GetPositionX();
-    float const dy = other.GetPositionY() - unit.GetPositionY();
-    std::lock_guard<std::mutex> guard(cutLogMutex);
-    cutLog[cutLogCount % cutLog.size()] = {unit.GetGUID().GetRawValue(), other.GetGUID().GetRawValue(), family,
-                                           std::sqrt(dx * dx + dy * dy)};
-    ++cutLogCount;
-}
-
-// MC17b: the controlled units the cut leaves with their far controller, each with its follow (MC17a review NOTE 2):
-// (1) a unit a real player looks through or steers (possessed, or the player's far sight): the client moves it, so its
-// link stays, its update runs in the serial slice (MC21); a bot's session is headless, its charm is cut. (2) a
-// companion (SummonProperties type MINIPET): harmless, held as the owner's critter, and the one summon at a fixed far
-// point (spell 46233, a calf 544 yd off) has to follow its owner over that distance. A temporary summon that only
-// names its summoner (no owner, not in m_Controlled) is no controlled unit: it keeps its life, the summoner is absent
-bool KeptControlled(Unit const& controller, Unit const& controlled)
-{
-    ObjectGuid const guid = controller.GetGUID();
-    if (controlled.GetCharmerGUID() != guid && controlled.GetOwnerGUID() != guid)
-        return false;
-
-    if (Player const* player = controller.ToPlayer())
-        if (!player->GetSession()->IsHeadless() &&
-            (controlled.isPossessed() || player->GetGuidValue(PLAYER_FARSIGHT) == controlled.GetGUID()))
-            return true;
-
-    TempSummon const* summon = controlled.ToTempSummon();
-    return summon && summon->m_Properties && summon->m_Properties->Type == SUMMON_TYPE_MINIPET;
-}
-
-bool KeptPair(Unit const& unit, Unit const* other)
-{
-    return other && (KeptControlled(unit, *other) || KeptControlled(*other, unit));
-}
-
-LinkFamily ControlledFamily(Unit const& controller, Unit const& controlled)
-{
-    if (controlled.GetCharmerGUID() == controller.GetGUID())
-        return LinkCharmed;
-    if (controlled.IsPet())
-        return LinkPet;
-    if (controlled.IsTotem())
-        return LinkTotem;
-    return controlled.HasUnitTypeMask(UNIT_MASK_GUARDIAN | UNIT_MASK_MINION) ? LinkGuardian : LinkControlled;
-}
-
-// One controlled unit's end, as Unit::RemoveAllControlled makes it at a map change: a charm by its auras (the set
-// entry goes first, unless the controller also owns the unit), then an owned summon: a player's pet by
-// Player::RemovePet as Player::Update's rule for a pet beyond sight (saved out of the slot: it can be called again),
-// any other pet, guardian or totem by its unsummon
-void EndControlled(Unit& controller, Unit& controlled)
-{
-    bool const owned = controlled.GetOwnerGUID() == controller.GetGUID() && controlled.IsSummon();
-    if (controlled.GetCharmerGUID() == controller.GetGUID())
-    {
-        if (!owned)
-            controller.m_Controlled.erase(&controlled);
-        controlled.RemoveCharmAuras();
-    }
-
-    if (!owned)
-    {
-        controller.m_Controlled.erase(&controlled);
-        return;
-    }
-
-    if (!controlled.IsInWorld())
-        return;
-
-    if (Pet* pet = controlled.ToPet())
-        if (Player* player = controller.ToPlayer())
-        {
-            player->RemovePet(pet, PET_SAVE_NOT_IN_SLOT, true);
-            return;
-        }
-
-    controlled.ToTempSummon()->UnSummon();
-}
-
-// Census with LinkAction::Cut. The far ends are collected first, then ended with the calls a map change makes
-// (Unit::CleanupBeforeRemoveFromMap: CombatStop's AttackStop, attackers, combat references and threat;
-// RemoveAllFollowers' SetTarget(nullptr); ClearComboPoints). The follows and chases end first: they only drop a
-// pointer, while a fight's end may make a creature evade and replace its movement. A far end this thread may not
-// write is left (tally.kept)
-void Cut(Unit& unit, Map const* map, LinkTally& tally)
-{
-    auto const farEnd = [&](LinkFamily family, WorldObject const* other)
-    {
-        if (!other || other == &unit || other->FindMap() != map)
-            return false;
-
-        ++tally.seen[family];
-        if (!Far(unit, *other))
-            return false;
-
-        if (!ChunkPass::CutsInTask(*other))
-        {
-            ++tally.kept;
-            NoteFarLink(unit, family, *other, unit.GetExactDist2d(other));
-            return false;
-        }
-
-        ++tally.distant[family];
-        LogCut(unit, *other, family);
-        return true;
-    };
-
-    // The own follow or chase whose target is far, and the follows and chases of this unit whose owner is; a pair the
-    // controlled cut keeps (KeptControlled) keeps its follow too
-    auto const farFollow = [&](Unit const* other) { return !KeptPair(unit, other) && farEnd(LinkFollow, other); };
-    AbstractFollower* own = nullptr;
-    MotionMaster* const motion = unit.GetMotionMaster();
-    MovementGeneratorType const type = motion->GetCurrentMovementGeneratorType();
-    if (type == FOLLOW_MOTION_TYPE || type == CHASE_MOTION_TYPE)
-        if (auto* const follower = dynamic_cast<AbstractFollower*>(motion->top()))
-            if (farFollow(follower->GetTarget()))
-                own = follower;
-
-    std::vector<AbstractFollower*> followers;
-    for (AbstractFollower* follower : unit.GetFollowers())
-        if (farFollow(follower->GetFollower()))
-            followers.push_back(follower);
-
-    bool const comboTarget = farEnd(LinkCombo, unit.GetComboTarget());
-    std::vector<Unit*> comboHolders;
-    for (Unit* holder : unit.GetComboPointHolders())
-        if (farEnd(LinkCombo, holder))
-            comboHolders.push_back(holder);
-
-    Unit* const victim = unit.GetVictim();
-    bool const victimFar = farEnd(LinkVictim, victim);
-    std::vector<Unit*> attackers;
-    for (Unit* attacker : unit.getAttackers())
-        if (farEnd(LinkAttacker, attacker))
-            attackers.push_back(attacker);
-
-    CombatManager& combat = unit.GetCombatManager();
-    std::vector<ObjectGuid> pve;
-    for (auto const& [guid, reference] : combat.GetPvECombatRefs())
-        if (farEnd(LinkCombatPvE, reference->GetOther(&unit)))
-            pve.push_back(guid);
-    std::vector<ObjectGuid> pvp;
-    for (auto const& [guid, reference] : combat.GetPvPCombatRefs())
-        if (farEnd(LinkCombatPvP, reference->GetOther(&unit)))
-            pvp.push_back(guid);
-
-    ThreatManager& threat = unit.GetThreatMgr();
-    std::vector<Unit*> threatVictims;
-    if (threat.GetThreatListSize())
-        for (ThreatReference const* reference : threat.GetUnsortedThreatList())
-            if (farEnd(LinkThreat, reference->GetVictim()))
-                threatVictims.push_back(reference->GetVictim());
-    std::vector<Unit*> threatOwners;
-    for (auto const& [guid, reference] : threat.GetThreatenedByMeList())
-        if (farEnd(LinkThreat, reference->GetOwner()))
-            threatOwners.push_back(reference->GetOwner());
-
-    if (own && own->GetTarget())
-        own->SetTarget(nullptr);
-    for (AbstractFollower* follower : followers)
-        follower->SetTarget(nullptr);
-
-    if (comboTarget)
-        unit.ClearComboPoints();
-    for (Unit* holder : comboHolders)
-        if (holder->GetComboTarget() == &unit)
-            holder->ClearComboPoints();
-
-    if (victimFar && unit.GetVictim() == victim)
-        unit.AttackStop();
-    for (Unit* attacker : attackers)
-        if (attacker->GetVictim() == &unit)
-            attacker->AttackStop();
-
-    // A reference ended once is gone from the list: each is found again by the other end's guid
-    for (ObjectGuid const& guid : pve)
-    {
-        auto const& references = combat.GetPvECombatRefs();
-        if (auto const found = references.find(guid); found != references.end())
-            found->second->EndCombat();
-    }
-    for (ObjectGuid const& guid : pvp)
-    {
-        auto const& references = combat.GetPvPCombatRefs();
-        if (auto const found = references.find(guid); found != references.end())
-            found->second->EndCombat();
-    }
-
-    // ClearThreat does nothing for an entry a combat end has removed
-    for (Unit* threatVictim : threatVictims)
-        threat.ClearThreat(threatVictim);
-    for (Unit* owner : threatOwners)
-        owner->GetThreatMgr().ClearThreat(&unit);
-
-    // MC17b: the controlled units, from both ends (the unit's set, then the unit's own charmer or owner), ended by
-    // EndControlled. Those ends write beyond the two units (a pet's save and its owner's group, a totem's auras on
-    // group members anywhere on the map, a charm's AI and client control), so they are made outside the tasks only:
-    // inside one a far end is kept and the unit is cut again in the pass's tail (R3, R6), as Totem::Update's own
-    // distance rule waits for it (MC.33). Stored links first (MC.34): the set is read before any end, each entry is
-    // checked again before its end, and the controller is looked up by guid last
-    bool const inTask = ChunkPass::TaskOn(*map) != nullptr;
-    auto const farControlled = [&](LinkFamily family, WorldObject const* other)
-    {
-        if (!inTask)
-            return farEnd(family, other);
-
-        if (other && other != &unit && other->FindMap() == map)
-        {
-            ++tally.seen[family];
-            if (Far(unit, *other))
-                ++tally.kept;
-        }
-        return false;
-    };
-
-    std::vector<Unit*> controlled;
-    for (Unit* member : unit.m_Controlled)
-        if (!KeptControlled(unit, *member) && farControlled(ControlledFamily(unit, *member), member))
-            controlled.push_back(member);
-    for (Unit* member : controlled)
-        if (unit.m_Controlled.contains(member))
-            EndControlled(unit, *member);
-
-    // Inside a task the far controller's set is not read: a charmed unit or a minion stands in it
-    ObjectGuid const controllerGuid = unit.GetCharmerOrOwnerGUID();
-    Unit* const controller = controllerGuid ? ObjectAccessor::GetUnit(unit, controllerGuid) : nullptr;
-    bool const linked = controller && (inTask ? unit.GetCharmerGUID() || unit.HasUnitTypeMask(UNIT_MASK_MINION)
-                                              : controller->m_Controlled.contains(&unit));
-    if (linked && !KeptControlled(*controller, unit) &&
-        farControlled(unit.GetCharmerGUID() ? LinkCharmer : LinkOwner, controller))
-        EndControlled(*controller, unit);
-
-    // MC18: the duel, the trade, the single-target auras, the area auras' applications and the dynamic objects, from
-    // both ends, ended as a map change ends them (Player::DuelComplete as CheckDuelDistance's flight, TradeCancel,
-    // Unit::RemoveNotOwnSingleTargetAuras, RemoveAreaAurasDueToLeaveWorld for the far ones only, the dynamic object's
-    // Remove, whose Update asserts on its caster). Their ends run aura handlers and send packets beyond the two ends,
-    // so they are made outside the tasks only, as the controlled units' (farControlled). Stored pointers first, each
-    // checked again before its end (an end's handlers may end another: review NOTE 5); the caster of a single-target
-    // aura on this unit is looked up by guid last (MC.34). An aura's ordinary caster (a damage over time on a far
-    // target) is a link by id: its aura stays and ticks (MC16)
-    if (Player* const player = unit.ToPlayer())
-    {
-        if (player->duel && farControlled(LinkDuel, player->duel->Opponent))
-            player->DuelComplete(DUEL_FLED);
-        if (farControlled(LinkTrade, player->GetTrader()))
-            player->TradeCancel(true);
-    }
-
-    std::vector<Aura*> singleCast;
-    for (Aura* aura : unit.GetSingleCastAuras())
-        if (aura->GetType() == UNIT_AURA_TYPE && farControlled(LinkSingleAura, aura->GetOwner()))
-            singleCast.push_back(aura);
-    for (Aura* aura : singleCast)
-        if (std::ranges::find(unit.GetSingleCastAuras(), aura) != unit.GetSingleCastAuras().end())
-            aura->Remove();
-
-    // An aura this unit owns, found again by its spell id (a removed aura is deleted only by the owner's update)
-    auto const owns = [&](std::uint32_t spellId, Aura const* aura)
-    {
-        auto const [first, last] = unit.GetOwnedAuras().equal_range(spellId);
-        return std::any_of(first, last, [aura](auto const& owned) { return owned.second == aura; }) &&
-               !aura->IsRemoved();
-    };
-
-    struct FarApplication
-    {
-        std::uint32_t spellId;
-        Aura* aura;
-        ObjectGuid target;
-    };
-    std::vector<FarApplication> applications;
-    for (auto const& [spellId, aura] : unit.GetOwnedAuras())
-        for (auto const& [guid, application] : aura->GetApplicationMap())
-            if (application->GetTarget() != &unit && farControlled(LinkAreaAura, application->GetTarget()))
-                applications.push_back({spellId, aura, guid});
-    for (FarApplication const& entry : applications)
-        if (owns(entry.spellId, entry.aura))
-            if (AuraApplication* const application = entry.aura->GetApplicationOfTarget(entry.target))
-                application->GetTarget()->RemoveAura(application);
-
-    std::vector<std::pair<std::uint32_t, AuraApplication*>> held;
-    for (auto const& [spellId, application] : unit.GetAppliedAuras())
-        if (application->GetBase()->GetOwner() != &unit &&
-            farControlled(LinkAreaAura, application->GetBase()->GetOwner()))
-            held.emplace_back(spellId, application);
-    for (auto const& [spellId, application] : held)
-    {
-        auto const [first, last] = unit.GetAppliedAuras().equal_range(spellId);
-        if (std::any_of(first, last, [application](auto const& applied) { return applied.second == application; }))
-            unit.RemoveAura(application);
-    }
-
-    // A real player's far sight stays with its far player; it updates in the serial slice (MC21)
-    Player const* const looker = unit.ToPlayer();
-    std::vector<DynamicObject*> dynObjects;
-    for (DynamicObject* dynObject : unit.GetDynObjects())
-        if (!(looker && !looker->GetSession()->IsHeadless() &&
-              looker->GetGuidValue(PLAYER_FARSIGHT) == dynObject->GetGUID()) &&
-            farControlled(LinkDynObj, dynObject))
-            dynObjects.push_back(dynObject);
-    for (DynamicObject* dynObject : dynObjects)
-        if (std::ranges::find(unit.GetDynObjects(), dynObject) != unit.GetDynObjects().end())
-            dynObject->Remove();
-
-    std::vector<std::pair<std::uint32_t, Aura*>> singleHeld;
-    for (auto const& [spellId, aura] : unit.GetOwnedAuras())
-        if (aura->IsSingleTarget() && aura->GetCasterGUID() != unit.GetGUID())
-            singleHeld.emplace_back(spellId, aura);
-    for (auto const& [spellId, aura] : singleHeld)
-        if (owns(spellId, aura) && farControlled(LinkSingleAura, ObjectAccessor::GetUnit(unit, aura->GetCasterGUID())))
-            unit.RemoveOwnedAura(aura);
-}
-}  // namespace
-
-std::vector<CutRecord> CutsNaming(std::uint64_t guid)
-{
-    std::vector<CutRecord> cuts;
-    std::lock_guard<std::mutex> guard(cutLogMutex);
-    std::size_t const held = std::min(cutLogCount, cutLog.size());
-    for (std::size_t i = cutLogCount - held; i < cutLogCount; ++i)
-    {
-        CutRecord const& record = cutLog[i % cutLog.size()];
-        if (record.unit == guid || record.other == guid)
-            cuts.push_back(record);
-    }
-    return cuts;
-}
-
-void Census(Unit& unit, LinkAction action, LinkTally& tally)
-{
-    if (!unit.IsInWorld())
-        return;
-
-    Map* const map = unit.FindMap();
-    if (!map)
-        return;
-
-    // The census's own lookups are not the subject's: a null subject leaves them uncounted
-    Scope quiet(nullptr);
-    if (action == LinkAction::Cut)
-    {
-        Cut(unit, map, tally);
-        // The modules' walkers count only (bot links: batch G), into a tally of their own
-        LinkTally walked;
-        std::size_t const cutWalkers = linkWalkerCount.load(std::memory_order_acquire);
-        for (std::size_t i = 0; i < cutWalkers; ++i)
-            linkWalkers[i](unit, action, walked);
-        return;
-    }
-
-    auto const link = [&](LinkFamily family, WorldObject const* other) { CountLink(tally, family, unit, other); };
-    auto const linkUnit = [&](LinkFamily family, ObjectGuid const& guid)
-    {
-        if (guid)
-            link(family, ObjectAccessor::GetUnit(unit, guid));
-    };
-    auto const linkObject = [&](LinkFamily family, ObjectGuid const& guid)
-    {
-        if (guid)
-            link(family, ObjectAccessor::GetWorldObject(unit, guid));
-    };
-
-    link(LinkVictim, unit.GetVictim());
-    for (Unit const* attacker : unit.getAttackers())
-        link(LinkAttacker, attacker);
-
-    CombatManager const& combat = unit.GetCombatManager();
-    for (auto const& [guid, reference] : combat.GetPvECombatRefs())
-        link(LinkCombatPvE, reference->GetOther(&unit));
-    for (auto const& [guid, reference] : combat.GetPvPCombatRefs())
-        link(LinkCombatPvP, reference->GetOther(&unit));
-
-    ThreatManager const& threat = unit.GetThreatMgr();
-    if (threat.GetThreatListSize())
-        for (ThreatReference const* reference : threat.GetUnsortedThreatList())
-            link(LinkThreat, reference->GetVictim());
-    for (auto const& [guid, reference] : threat.GetThreatenedByMeList())
-        link(LinkThreat, reference->GetOwner());
-
-    linkUnit(LinkOwner, unit.GetOwnerGUID());
-    linkUnit(LinkCharmer, unit.GetCharmerGUID());
-    linkUnit(LinkCharmed, unit.GetCharmGUID());
-    for (Unit const* controlled : unit.m_Controlled)
-    {
-        if (controlled->IsPet() || controlled->IsTotem())
-            continue;
-        link(controlled->HasUnitTypeMask(UNIT_MASK_GUARDIAN | UNIT_MASK_MINION) ? LinkGuardian : LinkControlled,
-             controlled);
-    }
-
-    linkUnit(LinkPet, unit.GetPetGUID());
-    for (std::size_t slot = SUMMON_SLOT_TOTEM_FIRE; slot < MAX_SUMMON_SLOT; ++slot)
-        linkUnit(LinkTotem, unit.m_SummonSlot[slot]);
-
-    link(LinkVehicle, unit.GetVehicleBase());
-    if (Vehicle const* kit = unit.GetVehicleKit())
-        for (auto const& [seatId, seat] : kit->Seats)
-            linkUnit(LinkVehicle, seat.Passenger.Guid);
-
-    // MC18: an applied aura another object owns is an area aura's application (a unit's or a dynamic object's); one
-    // this unit owns names its caster, single-target or ordinary
-    for (Aura const* aura : unit.GetSingleCastAuras())
-        link(LinkSingleAura, aura->GetOwner());
-    for (auto const& [spellId, aura] : unit.GetOwnedAuras())
-        for (auto const& [guid, application] : aura->GetApplicationMap())
-            link(LinkAreaAura, application->GetTarget());
-    for (auto const& [spellId, application] : unit.GetAppliedAuras())
-    {
-        Aura const* const aura = application->GetBase();
-        if (aura->GetOwner() != &unit)
-            link(LinkAreaAura, aura->GetOwner());
-        else if (aura->GetCasterGUID() != unit.GetGUID())
-            linkObject(aura->IsSingleTarget() ? LinkSingleAura : LinkAuraCaster, aura->GetCasterGUID());
-    }
-
-    for (DynamicObject const* dynObject : unit.GetDynObjects())
-        link(LinkDynObj, dynObject);
-    for (ObjectGuid const& guid : unit.GetGameObjects())
-        link(LinkGameObj, map->GetGameObject(guid));
-
-    MotionMaster const* motion = unit.GetMotionMaster();
-    if (motion->GetCurrentMovementGeneratorType() == FOLLOW_MOTION_TYPE)
-        if (auto const* follower = dynamic_cast<AbstractFollower const*>(motion->top()))
-            link(LinkFollow, follower->GetTarget());
-    for (AbstractFollower const* follower : unit.GetFollowers())
-        link(LinkFollow, follower->GetFollower());
-
-    if (Creature const* creature = unit.ToCreature())
-        if (CreatureGroup const* formation = creature->GetFormation())
-            for (auto const& [member, info] : formation->GetMembers())
-                link(LinkFormation, member);
-
-    link(LinkCombo, unit.GetComboTarget());
-    for (Unit const* holder : unit.GetComboPointHolders())
-        link(LinkCombo, holder);
-
-    if (TempSummon const* summon = unit.ToTempSummon())
-        linkObject(LinkSummoner, summon->GetSummonerGUID());
-
-    if (Player const* player = unit.ToPlayer())
-    {
-        if (::Group const* group = player->GetGroup())
-            for (GroupReference const* member = group->GetFirstMember(); member; member = member->next())
-                link(LinkGroupMember, member->GetSource());
-        linkUnit(LinkSelection, player->GetTarget());
-        link(LinkViewpoint, player->GetSeer());
-        if (player->duel)
-            link(LinkDuel, player->duel->Opponent);
-        link(LinkTrade, player->GetTrader());
-    }
-
-    std::size_t const walkers = linkWalkerCount.load(std::memory_order_acquire);
-    for (std::size_t i = 0; i < walkers; ++i)
-        linkWalkers[i](unit, action, tally);
 }
 
 void Reset()
@@ -1924,7 +1267,7 @@ static std::string WriteOutside(std::string const& path)
     return Acore::StringFormat("reach: {} outside records written to {} ({} not kept)", records.size(), path, lost);
 }
 
-// MC19c: the far finds while signing off, one line each, every frame resolved, innermost first
+// MC19c: the far holders found in tasks, one line each, every frame resolved, innermost first
 static std::string WriteCleanupFar(std::string const& path)
 {
     std::vector<CleanupFar> records;
@@ -2175,7 +1518,8 @@ std::vector<std::string> CheckReport(std::string const& tsvPath)
         std::lock_guard<std::mutex> guard(tableMutex);
         for (auto const& [key, hit] : table)
             if ((hit.flags & HitInPhase) && (hit.site < SiteCount || hit.site == SiteCellWrite ||
-                                             hit.site == SiteSearchOutside || hit.site == SiteMapWide))
+                                             hit.site == SiteSearchOutside || hit.site == SiteSearchClip ||
+                                             hit.site == SiteMapWide))
                 hits.push_back(hit);
         unfiled = lostHits;
     }

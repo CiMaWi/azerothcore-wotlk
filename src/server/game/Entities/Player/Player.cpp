@@ -1791,6 +1791,13 @@ void Player::AddToWorld()
             m_items[i]->AddToWorld();
 }
 
+// The player's viewpoint, near or far, to end it: the player points at it (m_seer), and a unit at the player
+static WorldObject* HeldViewpoint(Player const& player)
+{
+    ObjectGuid const guid = player.GetGuidValue(PLAYER_FARSIGHT);
+    return guid.IsUnit() ? player.GetMap()->FindHolder(guid) : player.GetViewpoint();
+}
+
 void Player::RemoveFromWorld()
 {
     // cleanup
@@ -1799,7 +1806,7 @@ void Player::RemoveFromWorld()
         ///- Release charmed creatures, unsummon totems and remove pets/guardians
         StopCastingCharm();
         StopCastingBindSight();
-        UnsummonPetTemporaryIfAny();
+        UnsummonPetTemporaryIfAny(true);
         ClearComboPoints(); // pussywizard: crashfix
         ClearComboPointHolders(); // pussywizard: crashfix
         if (ObjectGuid lguid = GetLootGUID()) // pussywizard: crashfix
@@ -1826,7 +1833,7 @@ void Player::RemoveFromWorld()
 
     if (m_uint32Values)
     {
-        if (WorldObject* viewpoint = GetViewpoint())
+        if (WorldObject* viewpoint = HeldViewpoint(*this))
         {
             LOG_FATAL("entities.player", "Player {} has viewpoint {} {} when removed from world", GetName(), viewpoint->GetEntry(), viewpoint->GetTypeId());
             SetViewpoint(viewpoint, false);
@@ -8688,10 +8695,7 @@ void Player::SendInitWorldStates(uint32 zoneId, uint32 areaId)
                 break;
             case AREA_EASTERN_PLAGUELANDS:
                 if (outdoorPvP && outdoorPvP->GetTypeId() == OUTDOOR_PVP_EP)
-                {
-                    ZoneScriptGuard const scriptGuard(outdoorPvP);  // map-chunks MC23
-                    outdoorPvP->FillInitialWorldStates(packet);
-                }
+                    outdoorPvP->CallFillInitialWorldStates(packet);
                 else
                 {
                     packet.Worldstates.reserve(32);
@@ -8732,10 +8736,7 @@ void Player::SendInitWorldStates(uint32 zoneId, uint32 areaId)
                 break;
             case AREA_SILITHUS:
                 if (outdoorPvP && outdoorPvP->GetTypeId() == OUTDOOR_PVP_SI)
-                {
-                    ZoneScriptGuard const scriptGuard(outdoorPvP);  // map-chunks MC23
-                    outdoorPvP->FillInitialWorldStates(packet);
-                }
+                    outdoorPvP->CallFillInitialWorldStates(packet);
                 else
                 {
                     packet.Worldstates.reserve(3);
@@ -8934,10 +8935,7 @@ void Player::SendInitWorldStates(uint32 zoneId, uint32 areaId)
             // ON EVERY ZONE LEAVE, RESET THE OLD ZONE'S WORLD STATE, BUT AT LEAST THE UI STUFF!
             case AREA_HELLFIRE_PENINSULA:
                 if (outdoorPvP && outdoorPvP->GetTypeId() == OUTDOOR_PVP_HP)
-                {
-                    ZoneScriptGuard const scriptGuard(outdoorPvP);  // map-chunks MC23
-                    outdoorPvP->FillInitialWorldStates(packet);
-                }
+                    outdoorPvP->CallFillInitialWorldStates(packet);
                 else
                 {
                     packet.Worldstates.reserve(16);
@@ -8961,10 +8959,7 @@ void Player::SendInitWorldStates(uint32 zoneId, uint32 areaId)
                 break;
         case AREA_NAGRAND:
             if (outdoorPvP && outdoorPvP->GetTypeId() == OUTDOOR_PVP_NA)
-            {
-                ZoneScriptGuard const scriptGuard(outdoorPvP);  // map-chunks MC23
-                outdoorPvP->FillInitialWorldStates(packet);
-            }
+                outdoorPvP->CallFillInitialWorldStates(packet);
             else
             {
                 packet.Worldstates.reserve(28);
@@ -9000,10 +8995,7 @@ void Player::SendInitWorldStates(uint32 zoneId, uint32 areaId)
                 break;
             case AREA_TEROKKAR_FOREST:
                 if (outdoorPvP && outdoorPvP->GetTypeId() == OUTDOOR_PVP_TF)
-                {
-                    ZoneScriptGuard const scriptGuard(outdoorPvP);  // map-chunks MC23
-                    outdoorPvP->FillInitialWorldStates(packet);
-                }
+                    outdoorPvP->CallFillInitialWorldStates(packet);
                 else
                 {
                     packet.Worldstates.reserve(28);
@@ -9039,10 +9031,7 @@ void Player::SendInitWorldStates(uint32 zoneId, uint32 areaId)
                 break;
             case AREA_ZANGARMARSH:
                 if (outdoorPvP && outdoorPvP->GetTypeId() == OUTDOOR_PVP_ZM)
-                {
-                    ZoneScriptGuard const scriptGuard(outdoorPvP);  // map-chunks MC23
-                    outdoorPvP->FillInitialWorldStates(packet);
-                }
+                    outdoorPvP->CallFillInitialWorldStates(packet);
                 else
                 {
                     packet.Worldstates.reserve(26);
@@ -9288,8 +9277,7 @@ void Player::SendInitWorldStates(uint32 zoneId, uint32 areaId)
             case AREA_WINTERGRASP:
                 if (battlefield && battlefield->GetTypeId() == BATTLEFIELD_WG)
                 {
-                    ZoneScriptGuard const scriptGuard(battlefield);  // map-chunks MC23
-                    battlefield->FillInitialWorldStates(packet);
+                    battlefield->CallFillInitialWorldStates(packet);
                     break;
                 }
             default:
@@ -9761,7 +9749,10 @@ Pet* Player::CreatePet(uint32 creatureEntry, uint32 spellID /*= 0*/)
 
 void Player::StopCastingCharm(Aura* except /*= nullptr*/)
 {
-    Unit* charm = GetCharm();
+    // Charmer and charm hold each other, so a far charm is ended too; GetCharm clears a guid that names no unit
+    Unit* charm = GetCharmGUID() ? GetMap()->FindHolder(GetCharmGUID()) : nullptr;
+    if (!charm)
+        charm = GetCharm();
     if (!charm)
     {
         return;
@@ -13615,7 +13606,7 @@ bool ItemPosCount::isContainedIn(ItemPosCountVec const& vec) const
 
 void Player::StopCastingBindSight(Aura* except /*= nullptr*/)
 {
-    if (WorldObject* target = GetViewpoint())
+    if (WorldObject* target = HeldViewpoint(*this))
     {
         if (target->IsUnit())
         {
@@ -14746,9 +14737,14 @@ void Player::AddKnownCurrency(uint32 itemId)
         SetFlag64(PLAYER_FIELD_KNOWN_CURRENCIES, (1LL << (ctEntry->BitIndex - 1)));
 }
 
-void Player::UnsummonPetTemporaryIfAny()
+void Player::UnsummonPetTemporaryIfAny(bool leavingMap /*= false*/)
 {
-    Pet* pet = GetPet();
+    Pet* pet = nullptr;
+    if (!leavingMap)
+        pet = GetPet();
+    else if (GetPetGUID().IsPet())
+        if (Unit* const held = GetMap()->FindHolder(GetPetGUID()))
+            pet = held->ToPet();
     if (!pet)
         return;
 
