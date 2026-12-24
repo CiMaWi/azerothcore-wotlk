@@ -865,18 +865,28 @@ namespace MMAP
                         float* data = liquid->GetHeightStorage();
                         uint8 type = NAV_EMPTY;
 
-                        switch (liquid->GetType() & 3)
+                        // a building's liquid is named by its LiquidType.dbc id, so the id decides, not its low bits
+                        switch (liquid->GetType())
                         {
-                            case 0:
                             case 1:
+                            case 2:
+                            case 13:
+                            case 14:
+                            case 17:
                                 type = NAV_WATER;
                                 break;
-                            case 2:
+                            case 3:
+                            case 19:
                                 type = NAV_MAGMA;
                                 break;
-                            case 3:
+                            case 4:
+                            case 20:
                                 type = NAV_SLIME;
                                 break;
+                            default:
+                                printf("TerrainBuilder::loadVMap: unknown liquid type %u\n", uint32(liquid->GetType()));
+                                fflush(stdout);
+                                std::_Exit(1);
                         }
 
                         // indexing is weird...
