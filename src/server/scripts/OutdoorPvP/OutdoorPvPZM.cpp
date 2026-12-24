@@ -196,7 +196,7 @@ bool OutdoorPvPZM::SetupOutdoorPvP()
     AddCapturePoint(new OPvPCapturePointZM_Beacon(this, ZM_BEACON_WEST));
     AddCapturePoint(new OPvPCapturePointZM_Beacon(this, ZM_BEACON_EAST));
     m_Graveyard = new OPvPCapturePointZM_Graveyard(this);
-    AddCapturePoint(m_Graveyard); // though the update function isn't used, the handleusego is!
+    AddCapturePoint(m_Graveyard);
 
     return true;
 }
@@ -214,11 +214,44 @@ void OutdoorPvPZM::HandleKillImpl(Player* player, Unit* killed)
 
 bool OPvPCapturePointZM_Graveyard::Update(uint32 /*diff*/)
 {
+    CarryOutPlant();
+
     bool retval = _state != _oldState;
     _state = _oldState;
     return retval;
 }
 
+void OPvPCapturePointZM_Graveyard::CarryOutPlant()
+{
+    TeamId owner = TEAM_NEUTRAL;
+    if (m_GraveyardState == ZM_GRAVEYARD_A)
+        owner = TEAM_ALLIANCE;
+    else if (m_GraveyardState == ZM_GRAVEYARD_H)
+        owner = TEAM_HORDE;
+
+    if (owner == _shownOwner)
+        return;
+
+    auto const sendText = [this](uint32 text)
+    {
+        _pvp->GetMap()->SendZoneText(ZM_GRAVEYARD_ZONE, sObjectMgr->GetAcoreStringForDBCLocale(text).c_str());
+    };
+
+    if (_shownOwner != TEAM_NEUTRAL)
+        sendText(_shownOwner == TEAM_ALLIANCE ? LANG_OPVP_ZM_LOSE_GY_A : LANG_OPVP_ZM_LOSE_GY_H);
+
+    _shownOwner = owner;
+    go_type const& banner = owner == TEAM_ALLIANCE ? ZM_Banner_A : ZM_Banner_H;
+    DelObject(0);   // only one gotype is used in the whole outdoor pvp, no need to call it a constant
+    AddObject(0, banner.entry, banner.map, banner.x, banner.y, banner.z, banner.o, banner.rot0, banner.rot1, banner.rot2, banner.rot3);
+    sGraveyard->RemoveGraveyardLink(ZM_GRAVEYARD_ID, ZM_GRAVEYARD_ZONE, owner == TEAM_ALLIANCE ? TEAM_HORDE : TEAM_ALLIANCE);
+    sGraveyard->AddGraveyardLink(ZM_GRAVEYARD_ID, ZM_GRAVEYARD_ZONE, owner, false);
+    _pvp->TeamApplyBuff(owner, ZM_CAPTURE_BUFF);
+    sendText(owner == TEAM_ALLIANCE ? LANG_OPVP_ZM_CAPTURE_GY_A : LANG_OPVP_ZM_CAPTURE_GY_H);
+}
+
+// Only notes the new owner: other maps' threads read the graveyard links and ObjectMgr's store of game objects without a
+// lock. OPvPCapturePointZM_Graveyard::Update does the rest within a second
 int32 OPvPCapturePointZM_Graveyard::HandleOpenGo(Player* player, GameObject* go)
 {
     int32 retval = OPvPCapturePoint::HandleOpenGo(player, go);
@@ -226,29 +259,13 @@ int32 OPvPCapturePointZM_Graveyard::HandleOpenGo(Player* player, GameObject* go)
     {
         if (player->HasAura(ZM_BATTLE_STANDARD_A) && m_GraveyardState != ZM_GRAVEYARD_A)
         {
-            if (m_GraveyardState == ZM_GRAVEYARD_H)
-                _pvp->GetMap()->SendZoneText(ZM_GRAVEYARD_ZONE, sObjectMgr->GetAcoreStringForDBCLocale(LANG_OPVP_ZM_LOSE_GY_H).c_str());
             m_GraveyardState = ZM_GRAVEYARD_A;
-            DelObject(0);   // only one gotype is used in the whole outdoor pvp, no need to call it a constant
-            AddObject(0, ZM_Banner_A.entry, ZM_Banner_A.map, ZM_Banner_A.x, ZM_Banner_A.y, ZM_Banner_A.z, ZM_Banner_A.o, ZM_Banner_A.rot0, ZM_Banner_A.rot1, ZM_Banner_A.rot2, ZM_Banner_A.rot3);
-            sGraveyard->RemoveGraveyardLink(ZM_GRAVEYARD_ID, ZM_GRAVEYARD_ZONE, TEAM_HORDE);          // rem gy
-            sGraveyard->AddGraveyardLink(ZM_GRAVEYARD_ID, ZM_GRAVEYARD_ZONE, TEAM_ALLIANCE, false);   // add gy
-            _pvp->TeamApplyBuff(TEAM_ALLIANCE, ZM_CAPTURE_BUFF, 0, player);
             player->RemoveAurasDueToSpell(ZM_BATTLE_STANDARD_A);
-            _pvp->GetMap()->SendZoneText(ZM_GRAVEYARD_ZONE, sObjectMgr->GetAcoreStringForDBCLocale(LANG_OPVP_ZM_CAPTURE_GY_A).c_str());
         }
         else if (player->HasAura(ZM_BATTLE_STANDARD_H) && m_GraveyardState != ZM_GRAVEYARD_H)
         {
-            if (m_GraveyardState == ZM_GRAVEYARD_A)
-                _pvp->GetMap()->SendZoneText(ZM_GRAVEYARD_ZONE, sObjectMgr->GetAcoreStringForDBCLocale(LANG_OPVP_ZM_LOSE_GY_A).c_str());
             m_GraveyardState = ZM_GRAVEYARD_H;
-            DelObject(0);   // only one gotype is used in the whole outdoor pvp, no need to call it a constant
-            AddObject(0, ZM_Banner_H.entry, ZM_Banner_H.map, ZM_Banner_H.x, ZM_Banner_H.y, ZM_Banner_H.z, ZM_Banner_H.o, ZM_Banner_H.rot0, ZM_Banner_H.rot1, ZM_Banner_H.rot2, ZM_Banner_H.rot3);
-            sGraveyard->RemoveGraveyardLink(ZM_GRAVEYARD_ID, ZM_GRAVEYARD_ZONE, TEAM_ALLIANCE);          // rem gy
-            sGraveyard->AddGraveyardLink(ZM_GRAVEYARD_ID, ZM_GRAVEYARD_ZONE, TEAM_HORDE, false);   // add gy
-            _pvp->TeamApplyBuff(TEAM_HORDE, ZM_CAPTURE_BUFF, 0, player);
             player->RemoveAurasDueToSpell(ZM_BATTLE_STANDARD_H);
-            _pvp->GetMap()->SendZoneText(ZM_GRAVEYARD_ZONE, sObjectMgr->GetAcoreStringForDBCLocale(LANG_OPVP_ZM_CAPTURE_GY_H).c_str());
         }
         UpdateTowerState();
     }
