@@ -68,7 +68,8 @@ Vehicle::~Vehicle()
     for (SeatMap::const_iterator itr = Seats.begin(); itr != Seats.end(); ++itr)
         if (itr->second.Passenger.Guid)
         {
-            if (Unit* unit = ObjectAccessor::GetUnit(*_me, itr->second.Passenger.Guid))
+            // The passenger holds this kit by pointer (Unit::m_vehicle)
+            if (Unit* unit = _me->GetMap()->FindHolder(itr->second.Passenger.Guid))
             {
                 LOG_FATAL("vehicles", "Vehicle(), unit: {}, entry: {}, typeid: {}, this_entry: {}, this_typeid: {}!", unit->GetName(), unit->GetEntry(), unit->GetTypeId(), _me ? _me->GetEntry() : 0, _me ? _me->GetTypeId() : 0);
                 unit->_ExitVehicle();

@@ -506,6 +506,13 @@ public:
     // Achievement: Not Even a Scratch
     bool notEvenAScratch(TeamId teamId) const { return _notEvenAScratch[teamId]; }
 
+    [[nodiscard]] TeamId GetAttackers() const { return Attackers; }
+    [[nodiscard]] bool IsRoundRunning() const { return Status == BG_SA_ROUND_ONE || Status == BG_SA_ROUND_TWO; }
+    [[nodiscard]] Milliseconds GetRoundTimeLeft() const { return EndRoundTimer - TotalTime; }
+
+    // For a match started from a set state: only while a round runs
+    void SetRoundTimeLeft(Milliseconds left) { TotalTime = EndRoundTimer - left; }
+
 private:
     /// Return gate id, relative to bg data, according to gameobject id
     uint32 GetGateIDFromEntry(uint32 id)

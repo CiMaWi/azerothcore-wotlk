@@ -25,7 +25,7 @@ struct Position;
 
 // Map-chunks MC15e: what a grid search outside its chunk task's widened area was started for. A mark names the spell
 // or the object whose search follows; ReachCounter files it with each outside search (logs/reach-outside.tsv). Only
-// included where a mark is set, so ReachCounter.h (in Map.h) stays unchanged. Off, or off a chunk phase, a mark costs
+// included where a mark is set, so ReachLimit.h (in Map.h) stays unchanged. Off, or off a chunk phase, a mark costs
 // one flag test and sets nothing
 namespace ReachTrace
 {

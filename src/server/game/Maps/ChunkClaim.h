@@ -32,7 +32,7 @@
 // offline
 namespace ChunkClaim
 {
-// MapUpdate.Chunks to the threads one phase of a map may use: 0 and 1 give one (the map's own thread), N at most N,
+// MapUpdate.Chunks to the threads one phase of a map may use: 0 (read as 1) and 1 give one, the map's own; N at most N,
 // never more than maxSlots (each thread runs its tasks in a slot of its own)
 inline std::size_t Threads(std::uint32_t chunks, std::size_t maxSlots)
 {

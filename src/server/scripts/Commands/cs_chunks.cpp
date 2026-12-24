@@ -68,12 +68,6 @@
 
 using namespace Acore::ChatCommands;
 
-// MC29: defined in ChunkPass.cpp; declared here alone so that ChunkPass.h stays as it is
-namespace ChunkCrossMap
-{
-uint32 Total();
-}
-
 namespace
 {
 // MC19: what `debug reach creaturetele` started, by the player's raw guid, for `debug reach creaturecheck`. The
@@ -112,6 +106,19 @@ std::unordered_map<std::uint64_t, std::array<uint32, 2>> lookupsAtClear;
 
 // MC16, objectown's game object: a scriptless spell focus (a forge), no encounter object
 constexpr uint32 ObjectOwnEntry = 1685;
+
+// map-chunks-2 MD13: what the player's event of `debug reach keepguid` found, by its raw guid, for `keepguid <player>
+// check`. The event fills it in on a map thread, so it is locked
+struct KeepGuidRecord
+{
+    bool ran = false;     // the event ran
+    bool inTask = false;  // ... inside a chunk task of the player's map
+    uint32 kept = 0;      // of charm, guardian and minion: the far unit was not found and its guid stayed
+    uint32 dropped = 0;   // ... the guid of a unit that is nowhere was dropped
+};
+
+std::mutex keepGuidLock;
+std::unordered_map<std::uint64_t, KeepGuidRecord> keepGuids;
 
 // MC23: what `debug reach zonesummon` started, by the player's raw guid, for `debug reach zonecheck`. The creature's
 // event fills it in on a map thread, so it is locked
@@ -248,7 +255,7 @@ void ZoneLocksUpdate(Player* player, std::chrono::steady_clock::time_point end)
         {
             {
                 ZoneScriptGuard const scriptGuard(script);
-                script->HandleAreaTrigger(player, 0);
+                script->CallHandleAreaTrigger(player, 0);
                 sOutdoorPvPMgr->HandleDropFlag(player, 0);
             }
             sOutdoorPvPMgr->HandlePlayerLeaveZone(player, zone);
@@ -385,6 +392,7 @@ public:
             { "release",        HandleDebugReachReleaseCommand,        rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "eventclear",     HandleDebugReachEventClearCommand,     rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "ground",         HandleDebugReachGroundCommand,         rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "keepguid",       HandleDebugReachKeepGuidCommand,       rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "lookups",        HandleDebugReachLookupsCommand,        rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "objectcheck",    HandleDebugReachObjectCheckCommand,    rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "objectown",      HandleDebugReachObjectOwnCommand,      rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
@@ -412,7 +420,6 @@ public:
             { "status",         HandleDebugChunksStatusCommand,        rbac::RBAC_PERM_COMMAND_DEBUG_INFO,     Console::Yes},
             { "tasks",          HandleDebugChunksTasksCommand,         rbac::RBAC_PERM_COMMAND_DEBUG_INFO,     Console::Yes},
             { "handover",       HandleDebugChunksHandoverCommand,      rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
-            { "slots",          HandleDebugChunksSlotsCommand,         rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
             { "tasklog",        debugChunksTaskLogCommandTable }
         };
         // Joins cs_debug.cpp's "debug" by name
@@ -428,8 +435,8 @@ public:
         return commandTable;
     }
 
-    // Per continent (maps 0, 1, 530, 571) the MapUpdate.Chunks value its last pass read; other maps keep the list
-    // order. A continent not loaded has no line
+    // Per continent (maps 0, 1, 530, 571) its last pass; other maps update in list order. A continent not loaded has
+    // no line
     static bool HandleDebugChunksStatusCommand(ChatHandler* handler)
     {
         std::vector<std::pair<uint32, std::string>> lines;
@@ -450,7 +457,7 @@ public:
         return true;
     }
 
-    // Per continent that has run in chunk order (maps 0, 1, 530, 571): its last chunked pass's tasks (MC.24), a total
+    // Per continent that has updated (maps 0, 1, 530, 571): its last pass's tasks (MC.24), a total
     // line, then per chunk row "column:subjects/bot players/us"
     static bool HandleDebugChunksTasksCommand(ChatHandler* handler)
     {
@@ -466,7 +473,7 @@ public:
             });
         if (maps.empty())
         {
-            handler->SendSysMessage("chunks tasks: no continent has run in chunk order");
+            handler->SendSysMessage("chunks tasks: no continent has updated yet");
             return true;
         }
 
@@ -506,30 +513,6 @@ public:
     {
         ChunkPass::SetTaskLog(false);
         handler->SendSysMessage("chunks tasklog: off");
-        return true;
-    }
-
-    // Test only (MC12c): "slots N" (1 to 16) lets a phase's chunk tasks take the slots 0 to N - 1 in turn on one
-    // thread, over MapUpdate.ChunkSlots; "slots 0" gives the choice back to the key. Each map reads it at its next
-    // assign; ".debug chunks status" prints the slots of a continent's last pass. Not saved: a start is the key's
-    static bool HandleDebugChunksSlotsCommand(ChatHandler* handler, Optional<uint32> slots)
-    {
-        if (slots)
-        {
-            if (*slots > Map::MaxChunkSlots)
-            {
-                handler->PSendSysMessage("chunks slots: 0 (the key) or 1 to {}", Map::MaxChunkSlots);
-                return false;
-            }
-
-            ChunkPass::SetSlots(*slots);
-        }
-
-        uint32 const seam = ChunkPass::SlotsSeam();
-        if (seam)
-            handler->PSendSysMessage("chunks slots: {}", seam);
-        else
-            handler->SendSysMessage("chunks slots: MapUpdate.ChunkSlots");
         return true;
     }
 
@@ -735,8 +718,8 @@ public:
 
     // MC19, the check of creaturetele: ok when its event ran, the creature stood within 5 yd of the point at its next
     // update (it walks home once the cut ends its fight, so its place now tells little) and no far relocation, cell
-    // write or grid search outside a task's widened area was counted since the event's call. Reply "FIXTURE check
-    // <name>: ok|gap, arrived <yd> yd, in task <0|1>, moved in task <0|1>, far reloc <n>, search_outside <n>,
+    // write outside a task's widened area or search clipped to it was counted since the event's call. Reply "FIXTURE
+    // check <name>: ok|gap, arrived <yd> yd, in task <0|1>, moved in task <0|1>, far reloc <n>, search_outside <n>,
     // cell_write_outside <n>, now <yd> yd" (arrived -1: not updated since)
     static bool HandleDebugReachCreatureCheckCommand(ChatHandler* handler, PlayerIdentifier id)
     {
@@ -1176,8 +1159,8 @@ public:
         return ghost;
     }
 
-    // MC20, an offer the caster makes from its own update (inside its chunk task at MapUpdate.Chunks 1 or more) to a
-    // target on its map: res, Resurrection at the target's corpse (the target a ghost); summon, a summoning portal's
+    // MC20, an offer the caster makes from its own update (inside its chunk task on a continent) to a target
+    // on its map: res, Resurrection at the target's corpse (the target a ghost); summon, a summoning portal's
     // summon of the caster's selection, set to the target; summoneffect, that summon's effect handler run for the
     // target with no target selection (see FarOfferSummon); MC29: summoneffect may aim at a target on another map,
     // whom the world thread writes (ChunkCrossMap). Reply "REACH faroffer <caster>: ok, .."
@@ -1278,8 +1261,8 @@ public:
         return true;
     }
 
-    // MC29, a world-state event from inside a chunk task: the player's own event (inside its task at
-    // MapUpdate.Chunks 1 or more) raises the Magtheridon head for the player's team, as the head's object does when a
+    // MC29, a world-state event from inside a chunk task: the player's own event (inside its task on a
+    // continent) raises the Magtheridon head for the player's team, as the head's object does when a
     // quest turn-in summons it; its buff walks the players of Outland and of its instances on the world thread. The
     // event is noted in other's record (offerclear <other> first; offercheck <other> aura reads the buff). The head
     // stays raised until the server stops. Reply "REACH worldevent <player>: ok, .."
@@ -1454,10 +1437,10 @@ public:
 
     // MC16, the lookups by id a chunk task's subject made of an object beyond its reach (cut: they found nothing) and
     // the far finds while an object signed off (found), on every map, since the player's last `cutcheck <player>
-    // clear` (since the start without one). Default: ok when a lookup was cut; none: ok when none was (MapUpdate.Chunks
-    // 0). The far finds while signing off are told, not judged: another case's sign-off counts here too. Reply
+    // clear` (since the start without one). Default: ok when a lookup was cut; none: ok when none was. The
+    // far holders found by name are told, not judged: another case's sign-off counts here too. Reply
     // "FIXTURE check <name>: ok|gap, lookup cuts +<n> since clear, cleanup far +<n>"
-    // MC21, a kill a group member makes from its own update (inside its chunk task at MapUpdate.Chunks 1 or more): a
+    // MC21, a kill a group member makes from its own update (inside its chunk task on a continent): a
     // creature of the entry 3 yd from the killer, tapped by first (default: the killer), dies by Unit::Kill in the
     // killer's event 1 s later. Each member of the killer's group gets a record: the KillRewarder rewards it got
     // (OnPlayerRewardKillRewarder), whether the creature's tap is its own after the kill, its distance now. Reply
@@ -1631,11 +1614,97 @@ public:
         return true;
     }
 
+    // map-chunks-2 MD13, the guids Unit::GetCharm, GetGuardianPet and GetFirstMinion keep or drop: an invisible trigger
+    // is summoned 650 yd away for 10 s, and an event of the player, run by its update in its task, puts that guid and
+    // then one of no unit in each of the three places, asks, and puts the player's own back. Reply "REACH keepguid
+    // <name>: ok, unit far <yd> yd". check: ok when the event ran in a task, the three far guids stayed and the three
+    // others went. Reply "FIXTURE check <name>: ok|gap, in task <0|1>, far guids kept <n>/3, gone guids dropped <n>/3"
+    static bool HandleDebugReachKeepGuidCommand(ChatHandler* handler, PlayerIdentifier id, Optional<std::string> mode)
+    {
+        Player* player = id.GetConnectedPlayer();
+        if (!player || !player->IsInWorld() || (mode && *mode != "check"))
+        {
+            handler->SendErrorMessage("reach keepguid: an online player, then optionally check");
+            return false;
+        }
+
+        std::uint64_t const raw = player->GetGUID().GetRawValue();
+        if (mode)
+        {
+            KeepGuidRecord record;
+            {
+                std::lock_guard<std::mutex> const guard(keepGuidLock);
+                record = keepGuids[raw];
+            }
+            bool const ok = record.ran && record.inTask && record.kept == 3 && record.dropped == 3;
+            handler->PSendSysMessage("FIXTURE check {}: {}, in task {}, far guids kept {}/3, gone guids dropped {}/3",
+                                     player->GetName(), ok ? "ok" : "gap", record.inTask ? 1 : 0, record.kept,
+                                     record.dropped);
+            return true;
+        }
+
+        // 650 yd towards the map's middle: beyond the reach (8 search cells, 533 yd)
+        float const x = player->GetPositionX() + (player->GetPositionX() > 0.0f ? -650.0f : 650.0f);
+        Creature* const creature = player->SummonCreature(12999, x, player->GetPositionY(), player->GetPositionZ(),
+                                                          0.0f, TEMPSUMMON_TIMED_DESPAWN, 10 * IN_MILLISECONDS);
+        if (!creature)
+        {
+            handler->SendErrorMessage("REACH keepguid {}: error, no creature", player->GetName());
+            return false;
+        }
+
+        {
+            std::lock_guard<std::mutex> const guard(keepGuidLock);
+            keepGuids[raw] = KeepGuidRecord();
+        }
+
+        ObjectGuid const farGuid = creature->GetGUID();
+        ObjectGuid const goneGuid =
+            ObjectGuid::Create<HighGuid::Unit>(12999, player->GetMap()->GenerateLowGuid<HighGuid::Unit>());
+        // The event belongs to the player and goes with it, so it may hold the player
+        player->m_Events.AddEventAtOffset(
+            [player, raw, farGuid, goneGuid]()
+            {
+                ObjectGuid const charm = player->GetCharmGUID();
+                ObjectGuid const pet = player->GetPetGUID();
+                ObjectGuid const minion = player->GetMinionGUID();
+                KeepGuidRecord record;
+                record.ran = true;
+                record.inTask = ChunkPass::TaskOn(*player->GetMap()) != nullptr;
+                for (ObjectGuid const& guid : {farGuid, goneGuid})
+                {
+                    player->SetGuidValue(UNIT_FIELD_CHARM, guid);
+                    player->SetPetGUID(guid);
+                    player->SetMinionGUID(guid);
+                    bool const none = !player->GetCharm() && !player->GetGuardianPet() && !player->GetFirstMinion();
+                    for (ObjectGuid const& left :
+                         {player->GetCharmGUID(), player->GetPetGUID(), player->GetMinionGUID()})
+                    {
+                        if (guid == farGuid)
+                            record.kept += none && left == farGuid ? 1 : 0;
+                        else
+                            record.dropped += none && !left ? 1 : 0;
+                    }
+                }
+                player->SetGuidValue(UNIT_FIELD_CHARM, charm);
+                player->SetPetGUID(pet);
+                player->SetMinionGUID(minion);
+
+                std::lock_guard<std::mutex> const guard(keepGuidLock);
+                keepGuids[raw] = record;
+            },
+            Milliseconds(100));
+
+        handler->PSendSysMessage("REACH keepguid {}: ok, unit far {:.0f} yd", player->GetName(),
+                                 player->GetExactDist2d(creature));
+        return true;
+    }
+
     // MC16, a test's despawn of a creature that owns a game object beyond its reach: a creature of the entry (default
     // the invisible trigger 12999), summoned 3 yd beside the player for 60 s, summons here (the world thread) a scriptless
     // spell focus (ObjectOwnEntry) 650 yd away, its own (Unit::AddGameObject); an event in the creature's own queue,
-    // run by Creature::Update in its task, despawns it, and its sign-off deletes the far object it owns by guid
-    // (Unit::RemoveAllGameObjects) under the removal guard (count_chunk_cleanup_far +1 in a task). Its own creature,
+    // run by Creature::Update in its task, despawns it, and its sign-off hands the far object it owns by guid to
+    // the pass's serial step, which deletes it (Unit::RemoveAllGameObjects; no far find is counted). Its own creature,
     // so bots side by side never share one. Reply "REACH objectown <name>: ok, object far <yd> yd"
     static bool HandleDebugReachObjectOwnCommand(ChatHandler* handler, PlayerIdentifier id, Optional<uint32> entry)
     {
@@ -1706,8 +1775,8 @@ public:
     }
 
     // MC16, the check of objectown: ok when its event ran and the far object is gone from the map. Reply "FIXTURE check
-    // <name>: ok|gap, object gone <0|1>, in task <0|1>, cleanup far +<n>" (the far finds while signing off since the
-    // despawn, on every map: 1 when it ran in a task, MapUpdate.Chunks >= 1, and no other sign-off found a far one)
+    // <name>: ok|gap, object gone <0|1>, in task <0|1>, cleanup far +<n>" (the far holders found by name in a task
+    // since the despawn, on every map: expected 0)
     static bool HandleDebugReachObjectCheckCommand(ChatHandler* handler, PlayerIdentifier id)
     {
         Player* player = id.GetConnectedPlayer();

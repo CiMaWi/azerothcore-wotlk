@@ -6,9 +6,10 @@
 // Offline selftest of the chunk grid (src/server/game/Maps/ChunkGrid.h; map-chunks MC9a, MC.7, MC.10): for every
 // offset, each cell has exactly one chunk, two chunks of one phase have a whole chunk between them, their widened
 // areas share no cell, a chunk's eight neighbours are in other phases, the widened area and the reach agree; the
-// offset chooser finds the best offset of a crowd on a chunk corner and keeps the current one on a tie. Reach 8
-// (side 18, 324 offsets) and the fallback reach 6 (side 14, 196 offsets). Run by the hub's tools/selftests.js
-// (tests/selftests.json).
+// offset chooser finds the best offset of a crowd on a chunk corner and keeps the current one on a tie. A grid
+// search's cells: the octagon's shape, and clipped to a task's area exactly those of the whole search inside it.
+// Reach 8 (side 18, 324 offsets) and the fallback reach 6 (side 14, 196 offsets). Run by the hub's
+// tools/selftests.js (tests/selftests.json).
 
 #include <algorithm>
 #include <array>
@@ -332,6 +333,113 @@ void Chooser(std::string const& grid)
           grid + ": a spread crowd gets the smallest score of all offsets");
 }
 
+using Cells = std::vector<int>;
+
+int CellId(int x, int y) { return y * ChunkGrid::MapCells + x; }
+
+void SearchCells(ChunkGrid::Area const& search, ChunkGrid::Area const* limit, Cells& cells)
+{
+    cells.clear();
+    ChunkGrid::ForEachSearchCell(search, limit, [&cells](int x, int y) { cells.push_back(CellId(x, y)); });
+}
+
+// The whole search: no cell twice, none outside its rectangle, all of it up to 5 cells wide, and beyond that less a
+// corner of each side: 1 column wide at 6 cells, 5 at 17 (8 cells of radius)
+void SearchShape()
+{
+    struct Shape
+    {
+        int side;
+        int corner;
+    };
+    for (Shape const& shape : {Shape{1, 0}, {2, 0}, {3, 0}, {5, 0}, {6, 1}, {7, 2}, {9, 2}, {17, 5}})
+    {
+        ChunkGrid::Area const search{{100, 99 + shape.side}, {200, 199 + shape.side}};
+        Cells cells;
+        SearchCells(search, nullptr, cells);
+
+        Cells expected;
+        for (int y = 0; y < shape.side; ++y)
+            for (int x = 0; x < shape.side; ++x)
+            {
+                // 0 in the columns of full height, 1 in the first cut one, corner in the outermost
+                int const cut = std::max({0, shape.corner - x, x - (shape.side - 1 - shape.corner)});
+                if (y >= cut && y <= shape.side - 1 - cut)
+                    expected.push_back(CellId(100 + x, 200 + y));
+            }
+
+        std::sort(cells.begin(), cells.end());
+        Check(cells == expected, "a search " + std::to_string(shape.side) + " cells wide reads its octagon once");
+    }
+}
+
+// Every offset, chunks at the map's edges and inside, centres in the chunk and 1 to 12 cells outside it, radii of 0
+// to 8 cells (both an odd and an even width, as a centre near its cell's border gives): the clipped search reads the
+// whole search's cells inside the widened area, all of them, in its order, and none outside
+template <class G>
+void SearchClip(std::string const& grid)
+{
+    using ChunkGrid::MapCells;
+    constexpr int CentreOutside = 12;
+    constexpr int MaxRadius = 8;
+    auto const centres = [](ChunkGrid::Span chunk)
+    {
+        std::vector<int> cells{chunk.lo, (chunk.lo + chunk.hi) / 2, chunk.hi};
+        for (int outside = 1; outside <= CentreOutside; ++outside)
+        {
+            cells.push_back(chunk.lo - outside);
+            cells.push_back(chunk.hi + outside);
+        }
+        std::erase_if(cells, [](int cell) { return cell < 0 || cell >= MapCells; });
+        return cells;
+    };
+
+    std::uint64_t searches = 0;
+    std::uint64_t clipped = 0;
+    std::uint64_t empty = 0;
+    Cells whole;
+    Cells inside;
+    Cells read;
+    for (int oy = 0; oy < G::Side; ++oy)
+        for (int ox = 0; ox < G::Side; ++ox)
+        {
+            int const lastColumn = G::ChunksPerAxis(ox) - 1;
+            int const lastRow = G::ChunksPerAxis(oy) - 1;
+            bool same = true;
+            for (ChunkGrid::Chunk const chunk :
+                 {ChunkGrid::Chunk{0, lastRow}, {lastColumn / 2, lastRow / 2}, {lastColumn, 0}})
+            {
+                ChunkGrid::Area const area{G::WidenedSpan(chunk.column, ox), G::WidenedSpan(chunk.row, oy)};
+                std::vector<int> const xs = centres(G::ChunkSpan(chunk.column, ox));
+                std::vector<int> const ys = centres(G::ChunkSpan(chunk.row, oy));
+                for (int const y : ys)
+                    for (int const x : xs)
+                        for (int radius = 0; radius <= MaxRadius; ++radius)
+                            for (int even = 0; even <= (radius ? 1 : 0); ++even)
+                            {
+                                ChunkGrid::Area const search{G::Clip({x - radius, x + radius - even}),
+                                                             G::Clip({y - radius, y + radius - even})};
+                                SearchCells(search, nullptr, whole);
+                                SearchCells(search, &area, read);
+                                inside.clear();
+                                for (int const cell : whole)
+                                    if (area.Contains(cell % MapCells, cell / MapCells))
+                                        inside.push_back(cell);
+
+                                same = same && read == inside;
+                                ++searches;
+                                clipped += read.size() < whole.size();
+                                empty += read.empty();
+                            }
+            }
+            Check(same, Name(grid, {ox, oy}) + ": a clipped search reads the search's cells inside the area, no other");
+        }
+
+    Check(clipped && clipped < searches && empty, grid + ": searches whole, clipped and with no cell left all occur");
+    std::cout << "chunk-grid: " << grid << ": " << searches << " searches, " << clipped << " clipped, " << empty
+              << " with no cell left\n";
+}
+
 template <class G>
 void Run(std::string const& grid)
 {
@@ -339,6 +447,7 @@ void Run(std::string const& grid)
     int const offsets = Plane<G>(grid);
     Reach<G>(grid);
     Chooser<G>(grid);
+    SearchClip<G>(grid);
     std::cout << "chunk-grid: " << grid << " (reach " << G::Reach << ", side " << G::Side << "): " << offsets
               << " offsets checked\n";
 }
@@ -346,6 +455,7 @@ void Run(std::string const& grid)
 
 int main()
 {
+    SearchShape();
     Run<ChunkGrid::Default>("default");
     Run<ChunkGrid::Fallback>("fallback");
     std::cout << "chunk-grid: " << passed << " passed, " << failed << " failed\n";

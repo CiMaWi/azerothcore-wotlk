@@ -32,6 +32,7 @@
 #include "LightweightPerf.h"
 #include "Map.h"
 #include "Player.h"
+#include "ReachCounter.h"
 #include "ScriptMgr.h"
 #include "ThreatManager.h"
 #include "Unit.h"
@@ -220,8 +221,7 @@ void CombatManager::Update(uint32 tdiff)
 {
     // MCL6: on a chunked map a reference across the reach that no cut ended goes to the serial step's cut, and this
     // pass times out and ends none of the owner's fights here, where the far unit may be another task's
-    if (Map const* const map = _owner->FindMap();
-        map && map->GetChunksSwitch() && (!_pveRefs.empty() || !_pvpRefs.empty()))
+    if ((!_pveRefs.empty() || !_pvpRefs.empty()) && ReachCounter::CountsMap(_owner->FindMap()))
     {
         bool const farPvE = CutFarFightsInTail(_owner, _pveRefs);
         bool const farPvP = CutFarFightsInTail(_owner, _pvpRefs);
