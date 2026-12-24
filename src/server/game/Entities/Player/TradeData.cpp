@@ -27,6 +27,10 @@ TradeData* TradeData::GetTraderData() const
 
 Item* TradeData::GetItem(TradeSlots slot) const
 {
+    // A trade spell's slot comes unchecked from the client's packet
+    if (slot <= TRADE_SLOT_INVALID || slot >= TRADE_SLOT_COUNT)
+        return nullptr;
+
     return m_items[slot] ? _player->GetItemByGuid(m_items[slot]) : nullptr;
 }
 
