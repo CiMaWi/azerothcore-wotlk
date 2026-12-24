@@ -243,15 +243,17 @@ void OPvPCapturePointZM_Graveyard::CarryOutPlant()
     _shownOwner = owner;
     go_type const& banner = owner == TEAM_ALLIANCE ? ZM_Banner_A : ZM_Banner_H;
     DelObject(0);   // only one gotype is used in the whole outdoor pvp, no need to call it a constant
-    AddObject(0, banner.entry, banner.map, banner.x, banner.y, banner.z, banner.o, banner.rot0, banner.rot1, banner.rot2, banner.rot3);
-    sGraveyard->RemoveGraveyardLink(ZM_GRAVEYARD_ID, ZM_GRAVEYARD_ZONE, owner == TEAM_ALLIANCE ? TEAM_HORDE : TEAM_ALLIANCE);
+    AddObject(0, banner.entry, banner.map, banner.x, banner.y, banner.z, banner.o, banner.rot0, banner.rot1,
+        banner.rot2, banner.rot3);
+    sGraveyard->RemoveGraveyardLink(ZM_GRAVEYARD_ID, ZM_GRAVEYARD_ZONE,
+        owner == TEAM_ALLIANCE ? TEAM_HORDE : TEAM_ALLIANCE);
     sGraveyard->AddGraveyardLink(ZM_GRAVEYARD_ID, ZM_GRAVEYARD_ZONE, owner, false);
     _pvp->TeamApplyBuff(owner, ZM_CAPTURE_BUFF);
     sendText(owner == TEAM_ALLIANCE ? LANG_OPVP_ZM_CAPTURE_GY_A : LANG_OPVP_ZM_CAPTURE_GY_H);
 }
 
-// Only notes the new owner: other maps' threads read the graveyard links and ObjectMgr's store of game objects without a
-// lock. OPvPCapturePointZM_Graveyard::Update does the rest within a second
+// Only notes the new owner: other maps' threads read the graveyard links and ObjectMgr's store of game objects without
+// a lock. OPvPCapturePointZM_Graveyard::Update does the rest within a second
 int32 OPvPCapturePointZM_Graveyard::HandleOpenGo(Player* player, GameObject* go)
 {
     int32 retval = OPvPCapturePoint::HandleOpenGo(player, go);
