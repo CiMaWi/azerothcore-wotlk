@@ -16,6 +16,7 @@
  */
 
 #include "DBCStores.h"
+#include "DatabaseEnv.h"
 #include "IntegrationTestFixture.h"
 #include "Item.h"
 #include "ItemPackets.h"
@@ -221,6 +222,18 @@ protected:
         templates->resize(_oldTemplateSize);
     }
 
+    static uint32 DropQueuedStatements()
+    {
+        uint32 count = 0;
+        while (SQLOperation* op = CharacterDatabase.PopQueuedOperationForTest())
+        {
+            delete op;
+            ++count;
+        }
+
+        return count;
+    }
+
     void GiveCurrency(uint32 count)
     {
         ItemPosCountVec dest;
@@ -384,6 +397,9 @@ TEST_F(VendorRefundCountTest, AllowsMultiCopyBuyOfNonRefundableOnePerSlotItems)
 // cppcheck-suppress syntaxError
 TEST_F(VendorRefundCountTest, RefundWithTooFewFreeSlotsMailsTheRest)
 {
+    CharacterDatabase.InitPreparedStatementSizesForTest(MAX_CHARACTERDATABASE_STATEMENTS, 32);
+    DropQueuedStatements();
+
     auto* cost = new ItemExtendedCostEntry();
     std::memset(cost, 0, sizeof(ItemExtendedCostEntry));
     cost->ID = TEST_THREE_ITEMS_COST_ID;
@@ -408,10 +424,15 @@ TEST_F(VendorRefundCountTest, RefundWithTooFewFreeSlotsMailsTheRest)
     ASSERT_EQ(Buyer->CanStoreNewItem(NULL_BAG, NULL_SLOT, dest, TEST_NON_REFUNDABLE_ITEM_ID, filler), EQUIP_ERR_OK);
     ASSERT_NE(Buyer->StoreNewItem(dest, TEST_NON_REFUNDABLE_ITEM_ID, true), nullptr);
 
-    Buyer->RefundItem(bought);
+    WorldPacket raw(CMSG_ITEM_REFUND, 8);
+    raw << bought->GetGUID();
+    WorldPackets::Item::ItemRefund packet(std::move(raw));
+    packet.Read();
+    Buyer->GetSession()->HandleItemRefund(packet);
 
     EXPECT_EQ(Buyer->GetItemCount(TEST_REFUNDABLE_ITEM_ID), 0u);
     EXPECT_EQ(Buyer->GetItemCount(TEST_REFUNDABLE_BUYCOUNT2_ID), 1u);
     EXPECT_EQ(Buyer->GetItemCount(TEST_NON_REFUNDABLE_ITEM_ID), filler + 1);
     EXPECT_EQ(Buyer->GetItemCount(TEST_NO_EXTENDED_COST_ITEM_ID), 0u);
+    EXPECT_GT(DropQueuedStatements(), 0u);
 }

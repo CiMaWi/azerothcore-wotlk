@@ -15,7 +15,9 @@
  * with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "GameEventMgr.h"
 #include "Group.h"
+#include "GroupMgr.h"
 #include "IntegrationTestFixture.h"
 #include "ItemTemplate.h"
 #include "LootMgr.h"
@@ -224,6 +226,7 @@ protected:
         ObjectAccessor::AddObject(static_cast<Player*>(_playerB));
 
         _group = std::make_unique<LootRollTestGroup>(_playerA, std::vector<Player*>{ _playerA, _playerB });
+        sGroupMgr->AddGroup(_group.get());
 
         _loot.items.clear();
         LootStoreItem storeItem(TEST_ROLL_ITEM_ID, 0, 100.0f, false, LOOT_MODE_DEFAULT, 0, 1, 1);
@@ -237,6 +240,8 @@ protected:
     void TearDown() override
     {
         LootRollPacketCapture::Stop();
+        sGroupMgr->RemoveGroup(_group.get());
+        SettleFinishedRolls();
         _group.reset();
 
         if (_playerA)
@@ -257,6 +262,12 @@ protected:
             templates->resize(_oldTemplateSize);
 
         IntegrationTestFixture::TearDown();
+    }
+
+    // The last vote ends the roll; it is settled on the world thread once every map has updated
+    static void SettleFinishedRolls()
+    {
+        sGameEventMgr->RunHandedOver();
     }
 
     uint32 CountCapturedOpcode(uint16 opcode) const
@@ -311,6 +322,7 @@ TEST_F(LootRollValidationTest, DuplicateVoteDoesNotRecountOrEndRollEarly)
     _playerB->GetSession()->HandleLootRoll(bPass);
 
     EXPECT_TRUE(_group->GetRolls().empty());
+    SettleFinishedRolls();
     EXPECT_EQ(CountCapturedOpcode(SMSG_LOOT_ROLL_WON), 1u);
 }
 
@@ -440,6 +452,7 @@ TEST_F(LootRollValidationTest, PerPlayerNeedRestrictionRefusesNeedAndPreservesPe
     WorldPacket bNeed = BuildLootRollPacket(rollGuid, 0, ROLL_NEED);
     _playerB->GetSession()->HandleLootRoll(bNeed);
     EXPECT_TRUE(_group->GetRolls().empty());
+    SettleFinishedRolls();
     EXPECT_EQ(CountCapturedOpcode(SMSG_LOOT_ROLL_WON), 1u);
 }
 
