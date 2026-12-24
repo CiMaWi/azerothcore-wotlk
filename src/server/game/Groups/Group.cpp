@@ -23,6 +23,7 @@
 #include "BattlegroundMgr.h"
 #include "Config.h"
 #include "DatabaseEnv.h"
+#include "GameEventMgr.h"
 #include "GameTime.h"
 #include "GroupMgr.h"
 #include "InstanceSaveMgr.h"
@@ -1662,8 +1663,20 @@ bool Group::CountRollVote(ObjectGuid playerGUID, ObjectGuid Guid, uint8 Choice)
     }
 
     SendRollPackets(out);
-    if (finished)
+    if (!finished)
+        return true;
+
+    // A bot votes on its map's thread, while the winner and the loot may be on other maps by now
+    if (isBGGroup() || isBFGroup())
         CountTheRoll(finished);
+    else
+        sGameEventMgr->RunAfterMaps([groupGuid = GetGUID().GetCounter(), finished]
+        {
+            if (Group* group = sGroupMgr->GetGroupByGUID(groupGuid))
+                group->CountTheRoll(finished);
+            else
+                delete finished;
+        });
 
     return true;
 }
