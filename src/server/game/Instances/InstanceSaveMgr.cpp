@@ -103,12 +103,14 @@ InstanceSave* InstanceSaveMgr::AddInstanceSave(uint32 mapId, uint32 instanceId, 
     if (!startup)
         save->InsertToDB();
 
+    std::unique_lock<std::shared_mutex> guard(_savesLock);
     m_instanceSaveById[instanceId] = save;
     return save;
 }
 
 InstanceSave* InstanceSaveMgr::GetInstanceSave(uint32 InstanceId)
 {
+    std::shared_lock<std::shared_mutex> guard(_savesLock);
     InstanceSaveHashMap::iterator itr = m_instanceSaveById.find(InstanceId);
     return itr != m_instanceSaveById.end() ? itr->second : nullptr;
 }
@@ -125,9 +127,12 @@ bool InstanceSaveMgr::DeleteInstanceSaveIfNeeded(InstanceSave* save, bool skipMa
     if (!lock_instLists && save && save->m_playerList.empty() && (skipMapCheck || !sMapMgr->FindMap(save->GetMapId(), save->GetInstanceId())))
     {
         // delete save from storage:
-        InstanceSaveHashMap::iterator itr = m_instanceSaveById.find(save->GetInstanceId());
-        ASSERT(itr != m_instanceSaveById.end() && itr->second == save);
-        m_instanceSaveById.erase(itr);
+        {
+            std::unique_lock<std::shared_mutex> guard(_savesLock);
+            InstanceSaveHashMap::iterator itr = m_instanceSaveById.find(save->GetInstanceId());
+            ASSERT(itr != m_instanceSaveById.end() && itr->second == save);
+            m_instanceSaveById.erase(itr);
+        }
 
         // delete save from db:
         // character_instance is deleted when unbinding a certain player
