@@ -33,6 +33,7 @@ namespace
 {
 constexpr uint32 TEST_VENDOR_ENTRY = 900300;
 constexpr uint32 TEST_EXTENDED_COST_ID = 9001;
+constexpr uint32 TEST_THREE_ITEMS_COST_ID = 9002;
 
 constexpr uint32 TEST_CURRENCY_ITEM_ID = 900310;
 constexpr uint32 TEST_REFUNDABLE_ITEM_ID = 900311;
@@ -377,4 +378,40 @@ TEST_F(VendorRefundCountTest, AllowsMultiCopyBuyOfNonRefundableOnePerSlotItems)
     EXPECT_TRUE(VendorBuyPacketCapture::BuyErrors.empty());
     EXPECT_TRUE(VendorBuyPacketCapture::EquipErrors.empty());
     ASSERT_EQ(VendorBuyPacketCapture::BuySuccesses.size(), 2u);
+}
+
+// Each cost fits the bags alone, all of them together do not: the ones left over go into the mail.
+// cppcheck-suppress syntaxError
+TEST_F(VendorRefundCountTest, RefundWithTooFewFreeSlotsMailsTheRest)
+{
+    auto* cost = new ItemExtendedCostEntry();
+    std::memset(cost, 0, sizeof(ItemExtendedCostEntry));
+    cost->ID = TEST_THREE_ITEMS_COST_ID;
+    cost->reqitem[0] = TEST_REFUNDABLE_BUYCOUNT2_ID;
+    cost->reqitem[1] = TEST_NON_REFUNDABLE_ITEM_ID;
+    cost->reqitem[2] = TEST_NO_EXTENDED_COST_ITEM_ID;
+    for (uint8 i = 0; i < 3; ++i)
+        cost->reqitemcount[i] = 1;
+    sItemExtendedCostStore.SetEntry(cost->ID, cost);
+
+    ItemPosCountVec dest;
+    ASSERT_EQ(Buyer->CanStoreNewItem(NULL_BAG, NULL_SLOT, dest, TEST_REFUNDABLE_ITEM_ID, 1), EQUIP_ERR_OK);
+    Item* bought = Buyer->StoreNewItem(dest, TEST_REFUNDABLE_ITEM_ID, true);
+    ASSERT_NE(bought, nullptr);
+    bought->SetFlag(ITEM_FIELD_FLAGS, ITEM_FIELD_FLAG_REFUNDABLE);
+    bought->SetRefundRecipient(Buyer->GetGUID().GetCounter());
+    bought->SetPaidExtendedCost(cost->ID);
+
+    // One slot stays free, the refund frees a second one
+    uint32 const filler = INVENTORY_SLOT_ITEM_END - INVENTORY_SLOT_ITEM_START - 2;
+    dest.clear();
+    ASSERT_EQ(Buyer->CanStoreNewItem(NULL_BAG, NULL_SLOT, dest, TEST_NON_REFUNDABLE_ITEM_ID, filler), EQUIP_ERR_OK);
+    ASSERT_NE(Buyer->StoreNewItem(dest, TEST_NON_REFUNDABLE_ITEM_ID, true), nullptr);
+
+    Buyer->RefundItem(bought);
+
+    EXPECT_EQ(Buyer->GetItemCount(TEST_REFUNDABLE_ITEM_ID), 0u);
+    EXPECT_EQ(Buyer->GetItemCount(TEST_REFUNDABLE_BUYCOUNT2_ID), 1u);
+    EXPECT_EQ(Buyer->GetItemCount(TEST_NON_REFUNDABLE_ITEM_ID), filler + 1);
+    EXPECT_EQ(Buyer->GetItemCount(TEST_NO_EXTENDED_COST_ITEM_ID), 0u);
 }
