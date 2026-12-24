@@ -4056,7 +4056,7 @@ void Player::AddItemToBuyBackSlot(Item* pItem, uint32 money)
                 // found empty
                 if (!m_items[i])
                 {
-                    slot = i;
+                    oldest_slot = i;
                     break;
                 }
 
@@ -4069,7 +4069,7 @@ void Player::AddItemToBuyBackSlot(Item* pItem, uint32 money)
                 }
             }
 
-            // find oldest
+            // the free slot, else the oldest
             slot = oldest_slot;
         }
 
