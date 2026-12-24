@@ -8230,6 +8230,7 @@ SpellCastResult Spell::CheckSpellFocus()
             return SPELL_FAILED_REQUIRES_SPELL_FOCUS;
 
         focusObject = ok;                                   // game object found in range
+        m_focusObjectGUID = ok->GetGUID();
     }
     return SPELL_CAST_OK;
 }
@@ -8382,6 +8383,10 @@ bool Spell::UpdatePointers()
     }
     else
         m_CastItem = nullptr;
+
+    // the focus object may have despawned while the spell was cast or on its way
+    if (m_focusObjectGUID)
+        focusObject = ObjectAccessor::GetGameObject(*m_caster, m_focusObjectGUID);
 
     m_targets.Update(m_caster);
 
