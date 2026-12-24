@@ -6081,7 +6081,7 @@ uint32 Unit::GetDiseasesByCaster(ObjectGuid casterGUID, uint8 mode)
         {
             // Get auras with disease dispel type by caster
             if ((*i)->GetSpellInfo()->Dispel == DISPEL_DISEASE
-                    && ((*i)->GetCasterGUID() == casterGUID || (*i)->GetCasterGUID() == drwGUID)) // if its caster or his dancing rune weapon
+                    && ((*i)->GetCasterGUID() == casterGUID || (drwGUID && (*i)->GetCasterGUID() == drwGUID))) // if its caster or his dancing rune weapon
             {
                 ++diseases;
 
@@ -6098,8 +6098,9 @@ uint32 Unit::GetDiseasesByCaster(ObjectGuid casterGUID, uint8 mode)
                     uint32 countMin = aura->GetMaxDuration();
                     uint32 countMax = aura->GetSpellInfo()->GetMaxDuration() + 9000;
 
-                    if (AuraEffect const* epidemic = (*i)->GetCaster()->GetAuraEffectOfRankedSpell(49036, EFFECT_0))
-                        countMax += epidemic->GetAmount();
+                    if (Unit* diseaseCaster = (*i)->GetCaster())
+                        if (AuraEffect const* epidemic = diseaseCaster->GetAuraEffectOfRankedSpell(49036, EFFECT_0))
+                            countMax += epidemic->GetAmount();
 
                     if (countMin < countMax)
                     {
