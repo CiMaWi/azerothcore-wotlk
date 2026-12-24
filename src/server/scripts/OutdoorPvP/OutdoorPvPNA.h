@@ -19,6 +19,7 @@
 #define OUTDOOR_PVP_NA_
 
 #include "OutdoorPvP.h"
+#include <vector>
 
 /// @todo: "sometimes" set to neutral
 
@@ -215,6 +216,19 @@ protected:
     void UpdateWyvernRoostWorldState(uint32 roost);
     void UpdateHalaaWorldState();
 private:
+    // World thread: spawns and removes what the noted clicks changed
+    void WorkOffRoostClicks();
+
+    struct RoostClick
+    {
+        uint32 Roost;                                       // NA_ROOST_S to NA_ROOST_E
+        bool Built;                                         // Else burnt
+    };
+
+    // Noted by HandleOpenGo under the script's lock, on the thread of the map or of a chunk of it, in the order of the
+    // clicks
+    std::vector<RoostClick> _roostClicks;
+
     bool m_capturable;
 
     uint32 m_GuardsAlive;
