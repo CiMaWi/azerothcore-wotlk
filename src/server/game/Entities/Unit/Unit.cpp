@@ -15720,7 +15720,15 @@ void Unit::_ExitVehicle(Position const* exitPosition)
 
     // This should be done before dismiss, because there may be some aura removal
     VehicleSeatAddon const* seatAddon = m_vehicle->GetSeatAddonForSeatOfPassenger(this);
-    m_vehicle->RemovePassenger(this);
+    Vehicle* vehicle = m_vehicle;
+    Unit* vehicleBase = vehicle->GetBase();
+    VehicleEntry const* vehicleInfo = vehicle->GetVehicleInfo();
+    vehicle->RemovePassenger(this);
+
+    // A script that hears of the freed seat may have despawned the vehicle: its kit is deleted then, the unit itself
+    // lives until the map has updated
+    if (vehicleBase && vehicleBase->GetVehicleKit() != vehicle)
+        vehicle = nullptr;
 
     Player* player = ToPlayer();
 
@@ -15728,8 +15736,6 @@ void Unit::_ExitVehicle(Position const* exitPosition)
     if (player && player->duel && player->duel->IsMounted)
         player->DuelComplete(DUEL_FLED);
 
-    Vehicle* vehicle = m_vehicle;
-    Unit* vehicleBase = m_vehicle->GetBase();
     m_vehicle = nullptr;
 
     if (!vehicleBase)
@@ -15784,7 +15790,6 @@ void Unit::_ExitVehicle(Position const* exitPosition)
     }
 
     // xinef: hack for flameleviathan seat vehicle
-    VehicleEntry const* vehicleInfo = vehicle->GetVehicleInfo();
     if (!vehicleInfo || vehicleInfo->m_ID != 341)
     {
         Movement::MoveSplineInit init(this);
@@ -15828,7 +15833,8 @@ void Unit::_ExitVehicle(Position const* exitPosition)
         GetMotionMaster()->MoveFall();
     }
 
-    if ((!player || !(player->GetDelayedOperations() & DELAYED_VEHICLE_TELEPORT)) && vehicle->GetBase()->HasUnitTypeMask(UNIT_MASK_MINION))
+    if (vehicle && (!player || !(player->GetDelayedOperations() & DELAYED_VEHICLE_TELEPORT)) &&
+        vehicleBase->HasUnitTypeMask(UNIT_MASK_MINION))
         if (((Minion*)vehicleBase)->GetOwner() == this)
         {
             if (!vehicleInfo || (vehicleInfo->m_ID != 349 && vehicleBase->GetEntry() != 28192))
