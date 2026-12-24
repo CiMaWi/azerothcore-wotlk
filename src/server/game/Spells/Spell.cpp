@@ -6750,7 +6750,9 @@ SpellCastResult Spell::CheckCast(bool strict, uint32* param1, uint32* param2)
                             return SPELL_FAILED_ALREADY_HAVE_CHARM;
                     }
 
-                    if (unitCaster && unitCaster->IsPlayer() && unitCaster->IsClass(CLASS_WARLOCK, CLASS_CONTEXT_PET) && strict)
+                    // only a cast under way stuns the pet: a test cast never has that state
+                    if (unitCaster && unitCaster->IsPlayer() && unitCaster->IsClass(CLASS_WARLOCK, CLASS_CONTEXT_PET) &&
+                        strict && m_spellState == SPELL_STATE_PREPARING)
                         if (Pet* pet = unitCaster->ToPlayer()->GetPet())
                             pet->CastSpell(pet, 32752, true, nullptr, nullptr, pet->GetGUID()); //starting cast, trigger pet stun (cast by pet so it doesn't attack player)
 

@@ -282,7 +282,12 @@ public:
     /// Auto-rejoin a player who relogged within the grace window after a mid-war
     /// logout, via the normal join hooks. No-op without a pending logout marker.
     /// Called from HandlePlayerEnterZone (which fires on the post-login zone set).
-    void TryRejoinAfterLogout(Player* player);
+    /// True when the join waits for WorkOffRaidChanges (see there).
+    bool TryRejoinAfterLogout(Player* player);
+
+    /// World thread, no map updating: who left the war or came back to it on a map's thread leaves or joins the raid
+    /// now. A raid's list, and the list of the player's own party behind it, is read by other maps' threads unlocked.
+    void WorkOffRaidChanges();
 
     // Graveyard methods
     // Find which graveyard the player must be teleported to to be resurrected by spiritguide
@@ -464,6 +469,17 @@ protected:
     bool IsPlayerInWarOrInvited(Player* player) const;
 
     void RemovePlayerFromTracking(ObjectGuid playerGuid, bool removeFromQueue = true);
+
+    /// Joins the war again after a relog: the hooks, the raid, the sides' lists
+    void RejoinWar(Player* player);
+
+    struct RaidChange
+    {
+        ObjectGuid Raid;                                    // The raid to leave; empty: the player joins the war again
+        ObjectGuid Fighter;
+    };
+
+    std::vector<RaidChange> RaidChanges;                    // In the order they happened; under the script's lock
 
     // Player-iteration helpers: resolve each GUID to a live Player* and call fn(player).
     // Using templates avoids std::function overhead and works naturally with lambdas.
