@@ -1250,10 +1250,10 @@ void Group::GroupLoot(Loot* loot, WorldObject* pLootedObject)
 
                     RollVote vote = member->GetPassOnGroupLoot() ? PASS : NOT_EMITED_YET;
                     if (!CanRollOnItem(*i, member, loot))
-                    {
                         vote = PASS;
-                        ++r->totalPass;
-                    }
+
+                    if (vote == PASS)
+                        ++r->totalPass; // Can't broadcast the pass now. need to wait until all rolling players are known
 
                     r->playerVote[member->GetGUID()] = vote;
                 }
@@ -1283,7 +1283,7 @@ void Group::GroupLoot(Loot* loot, WorldObject* pLootedObject)
                 }
 
                 if (r->totalPass == r->totalPlayersRolling)
-                    delete r;
+                    CountTheRoll(r); // unblocks the item
                 else
                 {
                     SendLootStartRoll(60000, pLootedObject->GetMapId(), *r);
@@ -1414,10 +1414,10 @@ void Group::NeedBeforeGreed(Loot* loot, WorldObject* lootedObject)
 
                     RollVote vote = playerToRoll->GetPassOnGroupLoot() ? PASS : NOT_EMITED_YET;
                     if (!CanRollOnItem(*i, playerToRoll, loot))
-                    {
                         vote = PASS;
-                        r->totalPass++; // Can't broadcast the pass now. need to wait until all rolling players are known
-                    }
+
+                    if (vote == PASS)
+                        ++r->totalPass; // Can't broadcast the pass now. need to wait until all rolling players are known
                     else if (vote == NOT_EMITED_YET &&
                              playerToRoll->CanRollForItemInLFG(item, lootedObject) != EQUIP_ERR_OK)
                         r->DisallowNeed(playerToRoll->GetGUID());
@@ -1495,10 +1495,10 @@ void Group::NeedBeforeGreed(Loot* loot, WorldObject* lootedObject)
 
                 RollVote vote = playerToRoll->GetPassOnGroupLoot() ? PASS : NOT_EMITED_YET;
                 if (!CanRollOnItem(*i, playerToRoll, loot))
-                {
                     vote = PASS;
-                    r->totalPass++; // Can't broadcast the pass now. need to wait until all rolling players are known
-                }
+
+                if (vote == PASS)
+                    ++r->totalPass; // Can't broadcast the pass now. need to wait until all rolling players are known
                 else if (vote == NOT_EMITED_YET &&
                          playerToRoll->CanRollForItemInLFG(item, lootedObject) != EQUIP_ERR_OK)
                     r->DisallowNeed(playerToRoll->GetGUID());
