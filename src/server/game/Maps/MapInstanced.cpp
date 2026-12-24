@@ -203,7 +203,10 @@ InstanceMap* MapInstanced::CreateInstance(uint32 InstanceId, InstanceSave* save,
 
     InstanceMap* map = new InstanceMap(GetId(), InstanceId, difficulty, this);
     ASSERT(map->IsDungeon());
-    m_InstancedMaps[InstanceId] = map;
+    {
+        std::unique_lock<std::shared_mutex> mapsGuard(_instancedMapsLock);
+        m_InstancedMaps[InstanceId] = map;
+    }
 
     map->LoadRespawnTimes();
     map->LoadCorpseData();
@@ -249,7 +252,10 @@ BattlegroundMap* MapInstanced::CreateBattleground(uint32 InstanceId, Battlegroun
 
     BattlegroundMap* map = new BattlegroundMap(GetId(), InstanceId, this, spawnMode);
     ASSERT(map->IsBattlegroundOrArena());
-    m_InstancedMaps[InstanceId] = map;
+    {
+        std::unique_lock<std::shared_mutex> mapsGuard(_instancedMapsLock);
+        m_InstancedMaps[InstanceId] = map;
+    }
 
     map->SetBG(bg);
     bg->SetBgMap(map);
@@ -274,9 +280,13 @@ bool MapInstanced::DestroyInstance(InstancedMaps::iterator& itr)
 
     itr->second->UnloadAll();
 
-    // erase map
-    delete itr->second;
-    m_InstancedMaps.erase(itr++);
+    // erase map: out of the list first, so that nobody finds it while it is deleted
+    Map* const map = itr->second;
+    {
+        std::unique_lock<std::shared_mutex> mapsGuard(_instancedMapsLock);
+        m_InstancedMaps.erase(itr++);
+    }
+    delete map;
 
     return true;
 }
