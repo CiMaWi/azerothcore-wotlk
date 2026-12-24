@@ -147,6 +147,7 @@ public:
 class SpellTestPlayer : public TestPlayer
 {
 public:
+    using TestPlayer::ProcessSpellQueue;
     using TestPlayer::SendMessageToSet;
     using TestPlayer::TestPlayer;
 
@@ -1119,4 +1120,19 @@ TEST_F(SpellPacketValidationTest, CastSpellAllowsLockKeySpellViaGetSpellForLock)
 
     ASSERT_EQ(CastSpellValidationTracker::ValidatedSpells.size(), 1u);
     EXPECT_EQ(CastSpellValidationTracker::ValidatedSpells[0], TEST_LOCK_KEY_SPELL_ID);
+}
+
+// A queued cast is read outside WorldSession::Update: a packet that ends before its target must not leave Player::Update.
+// cppcheck-suppress syntaxError
+TEST_F(SpellPacketValidationTest, QueuedCastCutOffBeforeItsTargetIsDropped)
+{
+    Caster->LearnActiveSpellForTest(TEST_GROUND_AOE_SPELL_ID);
+
+    WorldPacket packet(CMSG_CAST_SPELL, 10);
+    packet << uint8(1) << uint32(TEST_GROUND_AOE_SPELL_ID) << uint8(0);
+    packet << uint32(TARGET_FLAG_DEST_LOCATION); // the location is missing
+    Caster->SpellQueue.emplace_back(TEST_GROUND_AOE_SPELL_ID, 0, std::move(packet));
+
+    EXPECT_NO_THROW(Caster->ProcessSpellQueue());
+    EXPECT_TRUE(Caster->SpellQueue.empty());
 }
