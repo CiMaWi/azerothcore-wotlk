@@ -7540,10 +7540,11 @@ SpellCastResult Spell::CheckRange(bool strict)
 
     if (GameObject* goTarget = m_targets.GetGOTarget())
     {
-        if (!goTarget->IsAtInteractDistance(m_caster->ToPlayer(), m_spellInfo))
-        {
+        // a pet's or vehicle's cast can name a gameobject too
+        Player* playerCaster = m_caster->ToPlayer();
+        if (playerCaster ? !goTarget->IsAtInteractDistance(playerCaster, m_spellInfo)
+                         : !goTarget->IsAtInteractDistance(*m_caster, max_range))
             return SPELL_FAILED_OUT_OF_RANGE;
-        }
     }
 
     if (m_targets.HasDst() && !m_targets.HasTraj())
