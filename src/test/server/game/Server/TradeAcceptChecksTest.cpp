@@ -549,3 +549,20 @@ TEST_F(TradeAcceptChecksTest, NonTradedItemVanishClearsPartnerEnchantSpell)
     PlayerB->GetTradeData()->RecordSentSlot(TRADE_SLOT_COUNT, itemA);
     EXPECT_FALSE(PlayerB->GetTradeData()->HasSentOfferChanged());
 }
+
+// The slot of a spell cast on a trade item comes unchecked from the client's packet
+// cppcheck-suppress syntaxError
+TEST_F(TradeAcceptChecksTest, ItemOfSlotOutsideTheTradeIsNone)
+{
+    Item* item = AddItemToBackpack(PlayerA, TEST_TRADE_ITEM_ENTRY_A, 1);
+    ASSERT_NE(item, nullptr);
+    OpenTrade(PlayerA, PlayerB);
+    SendSetTradeItem(PlayerA, 0, item);
+
+    TradeData const* trade = PlayerA->GetTradeData();
+    ASSERT_NE(trade, nullptr);
+    EXPECT_EQ(trade->GetItem(TradeSlots(0)), item);
+    EXPECT_EQ(trade->GetItem(TRADE_SLOT_INVALID), nullptr);
+    EXPECT_EQ(trade->GetItem(TRADE_SLOT_COUNT), nullptr);
+    EXPECT_EQ(trade->GetItem(TradeSlots(0x40000000)), nullptr);
+}
