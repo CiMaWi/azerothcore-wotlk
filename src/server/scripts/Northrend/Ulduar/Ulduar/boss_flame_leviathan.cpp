@@ -885,7 +885,7 @@ struct boss_flame_leviathan_defense_turret : public TurretAI
 
     void JustDied(Unit* killer) override
     {
-        if (Player* player = killer->ToPlayer())
+        if (Player* player = killer ? killer->ToPlayer() : nullptr)
             player->UpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_GET_KILLING_BLOWS, 1, 0, me);
 
         if (Vehicle* seatVehicle = me->GetVehicle())
