@@ -255,7 +255,7 @@ struct npc_pet_gen_argent_pony_bridle : public ScriptedAI
                         {
                             if (uint32 cooldown = player->GetSpellHistory()->GetRemainingCooldown(SPELL_AURA_BANK_G + i))
                             {
-                                duration = cooldown * IN_MILLISECONDS;
+                                duration = cooldown;
                                 aura = SPELL_AURA_BANK_G + i;
                                 _state = argentPonyService[TEAM_HORDE][i];
                                 me->ToTempSummon()->UnSummon(Milliseconds(duration));
