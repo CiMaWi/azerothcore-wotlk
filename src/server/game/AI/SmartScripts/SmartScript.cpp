@@ -1200,7 +1200,8 @@ void SmartScript::ProcessAction(SmartScriptHolder& e, Unit* unit, uint32 var0, u
                 if (!me)
                     break;
 
-                if (Player* player = me->GetLootRecipient())
+                // Another map's thread updates a player who has left
+                if (Player* player = me->GetLootRecipient(); player && player->IsInMap(me))
                 {
                     player->RewardPlayerAndGroupAtEvent(e.action.killedMonster.creature, player);
                     LOG_DEBUG("sql.sql", "SmartScript::ProcessAction: SMART_ACTION_CALL_KILLEDMONSTER: Player {}, Killcredit: {}",
@@ -4145,7 +4146,7 @@ void SmartScript::GetTargets(ObjectVector& targets, SmartScriptHolder const& e, 
                 {
                     for (GroupReference* it = lootGroup->GetFirstMember(); it != nullptr; it = it->next())
                     {
-                        if (Player* recipient = it->GetSource())
+                        if (Player* recipient = it->GetSource(); recipient && recipient->IsInMap(me))
                         {
                             targets.push_back(recipient);
                         }
@@ -4153,7 +4154,7 @@ void SmartScript::GetTargets(ObjectVector& targets, SmartScriptHolder const& e, 
                 }
                 else
                 {
-                    if (Player* recipient = me->GetLootRecipient())
+                    if (Player* recipient = me->GetLootRecipient(); recipient && recipient->IsInMap(me))
                     {
                         targets.push_back(recipient);
                     }
