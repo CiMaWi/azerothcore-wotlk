@@ -16,9 +16,48 @@
  */
 
 #include "Timer.h"
+#include "FastForwardClock.h"
 #include "StringFormat.h"
+#include <atomic>
+#include <chrono>
 #include <iomanip>
 #include <sstream>
+
+namespace
+{
+    FastForwardClock ServerClock;
+
+    // Added to the steady clock while fast-forwarding, so that both clocks move together
+    std::atomic<SystemTimePoint::rep> SystemClockOffset{0};
+}
+
+TimePoint Acore::Time::SteadyNow()
+{
+    return ServerClock.At(std::chrono::steady_clock::now());
+}
+
+SystemTimePoint Acore::Time::SystemNow()
+{
+    if (!ServerClock.IsRunning())
+        return std::chrono::system_clock::now();
+
+    return SystemTimePoint(std::chrono::duration_cast<SystemTimePoint::duration>(SteadyNow().time_since_epoch()) +
+        SystemTimePoint::duration(SystemClockOffset.load(std::memory_order_relaxed)));
+}
+
+void Acore::Time::StartFastForward()
+{
+    TimePoint const now = std::chrono::steady_clock::now();
+    SystemClockOffset.store((std::chrono::system_clock::now().time_since_epoch() -
+        std::chrono::duration_cast<SystemTimePoint::duration>(now.time_since_epoch())).count(),
+        std::memory_order_relaxed);
+    ServerClock.Start(now);
+}
+
+void Acore::Time::FastForward(Milliseconds time)
+{
+    ServerClock.Advance(std::chrono::steady_clock::now(), time);
+}
 
 namespace Acore::TimeDiff // in us
 {

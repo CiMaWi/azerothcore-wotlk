@@ -239,10 +239,13 @@ ChannelMgr::ChannelMap ChannelMgr::GetChannels() const
     return channels;
 }
 
-// Upstream frees an empty custom channel here (#28741). Ours keeps it until shutdown (map-chunks MC33): map threads hold
+// Upstream frees an empty custom channel here (#28741). Ours keeps it until shutdown and resets it: map threads hold
 // Channel pointers they got under the managers' lock (GetChannel, GetChannels), so none may be deleted while they run
-void ChannelMgr::LeftChannel(std::string const& /*name*/)
+void ChannelMgr::LeftChannel(std::string const& name)
 {
+    // The manager's lock is released before the channel's is taken
+    if (Channel* channel = GetChannel(name, nullptr, false))
+        channel->ResetIfEmpty();
 }
 
 std::mutex ChannelMgr::_lock;

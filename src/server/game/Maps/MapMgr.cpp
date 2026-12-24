@@ -18,6 +18,7 @@
 #include "MapMgr.h"
 #include "LightweightPerf.h"
 #include "Chat.h"
+#include "ChunkPass.h"
 #include "DatabaseEnv.h"
 #include "GridDefines.h"
 #include "GridTerrainLoader.h"
@@ -40,12 +41,16 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <unordered_map>
 #include <vector>
 
-// map-chunks MC29: defined in ChunkPass.cpp; declared here alone so that ChunkPass.h stays as it is
-namespace ChunkCrossMap
+namespace
 {
-void RunWrites();
+// A continent with nobody on it updates at most this often (milliseconds), with the time gathered since its last
+// update. An almost empty server ticks a hundred times a second and would walk the creature lists of every empty
+// continent each time, and each update moves every patrol there (Northrend: 16 ms). What crosses from it to another
+// map, a ship, is late by this much at most
+constexpr uint32 EMPTY_MAP_UPDATE_MS = 500;
 }
 
 MapMgr::MapMgr()
@@ -278,7 +283,7 @@ void MapMgr::Update(uint32 diff)
     // One update per world tick: every map (continents, battlegrounds, arenas, dungeons) updates fully, sessions and
     // players included, once MapUpdateInterval has passed since the last map update. A loaded server (world ticks
     // longer than the interval) updates every map on every tick; an idle one every MapUpdateInterval ms, and only
-    // the LFG task runs on the ticks between.
+    // the LFG task runs on the ticks between. A continent with nobody on it waits longer (EMPTY_MAP_UPDATE_MS).
     if (!i_timer.Passed())
     {
         LightweightPerf::WorldPhaseScope perf(LightweightPerf::MapsWait);
@@ -287,7 +292,8 @@ void MapMgr::Update(uint32 diff)
         return;
     }
 
-    // The time since the last map update: both the map diff and the session and player diff of this update.
+    // The time since the last map update: the session and player diff of this update, and the map diff of every map
+    // that updated in the last one.
     uint32 const mapDiff = uint32(i_timer.GetCurrent());
 
     // Hand the map tasks to the workers largest first (most players), so a big continent starts at once and small
@@ -297,15 +303,30 @@ void MapMgr::Update(uint32 diff)
         uint32 playerCount;
         uint32 mapId;
         uint32 instanceId;
+        uint32 diff; // the time since this map's last update
         Map* map;
     };
 
     static std::vector<MapTask> tasks;
     tasks.clear();
+    // World thread only: per continent the time since its last update, one entry per map id.
+    static std::unordered_map<uint32, uint32> continentTime;
     for (auto const& mapPair : i_maps)
     {
         Map* map = mapPair.second;
-        tasks.push_back({ map->GetPlayers().getSize(), map->GetId(), map->GetInstanceId(), map });
+        uint32 diff = mapDiff;
+        if (!map->Instanceable())
+        {
+            uint32& gathered = continentTime[map->GetId()];
+            gathered += mapDiff;
+            if (!map->HavePlayers() && gathered < EMPTY_MAP_UPDATE_MS)
+                continue;
+
+            diff = gathered;
+            gathered = 0;
+        }
+
+        tasks.push_back({ map->GetPlayers().getSize(), map->GetId(), map->GetInstanceId(), diff, map });
     }
 
     std::sort(tasks.begin(), tasks.end(), [](MapTask const& a, MapTask const& b)
@@ -355,12 +376,12 @@ void MapMgr::Update(uint32 diff)
     {
         Map* map = task.map;
         if (m_updater.activated())
-            m_updater.schedule_update(*map, mapDiff, mapDiff);
+            m_updater.schedule_update(*map, task.diff, mapDiff);
         else
         {
             // Inline instance children share this task; their sections retain per-map update counts.
             LightweightPerf::MapScope perf(map->GetId());
-            map->Update(mapDiff, mapDiff);
+            map->Update(task.diff, mapDiff);
         }
     }
 
@@ -375,8 +396,8 @@ void MapMgr::Update(uint32 diff)
     ChunkCrossMap::RunWrites();
 
     LightweightPerf::WorldPhaseScope delayedPerf(LightweightPerf::MapsDelayed);
-    for (MapMapType::iterator iter = i_maps.begin(); iter != i_maps.end(); ++iter)
-        iter->second->DelayedUpdate(mapDiff);
+    for (MapTask const& task : tasks)
+        task.map->DelayedUpdate(task.diff);
 
     i_timer.SetCurrent(0);
 }

@@ -273,6 +273,10 @@ public:
     bool IsTeamScores500Disadvantage(TeamId teamId) const { return _teamScores500Disadvantage[teamId]; }
 
     TeamId GetPrematureWinner() override;
+
+    // For a match started from a set state: a neutral node becomes a team's, as at the end of its capture
+    void OccupyNode(uint8 node, TeamId teamId);
+    void AddPoints(TeamId teamId, uint32 points) { m_TeamScores[teamId] += points; }
 private:
     void PostUpdateImpl(uint32 diff) override;
 

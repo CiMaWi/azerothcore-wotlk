@@ -271,12 +271,6 @@ void Map::AddToGrid(Corpse* obj, Cell const& cell)
         grid->AddGridObject(cell.CellX(), cell.CellY(), obj);
 }
 
-// The farlink seed's checked write (ChunkPass::PlantFarLink); the creature is linked in the cell it stands in
-void ChunkPass::LinkSeedFar(Map& map, Creature* creature, int cellX, int cellY)
-{
-    map.AddToGrid(creature, Cell(CellCoord(cellX, cellY)));
-}
-
 template<class T>
 void Map::DeleteFromWorld(T* obj)
 {
@@ -453,6 +447,22 @@ void ShowOnCreate(T* obj)
         if (Vehicle* vehicle = obj->ToCreature()->GetVehicleKit())
             vehicle->Reset();
 }
+
+// A spawn whose showing waited for the tail, found again by id: it may have left the map since
+template <class T>
+T* FindSpawn(Map& map, ObjectGuid guid)
+{
+    if constexpr (std::is_same_v<T, Corpse>)
+        return map.GetCorpse(guid);
+    else if constexpr (std::is_same_v<T, GameObject>)
+        return map.GetGameObject(guid);
+    else if constexpr (std::is_same_v<T, DynamicObject>)
+        return map.GetDynamicObject(guid);
+    else if (guid.IsPet())
+        return map.GetPet(guid);
+    else
+        return map.GetCreature(guid);
+}
 }  // namespace
 
 template<class T>
@@ -499,21 +509,38 @@ bool Map::AddToMap(T* obj, bool checkTransport)
     //obj->SetMap(this);
     obj->AddToWorld();
 
-    if (checkTransport)
-        if (!(obj->IsGameObject() && obj->ToGameObject()->IsTransport())) // dont add transport to transport ;d
-            if (Transport* transport = GetTransportForPos(obj->GetPhaseMask(), obj->GetPositionX(), obj->GetPositionY(), obj->GetPositionZ(), obj))
-                transport->AddPassenger(obj, true);
+    // Searches the cells around the spawn, so it waits with the link
+    auto board = [this, obj, checkTransport]()
+    {
+        if (checkTransport)
+            if (!(obj->IsGameObject() && obj->ToGameObject()->IsTransport())) // dont add transport to transport ;d
+                if (Transport* transport = GetTransportForPos(obj->GetPhaseMask(), obj->GetPositionX(), obj->GetPositionY(), obj->GetPositionZ(), obj))
+                    transport->AddPassenger(obj, true);
+    };
+
+    if (!linkInTail)
+        board();
 
     InitializeObject(obj);
 
     if (!linkInTail)
     {
-        ShowOnCreate(obj);
+        // Linked, but so far outside its chunk that the task's searches around it are clipped: shown in the tail
+        if (ChunkPass::DefersShow(*this, static_cast<int>(cellCoord.x_coord), static_cast<int>(cellCoord.y_coord)))
+            RunSerial(
+                [this, guid = obj->GetGUID()]()
+                {
+                    if (T* const spawn = FindSpawn<T>(*this, guid))
+                        ShowOnCreate(spawn);
+                });
+        else
+            ShowOnCreate(obj);
+
         return true;
     }
 
     // Removed from the map before the tail, it is dropped (ChunkPass::CancelSpawn)
-    auto link = [this, obj, cell]()
+    auto link = [this, obj, cell, board]()
     {
         // Linked once, in the cell of its position now: a move before the tail kept its cell or queued a move-list
         // entry, relinked in L5
@@ -526,6 +553,7 @@ bool Map::AddToMap(T* obj, bool checkTransport)
         AddToGrid(obj, linkCell);
         if (obj->IsInWorld())
         {
+            board();
             ShowOnCreate(obj);
             return;
         }
@@ -643,12 +671,6 @@ void Map::UnlinkPlayer(Player* player)
     player->GetMapRef().unlink();
 }
 
-namespace ReachCounter
-{
-// Defined in ReachCounter.cpp; declared here so the widely included ReachCounter.h stays as it is (MC29)
-void RecordMapWide(std::vector<Player*> const& players);
-}  // namespace ReachCounter
-
 template <class Fn>
 void Map::ForEachPlayer(Fn&& fn) const
 {
@@ -739,29 +761,9 @@ static void SampleDelayedVisibility(std::unordered_set<Unit*>& movers)
 
 void Map::Update(const uint32 t_diff, const uint32 s_diff, bool  /*thread*/)
 {
-    // MapUpdate.Chunks, read once at the start of the pass; only the four continents run in chunks (MC.12)
-    bool const wasChunked = _chunksSwitch != 0;
-    _chunksSwitch = ReachCounter::CountsMap(this) ? sWorld->getIntConfig(CONFIG_MAP_UPDATE_CHUNKS) : 0;
-    if (_chunksSwitch)
-    {
-        // Task times from before passes in list order say nothing about this one (MC.24)
-        if (!wasChunked && _chunkPass)
-            _chunkPass->VoidTimes();
-
-        // A switch from 0 (MC.34 checks a link only when an end changes its cell): the links made while the map ran
-        // whole were never checked, and a teleport ends fights but leaves combo points on their far holder. Every
-        // unit is noted once; the head's drain cuts what is far
-        if (!wasChunked)
-        {
-            for (auto const& reference : m_mapRefMgr)
-                if (Player const* player = reference.GetSource())
-                    _cellChanges.push_back(player->GetGUID());
-            for (auto const& [guid, creature] : TableOf<Creature>(_objectsStore))
-                _cellChanges.push_back(guid);
-        }
-
+    // The map decides: a continent updates in chunks (ChunkPass.cpp), every other map in list order
+    if (ReachCounter::CountsMap(this))
         UpdateChunked(t_diff, s_diff);
-    }
     else
         UpdateWhole(t_diff, s_diff);
 }
@@ -769,10 +771,8 @@ void Map::Update(const uint32 t_diff, const uint32 s_diff, bool  /*thread*/)
 // The serial sections are ChunkPass's static helpers (below), which the chunk order (ChunkPass.cpp) shares
 void Map::UpdateWhole(uint32 const t_diff, uint32 const s_diff)
 {
-    // Off, or on a map other than the four continents, the reach scopes below cost a flag test
-    ReachCounter::TaskScope reachTask(this);
     uint32 const players = m_mapRefMgr.getSize();
-    MapSectionClock clock(ChunkPass::OpenPass(*this, t_diff, players));
+    MapSectionClock clock(ChunkPass::OpenPass(players));
 
     if (t_diff)
         _mapCollisionData.GetDynamicTree().update(t_diff);
@@ -788,7 +788,6 @@ void Map::UpdateWhole(uint32 const t_diff, uint32 const s_diff)
             // Update session
             WorldSession* session = player->GetSession();
             MapSessionFilter updater(session);
-            ReachCounter::Scope reach(player);
             session->Update(s_diff, updater);
             clock.Lap(MAP_SECTION_SESSIONS);
         }
@@ -797,9 +796,7 @@ void Map::UpdateWhole(uint32 const t_diff, uint32 const s_diff)
     ChunkPass::EventsAndRespawns(*this, t_diff, clock);
 
     // The recheck update is also the perf sample (UpdateNonPlayerObjects): only it times unit phases and relocations
-    ChunkPass::Recheck const head = ChunkPass::RecheckHead(*this, t_diff, clock);
-    bool const sample = head.sample;
-    ReachCounter::LinkTally* const census = head.census;
+    bool const sample = ChunkPass::RecheckHead(*this, t_diff, clock).sample;
 
     // Update players
     for (m_mapRefIter = m_mapRefMgr.begin(); m_mapRefIter != m_mapRefMgr.end(); ++m_mapRefIter)
@@ -809,7 +806,7 @@ void Map::UpdateWhole(uint32 const t_diff, uint32 const s_diff)
         if (!player || !player->IsInWorld())
             continue;
 
-        UpdatePlayerSubject(player, s_diff, sample, census, clock);
+        UpdatePlayerSubject(player, s_diff, sample, nullptr, clock);
 
         if (_updatableObjectListRecheckTimer.Passed())
         {
@@ -838,15 +835,8 @@ void Map::UpdateWhole(uint32 const t_diff, uint32 const s_diff)
 
 // UpdateWhole's serial sections in their order, which the chunk order shares (ChunkPass.h): kept here, so an
 // upstream change to Map::Update lands where both orders read it
-bool ChunkPass::OpenPass(Map& map, uint32 t_diff, uint32 players)
+bool ChunkPass::OpenPass(uint32 players)
 {
-    // The pass that rechecks the update list is the perf sample (below): known here, before the timer moves, so the
-    // sessions' time also lands in their players' search cells. Not with chunk threads (MapUpdate.Chunks 2 or more,
-    // MC15a): a cell's time is taken on one thread, and the task times of several do not add up to the pass
-    if (ReachCounter::Enabled() && LightweightPerf::MapTimed() && map._chunksSwitch < 2 &&
-        map._updatableObjectListRecheckTimer.GetCurrent() + static_cast<time_t>(t_diff) >=
-            map._updatableObjectListRecheckTimer.GetInterval())
-        ReachCounter::SampleCells();
     bool const metrics = players && sMetric->IsEnabled();
     bool const timed = metrics || LightweightPerf::Enabled();
     if (timed)
@@ -882,9 +872,6 @@ ChunkPass::Recheck ChunkPass::RecheckHead(Map& map, uint32 t_diff, MapSectionClo
     map._updatableObjectListRecheckTimer.Update(t_diff);
     head.recheck = map._updatableObjectListRecheckTimer.Passed();
     head.sample = head.recheck && LightweightPerf::MapTimed();
-    // The census of stored links rides the sample (or the console switch); off, the flag test is all it costs. The
-    // tally is this thread's: with chunk threads each task takes the one of the thread that runs it (MC29)
-    head.census = ReachCounter::CensusDue(head.sample) ? ReachCounter::TaskTally() : nullptr;
     map.resetMarkedCells();
     clock.Lap(MAP_SECTION_MARK_CELLS);
     return head;
@@ -1002,8 +989,24 @@ static LightweightPerf::ObjectKind ObjectKindOf(WorldObject* obj, bool cell)
     return DynamicObjects;
 }
 
+namespace
+{
+// What walks on with nobody looking (a waypoint path, a formation, an evade home) updates at most this often
+// (milliseconds): a server full of bots gives it no more, an almost empty one ten times as much for nothing
+constexpr uint32 UNSEEN_WALKER_INTERVAL_MS = 100;
+
+// Nobody sees it, and nothing it does can meet a player before one does: it does not fight, and it is no trigger,
+// summon or active object, whose scripts may run on short timers
+bool WalksUnseen(Creature* creature)
+{
+    return creature->GetObjectVisibilityContainer().GetVisiblePlayersMap().empty() && !creature->IsTrigger() &&
+        !creature->IsInCombat() && !creature->ToTempSummon() && !creature->isActiveObject();
+}
+}
+
 // A creature on the update list that no player sees and that has no reason of its own to update on every pass
-// updates at most once per MapUpdate.UnseenCreatureInterval, with the map time gathered since its last update
+// updates at most once per MapUpdate.UnseenCreatureInterval, with the map time gathered since its last update; one
+// that only walks unseen, at most once per UNSEEN_WALKER_INTERVAL_MS
 bool Map::TakeUpdateDiff(WorldObject* obj, uint32 diff, uint32 unseenInterval, uint32& updateDiff)
 {
     Creature* creature = obj->ToCreature();
@@ -1016,7 +1019,8 @@ bool Map::TakeUpdateDiff(WorldObject* obj, uint32 diff, uint32 unseenInterval, u
 
     UpdatableMapObject* updatable = creature;
     uint32 const pending = updatable->_pendingUpdateDiff + diff;
-    if (!unseenInterval || pending >= unseenInterval || creature->NeedsEveryMapUpdate())
+    if (!unseenInterval || pending >= unseenInterval ||
+        (creature->NeedsEveryMapUpdate() && (pending >= UNSEEN_WALKER_INTERVAL_MS || !WalksUnseen(creature))))
     {
         updatable->_pendingUpdateDiff = 0;
         updateDiff = pending;
@@ -1094,7 +1098,6 @@ void Map::UpdateNonPlayerObjects(uint32 const diff)
         // The recheck pass is also the perf sample: only here are the cells near players marked, and one pass in
         // 30 s costs nothing
         bool const sampled = LightweightPerf::MapTimed();
-        ReachCounter::LinkTally* const census = ReachCounter::CensusDue(sampled) ? ReachCounter::TaskTally() : nullptr;
         std::array<LightweightPerf::Row, LightweightPerf::ObjectKindCount> kinds{};
         for (uint32 i = 0; i < _updatableObjectList.size();)
         {
@@ -1105,7 +1108,7 @@ void Map::UpdateNonPlayerObjects(uint32 const diff)
                 continue;
             }
 
-            UpdateObjectSubject(obj, diff, unseenInterval, census, true, sampled ? kinds.data() : nullptr);
+            UpdateObjectSubject(obj, diff, unseenInterval, nullptr, true, sampled ? kinds.data() : nullptr);
 
             if (!obj->IsUpdateNeeded())
             {
@@ -1122,14 +1125,13 @@ void Map::UpdateNonPlayerObjects(uint32 const diff)
     }
     else
     {
-        ReachCounter::LinkTally* const census = ReachCounter::CensusDue(false) ? ReachCounter::TaskTally() : nullptr;
         for (uint32 i = 0; i < _updatableObjectList.size(); ++i)
         {
             WorldObject* obj = _updatableObjectList[i];
             if (!obj->IsInWorld())
                 continue;
 
-            UpdateObjectSubject(obj, diff, unseenInterval, census, false, nullptr);
+            UpdateObjectSubject(obj, diff, unseenInterval, nullptr, false, nullptr);
         }
     }
 }
@@ -1140,14 +1142,17 @@ void Map::AddObjectToPendingUpdateList(WorldObject* obj)
         return;
 
     UpdatableMapObject* mapUpdatableObject = dynamic_cast<UpdatableMapObject*>(obj);
+    // Asked for every object of every visibility check, so without the lock first
     if (!mapUpdatableObject || mapUpdatableObject->GetUpdateState() != UpdatableMapObject::UpdateState::NotUpdating)
         return;
 
+    // Several chunk tasks can add one object that is visible in its whole zone: tested again and changed under the lock
+    ListGuard const guard(*this);
+    if (mapUpdatableObject->GetUpdateState() != UpdatableMapObject::UpdateState::NotUpdating)
+        return;
+
     ReachCounter::Shared(ReachCounter::SharedUpdateListAdd);
-    {
-        ListGuard const guard(*this);
-        _pendingAddUpdatableObjectList.insert(obj);
-    }
+    _pendingAddUpdatableObjectList.insert(obj);
     mapUpdatableObject->SetUpdateState(UpdatableMapObject::UpdateState::PendingAdd);
 }
 
@@ -1352,11 +1357,7 @@ void Map::RemovePlayerFromMap(Player* player, bool remove)
 
     player->GetThreatMgr().RemoveMeFromThreatLists(); // pussywizard: multithreading crashfix
 
-    {
-        // MC16: the player signs off at its far links by id (ReachCounter::LookupWhole)
-        ReachCounter::LookupWhole const whole;
-        player->RemoveFromWorld();
-    }
+    player->RemoveFromWorld();
     SendRemoveTransports(player);
 
     if (player->IsInGrid())
@@ -1381,11 +1382,7 @@ void Map::AfterPlayerUnlinkFromMap()
 template<class T>
 void Map::RemoveFromMap(T* obj, bool remove)
 {
-    {
-        // MC16: the object signs off at its far owners and links by id (ReachCounter::LookupWhole)
-        ReachCounter::LookupWhole const whole;
-        obj->RemoveFromWorld();
-    }
+    obj->RemoveFromWorld();
 
     // A spawn whose cell link waits for the chunk order's tail (map-chunks MC10b) is in no cell: the link is dropped
     if (obj->IsInGrid() || !ChunkPass::CancelSpawn(*this, obj))
@@ -1526,8 +1523,8 @@ void Map::CreatureRelocation(Creature* creature, float x, float y, float z, floa
 
 void Map::NoteCellChange(Unit const& unit)
 {
-    // Only where the chunk pass runs (the continents at MapUpdate.Chunks 1 or more, MC.13): it drains the notes
-    if (!_chunksSwitch)
+    // Only where the chunk pass runs (the continents, MC.13): it drains the notes
+    if (!ReachCounter::CountsMap(this))
         return;
 
     uint8 const slot = ChunkPass::SlotOn(*this);
@@ -1945,14 +1942,14 @@ static inline bool IsInWMOInterior(uint32 mogpFlags)
     return (mogpFlags & 0x2000) != 0;
 }
 
-bool Map::GetAreaInfo(uint32 phaseMask, float x, float y, float z, uint32& flags, int32& adtId, int32& rootId, int32& groupId) const
+bool Map::GetAreaInfo(uint32 phaseMask, float x, float y, float z, uint32& flags, int32& adtId, int32& rootId, int32& groupId, bool withObjects) const
 {
     float check_z = z;
     VMAP::AreaAndLiquidData vdata;
     VMAP::AreaAndLiquidData ddata;
 
     bool hasVmapAreaInfo = _mapCollisionData.GetStaticTree().GetAreaAndLiquidData(x, y, z, {}, vdata) && vdata.areaInfo.has_value();
-    bool hasDynamicAreaInfo = _mapCollisionData.GetDynamicTree().GetAreaAndLiquidData(x, y, z, phaseMask, {}, ddata) && ddata.areaInfo.has_value();
+    bool hasDynamicAreaInfo = withObjects && _mapCollisionData.GetDynamicTree().GetAreaAndLiquidData(x, y, z, phaseMask, {}, ddata) && ddata.areaInfo.has_value();
     auto useVmap = [&] { check_z = vdata.floorZ; groupId = vdata.areaInfo->groupId; adtId = vdata.areaInfo->adtId; rootId = vdata.areaInfo->rootId; flags = vdata.areaInfo->mogpFlags; };
     auto useDyn = [&] { check_z = ddata.floorZ; groupId = ddata.areaInfo->groupId; adtId = ddata.areaInfo->adtId; rootId = ddata.areaInfo->rootId; flags = ddata.areaInfo->mogpFlags; };
     if (hasVmapAreaInfo)
@@ -1984,12 +1981,12 @@ bool Map::GetAreaInfo(uint32 phaseMask, float x, float y, float z, uint32& flags
     return false;
 }
 
-uint32 Map::GetAreaId(uint32 phaseMask, float x, float y, float z) const
+uint32 Map::GetAreaId(uint32 phaseMask, float x, float y, float z, bool withObjects) const
 {
     uint32 mogpFlags;
     int32 adtId, rootId, groupId;
     float vmapZ = z;
-    bool hasVmapArea = GetAreaInfo(phaseMask, x, y, vmapZ, mogpFlags, adtId, rootId, groupId);
+    bool hasVmapArea = GetAreaInfo(phaseMask, x, y, vmapZ, mogpFlags, adtId, rootId, groupId, withObjects);
 
     uint32 gridAreaId    = 0;
     float  gridMapHeight = INVALID_HEIGHT;
@@ -2020,9 +2017,9 @@ uint32 Map::GetAreaId(uint32 phaseMask, float x, float y, float z) const
     return areaId;
 }
 
-uint32 Map::GetZoneId(uint32 phaseMask, float x, float y, float z) const
+uint32 Map::GetZoneId(uint32 phaseMask, float x, float y, float z, bool withObjects) const
 {
-    uint32 areaId = GetAreaId(phaseMask, x, y, z);
+    uint32 areaId = GetAreaId(phaseMask, x, y, z, withObjects);
     if (AreaTableEntry const* area = sAreaTableStore.LookupEntry(areaId))
         if (area->zone)
             return area->zone;
@@ -2030,9 +2027,9 @@ uint32 Map::GetZoneId(uint32 phaseMask, float x, float y, float z) const
     return areaId;
 }
 
-void Map::GetZoneAndAreaId(uint32 phaseMask, uint32& zoneid, uint32& areaid, float x, float y, float z) const
+void Map::GetZoneAndAreaId(uint32 phaseMask, uint32& zoneid, uint32& areaid, float x, float y, float z, bool withObjects) const
 {
-    areaid = zoneid = GetAreaId(phaseMask, x, y, z);
+    areaid = zoneid = GetAreaId(phaseMask, x, y, z, withObjects);
     if (AreaTableEntry const* area = sAreaTableStore.LookupEntry(areaid))
         if (area->zone)
             zoneid = area->zone;
@@ -2535,11 +2532,7 @@ void Map::AddObjectToRemoveList(WorldObject* obj)
 {
     ASSERT(obj->GetMapId() == GetId() && obj->GetInstanceId() == GetInstanceId());
 
-    {
-        // MC16: the object signs off at its far owners and links by id (ReachCounter::LookupWhole)
-        ReachCounter::LookupWhole const whole;
-        obj->CleanupsBeforeDelete(false);  // remove or simplify at least cross referenced links
-    }
+    obj->CleanupsBeforeDelete(false);  // remove or simplify at least cross referenced links
 
     ReachCounter::Shared(ReachCounter::SharedRemoveList);
     ListGuard const guard(*this);
@@ -3304,6 +3297,9 @@ template void Map::StoreRemove<Creature>(ObjectGuid const&);
 template void Map::StoreRemove<GameObject>(ObjectGuid const&);
 template void Map::StoreRemove<DynamicObject>(ObjectGuid const&);
 template void Map::StoreRemove<Corpse>(ObjectGuid const&);
+// ChunkPass::FindInTaskArea and Unit.cpp's KeepsGuid
+template GameObject* Map::StoreFind<GameObject>(ObjectGuid const&);
+template Creature* Map::StoreFind<Creature>(ObjectGuid const&);
 
 // On the coordinator, outside the tasks (each barrier, the tail's start): slot 0's table, then slots 1 to 16, into
 // the store; within one table an entry's last write wins. Across the tables every removal goes first, then the inserts
@@ -3404,6 +3400,22 @@ Transport* Map::GetTransport(ObjectGuid const& guid)
     return go ? go->ToTransport() : nullptr;
 }
 
+Unit* Map::FindHolder(ObjectGuid const& guid)
+{
+    Unit* holder = nullptr;
+    if (guid.IsPlayer())
+    {
+        Player* const player = HashMapHolder<Player>::Find(guid);
+        if (player && player->IsInWorld() && player->GetMap() == this)
+            holder = player;
+    }
+    else if (guid.IsAnyTypeCreature())
+        holder = StoreFind<Creature>(guid);
+
+    ChunkPass::NoteFarHolder(*this, holder);
+    return holder;
+}
+
 // Not cut (MC16): not in MC16's list; the dynamic objects' far links are cut since MC18
 DynamicObject* Map::GetDynamicObject(ObjectGuid const& guid)
 {
@@ -3475,6 +3487,9 @@ void Map::ForceCreatureRespawn(ObjectGuid::LowType spawnId)
 {
     time_t now = GameTime::GetGameTime().count();
     SaveCreatureRespawnTime(spawnId, now);
+
+    // Scripts and SmartAI force respawns inside chunk tasks
+    ListGuard const guard(*this);
     _forcedCreatureRespawns.insert(spawnId);
 }
 

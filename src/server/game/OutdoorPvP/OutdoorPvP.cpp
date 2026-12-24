@@ -351,7 +351,8 @@ bool OPvPCapturePoint::Update(uint32 diff)
         return false;
 
     TeamId ChallengerId = TEAM_NEUTRAL;
-    float maxDiff = (_maxSpeed * float(diff)) * sWorld->getFloatConfig(CONFIG_OUTDOOR_PVP_CAPTURE_RATE);
+    // _maxSpeed is per second (the template's times), as the heads above
+    float maxDiff = (_maxSpeed * float(diff) / OUTDOORPVP_OBJECTIVE_UPDATE_INTERVAL) * sWorld->getFloatConfig(CONFIG_OUTDOOR_PVP_CAPTURE_RATE);
 
     if (factDiff < 0.f)
     {
@@ -673,6 +674,24 @@ void OutdoorPvP::TeamApplyBuff(TeamId teamId, uint32 spellId, uint32 spellId2, P
 std::recursive_mutex* OutdoorPvP::GetScriptLock()
 {
     return &sOutdoorPvPMgr->_lock;
+}
+
+void OutdoorPvP::CallFillInitialWorldStates(WorldPackets::WorldState::InitWorldStates& packet)
+{
+    std::lock_guard<std::recursive_mutex> const guard(sOutdoorPvPMgr->_lock);
+    FillInitialWorldStates(packet);
+}
+
+bool OutdoorPvP::CallHandleAreaTrigger(Player* player, uint32 trigger)
+{
+    std::lock_guard<std::recursive_mutex> const guard(sOutdoorPvPMgr->_lock);
+    return HandleAreaTrigger(player, trigger);
+}
+
+void OutdoorPvP::CallHandleKill(Player* killer, Unit* killed)
+{
+    std::lock_guard<std::recursive_mutex> const guard(sOutdoorPvPMgr->_lock);
+    HandleKill(killer, killed);
 }
 
 void OutdoorPvP::OnGameObjectCreate(GameObject* go)

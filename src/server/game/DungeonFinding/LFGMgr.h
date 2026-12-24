@@ -468,6 +468,10 @@ namespace lfg
         // World.cpp
         /// Finish the dungeon for the given group. All check are performed using internal lfg data
         void FinishDungeon(ObjectGuid gguid, uint32 dungeonId, Map const* currMap);
+        /// Whether a player may meet a holiday boss: in any group, of the level the finder asks for, in its season
+        bool CanMeetSeasonalBoss(Player const* player, uint32 dungeonId);
+        /// A holiday boss is dead: finishes a finder group's dungeon, then gives everyone on the map the daily reward
+        void FinishSeasonalDungeon(uint32 dungeonId, Map const* map);
         /// Loads rewards for random dungeons
         void LoadRewards();
         /// Loads dungeons from dbc and adds teleport coords
@@ -502,6 +506,8 @@ namespace lfg
         // cs_lfg
         /// Get current player roles
         uint8 GetRoles(ObjectGuid guid);
+        /// Get the roles chosen so far in the group's running role check, nullptr without one (for mod-playerbots)
+        LfgRolesMap const* GetRoleCheckRoles(ObjectGuid gguid) const;
         /// Get current player comment (used for LFR)
         std::string const& GetComment(ObjectGuid gguid);
         /// Gets current lfg options

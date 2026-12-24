@@ -1,0 +1,2112 @@
+/*
+ * This file is part of the AzerothCore Project. See AUTHORS file for Copyright information
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+ * more details.
+ *
+ * You should have received a copy of the GNU General Public License along
+ * with this program. If not, see <http://www.gnu.org/licenses/>.
+ */
+
+// The console commands of the map update in chunks: `debug chunks` (its state, its task log, its test switches) and
+// `debug reach` (the reach counter's reports and the verbs the scenario files use)
+
+#include "Channel.h"
+#include "ChannelMgr.h"
+#include "Chat.h"
+#include "ChunkPass.h"
+#include "CommandScript.h"
+#include "Corpse.h"
+#include "DynamicObject.h"
+#include "GameEventMgr.h"
+#include "GameTime.h"
+#include "GridDefines.h"
+#include "Group.h"
+#include "ItemTemplate.h"
+#include "Language.h"
+#include "Log.h"
+#include "Map.h"
+#include "MapMgr.h"
+#include "ObjectAccessor.h"
+#include "ObjectMgr.h"
+#include "OutdoorPvP.h"
+#include "OutdoorPvPMgr.h"
+#include "Pet.h"
+#include "Player.h"
+#include "RBAC.h"
+#include "ReachAllowed.h"
+#include "ReachCounter.h"
+#include "ScriptMgr.h"
+#include "ScriptedEscortAI.h"
+#include "Spell.h"
+#include "SpellAuraEffects.h"
+#include "SpellAuras.h"
+#include "SpellMgr.h"
+#include "StringFormat.h"
+#include "TemporarySummon.h"
+#include "World.h"
+#include "WorldPacket.h"
+#include "WorldSession.h"
+#include "WorldState.h"
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+using namespace Acore::ChatCommands;
+
+namespace
+{
+// MC19: what `debug reach creaturetele` started, by the player's raw guid, for `debug reach creaturecheck`. The
+// creature's event fills it in on a map thread, so it is locked
+struct CreatureTeleRecord
+{
+    ObjectGuid creature;
+    float x = 0.0f;
+    float y = 0.0f;
+    std::array<uint32, 3> before{};  // ChunkPass::OutsideTotals before the event's call
+    bool ran = false;                // the event ran
+    bool inTask = false;             // ... inside a chunk task of the creature's map
+    bool movedInTask = false;        // ... and the creature stood at the point when its call returned
+    float arrived = -1.0f;           // its distance to the point at its next update (the serial step ran between)
+};
+
+std::mutex creatureTeleLock;
+std::unordered_map<std::uint64_t, CreatureTeleRecord> creatureTeles;
+
+// MC16: what `debug reach objectown` started, by the player's raw guid, for `debug reach objectcheck`. The creature's
+// event fills it in on a map thread, so it is locked
+struct ObjectOwnRecord
+{
+    ObjectGuid creature;
+    ObjectGuid object;               // the game object the creature owns, placed beyond its reach
+    std::array<uint32, 2> before{};  // ChunkPass::LookupTotals before the despawn
+    bool ran = false;                // the event ran
+    bool inTask = false;             // ... inside a chunk task of the creature's map
+};
+
+std::mutex objectOwnLock;
+std::unordered_map<std::uint64_t, ObjectOwnRecord> objectOwns;
+
+// MC16: ChunkPass::LookupTotals at the player's last `debug reach cutcheck <player> clear` (world thread only)
+std::unordered_map<std::uint64_t, std::array<uint32, 2>> lookupsAtClear;
+
+// MC16, objectown's game object: a scriptless spell focus (a forge), no encounter object
+constexpr uint32 ObjectOwnEntry = 1685;
+
+// map-chunks-2 MD13: what the player's event of `debug reach keepguid` found, by its raw guid, for `keepguid <player>
+// check`. The event fills it in on a map thread, so it is locked
+struct KeepGuidRecord
+{
+    bool ran = false;     // the event ran
+    bool inTask = false;  // ... inside a chunk task of the player's map
+    uint32 kept = 0;      // of charm, guardian and minion: the far unit was not found and its guid stayed
+    uint32 dropped = 0;   // ... the guid of a unit that is nowhere was dropped
+};
+
+std::mutex keepGuidLock;
+std::unordered_map<std::uint64_t, KeepGuidRecord> keepGuids;
+
+// MC23: what `debug reach zonesummon` started, by the player's raw guid, for `debug reach zonecheck`. The creature's
+// event fills it in on a map thread, so it is locked
+struct ZoneSummonRecord
+{
+    ObjectGuid creature;
+    std::vector<ObjectGuid> summons;  // the creatures the event summoned beside it
+    bool ran = false;                 // the event ran
+    bool inTask = false;              // ... inside a chunk task of the creature's map
+    int phase = -1;                   // ... of this phase
+    uint8 slot = 0;                   // ... in this slot
+};
+
+std::mutex zoneSummonLock;
+std::unordered_map<std::uint64_t, ZoneSummonRecord> zoneSummons;
+
+// MC23, zonesummon's creatures: an invisible trigger, no script of its own
+constexpr uint32 ZoneSummonEntry = 12999;
+constexpr uint32 ZoneSummonCount = 2;
+
+// MC23: ChunkPass::EventSerialTotal at the player's last `debug reach eventclear` (world thread only)
+std::unordered_map<std::uint64_t, uint32> eventSerialAtClear;
+
+// MC20: by the target's raw guid, ChunkPass::FarOfferTotals at its `debug reach offerclear` and what the event of
+// `faroffer`, `escortfail` or `worldevent` aimed at it did. The event fills it in on a map thread, so it is locked
+struct FarOfferRecord
+{
+    std::array<uint32, 2> atClear{};  // the writes queued for the serial step, the far writes made in a task
+    uint32 crossMapAtClear = 0;       // MC29: the writes handed to the world thread (ChunkCrossMap::Total)
+    bool crossMap = false;            // MC29: faroffer's caster and target were on two maps
+    bool ran = false;                 // the event ran
+    bool inTask = false;              // ... inside a chunk task of its map
+    int result = -1;                  // ... and its cast's SpellCastResult (escortfail: 0)
+};
+
+std::mutex farOfferLock;
+std::unordered_map<std::uint64_t, FarOfferRecord> farOffers;
+
+// MC20, faroffer's spells: Resurrection (rank 1, SPELL_EFFECT_RESURRECT) at the target's corpse and the summon a
+// summoning portal casts, Ritual of Summoning 7720 (SPELL_EFFECT_SUMMON_PLAYER, the caster's selection). The meeting
+// stone's 23598 has no summon effect: it only opens such a portal (TRIGGER_SPELL_2 to 59782, TRANS_DOOR). far-offers'
+// gating summon case uses summoneffect, a test hook: the summon's own effect handler (Spell::HandleEffects, so
+// Spell::EffectSummonPlayer and its far branch) called for the target without the spell's target selection
+constexpr uint32 FarOfferResurrect = 2006;
+constexpr uint32 FarOfferSummon = 7720;
+
+void NoteFarOfferEvent(std::uint64_t target, bool inTask, int result)
+{
+    std::lock_guard<std::mutex> const guard(farOfferLock);
+    FarOfferRecord& record = farOffers[target];
+    record.ran = true;
+    record.inTask = inTask;
+    record.result = result;
+}
+
+// MC21: by the member's raw guid, what the kill of `debug reach farkill` left it. The kill's event fills it in on a
+// map thread, so it is locked; so are the rewards the hook counts per player once a farkill has run
+struct FarKillRecord
+{
+    bool ran = false;     // the event killed the creature
+    bool inTask = false;  // ... inside a chunk task of its map
+    uint32 rewards = 0;   // the KillRewarder rewards the member got from that kill (xp, reputation, kill credit)
+    bool tap = false;     // the creature's loot recipient after the kill is the member
+    float yards = -1.0f;  // the member's distance to the creature at the command (-1: off its map)
+    std::string killer;   // the killer's name
+};
+
+std::mutex farKillLock;
+std::unordered_map<std::uint64_t, FarKillRecord> farKills;
+std::unordered_map<std::uint64_t, uint32> killRewards;
+std::atomic<bool> killRewardsOn{false};
+
+// MC21, the far-sight objects of `farkill`'s companion verbs: Far Sight's (DYNAMIC_OBJECT_FARSIGHT_FOCUS)
+constexpr uint32 ViewpointSpell = 6196;
+
+// MC21: counts each KillRewarder reward per player once a farkill test has run (one flag read otherwise)
+class debug_kill_reward_playerscript : public PlayerScript
+{
+public:
+    debug_kill_reward_playerscript()
+        : PlayerScript("debug_kill_reward_playerscript", {PLAYERHOOK_ON_REWARD_KILL_REWARDER})
+    {
+    }
+
+    void OnPlayerRewardKillRewarder(Player* player, KillRewarder* /*rewarder*/, bool /*isDungeon*/,
+                                    float& /*rate*/) override
+    {
+        if (!killRewardsOn.load(std::memory_order_relaxed))
+            return;
+
+        std::lock_guard<std::mutex> const guard(farKillLock);
+        ++killRewards[player->GetGUID().GetRawValue()];
+    }
+};
+
+// MC23: the creature fighting the player: its victim, else the first creature attacking it
+Creature* FightingCreature(Player* player)
+{
+    if (Creature* const victim = player->GetVictim() ? player->GetVictim()->ToCreature() : nullptr)
+        return victim;
+    for (Unit* const attacker : player->getAttackers())
+        if (Creature* const attacking = attacker->ToCreature())
+            return attacking;
+    return nullptr;
+}
+
+// MC23 (review findings 1 and 2): `debug reach zonelocks`. For ZoneLocksSpan each update of the player, inside its
+// task, makes ZoneLocksCalls rounds of the calls that once took two outdoor PvP locks in opposite orders: an area
+// trigger and a dropped flag under the script's lock (the hand-in, a battle standard taken: every script's
+// HandleDropFlag), then a leave and an enter of its zone (the manager's lock first). What each player's run did, by
+// raw guid, filled on map threads
+struct ZoneLocksRecord
+{
+    uint32 updates = 0;     // updates that ran rounds
+    uint32 inTask = 0;      // ... inside a chunk task of the player's map
+    uint32 overlapped = 0;  // ... while another player's update ran rounds (any map)
+    bool done = false;
+};
+
+std::mutex zoneLocksLock;
+std::unordered_map<std::uint64_t, ZoneLocksRecord> zoneLocks;
+std::atomic<uint32> zoneLocksActive{0};
+constexpr uint32 ZoneLocksCalls = 10;
+constexpr std::chrono::seconds ZoneLocksSpan{6};
+
+void ZoneLocksUpdate(Player* player, std::chrono::steady_clock::time_point end)
+{
+    OutdoorPvP* const script = player->GetOutdoorPvP();
+    uint32 const zone = player->GetZoneId();
+    bool const inTask = ChunkPass::TaskOn(*player->GetMap()) != nullptr;
+    bool overlapped = zoneLocksActive.fetch_add(1) > 0;
+    if (script)
+        for (uint32 call = 0; call < ZoneLocksCalls; ++call)
+        {
+            {
+                ZoneScriptGuard const scriptGuard(script);
+                script->CallHandleAreaTrigger(player, 0);
+                sOutdoorPvPMgr->HandleDropFlag(player, 0);
+            }
+            sOutdoorPvPMgr->HandlePlayerLeaveZone(player, zone);
+            sOutdoorPvPMgr->HandlePlayerEnterZone(player, zone);
+        }
+    overlapped = zoneLocksActive.fetch_sub(1) > 1 || overlapped;
+
+    bool const more = script && std::chrono::steady_clock::now() < end;
+    {
+        std::lock_guard<std::mutex> const guard(zoneLocksLock);
+        ZoneLocksRecord& record = zoneLocks[player->GetGUID().GetRawValue()];
+        ++record.updates;
+        record.inTask += inTask ? 1 : 0;
+        record.overlapped += overlapped ? 1 : 0;
+        record.done = !more;
+    }
+    // The event belongs to the player and goes with it, so it may hold the player
+    if (more)
+        player->m_Events.AddEventAtOffset([player, end]() { ZoneLocksUpdate(player, end); }, Milliseconds(1));
+}
+
+// MC33: `debug reach chanlocks`. For ChanLocksSpan each update of the player, inside its task, makes ChanLocksCalls
+// rounds on one custom channel all runs share: join, speak, leave; a member after the join and none after the leave,
+// else the round counts wrong. A grouped player also sets a raid icon on itself, moves the group's looter to itself
+// and takes a snapshot of its rolls (the group's roll lock). Before MC33 the channel's member map and the manager's
+// channel map were written by several threads at once. What each player's run did, by raw guid, filled on map threads
+struct ChanLocksRecord
+{
+    uint32 updates = 0;     // updates that ran rounds
+    uint32 inTask = 0;      // ... inside a chunk task of the player's map
+    uint32 overlapped = 0;  // ... while another player's update ran rounds (any map)
+    uint32 wrong = 0;       // rounds whose member check failed
+    bool grouped = false;
+    bool done = false;
+};
+
+std::mutex chanLocksLock;
+std::unordered_map<std::uint64_t, ChanLocksRecord> chanLocks;
+std::atomic<uint32> chanLocksActive{0};
+constexpr uint32 ChanLocksCalls = 10;
+constexpr std::chrono::seconds ChanLocksSpan{6};
+constexpr char const* ChanLocksChannel = "mc33locks";
+
+void ChanLocksUpdate(Player* player, std::chrono::steady_clock::time_point end)
+{
+    bool const inTask = ChunkPass::TaskOn(*player->GetMap()) != nullptr;
+    bool overlapped = chanLocksActive.fetch_add(1) > 0;
+    ChannelMgr* const mgr = ChannelMgr::forTeam(player->GetTeamId());
+    Channel* const channel = mgr ? mgr->GetJoinChannel(ChanLocksChannel, 0) : nullptr;
+    Group* const group = player->GetGroup();
+    ObjectGuid const me = player->GetGUID();
+    uint32 wrong = 0;
+    if (channel)
+        for (uint32 call = 0; call < ChanLocksCalls; ++call)
+        {
+            channel->JoinChannel(player, "");
+            wrong += channel->HasMember(me) ? 0 : 1;
+            channel->Say(me, "mc33", LANG_UNIVERSAL);
+            channel->LeaveChannel(player, true);
+            wrong += channel->HasMember(me) ? 1 : 0;
+            if (group)
+            {
+                group->SetTargetIcon(static_cast<uint8>(call % TARGETICONCOUNT), me, me);
+                group->SetLooterGuid(me);
+                wrong += group->GetLooterGuid() ? 0 : 1;
+                [[maybe_unused]] std::vector<Group::RollSnapshot> const rolls = group->GetRollSnapshots();
+            }
+        }
+    overlapped = chanLocksActive.fetch_sub(1) > 1 || overlapped;
+
+    bool const more = channel && std::chrono::steady_clock::now() < end;
+    {
+        std::lock_guard<std::mutex> const guard(chanLocksLock);
+        ChanLocksRecord& record = chanLocks[me.GetRawValue()];
+        ++record.updates;
+        record.inTask += inTask ? 1 : 0;
+        record.overlapped += overlapped ? 1 : 0;
+        record.wrong += wrong;
+        record.grouped = group != nullptr;
+        record.done = !more;
+    }
+    // The event belongs to the player and goes with it, so it may hold the player
+    if (more)
+        player->m_Events.AddEventAtOffset([player, end]() { ChanLocksUpdate(player, end); }, Milliseconds(1));
+}
+
+// MC34c: `debug reach rollseed`/`rollcheck`. The roll a seed opened on its player's group, by the player's raw guid.
+// Console commands run on the world thread, the only one that reads or writes this map.
+constexpr uint32 RollSeedCreature = 721;  // Rabbit: no loot of its own
+constexpr std::chrono::seconds RollSeedTimer{55};  // a roll gone sooner was closed by votes, not by its 60 s timer
+struct RollSeedRecord
+{
+    ObjectGuid item;
+    std::chrono::steady_clock::time_point seeded;
+};
+std::unordered_map<uint64, RollSeedRecord> rollSeeds;
+}  // namespace
+
+class chunks_commandscript : public CommandScript
+{
+public:
+    chunks_commandscript() : CommandScript("chunks_commandscript") { }
+
+    ChatCommandTable GetCommands() const override
+    {
+        static ChatCommandTable debugReachCellsCommandTable =
+        {
+            { "on",             HandleDebugReachCellsOnCommand,        rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "off",            HandleDebugReachCellsOffCommand,       rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes}
+        };
+        static ChatCommandTable debugReachCensusCommandTable =
+        {
+            { "on",             HandleDebugReachCensusOnCommand,       rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "off",            HandleDebugReachCensusOffCommand,      rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "once",           HandleDebugReachCensusOnceCommand,     rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes}
+        };
+        static ChatCommandTable debugReachCommandTable =
+        {
+            { "callers",        HandleDebugReachCallersCommand,        rbac::RBAC_PERM_COMMAND_DEBUG_INFO,     Console::Yes},
+            { "cells",          debugReachCellsCommandTable },
+            { "census",         debugReachCensusCommandTable },
+            { "check",          HandleDebugReachCheckCommand,          rbac::RBAC_PERM_COMMAND_DEBUG_INFO,     Console::Yes},
+            { "creaturecheck",  HandleDebugReachCreatureCheckCommand,  rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "creaturetele",   HandleDebugReachCreatureTeleCommand,   rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "cutcheck",       HandleDebugReachCutCheckCommand,       rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "dot",            HandleDebugReachDotCommand,            rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "duel",           HandleDebugReachDuelCommand,           rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "eventcheck",     HandleDebugReachEventCheckCommand,     rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "offerclear",     HandleDebugReachOfferClearCommand,     rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "faroffer",       HandleDebugReachFarOfferCommand,       rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "escortfail",     HandleDebugReachEscortFailCommand,     rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "offercheck",     HandleDebugReachOfferCheckCommand,     rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "worldevent",     HandleDebugReachWorldEventCommand,     rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "release",        HandleDebugReachReleaseCommand,        rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "eventclear",     HandleDebugReachEventClearCommand,     rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "ground",         HandleDebugReachGroundCommand,         rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "keepguid",       HandleDebugReachKeepGuidCommand,       rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "lookups",        HandleDebugReachLookupsCommand,        rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "objectcheck",    HandleDebugReachObjectCheckCommand,    rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "objectown",      HandleDebugReachObjectOwnCommand,      rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "reset",          HandleDebugReachResetCommand,          rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "shift",          HandleDebugReachShiftCommand,          rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "ticks",          HandleDebugReachTicksCommand,          rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "trade",          HandleDebugReachTradeCommand,          rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "zonecheck",      HandleDebugReachZoneCheckCommand,      rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "zonelocks",      HandleDebugReachZoneLocksCommand,      rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "chanlocks",      HandleDebugReachChanLocksCommand,      rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "rollseed",       HandleDebugReachRollSeedCommand,       rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "rollcheck",      HandleDebugReachRollCheckCommand,      rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "zonesummon",     HandleDebugReachZoneSummonCommand,     rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "farkill",        HandleDebugReachFarKillCommand,        rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "rewardcheck",    HandleDebugReachRewardCheckCommand,    rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "viewpoint",      HandleDebugReachViewpointCommand,      rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes}
+        };
+        static ChatCommandTable debugChunksTaskLogCommandTable =
+        {
+            { "on",             HandleDebugChunksTaskLogOnCommand,     rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "off",            HandleDebugChunksTaskLogOffCommand,    rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes}
+        };
+        static ChatCommandTable debugChunksCommandTable =
+        {
+            { "status",         HandleDebugChunksStatusCommand,        rbac::RBAC_PERM_COMMAND_DEBUG_INFO,     Console::Yes},
+            { "tasks",          HandleDebugChunksTasksCommand,         rbac::RBAC_PERM_COMMAND_DEBUG_INFO,     Console::Yes},
+            { "handover",       HandleDebugChunksHandoverCommand,      rbac::RBAC_PERM_COMMAND_DEBUG,          Console::Yes},
+            { "tasklog",        debugChunksTaskLogCommandTable }
+        };
+        // Joins cs_debug.cpp's "debug" by name
+        static ChatCommandTable debugCommandTable =
+        {
+            { "chunks",         debugChunksCommandTable },
+            { "reach",          debugReachCommandTable }
+        };
+        static ChatCommandTable commandTable =
+        {
+            { "debug", debugCommandTable }
+        };
+        return commandTable;
+    }
+
+    // Per continent (maps 0, 1, 530, 571) its last pass; other maps update in list order. A continent not loaded has
+    // no line
+    static bool HandleDebugChunksStatusCommand(ChatHandler* handler)
+    {
+        std::vector<std::pair<uint32, std::string>> lines;
+        sMapMgr->DoForAllMaps([&lines](Map* map)
+        {
+            if (ReachCounter::CountsMap(map))
+                lines.emplace_back(map->GetId(), map->GetChunkStatus());
+        });
+        if (lines.empty())
+        {
+            handler->SendSysMessage("chunks status: no continent loaded");
+            return true;
+        }
+
+        std::sort(lines.begin(), lines.end());
+        for (std::pair<uint32, std::string> const& line : lines)
+            handler->PSendSysMessage("chunks status: {}", line.second);
+        return true;
+    }
+
+    // Per continent that has updated (maps 0, 1, 530, 571): its last pass's tasks (MC.24), a total
+    // line, then per chunk row "column:subjects/bot players/us"
+    static bool HandleDebugChunksTasksCommand(ChatHandler* handler)
+    {
+        std::vector<std::pair<uint32, std::vector<std::string>>> maps;
+        sMapMgr->DoForAllMaps(
+            [&maps](Map* map)
+            {
+                if (ChunkPass const* pass = ReachCounter::CountsMap(map) ? ChunkPass::Of(*map) : nullptr)
+                {
+                    maps.emplace_back(map->GetId(), std::vector<std::string>());
+                    pass->TaskLines(map->GetId(), maps.back().second);
+                }
+            });
+        if (maps.empty())
+        {
+            handler->SendSysMessage("chunks tasks: no continent has updated yet");
+            return true;
+        }
+
+        std::sort(maps.begin(), maps.end());
+        for (std::pair<uint32, std::vector<std::string>> const& map : maps)
+            for (std::string const& line : map.second)
+                handler->PSendSysMessage("chunks tasks: {}", line);
+        return true;
+    }
+
+    // Test only: "all" hands every relink and visibility refresh of a chunk task to the tail (L5), so the hand-over
+    // runs on ordinary traffic; "area" is the rule (P-d, P-e). Not saved: a start is "area"
+    static bool HandleDebugChunksHandoverCommand(ChatHandler* handler, std::string mode)
+    {
+        if (mode != "all" && mode != "area")
+        {
+            handler->SendSysMessage("chunks handover: all|area");
+            return false;
+        }
+
+        ChunkPass::SetHandOverAll(mode == "all");
+        handler->PSendSysMessage("chunks handover: {}", mode);
+        return true;
+    }
+
+    // MC15b: while on, each continent appends the 20 chunked passes from each recheck pass on (every 30 s), one line
+    // per task, to chunk-tasks.csv in the logs folder; the process's first write makes the file anew. Off, the start,
+    // the file is not opened
+    static bool HandleDebugChunksTaskLogOnCommand(ChatHandler* handler)
+    {
+        ChunkPass::SetTaskLog(true);
+        handler->SendSysMessage("chunks tasklog: on");
+        return true;
+    }
+
+    static bool HandleDebugChunksTaskLogOffCommand(ChatHandler* handler)
+    {
+        ChunkPass::SetTaskLog(false);
+        handler->SendSysMessage("chunks tasklog: off");
+        return true;
+    }
+
+    // The far lookups counted under MapUpdate.ReachCounter, ranked by count; the whole table goes to the logs folder
+    static bool HandleDebugReachCallersCommand(ChatHandler* handler)
+    {
+        for (std::string const& line : ReachCounter::Report(30, sLog->GetLogsDir() + "reach-callers.tsv"))
+            handler->SendSysMessage(line);
+        return true;
+    }
+
+    // MC28, the checker: the phases' far reaches under their keys, classified by the table of allowed places
+    // (ReachAllowed.cpp); the whole list goes to logs/reach-check.tsv, the last line counts the unlisted keys
+    static bool HandleDebugReachCheckCommand(ChatHandler* handler)
+    {
+        for (std::string const& line : ReachCounter::CheckReport(sLog->GetLogsDir() + "reach-check.tsv"))
+            handler->SendSysMessage(line);
+        return true;
+    }
+
+    static bool HandleDebugReachResetCommand(ChatHandler* handler)
+    {
+        ReachCounter::Reset();
+        handler->SendSysMessage("reach: table cleared");
+        return true;
+    }
+
+    // While on, each continent's sampled pass is timed per search cell and appended to chunk-times.csv in the logs
+    // folder (it also needs MapUpdate.ReachCounter and the lightweight perf sample); off, the start, no time per
+    // cell is taken and the file is not opened
+    static bool HandleDebugReachCellsOnCommand(ChatHandler* handler)
+    {
+        ReachCounter::SetCells(true);
+        handler->PSendSysMessage("reach cells: sample on (counter {})", ReachCounter::Enabled() ? "on" : "off");
+        return true;
+    }
+
+    static bool HandleDebugReachCellsOffCommand(ChatHandler* handler)
+    {
+        ReachCounter::SetCells(false);
+        handler->SendSysMessage("reach cells: sample off");
+        return true;
+    }
+
+    // While on, every map pass on a continent takes the census of stored links, not only the sampled one
+    static bool HandleDebugReachCensusOnCommand(ChatHandler* handler)
+    {
+        ReachCounter::SetCensus(true);
+        handler->PSendSysMessage("reach census: every pass (counter {})", ReachCounter::Enabled() ? "on" : "off");
+        return true;
+    }
+
+    static bool HandleDebugReachCensusOffCommand(ChatHandler* handler)
+    {
+        ReachCounter::SetCensus(false);
+        handler->SendSysMessage("reach census: sampled pass only");
+        return true;
+    }
+
+    // The census of each named player's stored links, now: one line per family seen, then the totals
+    static bool HandleDebugReachCensusOnceCommand(ChatHandler* handler, PlayerIdentifier firstId,
+                                                  Optional<PlayerIdentifier> secondId)
+    {
+        std::array<Player*, 2> const players = {firstId.GetConnectedPlayer(),
+                                                secondId ? secondId->GetConnectedPlayer() : nullptr};
+        if (!players[0] || !players[0]->IsInWorld() || (secondId && (!players[1] || !players[1]->IsInWorld())))
+        {
+            handler->SendErrorMessage("reach census: every named player must be online and in the world");
+            return false;
+        }
+
+        for (Player* player : players)
+        {
+            if (!player)
+                continue;
+
+            ReachCounter::LinkTally tally;
+            ReachCounter::Census(*player, ReachCounter::LinkAction::Count, tally);
+            std::uint64_t seen = 0;
+            std::uint64_t distant = 0;
+            for (std::size_t family = 0; family < ReachCounter::LinkFamilyMax; ++family)
+            {
+                if (!tally.seen[family])
+                    continue;
+                char const* name = ReachCounter::LinkFamilyName(family);
+                handler->PSendSysMessage("reach census: {} {} seen {} far {} farthest {:.1f} yd", player->GetName(),
+                                         name ? name : "unnamed", tally.seen[family], tally.distant[family],
+                                         tally.farthest[family]);
+                seen += tally.seen[family];
+                distant += tally.distant[family];
+            }
+            handler->PSendSysMessage("reach census: {} total map {} seen {} far {}", player->GetName(),
+                                     player->GetMapId(), seen, distant);
+        }
+        return true;
+    }
+
+    // MC17a, a test's move for the cut of far links: a near teleport of the player on its map that keeps its fights
+    // (TELE_TO_NOT_LEAVE_COMBAT, as a spell's teleport does) and its pet. MC19: with "leave" it leaves its fights as
+    // a teleport without that flag does (Player::TeleportTo's CombatStop, its staying pet's too) and keeps its pet
+    static bool HandleDebugReachShiftCommand(ChatHandler* handler, PlayerIdentifier id, float x, float y, float z,
+                                             Optional<std::string> leave)
+    {
+        Player* player = id.GetConnectedPlayer();
+        if (!player || !player->IsInWorld() || (leave && *leave != "leave"))
+        {
+            handler->SendErrorMessage("reach shift: an online player, x y z, then optionally leave");
+            return false;
+        }
+
+        float const yards = player->GetExactDist2d(x, y);
+        if (!player->TeleportTo(player->GetMapId(), x, y, z, player->GetOrientation(),
+                                (leave ? 0 : TELE_TO_NOT_LEAVE_COMBAT) | TELE_TO_NOT_UNSUMMON_PET))
+        {
+            handler->SendErrorMessage("REACH shift {}: error, refused", player->GetName());
+            return false;
+        }
+
+        handler->PSendSysMessage("REACH shift {}: ok, {:.0f} yd on map {}{}", player->GetName(), yards,
+                                 player->GetMapId(), leave ? ", fights left" : "");
+        return true;
+    }
+
+    // MC19, a test's teleport of a creature from inside a chunk task: the creature the player fights (its victim, else
+    // a creature attacking it) gets an event in its own queue, which Creature::Update runs inside the creature's task,
+    // calling NearTeleportTo to the point (a far point moves it in the pass's serial step). The event keeps the outside
+    // totals before its call (ChunkPass::OutsideTotals) and whether it ran in a task and the creature moved there; a
+    // second event at the creature's next update keeps its distance to the point then. The reach counter is switched
+    // on for the outside counts. Reply "REACH creaturetele <name>: ok, <guid low>, <yd> yd"
+    static bool HandleDebugReachCreatureTeleCommand(ChatHandler* handler, PlayerIdentifier id, float x, float y,
+                                                    float z)
+    {
+        Player* player = id.GetConnectedPlayer();
+        if (!player || !player->IsInWorld())
+        {
+            handler->SendErrorMessage("reach creaturetele: an online player, then x y z");
+            return false;
+        }
+
+        Creature* creature = player->GetVictim() ? player->GetVictim()->ToCreature() : nullptr;
+        if (!creature)
+            for (Unit* const attacker : player->getAttackers())
+                if (Creature* const attacking = attacker->ToCreature())
+                {
+                    creature = attacking;
+                    break;
+                }
+        if (!creature || !creature->IsInWorld() || creature->GetMap() != player->GetMap())
+        {
+            handler->SendErrorMessage("REACH creaturetele {}: error, no creature fights it", player->GetName());
+            return false;
+        }
+
+        if (!ReachCounter::Enabled())
+            ReachCounter::Configure(true);
+
+        std::uint64_t const raw = player->GetGUID().GetRawValue();
+        ObjectGuid const creatureGuid = creature->GetGUID();
+        {
+            std::lock_guard<std::mutex> const guard(creatureTeleLock);
+            CreatureTeleRecord& record = creatureTeles[raw];
+            record = CreatureTeleRecord();
+            record.creature = creatureGuid;
+            record.x = x;
+            record.y = y;
+        }
+
+        // The event belongs to the creature and goes with it, so it may hold the creature
+        creature->m_Events.AddEventAtOffset(
+            [creature, creatureGuid, raw, x, y, z]()
+            {
+                std::array<uint32, 3> const before = ChunkPass::OutsideTotals();
+                bool const inTask = ChunkPass::TaskOn(*creature->GetMap()) != nullptr;
+                creature->NearTeleportTo(x, y, z, creature->GetOrientation());
+                bool const moved = creature->GetExactDist2d(x, y) < 1.0f;
+                {
+                    std::lock_guard<std::mutex> const guard(creatureTeleLock);
+                    auto const found = creatureTeles.find(raw);
+                    if (found == creatureTeles.end() || found->second.creature != creatureGuid)
+                        return;
+
+                    found->second.before = before;
+                    found->second.ran = true;
+                    found->second.inTask = inTask;
+                    found->second.movedInTask = moved;
+                }
+                creature->m_Events.AddEventAtOffset(
+                    [creature, creatureGuid, raw, x, y]()
+                    {
+                        std::lock_guard<std::mutex> const guard(creatureTeleLock);
+                        auto const found = creatureTeles.find(raw);
+                        if (found != creatureTeles.end() && found->second.creature == creatureGuid)
+                            found->second.arrived = creature->GetExactDist2d(x, y);
+                    },
+                    Milliseconds(1));
+            },
+            Milliseconds(100));
+
+        handler->PSendSysMessage("REACH creaturetele {}: ok, {}, {:.0f} yd", player->GetName(),
+                                 creatureGuid.GetCounter(), creature->GetExactDist2d(x, y));
+        return true;
+    }
+
+    // MC19, the check of creaturetele: ok when its event ran, the creature stood within 5 yd of the point at its next
+    // update (it walks home once the cut ends its fight, so its place now tells little) and no far relocation, cell
+    // write outside a task's widened area or search clipped to it was counted since the event's call. Reply "FIXTURE
+    // check <name>: ok|gap, arrived <yd> yd, in task <0|1>, moved in task <0|1>, far reloc <n>, search_outside <n>,
+    // cell_write_outside <n>, now <yd> yd" (arrived -1: not updated since)
+    static bool HandleDebugReachCreatureCheckCommand(ChatHandler* handler, PlayerIdentifier id)
+    {
+        Player* player = id.GetConnectedPlayer();
+        if (!player || !player->IsInWorld())
+        {
+            handler->SendErrorMessage("reach creaturecheck: an online player");
+            return false;
+        }
+
+        CreatureTeleRecord record;
+        {
+            std::lock_guard<std::mutex> const guard(creatureTeleLock);
+            auto const found = creatureTeles.find(player->GetGUID().GetRawValue());
+            if (found == creatureTeles.end())
+            {
+                handler->SendErrorMessage("REACH creaturecheck {}: error, no creaturetele", player->GetName());
+                return false;
+            }
+            record = found->second;
+        }
+
+        std::array<uint32, 3> const now = ChunkPass::OutsideTotals();
+        uint32 const writes = record.ran ? now[0] - record.before[0] : 0;
+        uint32 const searches = record.ran ? now[1] - record.before[1] : 0;
+        uint32 const farMoves = record.ran ? now[2] - record.before[2] : 0;
+        Creature const* const creature = player->GetMap()->GetCreature(record.creature);
+        float const yards = creature ? creature->GetExactDist2d(record.x, record.y) : -1.0f;
+        bool const arrived = record.arrived >= 0.0f && record.arrived <= 5.0f;
+        bool const ok = record.ran && arrived && !farMoves && !searches && !writes;
+        handler->PSendSysMessage(
+            "FIXTURE check {}: {}, arrived {:.1f} yd, in task {}, moved in task {}, far reloc {}, "
+            "search_outside {}, cell_write_outside {}, now {:.1f} yd",
+            player->GetName(), ok ? "ok" : "gap", record.arrived, record.inTask ? 1 : 0, record.movedInTask ? 1 : 0,
+            farMoves, searches, writes, yards);
+        return true;
+    }
+
+    // MC23: an event in the queue of the creature fighting the player, run by Creature::Update inside its task, summons
+    // two creatures beside it; each enters the world through Creature::AddToWorld, which calls the zone's script
+    // (OutdoorPvP::OnCreatureCreate) under the script's lock. Reply "REACH zonesummon <name>: ok, ..."
+    static bool HandleDebugReachZoneSummonCommand(ChatHandler* handler, PlayerIdentifier id)
+    {
+        Player* player = id.GetConnectedPlayer();
+        if (!player || !player->IsInWorld())
+        {
+            handler->SendErrorMessage("reach zonesummon: an online player");
+            return false;
+        }
+
+        Creature* const creature = FightingCreature(player);
+        if (!creature || !creature->IsInWorld() || creature->GetMap() != player->GetMap())
+        {
+            handler->SendErrorMessage("REACH zonesummon {}: error, no creature fights it", player->GetName());
+            return false;
+        }
+
+        std::uint64_t const raw = player->GetGUID().GetRawValue();
+        ObjectGuid const creatureGuid = creature->GetGUID();
+        {
+            std::lock_guard<std::mutex> const guard(zoneSummonLock);
+            ZoneSummonRecord& record = zoneSummons[raw];
+            record = ZoneSummonRecord();
+            record.creature = creatureGuid;
+        }
+
+        // The event belongs to the creature and goes with it, so it may hold the creature
+        creature->m_Events.AddEventAtOffset(
+            [creature, creatureGuid, raw]()
+            {
+                Map* const map = creature->GetMap();
+                auto const* const task = ChunkPass::TaskOn(*map);
+                std::vector<ObjectGuid> made;
+                for (uint32 index = 0; index < ZoneSummonCount; ++index)
+                {
+                    float const offset = 2.0f * (index + 1);
+                    if (TempSummon* const summon = creature->SummonCreature(
+                            ZoneSummonEntry, creature->GetPositionX() + offset, creature->GetPositionY(),
+                            creature->GetPositionZ(), 0.0f, TEMPSUMMON_TIMED_DESPAWN, 60 * IN_MILLISECONDS))
+                        made.push_back(summon->GetGUID());
+                }
+
+                std::lock_guard<std::mutex> const guard(zoneSummonLock);
+                auto const found = zoneSummons.find(raw);
+                if (found == zoneSummons.end() || found->second.creature != creatureGuid)
+                    return;
+
+                found->second.summons = std::move(made);
+                found->second.ran = true;
+                found->second.inTask = task != nullptr;
+                found->second.phase = task ? task->phase : -1;
+                found->second.slot = task ? task->slot : 0;
+            },
+            Milliseconds(100));
+
+        handler->PSendSysMessage("REACH zonesummon {}: ok, creature {}, zone {}", player->GetName(),
+                                 creatureGuid.GetCounter(), player->GetZoneId());
+        return true;
+    }
+
+    // MC23, the check of zonesummon: ok when its event ran in a task and the script of the player's zone holds each
+    // summoned creature in its store (read under the script's lock); then the creatures are despawned. With gone: ok
+    // when the store holds none of them any more (Creature::RemoveFromWorld took them out under the lock). Reply
+    // "FIXTURE check <name>: ok|gap, ..."
+    static bool HandleDebugReachZoneCheckCommand(ChatHandler* handler, PlayerIdentifier id, Optional<std::string> mode)
+    {
+        Player* player = id.GetConnectedPlayer();
+        if (!player || !player->IsInWorld() || (mode && *mode != "gone"))
+        {
+            handler->SendErrorMessage("reach zonecheck: an online player, then optionally gone");
+            return false;
+        }
+
+        ZoneSummonRecord record;
+        {
+            std::lock_guard<std::mutex> const guard(zoneSummonLock);
+            auto const found = zoneSummons.find(player->GetGUID().GetRawValue());
+            if (found == zoneSummons.end())
+            {
+                handler->SendErrorMessage("REACH zonecheck {}: error, no zonesummon", player->GetName());
+                return false;
+            }
+            record = found->second;
+        }
+
+        OutdoorPvP* const script = sOutdoorPvPMgr->GetOutdoorPvPToZoneId(player->GetZoneId());
+        uint32 held = 0;
+        if (script)
+        {
+            ZoneScriptGuard const scriptGuard(script);
+            for (ObjectGuid const& summon : record.summons)
+                if (script->HoldsScriptCreature(summon.GetCounter()))
+                    ++held;
+        }
+
+        bool const gone = mode.has_value();
+        uint32 const made = static_cast<uint32>(record.summons.size());
+        bool const ok =
+            record.ran && script && made == ZoneSummonCount && (gone ? held == 0 : (record.inTask && held == made));
+        if (!gone)
+            for (ObjectGuid const& summon : record.summons)
+                if (Creature* const creature = player->GetMap()->GetCreature(summon))
+                    creature->DespawnOrUnsummon();
+
+        handler->PSendSysMessage(
+            "FIXTURE check {}: {}, {}, zone {} script {}, summoned {}, held {}, in task {}, phase {}, slot {}",
+            player->GetName(), ok ? "ok" : "gap", gone ? "gone" : "made", player->GetZoneId(), script ? "yes" : "no",
+            made, held, record.inTask ? 1 : 0, record.phase, record.slot);
+        return true;
+    }
+
+    // MC23 (review findings 1 and 2), the lock order of the outdoor PvP scripts under load: starts ZoneLocksUpdate on
+    // the player, in an outdoor PvP zone, for ZoneLocksSpan. Tasks of one phase and other maps' threads make the calls
+    // at once; before the one outdoor PvP lock they could deadlock. With check: ok when the run ended and every
+    // update ran inside a task; overlapped (updates that ran while another player's did) is told. Reply "REACH
+    // zonelocks <name>: ok, ..." or "FIXTURE check <name>: ok|gap, ..."
+    static bool HandleDebugReachZoneLocksCommand(ChatHandler* handler, PlayerIdentifier id, Optional<std::string> mode)
+    {
+        Player* player = id.GetConnectedPlayer();
+        if (!player || !player->IsInWorld() || (mode && *mode != "check"))
+        {
+            handler->SendErrorMessage("reach zonelocks: an online player, then optionally check");
+            return false;
+        }
+
+        std::uint64_t const raw = player->GetGUID().GetRawValue();
+        if (mode)
+        {
+            ZoneLocksRecord record;
+            {
+                std::lock_guard<std::mutex> const guard(zoneLocksLock);
+                auto const found = zoneLocks.find(raw);
+                if (found != zoneLocks.end())
+                    record = found->second;
+            }
+            bool const ok = record.done && record.updates > 0 && record.inTask == record.updates;
+            handler->PSendSysMessage("FIXTURE check {}: {}, {}, updates {}, in task {}, overlapped {}",
+                                     player->GetName(), ok ? "ok" : "gap", record.done ? "ended" : "running",
+                                     record.updates, record.inTask, record.overlapped);
+            return true;
+        }
+
+        if (!player->GetOutdoorPvP())
+        {
+            handler->SendErrorMessage("REACH zonelocks {}: error, zone {} has no outdoor PvP script", player->GetName(),
+                                      player->GetZoneId());
+            return false;
+        }
+
+        {
+            std::lock_guard<std::mutex> const guard(zoneLocksLock);
+            zoneLocks[raw] = ZoneLocksRecord();
+        }
+        std::chrono::steady_clock::time_point const end = std::chrono::steady_clock::now() + ZoneLocksSpan;
+        player->m_Events.AddEventAtOffset([player, end]() { ZoneLocksUpdate(player, end); }, Milliseconds(1));
+        handler->PSendSysMessage("REACH zonelocks {}: ok, zone {}, {} s", player->GetName(), player->GetZoneId(),
+                                 ZoneLocksSpan.count());
+        return true;
+    }
+
+    // MC33, the channel's and the group's locks under load: starts ChanLocksUpdate on the player and, when it is in a
+    // group, on each member in the world on its map, for ChanLocksSpan. Tasks of one phase and other maps' threads
+    // make the calls at once. With check: ok when the player's run ended, every update ran inside a task and no round
+    // was wrong; overlapped and the channel's members now are told. Reply "REACH chanlocks <name>: ok, ..." or
+    // "FIXTURE check <name>: ok|gap, ..."
+    static bool HandleDebugReachChanLocksCommand(ChatHandler* handler, PlayerIdentifier id, Optional<std::string> mode)
+    {
+        Player* player = id.GetConnectedPlayer();
+        if (!player || !player->IsInWorld() || (mode && *mode != "check"))
+        {
+            handler->SendErrorMessage("reach chanlocks: an online player, then optionally check");
+            return false;
+        }
+
+        if (mode)
+        {
+            ChanLocksRecord record;
+            {
+                std::lock_guard<std::mutex> const guard(chanLocksLock);
+                auto const found = chanLocks.find(player->GetGUID().GetRawValue());
+                if (found != chanLocks.end())
+                    record = found->second;
+            }
+            ChannelMgr* const mgr = ChannelMgr::forTeam(player->GetTeamId());
+            Channel* const channel = mgr ? mgr->GetChannel(ChanLocksChannel, player, false) : nullptr;
+            bool const ok = record.done && record.updates > 0 && record.inTask == record.updates && !record.wrong;
+            handler->PSendSysMessage("FIXTURE check {}: {}, {}, updates {}, in task {}, overlapped {}, wrong {}, "
+                                     "grouped {}, members now {}",
+                                     player->GetName(), ok ? "ok" : "gap", record.done ? "ended" : "running",
+                                     record.updates, record.inTask, record.overlapped, record.wrong,
+                                     record.grouped ? "yes" : "no", channel ? channel->GetNumPlayers() : 0);
+            return true;
+        }
+
+        std::vector<Player*> runners{player};
+        if (Group* const group = player->GetGroup())
+            for (GroupReference* ref = group->GetFirstMember(); ref; ref = ref->next())
+                if (Player* const member = ref->GetSource();
+                    member && member != player && member->IsInWorld() && member->GetMap() == player->GetMap())
+                    runners.push_back(member);
+
+        std::chrono::steady_clock::time_point const end = std::chrono::steady_clock::now() + ChanLocksSpan;
+        for (Player* const runner : runners)
+        {
+            {
+                std::lock_guard<std::mutex> const guard(chanLocksLock);
+                chanLocks[runner->GetGUID().GetRawValue()] = ChanLocksRecord();
+            }
+            runner->m_Events.AddEventAtOffset([runner, end]() { ChanLocksUpdate(runner, end); }, Milliseconds(1));
+        }
+
+        handler->PSendSysMessage("REACH chanlocks {}: ok, {} runner(s), {} s", player->GetName(), runners.size(),
+                                 ChanLocksSpan.count());
+        return true;
+    }
+
+    // MC34c, a group's roll read by value: a rabbit killed by the player carries one item of the entry, and the
+    // player's group (group loot, uncommon threshold) opens a roll on it for the members at loot distance; the bots'
+    // own loot roll action votes. Reply "REACH rollseed <name>: ok, ..." or "REACH rollseed <name>: none, ..."
+    static bool HandleDebugReachRollSeedCommand(ChatHandler* handler, PlayerIdentifier id, uint32 itemId)
+    {
+        Player* player = id.GetConnectedPlayer();
+        Group* group = player ? player->GetGroup() : nullptr;
+        if (!player || !player->IsInWorld() || !group || !sObjectMgr->GetItemTemplate(itemId))
+        {
+            handler->SendErrorMessage("reach rollseed: an online grouped player, then an item entry");
+            return false;
+        }
+
+        TempSummon* const rabbit = player->SummonCreature(RollSeedCreature, player->GetPositionX() + 2.0f,
+                                                          player->GetPositionY(), player->GetPositionZ(), 0.0f,
+                                                          TEMPSUMMON_TIMED_DESPAWN, 120000);
+        if (!rabbit)
+        {
+            handler->SendErrorMessage("reach rollseed: no rabbit");
+            return false;
+        }
+
+        Unit::Kill(player, rabbit);
+        group->SetLootMethod(GROUP_LOOT);
+        group->SetLootThreshold(ITEM_QUALITY_UNCOMMON);
+        rabbit->loot.clear();
+        rabbit->loot.loot_type = LOOT_CORPSE;
+        rabbit->loot.sourceWorldObjectGUID = rabbit->GetGUID();
+        rabbit->loot.AddItem(LootStoreItem(itemId, 0, 100.0f, false, LOOT_MODE_DEFAULT, 0, 1, 1));
+
+        std::vector<Group::RollSnapshot> const before = group->GetRollSnapshots();
+        group->GroupLoot(&rabbit->loot, rabbit);
+        RollSeedRecord record;
+        uint32 voters = 0;
+        auto const isNew = [&before](Group::RollSnapshot const& roll)
+        {
+            return std::none_of(before.begin(), before.end(),
+                                [&roll](Group::RollSnapshot const& old) { return old.ItemGuid == roll.ItemGuid; });
+        };
+        for (Group::RollSnapshot const& roll : group->GetRollSnapshots())
+            if (roll.ItemId == itemId && isNew(roll))
+            {
+                record.item = roll.ItemGuid;
+                voters = static_cast<uint32>(roll.PlayerVote.size());
+            }
+
+        record.seeded = std::chrono::steady_clock::now();
+        rollSeeds[player->GetGUID().GetRawValue()] = record;
+        handler->PSendSysMessage("REACH rollseed {}: {}, item {}, {} voter(s)", player->GetName(),
+                                 record.item ? "ok" : "none", itemId, voters);
+        return true;
+    }
+
+    // MC34c: ok when the seeded roll is gone from the group's rolls before its 60 s timer, so every voter voted; gap
+    // while it is open (the votes still missing are told) or when no roll was seeded. Reply "FIXTURE check <name>: ..."
+    static bool HandleDebugReachRollCheckCommand(ChatHandler* handler, PlayerIdentifier id)
+    {
+        Player* player = id.GetConnectedPlayer();
+        if (!player || !player->IsInWorld())
+        {
+            handler->SendErrorMessage("reach rollcheck: an online player");
+            return false;
+        }
+
+        auto const found = rollSeeds.find(player->GetGUID().GetRawValue());
+        RollSeedRecord const record = found != rollSeeds.end() ? found->second : RollSeedRecord();
+        bool open = false;
+        uint32 missing = 0;
+        if (Group* const group = player->GetGroup())
+            for (Group::RollSnapshot const& roll : group->GetRollSnapshots())
+                if (record.item && roll.ItemGuid == record.item)
+                {
+                    open = true;
+                    for (auto const& [voter, vote] : roll.PlayerVote)
+                        missing += vote == NOT_EMITED_YET ? 1 : 0;
+                }
+
+        auto const after =
+            std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - record.seeded);
+        bool const ok = record.item && !open && after < RollSeedTimer;
+        handler->PSendSysMessage("FIXTURE check {}: {}, {}, after {} s, votes missing {}", player->GetName(),
+                                 ok ? "ok" : "gap", !record.item ? "unseeded" : open ? "open" : "closed",
+                                 record.item ? after.count() : 0, missing);
+        return true;
+    }
+
+    // MC23: the game event is stopped when it runs (world thread) and the count of game events tasks queued for the
+    // serial step is noted, for eventcheck. Reply "REACH eventclear <name>: ok, ..."
+    static bool HandleDebugReachEventClearCommand(ChatHandler* handler, PlayerIdentifier id, uint32 eventId)
+    {
+        Player* player = id.GetConnectedPlayer();
+        if (!player || !player->IsInWorld())
+        {
+            handler->SendErrorMessage("reach eventclear: an online player, then a game event id");
+            return false;
+        }
+
+        bool const wasActive = sGameEventMgr->IsActiveEvent(static_cast<uint16>(eventId));
+        if (wasActive)
+            sGameEventMgr->StopEvent(static_cast<uint16>(eventId), true);
+
+        eventSerialAtClear[player->GetGUID().GetRawValue()] = ChunkPass::EventSerialTotal();
+        handler->PSendSysMessage("REACH eventclear {}: ok, event {} {}", player->GetName(), eventId,
+                                 wasActive ? "stopped" : "not running");
+        return true;
+    }
+
+    // MC23, the check of a SmartScript's game event start (SMART_ACTION_GAME_EVENT_START) in a task: ok when the event
+    // runs and a task queued a game event for the serial step since the player's eventclear (the count is every
+    // map's; the scenario sends it on its bot's own foe's attack). Reply "FIXTURE check <name>: ok|gap, ..."
+    static bool HandleDebugReachEventCheckCommand(ChatHandler* handler, PlayerIdentifier id, uint32 eventId)
+    {
+        Player* player = id.GetConnectedPlayer();
+        if (!player || !player->IsInWorld())
+        {
+            handler->SendErrorMessage("reach eventcheck: an online player, then a game event id");
+            return false;
+        }
+
+        auto const found = eventSerialAtClear.find(player->GetGUID().GetRawValue());
+        if (found == eventSerialAtClear.end())
+        {
+            handler->SendErrorMessage("REACH eventcheck {}: error, no eventclear", player->GetName());
+            return false;
+        }
+
+        Creature* const foe = FightingCreature(player);
+        bool const active = sGameEventMgr->IsActiveEvent(static_cast<uint16>(eventId));
+        uint32 const queued = ChunkPass::EventSerialTotal() - found->second;
+        bool const ok = active && queued > 0;
+        handler->PSendSysMessage("FIXTURE check {}: {}, foe {}, event {} {}, queued for the serial step +{} since clear",
+                                 player->GetName(), ok ? "ok" : "gap", foe ? foe->GetEntry() : 0, eventId,
+                                 active ? "running" : "not running", queued);
+        return true;
+    }
+
+    // MC20: the target's FarOfferTotals are noted for offercheck, and what an earlier event did is forgotten. Reply
+    // "REACH offerclear <name>: ok"
+    static bool HandleDebugReachOfferClearCommand(ChatHandler* handler, PlayerIdentifier id)
+    {
+        Player* player = id.GetConnectedPlayer();
+        if (!player || !player->IsInWorld())
+        {
+            handler->SendErrorMessage("reach offerclear: an online player");
+            return false;
+        }
+
+        {
+            std::lock_guard<std::mutex> const guard(farOfferLock);
+            FarOfferRecord& record = farOffers[player->GetGUID().GetRawValue()];
+            record = FarOfferRecord();
+            record.atClear = ChunkPass::FarOfferTotals();
+            record.crossMapAtClear = ChunkCrossMap::Total();
+        }
+        handler->PSendSysMessage("REACH offerclear {}: ok", player->GetName());
+        return true;
+    }
+
+    // MC20: a dead player releases its spirit at once, as its client's release does (CMSG_REPOP_REQUEST: the corpse
+    // where it lies, the ghost at the graveyard); a test's release in place of a bot's own, which comes at a random
+    // later tick. Reply "REACH release <name>: ok, a ghost, corpse yes|no"
+    static bool HandleDebugReachReleaseCommand(ChatHandler* handler, PlayerIdentifier id)
+    {
+        Player* player = id.GetConnectedPlayer();
+        if (!player || !player->IsInWorld() || player->IsAlive())
+        {
+            handler->SendErrorMessage("reach release: an online dead player");
+            return false;
+        }
+
+        if (!player->HasPlayerFlag(PLAYER_FLAGS_GHOST))
+        {
+            WorldPacket packet(CMSG_REPOP_REQUEST, 1);
+            packet << uint8(0);
+            player->GetSession()->HandleRepopRequestOpcode(packet);
+        }
+
+        bool const ghost = player->HasPlayerFlag(PLAYER_FLAGS_GHOST);
+        handler->PSendSysMessage("REACH release {}: {}, {}, corpse {}", player->GetName(), ghost ? "ok" : "error",
+                                 ghost ? "a ghost" : "not released", player->GetCorpse() ? "yes" : "no");
+        return ghost;
+    }
+
+    // MC20, an offer the caster makes from its own update (inside its chunk task on a continent) to a target
+    // on its map: res, Resurrection at the target's corpse (the target a ghost); summon, a summoning portal's
+    // summon of the caster's selection, set to the target; summoneffect, that summon's effect handler run for the
+    // target with no target selection (see FarOfferSummon); MC29: summoneffect may aim at a target on another map,
+    // whom the world thread writes (ChunkCrossMap). Reply "REACH faroffer <caster>: ok, .."
+    static bool HandleDebugReachFarOfferCommand(ChatHandler* handler, PlayerIdentifier casterId,
+                                                PlayerIdentifier targetId, std::string kind)
+    {
+        Player* caster = casterId.GetConnectedPlayer();
+        Player* target = targetId.GetConnectedPlayer();
+        bool const res = kind == "res";
+        bool const effect = kind == "summoneffect";
+        if (!caster || !target || !caster->IsInWorld() || !target->IsInWorld() || caster == target ||
+            (!res && !effect && kind != "summon"))
+        {
+            handler->SendErrorMessage(
+                "reach faroffer: an online caster, an online target, then res, summon or summoneffect");
+            return false;
+        }
+
+        bool const crossMap = caster->GetMap() != target->GetMap();
+        if (crossMap && !effect)
+        {
+            handler->SendErrorMessage("REACH faroffer {}: error, {} is on another map", caster->GetName(),
+                                      target->GetName());
+            return false;
+        }
+
+        ObjectGuid corpseGuid;
+        if (res)
+        {
+            Corpse* const corpse = target->GetCorpse();
+            if (target->IsAlive() || !corpse)
+            {
+                handler->SendErrorMessage("REACH faroffer {}: error, {} has no corpse", caster->GetName(),
+                                          target->GetName());
+                return false;
+            }
+            corpseGuid = corpse->GetGUID();
+        }
+
+        ObjectGuid const targetGuid = target->GetGUID();
+        std::uint64_t const raw = targetGuid.GetRawValue();
+        if (crossMap)
+        {
+            std::lock_guard<std::mutex> const guard(farOfferLock);
+            auto const found = farOffers.find(raw);
+            if (found != farOffers.end())
+                found->second.crossMap = true;
+        }
+
+        // The event belongs to the caster and goes with it, so it may hold the caster
+        caster->m_Events.AddEventAtOffset(
+            [caster, res, effect, corpseGuid, targetGuid, raw]()
+            {
+                bool const inTask = ChunkPass::TaskOn(*caster->GetMap()) != nullptr;
+                SpellCastResult result = SPELL_FAILED_BAD_TARGETS;
+                if (res)
+                {
+                    if (Corpse* const corpse = ObjectAccessor::GetCorpse(*caster, corpseGuid))
+                    {
+                        SpellCastTargets targets;
+                        targets.SetCorpseTarget(corpse);
+                        result = caster->CastSpell(targets, sSpellMgr->GetSpellInfo(FarOfferResurrect), nullptr,
+                                                   TRIGGERED_FULL_MASK);
+                    }
+                }
+                else if (effect)
+                {
+                    // The target is found as the summon's own selection finds it (FindPlayer, not cut in a task)
+                    SpellInfo const* const info = sSpellMgr->GetSpellInfo(FarOfferSummon);
+                    Player* const player = ObjectAccessor::FindPlayer(targetGuid);
+                    if (info && player)
+                    {
+                        Spell spell(caster, info, TRIGGERED_FULL_MASK);
+                        for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
+                        {
+                            if (info->Effects[i].Effect != SPELL_EFFECT_SUMMON_PLAYER)
+                                continue;
+                            spell.HandleEffects(player, nullptr, nullptr, i, SPELL_EFFECT_HANDLE_HIT_TARGET);
+                            result = SPELL_CAST_OK;
+                        }
+                    }
+                }
+                else
+                {
+                    caster->SetSelection(targetGuid);
+                    result = caster->CastSpell(caster, FarOfferSummon, true);
+                }
+                NoteFarOfferEvent(raw, inTask, result);
+            },
+            Milliseconds(1));
+
+        if (crossMap)
+            handler->PSendSysMessage("REACH faroffer {}: ok, {} to {} on map {}, from the caster's events",
+                                     caster->GetName(), kind, target->GetName(), target->GetMapId());
+        else
+            handler->PSendSysMessage("REACH faroffer {}: ok, {} to {} {:.0f} yd away, from the caster's events",
+                                     caster->GetName(), kind, target->GetName(), caster->GetExactDist2d(target));
+        return true;
+    }
+
+    // MC29, a world-state event from inside a chunk task: the player's own event (inside its task on a
+    // continent) raises the Magtheridon head for the player's team, as the head's object does when a
+    // quest turn-in summons it; its buff walks the players of Outland and of its instances on the world thread. The
+    // event is noted in other's record (offerclear <other> first; offercheck <other> aura reads the buff). The head
+    // stays raised until the server stops. Reply "REACH worldevent <player>: ok, .."
+    static bool HandleDebugReachWorldEventCommand(ChatHandler* handler, PlayerIdentifier id, PlayerIdentifier otherId)
+    {
+        Player* player = id.GetConnectedPlayer();
+        Player* other = otherId.GetConnectedPlayer();
+        if (!player || !other || !player->IsInWorld() || !other->IsInWorld())
+        {
+            handler->SendErrorMessage("reach worldevent: an online player, then an online other");
+            return false;
+        }
+
+        uint32 const team = player->GetTeamId();
+        std::uint64_t const raw = other->GetGUID().GetRawValue();
+        // The event belongs to the player and goes with it, so it may hold the player
+        player->m_Events.AddEventAtOffset(
+            [player, team, raw]()
+            {
+                bool const inTask = ChunkPass::TaskOn(*player->GetMap()) != nullptr;
+                sWorldState->HandleExternalEvent(WORLD_STATE_CUSTOM_EVENT_ON_MAGTHERIDON_HEAD_SPAWN, team);
+                NoteFarOfferEvent(raw, inTask, 0);
+            },
+            Milliseconds(1));
+
+        handler->PSendSysMessage("REACH worldevent {}: ok, the head for team {}, {} {:.0f} yd away, from its events",
+                                 player->GetName(), team, other->GetName(), player->GetExactDist2d(other));
+        return true;
+    }
+
+    // MC20, an escort that dies for its group: a creature of the entry (an npc_escortAI script) beside the leader
+    // starts its escort for the leader with the quest, and its own event kills it inside its chunk task, so its
+    // JustDied fails the quest for the leader's group (the member out of the task in the serial step). The member's
+    // record notes the event. Reply "REACH escortfail <leader>: ok, .."
+    static bool HandleDebugReachEscortFailCommand(ChatHandler* handler, PlayerIdentifier leaderId,
+                                                  PlayerIdentifier memberId, uint32 entry, uint32 questId)
+    {
+        Player* leader = leaderId.GetConnectedPlayer();
+        Player* member = memberId.GetConnectedPlayer();
+        Quest const* quest = sObjectMgr->GetQuestTemplate(questId);
+        if (!leader || !member || !leader->IsInWorld() || !quest)
+        {
+            handler->SendErrorMessage("reach escortfail: an online leader, an online member, an escort entry, a quest");
+            return false;
+        }
+
+        Creature* const creature =
+            leader->SummonCreature(entry, leader->GetPositionX() + 3.0f, leader->GetPositionY(), leader->GetPositionZ(),
+                                   0.0f, TEMPSUMMON_TIMED_DESPAWN, 60 * IN_MILLISECONDS);
+        npc_escortAI* const escort = creature ? dynamic_cast<npc_escortAI*>(creature->AI()) : nullptr;
+        if (!escort)
+        {
+            if (creature)
+                creature->DespawnOrUnsummon();
+            handler->SendErrorMessage("REACH escortfail {}: error, {} is no escort", leader->GetName(), entry);
+            return false;
+        }
+
+        escort->Start(false, leader->GetGUID(), quest);
+        if (!escort->HasEscortState(STATE_ESCORT_ESCORTING))
+        {
+            creature->DespawnOrUnsummon();
+            handler->SendErrorMessage("REACH escortfail {}: error, the escort did not start", leader->GetName());
+            return false;
+        }
+
+        std::uint64_t const raw = member->GetGUID().GetRawValue();
+        // The event belongs to the creature and goes with it, so it may hold the creature
+        creature->m_Events.AddEventAtOffset(
+            [creature, raw]()
+            {
+                NoteFarOfferEvent(raw, ChunkPass::TaskOn(*creature->GetMap()) != nullptr, 0);
+                creature->KillSelf();
+            },
+            Milliseconds(1000));
+
+        handler->PSendSysMessage("REACH escortfail {}: ok, {} escorts for quest {}, member {} {:.0f} yd away",
+                                 leader->GetName(), entry, questId, member->GetName(), leader->GetExactDist2d(member));
+        return true;
+    }
+
+    // MC20, the check of an offer or a result for a player out of the task: alive (raised by the resurrect), accept
+    // (the summon offer is accepted, as a client's answer does; then near), near <player> <yd> (within yd of that
+    // player on its map) or failed <quest>. ok also needs, since the player's offerclear, a write queued for the
+    // serial step, none made in a task to a player out of it (every map's counts) and the event run inside a task;
+    // near reads the place only. Reply "FIXTURE check <name>: ok|gap, .."
+    static bool HandleDebugReachOfferCheckCommand(ChatHandler* handler, PlayerIdentifier id, std::string mode,
+                                                  Optional<std::string> first, Optional<std::string> second)
+    {
+        Player* player = id.GetConnectedPlayer();
+        bool const nearMode = mode == "near";
+        bool const failedMode = mode == "failed";
+        bool const auraMode = mode == "aura";
+        if (!player || !player->IsInWorld() ||
+            (mode != "alive" && mode != "accept" && !nearMode && !failedMode && !auraMode) ||
+            ((nearMode || failedMode) && !first) || (nearMode && !second))
+        {
+            handler->SendErrorMessage(
+                "reach offercheck: an online player, then alive, accept, aura, near <player> <yd> or failed <quest>");
+            return false;
+        }
+
+        FarOfferRecord record;
+        {
+            std::lock_guard<std::mutex> const guard(farOfferLock);
+            auto const found = farOffers.find(player->GetGUID().GetRawValue());
+            if (found == farOffers.end())
+            {
+                handler->SendErrorMessage("REACH offercheck {}: error, no offerclear", player->GetName());
+                return false;
+            }
+            record = found->second;
+        }
+
+        std::array<uint32, 2> const totals = ChunkPass::FarOfferTotals();
+        uint32 const queued = totals[0] - record.atClear[0];
+        uint32 const farWrites = totals[1] - record.atClear[1];
+        bool const serial = queued > 0 && farWrites == 0 && record.ran && record.inTask;
+
+        bool ok = false;
+        std::string state;
+        if (mode == "alive")
+        {
+            ok = serial && player->IsAlive();
+            state = player->IsAlive()                ? "alive"
+                    : player->isResurrectRequested() ? "dead, request open"
+                                                     : "dead, no request";
+        }
+        else if (mode == "accept")
+        {
+            bool const pending = player->GetSummonExpireTimer() > GameTime::GetGameTime().count();
+            // MC29: an offer to a target on another map is written by the world thread
+            uint32 const handed = ChunkCrossMap::Total() - record.crossMapAtClear;
+            ok = serial && pending && (!record.crossMap || handed > 0);
+            state = Acore::StringFormat("{}, to the world thread +{}",
+                                        pending ? "summon pending, accepted" : "no summon pending", handed);
+            player->SummonIfPossible(true, ObjectGuid::Empty);
+        }
+        else if (auraMode)
+        {
+            // MC29: the buff of the Magtheridon head worldevent raised for the player's team
+            uint32 const buff = player->GetTeamId() == TEAM_ALLIANCE ? SPELL_TROLLBANES_COMMAND : SPELL_NAZGRELS_FAVOR;
+            bool const has = player->HasAura(buff);
+            ok = record.ran && record.inTask && has;
+            state = has ? "the head's buff" : "no head's buff";
+        }
+        else if (nearMode)
+        {
+            Player* const other = ObjectAccessor::FindPlayerByName(*first);
+            float const yards = Acore::StringTo<float>(*second).value_or(0.0f);
+            float const distance = other && other->GetMap() == player->GetMap() ? player->GetExactDist2d(other) : -1.0f;
+            ok = distance >= 0.0f && distance <= yards;
+            handler->PSendSysMessage("FIXTURE check {}: {}, {:.1f} yd from {} (within {:.0f})", player->GetName(),
+                                     ok ? "ok" : "gap", distance, *first, yards);
+            return true;
+        }
+        else
+        {
+            uint32 const questId = Acore::StringTo<uint32>(*first).value_or(0);
+            QuestStatus const status = player->GetQuestStatus(questId);
+            ok = serial && status == QUEST_STATUS_FAILED;
+            state = Acore::StringFormat("quest {} status {}", questId, uint32(status));
+        }
+
+        handler->PSendSysMessage(
+            "FIXTURE check {}: {}, {}, queued for the serial step +{}, far writes in a task +{}, event ran {} in a "
+            "task {} (result {})",
+            player->GetName(), ok ? "ok" : "gap", state, queued, farWrites, record.ran ? "yes" : "no",
+            record.inTask ? "yes" : "no", record.result);
+        return true;
+    }
+
+    // MC16, the lookups by id a chunk task's subject made of an object beyond its reach (cut: they found nothing) and
+    // the far finds while an object signed off (found), on every map, since the player's last `cutcheck <player>
+    // clear` (since the start without one). Default: ok when a lookup was cut; none: ok when none was. The
+    // far holders found by name are told, not judged: another case's sign-off counts here too. Reply
+    // "FIXTURE check <name>: ok|gap, lookup cuts +<n> since clear, cleanup far +<n>"
+    // MC21, a kill a group member makes from its own update (inside its chunk task on a continent): a
+    // creature of the entry 3 yd from the killer, tapped by first (default: the killer), dies by Unit::Kill in the
+    // killer's event 1 s later. Each member of the killer's group gets a record: the KillRewarder rewards it got
+    // (OnPlayerRewardKillRewarder), whether the creature's tap is its own after the kill, its distance now. Reply
+    // "REACH farkill <killer>: ok, .."
+    static bool HandleDebugReachFarKillCommand(ChatHandler* handler, PlayerIdentifier killerId, uint32 entry,
+                                               Optional<PlayerIdentifier> firstId)
+    {
+        Player* const killer = killerId.GetConnectedPlayer();
+        Player* const first = firstId ? firstId->GetConnectedPlayer() : killer;
+        Group* const group = killer ? killer->GetGroup() : nullptr;
+        if (!killer || !first || !killer->IsInWorld() || !killer->IsAlive() || !group || !first->IsInWorld() ||
+            first->GetMap() != killer->GetMap())
+        {
+            handler->SendErrorMessage(
+                "reach farkill: an online living killer in a group, a creature entry, then "
+                "optionally the first attacker on its map");
+            return false;
+        }
+
+        TempSummon* const creature =
+            killer->SummonCreature(entry, killer->GetPositionX() + 3.0f, killer->GetPositionY(), killer->GetPositionZ(),
+                                   0.0f, TEMPSUMMON_TIMED_DESPAWN, 120 * IN_MILLISECONDS);
+        if (!creature)
+        {
+            handler->SendErrorMessage("REACH farkill {}: error, no creature {}", killer->GetName(), entry);
+            return false;
+        }
+
+        creature->SetLootRecipient(first);
+        creature->LowerPlayerDamageReq(creature->GetMaxHealth());
+        std::vector<std::uint64_t> members;
+        {
+            std::lock_guard<std::mutex> const guard(farKillLock);
+            for (GroupReference* itr = group->GetFirstMember(); itr; itr = itr->next())
+                if (Player* const member = itr->GetSource())
+                {
+                    std::uint64_t const raw = member->GetGUID().GetRawValue();
+                    FarKillRecord& record = farKills[raw];
+                    record = FarKillRecord();
+                    record.killer = killer->GetName();
+                    record.yards = member->GetMap() == creature->GetMap() ? member->GetExactDist2d(creature) : -1.0f;
+                    members.push_back(raw);
+                }
+        }
+        killRewardsOn.store(true, std::memory_order_relaxed);
+
+        ObjectGuid const victimGuid = creature->GetGUID();
+        // The event belongs to the killer and goes with it, so it may hold the killer
+        killer->m_Events.AddEventAtOffset(
+            [killer, victimGuid, members]()
+            {
+                Creature* const victim = killer->GetMap()->GetCreature(victimGuid);
+                if (!victim || !victim->IsAlive() || !killer->IsAlive())
+                    return;
+
+                bool const inTask = ChunkPass::TaskOn(*killer->GetMap()) != nullptr;
+                std::vector<uint32> before;
+                {
+                    std::lock_guard<std::mutex> const guard(farKillLock);
+                    for (std::uint64_t const raw : members)
+                        before.push_back(killRewards[raw]);
+                }
+
+                Unit::Kill(killer, victim);
+                std::uint64_t const tap = victim->GetLootRecipientGUID().GetRawValue();
+                std::lock_guard<std::mutex> const guard(farKillLock);
+                for (std::size_t i = 0; i < members.size(); ++i)
+                {
+                    FarKillRecord& record = farKills[members[i]];
+                    record.ran = true;
+                    record.inTask = inTask;
+                    record.rewards = killRewards[members[i]] - before[i];
+                    record.tap = tap == members[i];
+                }
+            },
+            Milliseconds(1000));
+
+        handler->PSendSysMessage("REACH farkill {}: ok, {} tapped by {}, {} member(s)", killer->GetName(), entry,
+                                 first->GetName(), members.size());
+        return true;
+    }
+
+    // MC21, a member's share of its group's last farkill: got (KillRewarder rewarded it) or none (no reward, and the
+    // creature's tap is not its own). ok also needs the kill run inside a chunk task. Reply "FIXTURE check <name>:
+    // ok|gap, rewards +N, tap own|other, D yd from the kill, by <killer>, event ran yes|no in a task yes|no"
+    static bool HandleDebugReachRewardCheckCommand(ChatHandler* handler, PlayerIdentifier id, std::string mode)
+    {
+        Player* const player = id.GetConnectedPlayer();
+        if (!player || (mode != "got" && mode != "none"))
+        {
+            handler->SendErrorMessage("reach rewardcheck: an online player, then got or none");
+            return false;
+        }
+
+        FarKillRecord record;
+        {
+            std::lock_guard<std::mutex> const guard(farKillLock);
+            auto const found = farKills.find(player->GetGUID().GetRawValue());
+            if (found == farKills.end())
+            {
+                handler->SendErrorMessage("REACH rewardcheck {}: error, no farkill of its group", player->GetName());
+                return false;
+            }
+            record = found->second;
+        }
+
+        bool const share = mode == "got" ? record.rewards > 0 : record.rewards == 0 && !record.tap;
+        bool const ok = share && record.ran && record.inTask;
+        handler->PSendSysMessage(
+            "FIXTURE check {}: {}, rewards +{}, tap {}, {:.0f} yd from the kill, by {}, event ran {} in a task {}",
+            player->GetName(), ok ? "ok" : "gap", record.rewards, record.tap ? "own" : "other", record.yards,
+            record.killer, record.ran ? "yes" : "no", record.inTask ? "yes" : "no");
+        return true;
+    }
+
+    // MC21 (MC.9), a far-sight object yards before the player, its caster, takes the player's view as Far Sight does
+    // (DynamicObject::SetCasterViewpoint) and goes again; taken|kept is the outcome the case expects (kept: the view
+    // stays on the player; the runner fails a reply saying "refused"). A bot keeps its view from one beyond its reach
+    // (533 yd); a real client's player would take it (no client here). Reply "FIXTURE check <name>: ok|gap, viewpoint
+    // taken|kept at D yd"
+    static bool HandleDebugReachViewpointCommand(ChatHandler* handler, PlayerIdentifier id, float yards,
+                                                 std::string expect)
+    {
+        Player* const player = id.GetConnectedPlayer();
+        if (!player || !player->IsInWorld() || (expect != "taken" && expect != "kept"))
+        {
+            handler->SendErrorMessage("reach viewpoint: an online player, yards, then taken or kept");
+            return false;
+        }
+
+        Position const at(player->GetPositionX() + yards * std::cos(player->GetOrientation()),
+                          player->GetPositionY() + yards * std::sin(player->GetOrientation()), player->GetPositionZ());
+        DynamicObject* const dynObject = new DynamicObject();
+        if (!dynObject->CreateDynamicObject(player->GetMap()->GenerateLowGuid<HighGuid::DynamicObject>(), player,
+                                            ViewpointSpell, at, 0.0f, DYNAMIC_OBJECT_FARSIGHT_FOCUS))
+        {
+            delete dynObject;
+            handler->SendErrorMessage("REACH viewpoint {}: error, no far-sight object there", player->GetName());
+            return false;
+        }
+
+        dynObject->SetDuration(5 * IN_MILLISECONDS);
+        dynObject->SetCasterViewpoint(false);
+        bool const taken = player->GetGuidValue(PLAYER_FARSIGHT) == dynObject->GetGUID();
+        float const distance = player->GetExactDist2d(dynObject);
+        dynObject->Remove();
+        bool const ok = taken == (expect == "taken") && player->GetGuidValue(PLAYER_FARSIGHT).IsEmpty();
+        handler->PSendSysMessage("FIXTURE check {}: {}, viewpoint {} at {:.0f} yd", player->GetName(),
+                                 ok ? "ok" : "gap", taken ? "taken" : "kept", distance);
+        return true;
+    }
+
+    static bool HandleDebugReachLookupsCommand(ChatHandler* handler, PlayerIdentifier id, Optional<std::string> mode)
+    {
+        Player* player = id.GetConnectedPlayer();
+        if (!player || !player->IsInWorld() || (mode && *mode != "none"))
+        {
+            handler->SendErrorMessage("reach lookups: an online player, then optionally none");
+            return false;
+        }
+
+        std::array<uint32, 2> const now = ChunkPass::LookupTotals();
+        std::array<uint32, 2> earlier{};
+        if (auto const found = lookupsAtClear.find(player->GetGUID().GetRawValue()); found != lookupsAtClear.end())
+            earlier = found->second;
+        uint32 const cuts = now[0] - earlier[0];
+        uint32 const cleanupFar = now[1] - earlier[1];
+        bool const ok = mode ? !cuts : cuts > 0;
+        handler->PSendSysMessage("FIXTURE check {}: {}, lookup cuts +{} since clear, cleanup far +{}",
+                                 player->GetName(), ok ? "ok" : "gap", cuts, cleanupFar);
+        return true;
+    }
+
+    // map-chunks-2 MD13, the guids Unit::GetCharm, GetGuardianPet and GetFirstMinion keep or drop: an invisible trigger
+    // is summoned 650 yd away for 10 s, and an event of the player, run by its update in its task, puts that guid and
+    // then one of no unit in each of the three places, asks, and puts the player's own back. Reply "REACH keepguid
+    // <name>: ok, unit far <yd> yd". check: ok when the event ran in a task, the three far guids stayed and the three
+    // others went. Reply "FIXTURE check <name>: ok|gap, in task <0|1>, far guids kept <n>/3, gone guids dropped <n>/3"
+    static bool HandleDebugReachKeepGuidCommand(ChatHandler* handler, PlayerIdentifier id, Optional<std::string> mode)
+    {
+        Player* player = id.GetConnectedPlayer();
+        if (!player || !player->IsInWorld() || (mode && *mode != "check"))
+        {
+            handler->SendErrorMessage("reach keepguid: an online player, then optionally check");
+            return false;
+        }
+
+        std::uint64_t const raw = player->GetGUID().GetRawValue();
+        if (mode)
+        {
+            KeepGuidRecord record;
+            {
+                std::lock_guard<std::mutex> const guard(keepGuidLock);
+                record = keepGuids[raw];
+            }
+            bool const ok = record.ran && record.inTask && record.kept == 3 && record.dropped == 3;
+            handler->PSendSysMessage("FIXTURE check {}: {}, in task {}, far guids kept {}/3, gone guids dropped {}/3",
+                                     player->GetName(), ok ? "ok" : "gap", record.inTask ? 1 : 0, record.kept,
+                                     record.dropped);
+            return true;
+        }
+
+        // 650 yd towards the map's middle: beyond the reach (8 search cells, 533 yd)
+        float const x = player->GetPositionX() + (player->GetPositionX() > 0.0f ? -650.0f : 650.0f);
+        Creature* const creature = player->SummonCreature(12999, x, player->GetPositionY(), player->GetPositionZ(),
+                                                          0.0f, TEMPSUMMON_TIMED_DESPAWN, 10 * IN_MILLISECONDS);
+        if (!creature)
+        {
+            handler->SendErrorMessage("REACH keepguid {}: error, no creature", player->GetName());
+            return false;
+        }
+
+        {
+            std::lock_guard<std::mutex> const guard(keepGuidLock);
+            keepGuids[raw] = KeepGuidRecord();
+        }
+
+        ObjectGuid const farGuid = creature->GetGUID();
+        ObjectGuid const goneGuid =
+            ObjectGuid::Create<HighGuid::Unit>(12999, player->GetMap()->GenerateLowGuid<HighGuid::Unit>());
+        // The event belongs to the player and goes with it, so it may hold the player
+        player->m_Events.AddEventAtOffset(
+            [player, raw, farGuid, goneGuid]()
+            {
+                ObjectGuid const charm = player->GetCharmGUID();
+                ObjectGuid const pet = player->GetPetGUID();
+                ObjectGuid const minion = player->GetMinionGUID();
+                KeepGuidRecord record;
+                record.ran = true;
+                record.inTask = ChunkPass::TaskOn(*player->GetMap()) != nullptr;
+                for (ObjectGuid const& guid : {farGuid, goneGuid})
+                {
+                    player->SetGuidValue(UNIT_FIELD_CHARM, guid);
+                    player->SetPetGUID(guid);
+                    player->SetMinionGUID(guid);
+                    bool const none = !player->GetCharm() && !player->GetGuardianPet() && !player->GetFirstMinion();
+                    for (ObjectGuid const& left :
+                         {player->GetCharmGUID(), player->GetPetGUID(), player->GetMinionGUID()})
+                    {
+                        if (guid == farGuid)
+                            record.kept += none && left == farGuid ? 1 : 0;
+                        else
+                            record.dropped += none && !left ? 1 : 0;
+                    }
+                }
+                player->SetGuidValue(UNIT_FIELD_CHARM, charm);
+                player->SetPetGUID(pet);
+                player->SetMinionGUID(minion);
+
+                std::lock_guard<std::mutex> const guard(keepGuidLock);
+                keepGuids[raw] = record;
+            },
+            Milliseconds(100));
+
+        handler->PSendSysMessage("REACH keepguid {}: ok, unit far {:.0f} yd", player->GetName(),
+                                 player->GetExactDist2d(creature));
+        return true;
+    }
+
+    // MC16, a test's despawn of a creature that owns a game object beyond its reach: a creature of the entry (default
+    // the invisible trigger 12999), summoned 3 yd beside the player for 60 s, summons here (the world thread) a scriptless
+    // spell focus (ObjectOwnEntry) 650 yd away, its own (Unit::AddGameObject); an event in the creature's own queue,
+    // run by Creature::Update in its task, despawns it, and its sign-off hands the far object it owns by guid to
+    // the pass's serial step, which deletes it (Unit::RemoveAllGameObjects; no far find is counted). Its own creature,
+    // so bots side by side never share one. Reply "REACH objectown <name>: ok, object far <yd> yd"
+    static bool HandleDebugReachObjectOwnCommand(ChatHandler* handler, PlayerIdentifier id, Optional<uint32> entry)
+    {
+        Player* player = id.GetConnectedPlayer();
+        if (!player || !player->IsInWorld())
+        {
+            handler->SendErrorMessage("reach objectown: an online player, then optionally a creature entry");
+            return false;
+        }
+
+        Creature* const creature =
+            player->SummonCreature(entry.value_or(12999), player->GetPositionX() + 3.0f, player->GetPositionY(),
+                                   player->GetPositionZ(), 0.0f, TEMPSUMMON_TIMED_DESPAWN, 60 * IN_MILLISECONDS);
+        if (!creature)
+        {
+            handler->SendErrorMessage("REACH objectown {}: error, no creature", player->GetName());
+            return false;
+        }
+
+        // 650 yd towards the map's middle: beyond the reach (8 search cells, 533 yd)
+        float const x = creature->GetPositionX() + (creature->GetPositionX() > 0.0f ? -650.0f : 650.0f);
+        float const y = creature->GetPositionY();
+        float z = creature->GetMap()->GetHeight(creature->GetPhaseMask(), x, y, MAX_HEIGHT);
+        if (z <= INVALID_HEIGHT)
+            z = creature->GetPositionZ();
+
+        GameObject* const object =
+            creature->SummonGameObject(ObjectOwnEntry, x, y, z, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, false);
+        if (!object)
+        {
+            handler->SendErrorMessage("REACH objectown {}: error, no object", player->GetName());
+            return false;
+        }
+
+        std::uint64_t const raw = player->GetGUID().GetRawValue();
+        ObjectGuid const creatureGuid = creature->GetGUID();
+        {
+            std::lock_guard<std::mutex> const guard(objectOwnLock);
+            ObjectOwnRecord& record = objectOwns[raw];
+            record = ObjectOwnRecord();
+            record.creature = creatureGuid;
+            record.object = object->GetGUID();
+        }
+
+        // The event belongs to the creature and goes with it, so it may hold the creature
+        creature->m_Events.AddEventAtOffset(
+            [creature, creatureGuid, raw]()
+            {
+                std::array<uint32, 2> const before = ChunkPass::LookupTotals();
+                bool const inTask = ChunkPass::TaskOn(*creature->GetMap()) != nullptr;
+                {
+                    std::lock_guard<std::mutex> const guard(objectOwnLock);
+                    auto const found = objectOwns.find(raw);
+                    if (found == objectOwns.end() || found->second.creature != creatureGuid)
+                        return;
+
+                    found->second.before = before;
+                    found->second.ran = true;
+                    found->second.inTask = inTask;
+                }
+                creature->DespawnOrUnsummon();
+            },
+            Milliseconds(100));
+
+        handler->PSendSysMessage("REACH objectown {}: ok, object far {:.0f} yd", player->GetName(),
+                                 creature->GetExactDist2d(object));
+        return true;
+    }
+
+    // MC16, the check of objectown: ok when its event ran and the far object is gone from the map. Reply "FIXTURE check
+    // <name>: ok|gap, object gone <0|1>, in task <0|1>, cleanup far +<n>" (the far holders found by name in a task
+    // since the despawn, on every map: expected 0)
+    static bool HandleDebugReachObjectCheckCommand(ChatHandler* handler, PlayerIdentifier id)
+    {
+        Player* player = id.GetConnectedPlayer();
+        if (!player || !player->IsInWorld())
+        {
+            handler->SendErrorMessage("reach objectcheck: an online player");
+            return false;
+        }
+
+        ObjectOwnRecord record;
+        {
+            std::lock_guard<std::mutex> const guard(objectOwnLock);
+            auto const found = objectOwns.find(player->GetGUID().GetRawValue());
+            if (found == objectOwns.end())
+            {
+                handler->SendErrorMessage("REACH objectcheck {}: error, no objectown", player->GetName());
+                return false;
+            }
+            record = found->second;
+        }
+
+        bool const gone = !player->GetMap()->GetGameObject(record.object);
+        uint32 const cleanupFar = record.ran ? ChunkPass::LookupTotals()[1] - record.before[1] : 0;
+        bool const ok = record.ran && gone;
+        handler->PSendSysMessage("FIXTURE check {}: {}, object gone {}, in task {}, cleanup far +{}", player->GetName(),
+                                 ok ? "ok" : "gap", gone ? 1 : 0, record.inTask ? 1 : 0, cleanupFar);
+        return true;
+    }
+
+    // MC17a, a test's check of the cut: the player's far links of the families the cut ends (the census) and the
+    // cuts naming it since the start. cut: ok when none is far and a cut names it; kept: ok when none is far and no
+    // cut names it; far: ok when none is far (a follower's own trip may end its follow before a cut). MC17b: held is
+    // the player's controlled units near or far (pet, totems, guardians, charm); gone: ok when none is far and it
+    // holds none (a pet beyond sight or a totem left behind may go by their own rules before a cut); holds: ok when
+    // none is far, it holds one and no cut names it. MC18: held and far also count the single-target and area auras,
+    // the dynamic objects, the duel and the trade (far: and the formation); cut with a family (single_aura, area_aura,
+    // dynobj, duel, trade, ..) needs a cut of that family. Reply "FIXTURE check <name>: ok|gap, far <n>[ [<family>
+    // <n>, ..]], held <n>[ [<family> <n>, ..]], cuts <n>[ (<family> <yd> yd, ..)]". clear sets the cuts naming the
+    // player so far aside for the later checks (a case's start teleport cuts what the bot left behind), reply
+    // "REACH cutcheck <name>: ok, <n> earlier cuts set aside". MC19: petidle is ok when the player has a pet with no
+    // victim, no attacker and no fight, petfights when its pet has one of them, reply "FIXTURE check <name>: ok|gap,
+    // <mode> pet <0|1>, victim <0|1>, attackers <n>, in combat <0|1>"
+    static bool HandleDebugReachCutCheckCommand(ChatHandler* handler, PlayerIdentifier id, std::string mode,
+                                                Optional<std::string> family)
+    {
+        Player* player = id.GetConnectedPlayer();
+        if (!player || !player->IsInWorld() ||
+            (mode != "cut" && mode != "kept" && mode != "far" && mode != "gone" && mode != "holds" && mode != "clear" &&
+             mode != "petidle" && mode != "petfights"))
+        {
+            handler->SendErrorMessage(
+                "reach cutcheck: an online player, then cut, kept, far, gone, holds, petidle, petfights or clear");
+            return false;
+        }
+
+        if (mode == "petidle" || mode == "petfights")
+        {
+            Pet const* const pet = player->GetPet();
+            bool const victim = pet && pet->GetVictim();
+            std::size_t const attackers = pet ? pet->getAttackers().size() : 0;
+            bool const fighting = pet && pet->IsInCombat();
+            bool const idle = !victim && !attackers && !fighting;
+            bool const ok = pet && (mode == "petidle" ? idle : !idle);
+            handler->PSendSysMessage("FIXTURE check {}: {}, {} pet {}, victim {}, attackers {}, in combat {}",
+                                     player->GetName(), ok ? "ok" : "gap", mode, pet ? 1 : 0, victim ? 1 : 0, attackers,
+                                     fighting ? 1 : 0);
+            return true;
+        }
+
+        // The command runs on the world thread only, so the cuts set aside need no lock
+        static std::unordered_map<std::uint64_t, std::vector<ReachCounter::CutRecord>> setAside;
+        std::uint64_t const raw = player->GetGUID().GetRawValue();
+        std::vector<ReachCounter::CutRecord> cuts = ReachCounter::CutsNaming(raw);
+        if (mode == "clear")
+        {
+            setAside[raw] = cuts;
+            lookupsAtClear[raw] = ChunkPass::LookupTotals();
+            handler->PSendSysMessage("REACH cutcheck {}: ok, {} earlier cuts set aside", player->GetName(),
+                                     cuts.size());
+            return true;
+        }
+        if (auto const found = setAside.find(raw); found != setAside.end())
+            for (ReachCounter::CutRecord const& earlier : found->second)
+            {
+                auto const same = std::find_if(cuts.begin(), cuts.end(),
+                                               [&earlier](ReachCounter::CutRecord const& cut)
+                                               {
+                                                   return cut.unit == earlier.unit && cut.other == earlier.other &&
+                                                          cut.family == earlier.family && cut.yards == earlier.yards;
+                                               });
+                if (same != cuts.end())
+                    cuts.erase(same);
+            }
+
+        ReachCounter::LinkTally tally;
+        ReachCounter::Census(*player, ReachCounter::LinkAction::Count, tally);
+        std::uint32_t farLinks = 0;
+        for (std::size_t family :
+             {ReachCounter::LinkVictim, ReachCounter::LinkAttacker, ReachCounter::LinkCombatPvE,
+              ReachCounter::LinkCombatPvP, ReachCounter::LinkThreat, ReachCounter::LinkFollow, ReachCounter::LinkCombo,
+              ReachCounter::LinkPet, ReachCounter::LinkTotem, ReachCounter::LinkGuardian, ReachCounter::LinkControlled,
+              ReachCounter::LinkCharmed, ReachCounter::LinkCharmer, ReachCounter::LinkSingleAura,
+              ReachCounter::LinkAreaAura, ReachCounter::LinkDynObj, ReachCounter::LinkDuel, ReachCounter::LinkTrade,
+              ReachCounter::LinkFormation})
+            farLinks += tally.distant[family];
+        std::uint32_t held = 0;
+        std::string heldNamed;
+        for (std::size_t family :
+             {ReachCounter::LinkPet, ReachCounter::LinkTotem, ReachCounter::LinkGuardian, ReachCounter::LinkControlled,
+              ReachCounter::LinkCharmed, ReachCounter::LinkSingleAura, ReachCounter::LinkAreaAura,
+              ReachCounter::LinkDynObj, ReachCounter::LinkDuel, ReachCounter::LinkTrade})
+            if (tally.seen[family])
+            {
+                held += tally.seen[family];
+                char const* name = ReachCounter::LinkFamilyName(family);
+                heldNamed += Acore::StringFormat("{}{} {}", heldNamed.empty() ? " [" : ", ", name ? name : "?",
+                                                 tally.seen[family]);
+            }
+        if (!heldNamed.empty())
+            heldNamed += "]";
+        // Every family with a far end, these and the others (auras, objects: later steps), for the diagnosis
+        std::string farNamed;
+        for (std::size_t family = 0; family < ReachCounter::LinkFamilyMax; ++family)
+            if (tally.distant[family])
+            {
+                char const* name = ReachCounter::LinkFamilyName(family);
+                farNamed += Acore::StringFormat("{}{} {}", farNamed.empty() ? " [" : ", ", name ? name : "?",
+                                                tally.distant[family]);
+            }
+        if (!farNamed.empty())
+            farNamed += "]";
+
+        std::string named;
+        bool familyCut = !family;
+        for (ReachCounter::CutRecord const& cut : cuts)
+        {
+            char const* name = ReachCounter::LinkFamilyName(cut.family);
+            named += Acore::StringFormat("{}{} {:.0f} yd", named.empty() ? " (" : ", ", name ? name : "?", cut.yards);
+            if (family && name && (*family == name || "link_" + *family == name))
+                familyCut = true;
+        }
+        if (!named.empty())
+            named += ")";
+
+        bool ok = !farLinks;
+        if (mode == "cut")
+            ok = ok && !cuts.empty() && familyCut;
+        else if (mode == "kept")
+            ok = ok && cuts.empty();
+        else if (mode == "gone")
+            ok = ok && !held;
+        else if (mode == "holds")
+            ok = ok && held && cuts.empty();
+        handler->PSendSysMessage("FIXTURE check {}: {}, far {}{}, held {}{}, cuts {}{}", player->GetName(),
+                                 ok ? "ok" : "gap", farLinks, farNamed, held, heldNamed, cuts.size(), named);
+        return true;
+    }
+
+    // MC18, a test's duel for the cut: the two players in a duel as the duel spell leaves it once both have accepted
+    // (DuelInfo on both, in progress), without the arbiter's flag and the duel team: no out-of-bounds rule ends it
+    // (Player::CheckDuelDistance needs the flag) and no fight follows. Reply "REACH duel <a>: ok, with <b>, <yd> yd"
+    static bool HandleDebugReachDuelCommand(ChatHandler* handler, PlayerIdentifier firstId, PlayerIdentifier secondId)
+    {
+        Player* first = firstId.GetConnectedPlayer();
+        Player* second = secondId.GetConnectedPlayer();
+        if (!first || !second || first == second || !first->IsInWorld() || !second->IsInWorld() ||
+            first->GetMap() != second->GetMap())
+        {
+            handler->SendErrorMessage("reach duel: two online players on one map");
+            return false;
+        }
+
+        if (first->duel || second->duel)
+        {
+            handler->SendErrorMessage("REACH duel {}: error, a duel is open already", first->GetName());
+            return false;
+        }
+
+        time_t const now = GameTime::GetGameTime().count();
+        first->duel = std::make_unique<DuelInfo>(second, first, false);
+        second->duel = std::make_unique<DuelInfo>(first, first, false);
+        for (Player* player : {first, second})
+        {
+            player->duel->State = DUEL_STATE_IN_PROGRESS;
+            player->duel->StartTime = now;
+        }
+
+        handler->PSendSysMessage("REACH duel {}: ok, with {}, {:.0f} yd", first->GetName(), second->GetName(),
+                                 first->GetExactDist2d(second));
+        return true;
+    }
+
+    // MC18, a test's open trade for the cut: the first player asks the second to trade as a client does
+    // (WorldSession::HandleInitiateTradeOpcode with its checks: same side, 11 yd, both free), so both hold their trade
+    // data. Reply "REACH trade <a>: ok, with <b>, <yd> yd"
+    static bool HandleDebugReachTradeCommand(ChatHandler* handler, PlayerIdentifier firstId, PlayerIdentifier secondId)
+    {
+        Player* first = firstId.GetConnectedPlayer();
+        Player* second = secondId.GetConnectedPlayer();
+        if (!first || !second || first == second || !first->IsInWorld() || !second->IsInWorld())
+        {
+            handler->SendErrorMessage("reach trade: two online players");
+            return false;
+        }
+
+        if (first->GetTrader() || second->GetTrader())
+        {
+            handler->SendErrorMessage("REACH trade {}: error, a trade is open already", first->GetName());
+            return false;
+        }
+
+        WorldPacket request(CMSG_INITIATE_TRADE, 8);
+        request << second->GetGUID();
+        first->GetSession()->HandleInitiateTradeOpcode(request);
+        if (first->GetTrader() != second || second->GetTrader() != first)
+        {
+            handler->SendErrorMessage("REACH trade {}: error, refused with {} at {:.0f} yd", first->GetName(),
+                                      second->GetName(), first->GetExactDist2d(second));
+            return false;
+        }
+
+        handler->PSendSysMessage("REACH trade {}: ok, with {}, {:.0f} yd", first->GetName(), second->GetName(),
+                                 first->GetExactDist2d(second));
+        return true;
+    }
+
+    // MC18, a test's ground effect for the cut: the player casts the spell (triggered) where it stands, and the dynamic
+    // objects it made last the seconds given, so only the cut or that time ends them. Reply "REACH ground <name>: ok,
+    // <n> dynamic objects of <spell> for <s> s"
+    static bool HandleDebugReachGroundCommand(ChatHandler* handler, PlayerIdentifier id, uint32 spellId, uint32 seconds)
+    {
+        Player* player = id.GetConnectedPlayer();
+        if (!player || !player->IsInWorld() || !sSpellMgr->GetSpellInfo(spellId) || !seconds)
+        {
+            handler->SendErrorMessage("reach ground: an online player, a spell id and seconds");
+            return false;
+        }
+
+        std::list<DynamicObject*> const before = player->GetDynObjects();
+        player->CastSpell(player, spellId, true);
+        uint32 made = 0;
+        for (DynamicObject* dynObject : player->GetDynObjects())
+            if (std::ranges::find(before, dynObject) == before.end())
+            {
+                dynObject->SetDuration(int32(seconds * IN_MILLISECONDS));
+                ++made;
+            }
+
+        if (!made)
+        {
+            handler->SendErrorMessage("REACH ground {}: error, {} made no dynamic object", player->GetName(), spellId);
+            return false;
+        }
+
+        handler->PSendSysMessage("REACH ground {}: ok, {} dynamic objects of {} for {} s", player->GetName(), made,
+                                 spellId, seconds);
+        return true;
+    }
+
+    // MC18, a test's damage over time: the caster's aura of the spell on the target (Unit::AddAura), lasting the
+    // seconds given. The target owns it; its caster is a link by id (MC16), which the cut leaves. Reply "REACH dot
+    // <caster>: ok, <spell> on <target> for <s> s"
+    static bool HandleDebugReachDotCommand(ChatHandler* handler, PlayerIdentifier casterId, PlayerIdentifier targetId,
+                                           uint32 spellId, uint32 seconds)
+    {
+        Player* caster = casterId.GetConnectedPlayer();
+        Player* target = targetId.GetConnectedPlayer();
+        if (!caster || !target || caster == target || !caster->IsInWorld() || !target->IsInWorld() || !seconds)
+        {
+            handler->SendErrorMessage("reach dot: two online players, a spell id and seconds");
+            return false;
+        }
+
+        Aura* aura = caster->AddAura(spellId, target);
+        if (!aura)
+        {
+            handler->SendErrorMessage("REACH dot {}: error, {} not put on {}", caster->GetName(), spellId,
+                                      target->GetName());
+            return false;
+        }
+
+        aura->SetMaxDuration(int32(seconds * IN_MILLISECONDS));
+        aura->SetDuration(int32(seconds * IN_MILLISECONDS));
+        handler->PSendSysMessage("REACH dot {}: ok, {} on {} for {} s", caster->GetName(), spellId, target->GetName(),
+                                 seconds);
+        return true;
+    }
+
+    // MC18, a test's check that a damage over time on a far target still ticks: ok when the player holds the spell's
+    // aura of another caster, that caster is out of reach (ReachCounter::Far) and a periodic effect of it has ticked at
+    // least min times; MC16, near: the caster within reach instead (a control). Reply "FIXTURE check <name>: ok|gap,
+    // aura <spell> 0|1, ticks <n>, caster <name|none> <yd> yd, far 0|1, hp <hp>/<max>"
+    static bool HandleDebugReachTicksCommand(ChatHandler* handler, PlayerIdentifier id, uint32 spellId, uint32 min,
+                                             Optional<std::string> mode)
+    {
+        Player* player = id.GetConnectedPlayer();
+        if (!player || !player->IsInWorld() || (mode && *mode != "near"))
+        {
+            handler->SendErrorMessage("reach ticks: an online player, a spell id and a tick count");
+            return false;
+        }
+
+        Aura* found = nullptr;
+        auto const [first, last] = player->GetOwnedAuras().equal_range(spellId);
+        for (auto owned = first; owned != last && !found; ++owned)
+            if (owned->second->GetCasterGUID() != player->GetGUID())
+                found = owned->second;
+
+        uint32 ticks = 0;
+        Unit* caster = nullptr;
+        if (found)
+        {
+            for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
+                if (AuraEffect const* effect = found->GetEffect(i); effect && effect->IsPeriodic())
+                    ticks = std::max(ticks, effect->GetTickNumber());
+            caster = found->GetCaster();
+        }
+
+        bool const isFar = caster && ReachCounter::Far(*player, *caster);
+        bool const ok = found && (mode ? caster && !isFar : isFar) && ticks >= min;
+        handler->PSendSysMessage("FIXTURE check {}: {}, aura {} {}, ticks {}, caster {} {:.0f} yd, far {}, hp {}/{}",
+                                 player->GetName(), ok ? "ok" : "gap", spellId, found ? 1 : 0, ticks,
+                                 caster ? caster->GetName() : "none", caster ? player->GetExactDist2d(caster) : 0.0f,
+                                 isFar ? 1 : 0, player->GetHealth(), player->GetMaxHealth());
+        return true;
+    }
+};
+
+void AddSC_chunks_commandscript()
+{
+    new chunks_commandscript();
+    new debug_kill_reward_playerscript();
+}

@@ -25,7 +25,6 @@
 #include "ObjectMgr.h"
 #include "Opcodes.h"
 #include "Player.h"
-#include "ReachCounter.h"
 #include "ScriptMgr.h"
 #include "Spell.h"
 #include "SpellAuraEffects.h"
@@ -421,14 +420,31 @@ uint32 Aura::GetId() const
     return GetSpellInfo()->Id;
 }
 
-Unit* Aura::GetCaster() const
+// The caster the aura knows by pointer: its owner or one of its targets
+static Unit* CasterOnAura(Aura const& aura)
 {
-    if (GetOwner()->GetGUID() == GetCasterGUID())
-        return GetUnitOwner();
-    if (AuraApplication const* aurApp = GetApplicationOfTarget(GetCasterGUID()))
+    if (aura.GetOwner()->GetGUID() == aura.GetCasterGUID())
+        return aura.GetUnitOwner();
+    if (AuraApplication const* aurApp = aura.GetApplicationOfTarget(aura.GetCasterGUID()))
         return aurApp->GetTarget();
 
+    return nullptr;
+}
+
+Unit* Aura::GetCaster() const
+{
+    if (Unit* const caster = CasterOnAura(*this))
+        return caster;
+
     return ObjectAccessor::GetUnit(*GetOwner(), GetCasterGUID());
+}
+
+Unit* Aura::FindHoldingCaster() const
+{
+    if (Unit* const caster = CasterOnAura(*this))
+        return caster;
+
+    return GetOwner()->GetMap()->FindHolder(GetCasterGUID());
 }
 
 bool Aura::HasCasterDiedSinceApply(Unit const* caster) const
@@ -1201,9 +1217,8 @@ bool Aura::IsSingleTargetWith(Aura const* aura) const
 void Aura::UnregisterSingleTarget()
 {
     ASSERT(m_isSingleTarget);
-    // MC16: the aura signs off at its caster, near or far: a caster not found would keep it in its list
-    ReachCounter::LookupWhole const whole;
-    Unit* caster = GetCaster();
+    // A caster not found would keep the aura in its list
+    Unit* caster = FindHoldingCaster();
     if (!caster)
     {
         LOG_INFO("spells", "Aura::UnregisterSingleTarget: (A1) - {}, {}, {}, {}", GetId(), GetOwner()->GetTypeId(), GetOwner()->GetEntry(), GetOwner()->GetName());
@@ -2202,7 +2217,7 @@ void Aura::AddProcCooldown(SpellProcEntry const* procEntry, TimePoint now)
 
 void Aura::ResetProcCooldown()
 {
-    m_procCooldown = std::chrono::steady_clock::now();
+    m_procCooldown = Acore::Time::SteadyNow();
 }
 
 void Aura::PrepareProcToTrigger(AuraApplication* aurApp, ProcEventInfo& eventInfo, TimePoint now)

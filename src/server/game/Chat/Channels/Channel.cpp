@@ -31,6 +31,7 @@
 
 Channel::Channel(std::string const& name, uint32 channelId, uint32 channelDBId, TeamId teamId, bool announce, bool ownership):
     _announce(announce),
+    _moderation(false),
     _ownership(ownership),
     _IsSaved(false),
     _isOwnerGM(false),
@@ -66,10 +67,7 @@ Channel::Channel(std::string const& name, uint32 channelId, uint32 channelDBId, 
 
         // pussywizard:
         _channelRights = ChannelMgr::GetChannelRightsFor(_name);
-        if (_channelRights.flags & CHANNEL_RIGHT_FORCE_NO_ANNOUNCEMENTS)
-            _announce = false;
-        if (_channelRights.flags & CHANNEL_RIGHT_FORCE_ANNOUNCEMENTS)
-            _announce = true;
+        ApplyAnnounceRights();
         if (_channelRights.flags & CHANNEL_RIGHT_NO_OWNERSHIP)
             _ownership = false;
         if (_channelRights.flags & CHANNEL_RIGHT_DONT_PRESERVE)
@@ -96,6 +94,32 @@ Channel::Channel(std::string const& name, uint32 channelId, uint32 channelDBId, 
             CharacterDatabase.Execute(stmt);
         }
     }
+}
+
+void Channel::ApplyAnnounceRights()
+{
+    if (_channelRights.flags & CHANNEL_RIGHT_FORCE_NO_ANNOUNCEMENTS)
+        _announce = false;
+
+    if (_channelRights.flags & CHANNEL_RIGHT_FORCE_ANNOUNCEMENTS)
+        _announce = true;
+}
+
+void Channel::ResetIfEmpty()
+{
+    Guard const guard(*this);
+    // A built-in channel and one with a database row stay as they are: upstream deletes neither. A player may have
+    // joined since the last one left
+    if (IsConstant() || _channelDBId || !playersStore.empty())
+        return;
+
+    _password.clear();
+    _ownerGUID.Clear();
+    _isOwnerGM = false;
+    _moderation = false;
+    _announce = true;
+    ApplyAnnounceRights();
+    bannedStore.clear();
 }
 
 Channel::Guard::Guard(Channel& channel) : _channel(channel)

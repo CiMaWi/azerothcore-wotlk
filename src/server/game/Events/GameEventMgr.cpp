@@ -46,6 +46,15 @@ GameEventMgr* GameEventMgr::instance()
 
 bool GameEventMgr::CheckOneGameEvent(uint16 entry) const
 {
+    if (Acore::EventCalendar::IsGoverned(entry))
+    {
+        if (auto itr = _calendarOverrides.find(entry); itr != _calendarOverrides.end())
+            return itr->second;
+
+        Acore::EventCalendar::Phase const* phase = GetCalendarPhase();
+        return phase && Acore::EventCalendar::Runs(*phase, entry);
+    }
+
     switch (_gameEvent[entry].State)
     {
         default:
@@ -84,6 +93,10 @@ bool GameEventMgr::CheckOneGameEvent(uint16 entry) const
 
 uint32 GameEventMgr::NextCheck(uint16 entry) const
 {
+    // the calendar changes at a server start only
+    if (Acore::EventCalendar::IsGoverned(entry))
+        return max_ge_check_delay;
+
     time_t currenttime = GameTime::GetGameTime().count();
 
     // for NEXTPHASE state world events, return the delay to start the next event, so the followup event will be checked correctly
@@ -140,6 +153,9 @@ bool GameEventMgr::StartEvent(uint16 eventId, bool overwrite)
     if (sDisableMgr->IsDisabledFor(DISABLE_TYPE_GAME_EVENT, eventId, nullptr) && !overwrite)
         return false;
 
+    if (overwrite && Acore::EventCalendar::IsGoverned(eventId))
+        _calendarOverrides[eventId] = true;
+
     GameEventData& data = _gameEvent[eventId];
     if (data.State == GAMEEVENT_NORMAL || data.State == GAMEEVENT_INTERNAL)
     {
@@ -194,6 +210,9 @@ bool GameEventMgr::StartEvent(uint16 eventId, bool overwrite)
 
 void GameEventMgr::StopEvent(uint16 eventId, bool overwrite)
 {
+    if (overwrite && Acore::EventCalendar::IsGoverned(eventId))
+        _calendarOverrides[eventId] = false;
+
     GameEventData& data = _gameEvent[eventId];
     bool serverwide_evt = data.State != GAMEEVENT_NORMAL && data.State != GAMEEVENT_INTERNAL;
 
@@ -1090,7 +1109,7 @@ void GameEventMgr::LoadHolidayDates()
     uint32 dbCount = 0;
 
     // Step 1: Generate dynamic holiday dates based on current year
-    std::chrono::system_clock::time_point const now = std::chrono::system_clock::now();
+    std::chrono::system_clock::time_point const now = Acore::Time::SystemNow();
     std::time_t const nowTime = std::chrono::system_clock::to_time_t(now);
     std::tm localTime = {};
 #ifdef _WIN32
@@ -1250,9 +1269,36 @@ void GameEventMgr::Initialize()
 uint32 GameEventMgr::StartSystem()                           // return the next event delay in ms
 {
     _activeEvents.clear();
+    AdvanceCalendar();
     uint32 delay = Update();
     _isSystemInit = true;
     return delay;
+}
+
+void GameEventMgr::AdvanceCalendar()
+{
+    Acore::EventCalendar::State const stored{ uint32(sWorldState->getWorldState(WORLD_STATE_CUSTOM_EVENT_CALENDAR_PHASE)),
+        int64(sWorldState->getWorldState(WORLD_STATE_CUSTOM_EVENT_CALENDAR_START)) };
+    int64 const now = GameTime::GetGameTime().count();
+
+    _calendarOverrides.clear();
+    _calendar = Acore::EventCalendar::Advance(stored, now, sWorld->getIntConfig(CONFIG_MAX_PLAYER_LEVEL));
+
+    // the start first: a crash between the two writes makes the old phase longer, it never skips one
+    if (_calendar.Start != stored.Start)
+        sWorldState->setWorldState(WORLD_STATE_CUSTOM_EVENT_CALENDAR_START, _calendar.Start);
+
+    if (_calendar.PhaseId != stored.PhaseId)
+        sWorldState->setWorldState(WORLD_STATE_CUSTOM_EVENT_CALENDAR_PHASE, _calendar.PhaseId);
+
+    LOG_INFO("server.loading", ">> Event calendar: phase {} ({}), {} of {} minutes", _calendar.PhaseId,
+        GetCalendarPhase()->Name, (now - _calendar.Start) / MINUTE, GetCalendarPhase()->Minutes);
+}
+
+void GameEventMgr::SetNextCalendarState(uint32 phaseId, uint32 elapsedSeconds)
+{
+    sWorldState->setWorldState(WORLD_STATE_CUSTOM_EVENT_CALENDAR_START, GameTime::GetGameTime().count() - elapsedSeconds);
+    sWorldState->setWorldState(WORLD_STATE_CUSTOM_EVENT_CALENDAR_PHASE, phaseId);
 }
 
 uint32 GameEventMgr::Update()                               // return the next event delay in ms

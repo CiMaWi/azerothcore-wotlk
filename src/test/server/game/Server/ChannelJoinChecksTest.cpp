@@ -25,6 +25,7 @@
 #include "WorldPacket.h"
 #include "WorldSession.h"
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -395,48 +396,93 @@ TEST_F(ChannelJoinChecksTest, HandleJoinChannelBuiltInUsesServerBuiltName)
 }
 
 // cppcheck-suppress syntaxError
-TEST_F(ChannelJoinChecksTest, EmptyCustomChannelFreedOnLeave)
+// Upstream frees an empty custom channel; ours keeps it until shutdown, as map threads may hold its pointer, and
+// resets it to a new channel's state (ChannelMgr::LeftChannel)
+TEST_F(ChannelJoinChecksTest, EmptyCustomChannelKeptOnLeave)
 {
     ChannelMgr* cMgr = ChannelMgr::forTeam(TEAM_ALLIANCE);
     ASSERT_NE(cMgr, nullptr);
 
     WorldPacket joinA = MakeJoinChannelPacket(0, "dtunitfree1");
     PlayerA->GetSession()->HandleJoinChannel(joinA);
-    ASSERT_NE(cMgr->GetChannel("dtunitfree1", PlayerA, false), nullptr);
-
-    WorldPacket passPkt = MakeChannelPasswordPacket("dtunitfree1", "secret");
-    PlayerA->GetSession()->HandleChannelPassword(passPkt);
-    EXPECT_EQ(cMgr->GetChannel("dtunitfree1", PlayerA, false)->GetPassword(), "secret");
+    Channel* channel = cMgr->GetChannel("dtunitfree1", PlayerA, false);
+    ASSERT_NE(channel, nullptr);
 
     WorldPacket leaveA = MakeLeaveChannelPacket(0, "dtunitfree1");
     PlayerA->GetSession()->HandleLeaveChannel(leaveA);
-    EXPECT_EQ(cMgr->GetChannel("dtunitfree1", PlayerA, false), nullptr);
+    EXPECT_EQ(cMgr->GetChannel("dtunitfree1", PlayerA, false), channel);
+    EXPECT_EQ(channel->GetNumPlayers(), 0u);
 
     ChannelNotifyCapture::Events.clear();
     WorldPacket joinB = MakeJoinChannelPacket(0, "dtunitfree1");
     PlayerB->GetSession()->HandleJoinChannel(joinB);
 
-    Channel* recreated = cMgr->GetChannel("dtunitfree1", PlayerB, false);
-    ASSERT_NE(recreated, nullptr);
-    EXPECT_TRUE(recreated->GetPassword().empty());
-    EXPECT_EQ(recreated->GetNumPlayers(), 1u);
+    EXPECT_EQ(cMgr->GetChannel("dtunitfree1", PlayerB, false), channel);
+    EXPECT_EQ(channel->GetNumPlayers(), 1u);
 
     ASSERT_FALSE(ChannelNotifyCapture::Events.empty());
     EXPECT_EQ(ChannelNotifyCapture::Events.front().Type, CHAT_YOU_JOINED_NOTICE);
 }
 
 // cppcheck-suppress syntaxError
-TEST_F(ChannelJoinChecksTest, EmptyCustomChannelFreedOnCleanupChannels)
+TEST_F(ChannelJoinChecksTest, EmptiedCustomChannelForgetsItsPassword)
+{
+    ChannelMgr* cMgr = ChannelMgr::forTeam(TEAM_ALLIANCE);
+    ASSERT_NE(cMgr, nullptr);
+
+    WorldPacket joinA = MakeJoinChannelPacket(0, "dtunitpass");
+    PlayerA->GetSession()->HandleJoinChannel(joinA);
+    WorldPacket passPkt = MakeChannelPasswordPacket("dtunitpass", "oldpass");
+    PlayerA->GetSession()->HandleChannelPassword(passPkt);
+    Channel* channel = cMgr->GetChannel("dtunitpass", PlayerA, false);
+    ASSERT_NE(channel, nullptr);
+    ASSERT_EQ(channel->GetPassword(), "oldpass");
+
+    WorldPacket leaveA = MakeLeaveChannelPacket(0, "dtunitpass");
+    PlayerA->GetSession()->HandleLeaveChannel(leaveA);
+    EXPECT_TRUE(channel->GetPassword().empty());
+
+    WorldPacket joinB = MakeJoinChannelPacket(0, "dtunitpass");
+    PlayerB->GetSession()->HandleJoinChannel(joinB);
+    EXPECT_TRUE(channel->HasMember(PlayerB->GetGUID()));
+}
+
+// cppcheck-suppress syntaxError
+TEST_F(ChannelJoinChecksTest, EmptiedCustomChannelForgetsItsBans)
+{
+    ChannelMgr* cMgr = ChannelMgr::forTeam(TEAM_ALLIANCE);
+    ASSERT_NE(cMgr, nullptr);
+
+    WorldPacket joinA = MakeJoinChannelPacket(0, "dtunitban");
+    PlayerA->GetSession()->HandleJoinChannel(joinA);
+    Channel* channel = cMgr->GetChannel("dtunitban", PlayerA, false);
+    ASSERT_NE(channel, nullptr);
+    channel->AddBan(PlayerB->GetGUID(), std::numeric_limits<uint32>::max());
+
+    WorldPacket joinB = MakeJoinChannelPacket(0, "dtunitban");
+    PlayerB->GetSession()->HandleJoinChannel(joinB);
+    ASSERT_FALSE(channel->HasMember(PlayerB->GetGUID()));
+
+    PlayerA->CleanupChannels();
+    WorldPacket rejoinB = MakeJoinChannelPacket(0, "dtunitban");
+    PlayerB->GetSession()->HandleJoinChannel(rejoinB);
+    EXPECT_TRUE(channel->HasMember(PlayerB->GetGUID()));
+}
+
+// cppcheck-suppress syntaxError
+TEST_F(ChannelJoinChecksTest, EmptyCustomChannelKeptOnCleanupChannels)
 {
     ChannelMgr* cMgr = ChannelMgr::forTeam(TEAM_ALLIANCE);
     ASSERT_NE(cMgr, nullptr);
 
     WorldPacket joinA = MakeJoinChannelPacket(0, "dtunitfree2");
     PlayerA->GetSession()->HandleJoinChannel(joinA);
-    ASSERT_NE(cMgr->GetChannel("dtunitfree2", PlayerA, false), nullptr);
+    Channel* channel = cMgr->GetChannel("dtunitfree2", PlayerA, false);
+    ASSERT_NE(channel, nullptr);
 
     PlayerA->CleanupChannels();
-    EXPECT_EQ(cMgr->GetChannel("dtunitfree2", PlayerA, false), nullptr);
+    EXPECT_EQ(cMgr->GetChannel("dtunitfree2", PlayerA, false), channel);
+    EXPECT_EQ(channel->GetNumPlayers(), 0u);
 }
 
 // cppcheck-suppress syntaxError
@@ -463,7 +509,8 @@ TEST_F(ChannelJoinChecksTest, CustomChannelKeptWhileMembersRemain)
 
     WorldPacket leaveB = MakeLeaveChannelPacket(0, "dtunitkeep");
     PlayerB->GetSession()->HandleLeaveChannel(leaveB);
-    EXPECT_EQ(cMgr->GetChannel("dtunitkeep", PlayerB, false), nullptr);
+    EXPECT_EQ(cMgr->GetChannel("dtunitkeep", PlayerB, false), stillThere);
+    EXPECT_EQ(stillThere->GetNumPlayers(), 0u);
 }
 
 // cppcheck-suppress syntaxError

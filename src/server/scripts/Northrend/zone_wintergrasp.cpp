@@ -338,7 +338,7 @@ public:
         if (!wintergrasp)
             return true;
 
-        // map-chunks MC23: both invites write the battlefield's player sets
+        // map-chunks MC23: held from the war time check to the invite, so the battle cannot start or end in between
         ZoneScriptGuard const scriptGuard(wintergrasp);
         if (wintergrasp->IsWarTime())
             wintergrasp->InvitePlayerToWar(player);

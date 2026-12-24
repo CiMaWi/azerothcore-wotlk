@@ -1131,6 +1131,22 @@ EnableLoginAfterDC = 1
 MinWorldUpdateTime = 1
 
 #
+#    FastForward
+#        Description: Run the game world as fast as the machine can compute it, for automated tests without
+#                     players. The world loop does not sleep between two world updates; it moves the server's
+#                     clock forward by the time it would have slept. Every timer, cooldown, date and log line
+#                     follows that clock, so a fight plays out as at normal speed.
+#                     Each world update covers MinWorldUpdateTime milliseconds (at least 1), however long it takes
+#                     to compute. Set it to the update time the tested server normally reaches.
+#                     The server's date runs ahead of the real date and returns to it at the next start, so do not
+#                     use this with characters that you want to keep. Client connections are not supported.
+#                     Read only at startup.
+#        Default:     0 - (Disabled, the server runs in real time)
+#                     1 - (Enabled)
+
+FastForward = 0
+
+#
 #    UpdateUptimeInterval
 #        Description: Update realm uptime period (in minutes).
 #        Default:     10 - (10 minutes)
@@ -1215,7 +1231,8 @@ PreventAFKLogout = 0
 #                     cleanup 1, weekly quests 7, monthly quests 30, arena points
 #                     Arena.AutoDistributeInterval, heroic and raid lockouts the map's period
 #                     (at least one world day). A frozen world that runs a few hours a day uses a
-#                     short world day so these resets keep their pace. Holidays keep the calendar.
+#                     short world day so these resets keep their pace. Holidays follow a
+#                     calendar of their own (.event calendar).
 #                     At 24 the calendar schedule is unchanged. At any other value each reset
 #                     follows the previous one by its period, the reset hours
 #                     (Battleground.Random.ResetHour, Calendar.DeleteOldEventsHour,
@@ -1421,7 +1438,8 @@ Visibility.ObjectQuestMarkers = 1
 #        Description: Minimum time (milliseconds) between two updates of the maps. Every map
 #                     updates once per world tick, sessions and players included, as soon as
 #                     this time has passed since the last map update: a loaded server updates
-#                     every map on every world tick.
+#                     every map on every world tick. A continent with nobody on it updates at
+#                     most every 500 milliseconds.
 #        Default:     10 - (0.01 second)
 
 MapUpdateInterval = 10
@@ -1464,33 +1482,18 @@ MapUpdate.ReachCounter = 1
 
 #
 #    MapUpdate.Chunks
-#        Description: The order in which maps 0, 1, 530 and 571 update their players and objects.
-#                     Every map reads it at the start of its update; other maps always keep the
-#                     list order. ".debug chunks status" prints what each continent last read.
+#        Description: Threads per continent. Maps 0, 1, 530 and 571 update their players and objects
+#                     in chunks; this is the most threads one of them may use. Every other map
+#                     updates in list order on one thread. Each continent reads it at the start of
+#                     its update; ".debug chunks status" prints its threads.
 #                     Reloadable.
-#        Default:     0 - (List order: every player, then every listed object)
-#                     1 - (Chunk order on one thread)
-#                     N - (Chunk order on at most N threads, 2 to 16: the map's own thread and
-#                          N - 1 help tickets for the free threads of the MapUpdate.Threads pool,
-#                          largest task first; above 16 counts as 16; without the pool, one
-#                          thread. The time-per-cell sample, the link census and the object-kind
-#                          sample are not taken, and ".debug chunks seed" waits for a pass on
-#                          one thread)
+#        Default:     1 - (The map's own thread; 0 is read as 1)
+#                     N - (At most N threads, 2 to 16: the map's own thread and N - 1 help tickets
+#                          for the free threads of the MapUpdate.Threads pool, largest task first;
+#                          above 16 counts as 16; without the pool, one thread. The time-per-cell
+#                          sample and the object-kind sample are not taken)
 
-MapUpdate.Chunks = 0
-
-#
-#    MapUpdate.ChunkSlots
-#        Description: Test only (map-chunks MC12c). In chunk order the tasks of a phase take this many
-#                     slots in turn on one thread, as helper threads will: each slot keeps its own
-#                     move lists, units to refresh and counter rows, summed after each phase.
-#                     ".debug chunks slots N" sets it on a running server until ".debug chunks slots 0".
-#                     Reloadable; every continent reads it at the start of its pass. With
-#                     MapUpdate.Chunks 2 or more a pass has at least one slot per thread.
-#        Default:     1 - (One slot: the map's own lists)
-#                     N - (2 to 16 slots)
-
-MapUpdate.ChunkSlots = 1
+MapUpdate.Chunks = 1
 
 #
 #    MoveMaps.Enable

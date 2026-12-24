@@ -39,6 +39,9 @@
       "includes": [
         "src/server/game/Maps"
       ],
+      "flags": [
+        "/O2"
+      ],
       "success": "chunk-grid: \\d+ passed, 0 failed"
     },
     {

@@ -1791,6 +1791,13 @@ void Player::AddToWorld()
             m_items[i]->AddToWorld();
 }
 
+// The player's viewpoint, near or far, to end it: the player points at it (m_seer), and a unit at the player
+static WorldObject* HeldViewpoint(Player const& player)
+{
+    ObjectGuid const guid = player.GetGuidValue(PLAYER_FARSIGHT);
+    return guid.IsUnit() ? player.GetMap()->FindHolder(guid) : player.GetViewpoint();
+}
+
 void Player::RemoveFromWorld()
 {
     // cleanup
@@ -1799,7 +1806,7 @@ void Player::RemoveFromWorld()
         ///- Release charmed creatures, unsummon totems and remove pets/guardians
         StopCastingCharm();
         StopCastingBindSight();
-        UnsummonPetTemporaryIfAny();
+        UnsummonPetTemporaryIfAny(true);
         ClearComboPoints(); // pussywizard: crashfix
         ClearComboPointHolders(); // pussywizard: crashfix
         if (ObjectGuid lguid = GetLootGUID()) // pussywizard: crashfix
@@ -1826,7 +1833,7 @@ void Player::RemoveFromWorld()
 
     if (m_uint32Values)
     {
-        if (WorldObject* viewpoint = GetViewpoint())
+        if (WorldObject* viewpoint = HeldViewpoint(*this))
         {
             LOG_FATAL("entities.player", "Player {} has viewpoint {} {} when removed from world", GetName(), viewpoint->GetEntry(), viewpoint->GetTypeId());
             SetViewpoint(viewpoint, false);
@@ -6837,12 +6844,23 @@ void Player::DuelComplete(DuelCompleteType type)
         duel->Initiator->RemoveGameObject(obj, true);
     }
 
+    // A debuff that needs an enemy target and is on its own caster was reflected in the duel
+    auto const isDuelAura = [this](AuraApplication const* application, Player const* rival)
+    {
+        Aura const* aura = application->GetBase();
+        if (application->IsPositive() || aura->GetApplyTime() < duel->StartTime)
+            return false;
+
+        return aura->GetCasterGUID() == rival->GetGUID() ||
+            (aura->GetCasterGUID() == application->GetTarget()->GetGUID() &&
+            (aura->GetSpellInfo()->GetExplicitTargetMask() & TARGET_FLAG_UNIT_ENEMY));
+    };
+
     /* remove auras */
     AuraApplicationMap& itsAuras = opponent->GetAppliedAuras();
     for (AuraApplicationMap::iterator i = itsAuras.begin(); i != itsAuras.end();)
     {
-        Aura const* aura = i->second->GetBase();
-        if (!i->second->IsPositive() && aura->GetCasterGUID() == GetGUID() && aura->GetApplyTime() >= duel->StartTime)
+        if (isDuelAura(i->second, this))
         {
             opponent->RemoveAura(i);
         }
@@ -6855,8 +6873,7 @@ void Player::DuelComplete(DuelCompleteType type)
     AuraApplicationMap& myAuras = GetAppliedAuras();
     for (AuraApplicationMap::iterator i = myAuras.begin(); i != myAuras.end();)
     {
-        Aura const* aura = i->second->GetBase();
-        if (!i->second->IsPositive() && aura->GetCasterGUID() == opponent->GetGUID() && aura->GetApplyTime() >= duel->StartTime)
+        if (isDuelAura(i->second, opponent))
             RemoveAura(i);
         else
             ++i;
@@ -8678,10 +8695,7 @@ void Player::SendInitWorldStates(uint32 zoneId, uint32 areaId)
                 break;
             case AREA_EASTERN_PLAGUELANDS:
                 if (outdoorPvP && outdoorPvP->GetTypeId() == OUTDOOR_PVP_EP)
-                {
-                    ZoneScriptGuard const scriptGuard(outdoorPvP);  // map-chunks MC23
-                    outdoorPvP->FillInitialWorldStates(packet);
-                }
+                    outdoorPvP->CallFillInitialWorldStates(packet);
                 else
                 {
                     packet.Worldstates.reserve(32);
@@ -8722,10 +8736,7 @@ void Player::SendInitWorldStates(uint32 zoneId, uint32 areaId)
                 break;
             case AREA_SILITHUS:
                 if (outdoorPvP && outdoorPvP->GetTypeId() == OUTDOOR_PVP_SI)
-                {
-                    ZoneScriptGuard const scriptGuard(outdoorPvP);  // map-chunks MC23
-                    outdoorPvP->FillInitialWorldStates(packet);
-                }
+                    outdoorPvP->CallFillInitialWorldStates(packet);
                 else
                 {
                     packet.Worldstates.reserve(3);
@@ -8924,10 +8935,7 @@ void Player::SendInitWorldStates(uint32 zoneId, uint32 areaId)
             // ON EVERY ZONE LEAVE, RESET THE OLD ZONE'S WORLD STATE, BUT AT LEAST THE UI STUFF!
             case AREA_HELLFIRE_PENINSULA:
                 if (outdoorPvP && outdoorPvP->GetTypeId() == OUTDOOR_PVP_HP)
-                {
-                    ZoneScriptGuard const scriptGuard(outdoorPvP);  // map-chunks MC23
-                    outdoorPvP->FillInitialWorldStates(packet);
-                }
+                    outdoorPvP->CallFillInitialWorldStates(packet);
                 else
                 {
                     packet.Worldstates.reserve(16);
@@ -8951,10 +8959,7 @@ void Player::SendInitWorldStates(uint32 zoneId, uint32 areaId)
                 break;
         case AREA_NAGRAND:
             if (outdoorPvP && outdoorPvP->GetTypeId() == OUTDOOR_PVP_NA)
-            {
-                ZoneScriptGuard const scriptGuard(outdoorPvP);  // map-chunks MC23
-                outdoorPvP->FillInitialWorldStates(packet);
-            }
+                outdoorPvP->CallFillInitialWorldStates(packet);
             else
             {
                 packet.Worldstates.reserve(28);
@@ -8990,10 +8995,7 @@ void Player::SendInitWorldStates(uint32 zoneId, uint32 areaId)
                 break;
             case AREA_TEROKKAR_FOREST:
                 if (outdoorPvP && outdoorPvP->GetTypeId() == OUTDOOR_PVP_TF)
-                {
-                    ZoneScriptGuard const scriptGuard(outdoorPvP);  // map-chunks MC23
-                    outdoorPvP->FillInitialWorldStates(packet);
-                }
+                    outdoorPvP->CallFillInitialWorldStates(packet);
                 else
                 {
                     packet.Worldstates.reserve(28);
@@ -9029,10 +9031,7 @@ void Player::SendInitWorldStates(uint32 zoneId, uint32 areaId)
                 break;
             case AREA_ZANGARMARSH:
                 if (outdoorPvP && outdoorPvP->GetTypeId() == OUTDOOR_PVP_ZM)
-                {
-                    ZoneScriptGuard const scriptGuard(outdoorPvP);  // map-chunks MC23
-                    outdoorPvP->FillInitialWorldStates(packet);
-                }
+                    outdoorPvP->CallFillInitialWorldStates(packet);
                 else
                 {
                     packet.Worldstates.reserve(26);
@@ -9278,8 +9277,7 @@ void Player::SendInitWorldStates(uint32 zoneId, uint32 areaId)
             case AREA_WINTERGRASP:
                 if (battlefield && battlefield->GetTypeId() == BATTLEFIELD_WG)
                 {
-                    ZoneScriptGuard const scriptGuard(battlefield);  // map-chunks MC23
-                    battlefield->FillInitialWorldStates(packet);
+                    battlefield->CallFillInitialWorldStates(packet);
                     break;
                 }
             default:
@@ -9751,7 +9749,10 @@ Pet* Player::CreatePet(uint32 creatureEntry, uint32 spellID /*= 0*/)
 
 void Player::StopCastingCharm(Aura* except /*= nullptr*/)
 {
-    Unit* charm = GetCharm();
+    // Charmer and charm hold each other, so a far charm is ended too; GetCharm clears a guid that names no unit
+    Unit* charm = GetCharmGUID() ? GetMap()->FindHolder(GetCharmGUID()) : nullptr;
+    if (!charm)
+        charm = GetCharm();
     if (!charm)
     {
         return;
@@ -10505,12 +10506,13 @@ void Player::RemovePetitionsAndSigns(ObjectGuid guid, uint32 type)
     }
     else
     {
-        CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_PETITION_BY_OWNER_AND_TYPE);
+        // The signatures first: their statement finds them through the petition's row
+        CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_PETITION_SIGNATURE_BY_OWNER_AND_TYPE);
         stmt->SetData(0, guid.GetCounter());
         stmt->SetData(1, uint8(type));
         trans->Append(stmt);
 
-        stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_PETITION_SIGNATURE_BY_OWNER_AND_TYPE);
+        stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_PETITION_BY_OWNER_AND_TYPE);
         stmt->SetData(0, guid.GetCounter());
         stmt->SetData(1, uint8(type));
         trans->Append(stmt);
@@ -11956,7 +11958,7 @@ void Player::ApplyEquipCooldown(Item* pItem)
     if (GetCommandStatus(CHEAT_COOLDOWN))
         return;
 
-    TimePoint const cooldownStart = std::chrono::steady_clock::now();
+    TimePoint const cooldownStart = Acore::Time::SteadyNow();
     auto applyProcCooldown = [this, pItem, cooldownStart](uint32 spellId)
     {
         SpellProcEntry const* procEntry = sSpellMgr->GetSpellProcEntry(spellId);
@@ -13604,7 +13606,7 @@ bool ItemPosCount::isContainedIn(ItemPosCountVec const& vec) const
 
 void Player::StopCastingBindSight(Aura* except /*= nullptr*/)
 {
-    if (WorldObject* target = GetViewpoint())
+    if (WorldObject* target = HeldViewpoint(*this))
     {
         if (target->IsUnit())
         {
@@ -14735,9 +14737,14 @@ void Player::AddKnownCurrency(uint32 itemId)
         SetFlag64(PLAYER_FIELD_KNOWN_CURRENCIES, (1LL << (ctEntry->BitIndex - 1)));
 }
 
-void Player::UnsummonPetTemporaryIfAny()
+void Player::UnsummonPetTemporaryIfAny(bool leavingMap /*= false*/)
 {
-    Pet* pet = GetPet();
+    Pet* pet = nullptr;
+    if (!leavingMap)
+        pet = GetPet();
+    else if (GetPetGUID().IsPet())
+        if (Unit* const held = GetMap()->FindHolder(GetPetGUID()))
+            pet = held->ToPet();
     if (!pet)
         return;
 
@@ -16479,15 +16486,13 @@ void Player::_LoadBrewOfTheMonth(PreparedQueryResult result)
         lastEventId = fields[0].Get<uint32>();
     }
 
-    uint16 month = static_cast<uint16>(Acore::Time::GetMonth());
-    uint16 eventId = month;
-    if (eventId < 9)
-        eventId += 3;
-    else
-        eventId -= 9;
+    // The event calendar names the brew (34 October, 35 November ... 45 September), not the real month
+    Acore::EventCalendar::Phase const* phase = sGameEventMgr->GetCalendarPhase();
+    if (!phase)
+        return;
 
-    // Brew of the Month October (first in list)
-    eventId += 34;
+    uint16 const eventId = phase->Brew;
+    uint16 const month = (eventId - 34 + 9) % 12; // 0 January
 
     if (lastEventId != eventId && IsEventActive(eventId) && HasAchieved(2796 /* Brew of the Month*/))
     {

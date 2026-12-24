@@ -3811,6 +3811,104 @@ Answer FindRegion(dtNavMesh const& mesh, Settings const& settings, Place const& 
     return way;
 }
 
+namespace
+{
+// A floor less its walls. It carries the floor's flags, so the floor's pieces serve it (Pieces::BuiltFor).
+class WalledFilter : public dtQueryFilter
+{
+public:
+    WalledFilter(dtQueryFilter const& floor, std::function<bool(float const*)> const& wall)
+        : dtQueryFilter(floor), _floor(floor), _wall(wall)
+    {
+    }
+
+    bool passFilter(dtPolyRef const ref, dtMeshTile const* tile, dtPoly const* poly) const override
+    {
+        if (!_floor.passFilter(ref, tile, poly))
+            return false;
+
+        float centre[3];
+        dtCalcPolyCenter(centre, poly->verts, poly->vertCount, tile->verts);
+        return !_wall(centre);
+    }
+
+private:
+    dtQueryFilter const& _floor;
+    std::function<bool(float const*)> const& _wall;
+};
+
+// The asks of a search round walls, in the header's order. ask(settings, pieces, walled) answers one of them.
+template <class Ask>
+Answer AskRoundWalls(Settings const& settings, Walls const& walls, Pieces const* pieces, Ask const& ask)
+{
+    if (!walls.wall || !settings.filter)
+        return ask(settings, pieces, false);
+
+    WalledFilter const floor(*settings.filter, walls.wall);
+    WalledFilter const startFloor(settings.startFilter ? *settings.startFilter : *settings.filter, walls.wall);
+    Settings walled = settings;
+    walled.filter = &floor;
+    walled.startFilter = settings.startFilter ? &startFloor : nullptr;
+    Answer answer = ask(walled, pieces, true);
+
+    auto const again = [&answer, &ask](Settings const& asked, Pieces const* askedPieces)
+    {
+        Counters const before = answer.counters;
+        Answer next = ask(asked, askedPieces, false);
+        next.ignoredWalls = next.status == Status::FOUND || next.status == Status::SHORT;
+        if (answer.status != Status::SHORT || next.status == Status::FOUND)
+            answer = std::move(next);
+        else
+            answer.counters = next.counters;
+
+        answer.counters.nodesMade += before.nodesMade;
+        answer.counters.polysTouched += before.polysTouched;
+        answer.counters.bytes += before.bytes;
+    };
+    auto const done = [&answer] { return answer.status == Status::FOUND || answer.status == Status::LIMIT; };
+
+    if (!done())
+        again(settings, pieces);
+
+    if (!done() && walls.spare)
+    {
+        dtQueryFilter wide = *settings.filter;
+        wide.setIncludeFlags(static_cast<unsigned short>(wide.getIncludeFlags() | walls.spare));
+        wide.setExcludeFlags(static_cast<unsigned short>(wide.getExcludeFlags() & ~walls.spare));
+        Settings spared = settings;
+        spared.filter = &wide;
+        again(spared, walls.sparePieces ? walls.sparePieces() : nullptr);
+    }
+
+    return answer;
+}
+}  // namespace
+
+Answer FindPath(dtNavMesh const& mesh, Settings const& settings, Walls const& walls, Place const& start,
+                Place const& goal, Pieces const* pieces, Rims const* rims)
+{
+    return AskRoundWalls(settings, walls, pieces,
+                         [&](Settings const& asked, Pieces const* askedPieces, bool /*walled*/)
+                         { return FindPath(mesh, asked, start, goal, askedPieces, rims); });
+}
+
+Answer FindRegion(dtNavMesh const& mesh, Settings const& settings, Walls const& walls, Place const& start,
+                  Region const& region, Pieces const* pieces, Rims const* rims)
+{
+    return AskRoundWalls(settings, walls, pieces,
+                         [&](Settings const& asked, Pieces const* askedPieces, bool walled)
+                         {
+                             Answer answer = FindRegion(mesh, asked, start, region, askedPieces, rims);
+                             // A region apart from the start is answered with the way to the nearest point of the
+                             // start's piece. The pieces know no walls, so that point may lie behind one: the search
+                             // without them finds the nearest it reaches.
+                             if (walled && askedPieces && answer.status == Status::NO_CONNECTION)
+                                 answer = FindRegion(mesh, asked, start, region, nullptr, rims);
+
+                             return answer;
+                         });
+}
+
 PlaceFault JudgePlace(dtNavMesh const& mesh, Settings const& settings, Place const& place, bool start, double* off)
 {
     Search search(mesh, settings, nullptr);

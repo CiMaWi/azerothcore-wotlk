@@ -190,6 +190,9 @@ public:
     [[nodiscard]] uint32 GetNumPlayers() const;
     // map-chunks MC33: whether the player is a member now (read under the channel's lock)
     [[nodiscard]] bool HasMember(ObjectGuid guid) const;
+    // A custom channel with no member left and no row in the database gets a new channel's password, owner,
+    // moderation, announcements and bans
+    void ResetIfEmpty();
     [[nodiscard]] uint8 GetFlags() const { return _flags; }
     [[nodiscard]] bool HasFlag(uint8 flag) const { return _flags & flag; }
 
@@ -252,6 +255,8 @@ private:
     };
 
     void SendSysMessageToOne(ObjectGuid who, std::string const& text);
+    // turns announcements off or on where a custom channel's rights force them
+    void ApplyAnnounceRights();
 
     // initial packet data (notify type and channel name)
     void MakeNotifyPacket(WorldPacket* data, uint8 notify_type);

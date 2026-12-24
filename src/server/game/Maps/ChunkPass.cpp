@@ -20,8 +20,6 @@
 #include "BoundingIntervalHierarchyWrapper.h"
 #include "Cell.h"
 #include "CellImpl.h"
-#include "Config.h"
-#include "Corpse.h"
 #include "Creature.h"
 #include "DynamicObject.h"
 #include "GameObject.h"
@@ -32,16 +30,12 @@
 #include "Log.h"
 #include "MMapMgr.h"
 #include "Map.h"
-#include "MapMgr.h"
 #include "MapSectionStats.h"
 #include "Object.h"
 #include "ObjectAccessor.h"
 #include "ObjectDefines.h"
-#include "ObjectMgr.h"
-#include "PathGenerator.h"
 #include "Pet.h"
 #include "Player.h"
-#include "PoolMgr.h"
 #include "ReachAllowed.h"
 #include "ReachCounter.h"
 #include "StringFormat.h"
@@ -52,7 +46,6 @@
 #include <atomic>
 #include <fstream>
 #include <limits>
-#include <list>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -73,8 +66,6 @@ namespace
 {
 // ".debug chunks handover", written by the console, read at each assign
 std::atomic<bool> handOverAll{false};
-// ".debug chunks slots", written by the console, read at each assign; 0: MapUpdate.ChunkSlots decides
-std::atomic<uint32> slotsSeam{0};
 // ".debug chunks tasklog" (MC15b), written by the console, read at each assign; a burst's passes; the file's lock
 // (four continents write one file) and whether this process wrote it already (the first write truncates)
 std::atomic<bool> taskLog{false};
@@ -159,8 +150,7 @@ thread_local ChunkPass::RunningTask const* runningTask = nullptr;
 
 // MC32: the thread's own Detour queries, one per mesh (keyed by the mesh, as an instance shares its parent's; a
 // vessel's mesh has its own key), each holding its mesh so the mesh outlives the query. Made inside a phase only,
-// freed when the thread ends: a pool thread lives as long as the process. navSharedSeam: the navshared seed's switch,
-// under which the accessors hand out the map's own query (counted)
+// freed when the thread ends: a pool thread lives as long as the process
 struct ThreadNavQueryEntry
 {
     std::shared_ptr<dtNavMesh const> mesh;
@@ -168,14 +158,13 @@ struct ThreadNavQueryEntry
 };
 
 thread_local std::unordered_map<dtNavMesh const*, ThreadNavQueryEntry> threadNavQueries;
-thread_local bool navSharedSeam = false;
 
 // The thread's query on the mesh, made at its first request; made tells whether this call made it
 template <class Mesh>
 dtNavMeshQuery const* OwnNavQuery(std::shared_ptr<Mesh> const& mesh, bool& made)
 {
     made = false;
-    if (navSharedSeam || !mesh)
+    if (!mesh)
         return nullptr;
 
     ThreadNavQueryEntry& entry = threadNavQueries[mesh.get()];
@@ -188,47 +177,6 @@ dtNavMeshQuery const* OwnNavQuery(std::shared_ptr<Mesh> const& mesh, bool& made)
     }
 
     return entry.query.get();
-}
-
-// The navshared seed's path object: made in the head (TakeSeed) with the map's own query, used in its source's task,
-// dropped by ReportSeed. One seed is armed at a time
-std::unique_ptr<PathGenerator> seedPath;
-
-// ".debug chunks seed": armed by the console (world thread), taken by the named map at its next chunk-order assign;
-// the flag spares the maps the lock while nothing is armed. The result is written by the map thread and read by the
-// console, under the lock
-std::atomic<bool> seedArmed{false};
-std::mutex seedMutex;
-uint8 armedKind = 0;
-uint32 armedMap = 0;
-uint16 armedGridX = 0;
-uint16 armedGridY = 0;
-std::string seedResult = "none";
-
-// The seed's script command: a gossip close sent to its bot player (a source-less command logs an error). Static, as
-// the schedule keeps a pointer to it until it runs
-ScriptInfo const& SeedScript()
-{
-    static ScriptInfo const script = []()
-    {
-        ScriptInfo info{};
-        info.type = SCRIPTS_EVENT;
-        info.command = SCRIPT_COMMAND_CLOSE_GOSSIP;
-        return info;
-    }();
-    return script;
-}
-
-// The seed's spawn: a World Invisible Trigger for a minute
-constexpr uint32 SeedCreature = 12999;
-constexpr uint32 SeedSpawnMs = 60 * IN_MILLISECONDS;
-
-// A grid search around the creature finds it: it is linked into a cell of a loaded grid
-bool FoundBySearch(Creature const& creature)
-{
-    std::list<Creature*> found;
-    creature.GetCreatureListWithEntryInGrid(found, creature.GetEntry(), 5.0f);
-    return std::find(found.begin(), found.end(), &creature) != found.end();
 }
 
 struct SearchCell
@@ -249,9 +197,9 @@ SearchCell CellOf(WorldObject const& subject)
 // The area tests take cells unclipped: a position off the map's cells lies outside every area near it
 SearchCell CellOf(CellCoord const& cell) { return {static_cast<int>(cell.x_coord), static_cast<int>(cell.y_coord)}; }
 
-// ChunkPass::OutsideTotals: the cell writes, grid searches and far relocations outside the widened area, every map
+// ChunkPass::OutsideTotals: the cell writes outside the widened area, clipped searches and far relocations, every map
 std::array<std::atomic<uint32>, 3> outsideTotals{};
-// ChunkPass::LookupTotals: the lookups cut and the far finds while signing off, every map
+// ChunkPass::LookupTotals: the lookups cut and the far holders found by name, every map
 std::array<std::atomic<uint32>, 2> lookupTotals{};
 // ChunkPass::EventSerialTotal: the game events tasks queued for the serial step, every map
 std::atomic<uint32> eventSerialTotal{0};
@@ -262,11 +210,6 @@ std::array<std::atomic<uint32>, 2> farOfferTotals{};
 std::mutex crossMapLock;
 std::vector<std::pair<ObjectGuid, std::function<void(Player&)>>> crossMapWrites;
 std::atomic<uint32> crossMapTotal{0};
-
-// MC21, the farsight seed's object: Far Sight's (a DYNAMIC_OBJECT_FARSIGHT_FOCUS) for 30 s
-constexpr uint32 FarsightSeedSpell = 6196;
-constexpr int32 FarsightSeedMs = 30 * IN_MILLISECONDS;
-constexpr uint8 FarsightSeedWaits = 3;
 
 // MC21: an object whose update reads or writes a far end a task must not touch updates in the serial slice (L1), as
 // a transport does: a far-sight object (it refreshes its caster's view wherever the caster stands); a unit a real
@@ -314,23 +257,15 @@ ChunkPass::RunningTask::RunningTask(ChunkPass& pass, Map const& map, ChunkGrid::
     runningTask = this;
     BIHHoldRebuild = true;
     Map::SetChunkSlot(slot);
+    // A slot other than 0 is a helper's; its reach rows are filed by its own reach scope (ChunkPass::Help)
     if (slot)
-    {
         sectionsAtTaskStart = mapSectionStats;
-        // With threads a slot other than 0 is a helper's, whose own reach scope files its rows (ChunkPass::Help)
-        if (pass._threads < 2)
-            ReachCounter::BeginSlotTask();
-    }
 }
 
 ChunkPass::RunningTask::~RunningTask()
 {
     if (slot)
-    {
         MoveTaskSections(pass._slotSections[slot - 1]);
-        if (pass._threads < 2)
-            ReachCounter::EndSlotTask(slot);
-    }
 
     Map::SetChunkSlot(_previousSlot);
     runningTask = _previous;
@@ -357,7 +292,7 @@ uint8 ChunkPass::SlotOn(Map const& map)
 MapStoredObjectTypesContainer* ChunkPass::StoreTableOn(Map& map)
 {
     RunningTask const* const task = TaskOn(map);
-    if (!task || task->pass._slots < 2 || !map._chunkSlotLists)
+    if (!task || task->pass._threads < 2 || !map._chunkSlotLists)
         return nullptr;
 
     return task->slot ? &(*map._chunkSlotLists)[task->slot - 1].store : &task->pass._slotZeroStore;
@@ -381,7 +316,7 @@ bool ChunkPass::QueueGridLoad(Map const& map, uint16 gridX, uint16 gridY)
     if (std::none_of(loads.begin(), loads.end(), same))
     {
         loads.push_back({gridX, gridY});
-        ++task->pass._counts.serialQueued;
+        ++task->pass._counts[LightweightPerf::ChunkSerialQueued];
     }
 
     return true;
@@ -393,7 +328,7 @@ bool ChunkPass::HoldScript(Map const& map)
     if (!task)
         return false;
 
-    ++task->pass._counts.serialQueued;
+    ++task->pass._counts[LightweightPerf::ChunkSerialQueued];
     return true;
 }
 
@@ -406,25 +341,25 @@ void ChunkPass::QueueWork(Map const& map, std::function<void()> work)
 void ChunkPass::AppendWork(std::function<void()> work)
 {
     _work.push_back(std::move(work));
-    ++_counts.serialQueued;
+    ++_counts[LightweightPerf::ChunkSerialQueued];
 }
 
 void ChunkPass::NoteGridLoaded(Map const& map)
 {
     if (RunningTask const* task = TaskOn(map))
-        ++task->pass._counts.phaseGridLoads;
+        ++task->pass._counts[LightweightPerf::ChunkPhaseGridLoaded];
 }
 
 void ChunkPass::NoteGridCreated(Map const& map)
 {
     if (RunningTask const* task = TaskOn(map))
-        ++task->pass._counts.phaseGridCreated;
+        ++task->pass._counts[LightweightPerf::ChunkPhaseGridCreated];
 }
 
 void ChunkPass::NoteModelDeferred(Map const& map)
 {
     if (RunningTask const* task = TaskOn(map))
-        ++task->pass._counts.modelDeferred;
+        ++task->pass._counts[LightweightPerf::ChunkModelDeferred];
 }
 
 // MC32: counted to the task running on this thread, whichever map's mesh it asks for (a task may reach another map)
@@ -433,7 +368,7 @@ dtNavMeshQuery const* ChunkPass::ThreadNavQuery(std::shared_ptr<dtNavMesh> const
     bool made = false;
     dtNavMeshQuery const* const query = OwnNavQuery(mesh, made);
     if (made && runningTask)
-        ++runningTask->pass._counts.navQueryMade;
+        ++runningTask->pass._counts[LightweightPerf::ChunkNavQueryMade];
 
     return query;
 }
@@ -443,7 +378,7 @@ dtNavMeshQuery const* ChunkPass::ThreadNavQuery(std::shared_ptr<dtNavMesh const>
     bool made = false;
     dtNavMeshQuery const* const query = OwnNavQuery(mesh, made);
     if (made && runningTask)
-        ++runningTask->pass._counts.navQueryMade;
+        ++runningTask->pass._counts[LightweightPerf::ChunkNavQueryMade];
 
     return query;
 }
@@ -451,14 +386,14 @@ dtNavMeshQuery const* ChunkPass::ThreadNavQuery(std::shared_ptr<dtNavMesh const>
 void ChunkPass::NoteSharedNavQuery()
 {
     if (runningTask)
-        ++runningTask->pass._counts.phaseSharedNavQuery;
+        ++runningTask->pass._counts[LightweightPerf::ChunkPhaseSharedNavQuery];
 }
 
 void ChunkPass::NoteCellWriteOutside(Map const& map)
 {
     if (RunningTask const* task = TaskOn(map))
     {
-        ++task->pass._counts.cellWriteOutside;
+        ++task->pass._counts[LightweightPerf::ChunkCellWriteOutside];
         outsideTotals[0].fetch_add(1, std::memory_order_relaxed);
     }
 }
@@ -467,7 +402,7 @@ void ChunkPass::NoteSearchOutside(Map const& map)
 {
     if (RunningTask const* task = TaskOn(map))
     {
-        ++task->pass._counts.searchOutside;
+        ++task->pass._counts[LightweightPerf::ChunkSearchOutside];
         outsideTotals[1].fetch_add(1, std::memory_order_relaxed);
     }
 }
@@ -489,7 +424,7 @@ void ChunkPass::NoteRelocation(WorldObject const& object, float x, float y)
     if (!MovesFarInTask(object, x, y))
         return;
 
-    ++TaskOn(*object.FindMap())->pass._counts.farRelocation;
+    ++TaskOn(*object.FindMap())->pass._counts[LightweightPerf::ChunkFarRelocation];
     outsideTotals[2].fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -499,7 +434,7 @@ void ChunkPass::NoteEventSerial(Map const& map)
     if (!task)
         return;
 
-    ++task->pass._counts.eventSerial;
+    ++task->pass._counts[LightweightPerf::ChunkEventSerial];
     eventSerialTotal.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -521,7 +456,7 @@ bool ChunkPass::PlayerOutOfTask(Map const& map, Player const& player)
 void ChunkPass::WritePlayerSerial(Map& map, ObjectGuid player, std::function<void(Player&)> write)
 {
     if (RunningTask const* const task = TaskOn(map))
-        ++task->pass._counts.farOfferSerial;
+        ++task->pass._counts[LightweightPerf::ChunkFarOfferSerial];
     farOfferTotals[0].fetch_add(1, std::memory_order_relaxed);
 
     map.RunSerial(
@@ -550,7 +485,7 @@ void ChunkPass::NoteFarWrite(Player const& player)
     if (!task || !PlayerOutOfTask(task->map, player))
         return;
 
-    ++task->pass._counts.farWrite;
+    ++task->pass._counts[LightweightPerf::ChunkFarWrite];
     farOfferTotals[1].fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -620,10 +555,10 @@ void LogFarFight(char const* what, char const* how, Unit const& unit, char const
         return;
 
     WorldObject const* const subject = ReachCounter::LookupSubject();
-    LOG_INFO("maps", "Map {} chunk far fight: {} ({}) {} yd apart, {} | {} | subject {} | {}", unit.GetMapId(), what,
-             how, static_cast<uint32>(unit.GetExactDist2d(&other)), FightEnd(unit, unitArea),
-             FightEnd(other, otherArea), subject ? subject->GetGUID().ToString() : std::string("none"),
-             task ? Acore::StringFormat("slot {} phase {}", task->slot, task->phase) : std::string("serial"));
+    LOG_ERROR("maps", "Map {} chunk far fight: {} ({}) {} yd apart, {} | {} | subject {} | {}", unit.GetMapId(), what,
+              how, static_cast<uint32>(unit.GetExactDist2d(&other)), FightEnd(unit, unitArea),
+              FightEnd(other, otherArea), subject ? subject->GetGUID().ToString() : std::string("none"),
+              task ? Acore::StringFormat("slot {} phase {}", task->slot, task->phase) : std::string("serial"));
 }
 }  // namespace
 
@@ -640,7 +575,7 @@ char const* ChunkPass::FightArea(RunningTask const* task, Unit const& unit)
 bool ChunkPass::FarFight(Unit const& unit, Unit const& other)
 {
     Map const* const map = unit.FindMap();
-    return map && map->GetChunksSwitch() && other.FindMap() == map && ReachCounter::Far(unit, other);
+    return other.FindMap() == map && ReachCounter::CountsMap(map) && ReachCounter::Far(unit, other);
 }
 
 void ChunkPass::NoteFarFightRefused(Unit const& unit, Unit const& other, char const* how)
@@ -648,9 +583,9 @@ void ChunkPass::NoteFarFightRefused(Unit const& unit, Unit const& other, char co
     Map const* const map = unit.FindMap();
     RunningTask const* const task = map ? TaskOn(*map) : nullptr;
     if (task)
-        ++task->pass._counts.farFight;
+        ++task->pass._counts[LightweightPerf::ChunkFarFight];
     else if (map && map->_chunkPass)
-        ++map->_chunkPass->_counts.farFight;
+        ++map->_chunkPass->_counts[LightweightPerf::ChunkFarFight];
 
     farFightTotals[0].fetch_add(1, std::memory_order_relaxed);
     LogFarFight("refused", how, unit, FightArea(task, unit), other, FightArea(task, other), task);
@@ -669,12 +604,12 @@ void ChunkPass::CutFarFightInTail(Unit const& unit, Unit const& other, char cons
     {
         Map::ListGuard const guard(*map);
         task->pass._cutsTail.push_back(unit.GetGUID());
-        ++task->pass._counts.farFight;
+        ++task->pass._counts[LightweightPerf::ChunkFarFight];
     }
     else
     {
         map->_cellChanges.push_back(unit.GetGUID());
-        ++map->_chunkPass->_counts.farFight;
+        ++map->_chunkPass->_counts[LightweightPerf::ChunkFarFight];
     }
 
     farFightTotals[0].fetch_add(1, std::memory_order_relaxed);
@@ -696,17 +631,11 @@ void ChunkPass::NoteFightWrite(Unit const& first, Unit const& second, char const
     if (firstIn && secondIn)
         return;
 
-    ++task->pass._counts.farFightWrite;
+    ++task->pass._counts[LightweightPerf::ChunkFarFightWrite];
     farFightTotals[1].fetch_add(1, std::memory_order_relaxed);
     LogFarFight("written in a task", how, first, FightArea(task, first), second, FightArea(task, second), task);
 }
 
-std::array<uint32, 2> ChunkPass::FarFightTotals()
-{
-    return {farFightTotals[0].load(std::memory_order_relaxed), farFightTotals[1].load(std::memory_order_relaxed)};
-}
-
-// MC29: declared where they are used alone (MapMgr.cpp, cs_debug.cpp), so ChunkPass.h stays as it is
 namespace ChunkCrossMap
 {
 // On the world thread once every map has updated (MapMgr::Update): the writes WritePlayerSerial handed over
@@ -733,70 +662,54 @@ std::array<uint32, 3> ChunkPass::OutsideTotals()
             outsideTotals[2].load(std::memory_order_relaxed)};
 }
 
-// MC19c: a far find while signing off in a task, kept with its stack (ReachCounter.cpp; the caller report writes them
-// to logs/reach-cleanup-far.tsv). Declared here alone: ReachCounter.h is included widely
-namespace ReachCounter
-{
-void KeepCleanupFar(Map const& map, WorldObject const& subject, WorldObject const& found);
-}
-
 namespace
 {
-enum class LookupFate : uint8
-{
-    Whole,
-    CleanupFar,
-    Cut
-};
-
-// LookupCut's decision without its counts; task is set when a task of the map runs on this thread
-LookupFate FateOf(Map const& map, WorldObject const* found, ChunkPass::RunningTask const*& task)
+// The task of the map that runs on this thread when found lies beyond its subject's reach, else null
+ChunkPass::RunningTask const* TaskBeyondReach(Map const& map, WorldObject const* found)
 {
     // Off a subject (the world thread, the map's own timers) a lookup is whole at one flag test
     WorldObject const* const subject = ReachCounter::LookupSubject();
     if (!subject || !found)
-        return LookupFate::Whole;
+        return nullptr;
 
-    task = ChunkPass::TaskOn(map);
+    ChunkPass::RunningTask const* const task = ChunkPass::TaskOn(map);
     if (!task || subject->FindMap() != &map)
-        return LookupFate::Whole;
+        return nullptr;
 
     // MC.35: a transport is never cut
     if (GameObject const* const gameObject = found->ToGameObject(); gameObject && gameObject->IsTransport())
-        return LookupFate::Whole;
+        return nullptr;
 
-    if (!ReachCounter::Far(*subject, *found))
-        return LookupFate::Whole;
-
-    return ReachCounter::lookupWhole ? LookupFate::CleanupFar : LookupFate::Cut;
+    return ReachCounter::Far(*subject, *found) ? task : nullptr;
 }
 }  // namespace
 
 bool ChunkPass::LookupCut(Map const& map, WorldObject const* found)
 {
-    RunningTask const* task = nullptr;
-    LookupFate const fate = FateOf(map, found, task);
-    if (fate == LookupFate::Whole)
+    RunningTask const* const task = TaskBeyondReach(map, found);
+    if (!task)
         return false;
 
-    if (fate == LookupFate::CleanupFar)
-    {
-        ++task->pass._counts.cleanupFar;
-        lookupTotals[1].fetch_add(1, std::memory_order_relaxed);
-        ReachCounter::KeepCleanupFar(map, *ReachCounter::LookupSubject(), *found);
-        return false;
-    }
-
-    ++task->pass._counts.lookupCut;
+    ++task->pass._counts[LightweightPerf::ChunkLookupCut];
     lookupTotals[0].fetch_add(1, std::memory_order_relaxed);
     return true;
+}
+
+void ChunkPass::NoteFarHolder(Map const& map, Unit const* holder)
+{
+    RunningTask const* const task = TaskBeyondReach(map, holder);
+    if (!task)
+        return;
+
+    ++task->pass._counts[LightweightPerf::ChunkCleanupFar];
+    lookupTotals[1].fetch_add(1, std::memory_order_relaxed);
+    ReachCounter::KeepCleanupFar(map, *ReachCounter::LookupSubject(), *holder);
 }
 
 // MC28: the checker files a far find's stack only when the lookup is not cut
 bool ReachCounter::LookupIsCut(Map const& map, WorldObject const* found)
 {
-    ChunkPass::RunningTask const* task = nullptr;
-    return FateOf(map, found, task) == LookupFate::Cut;
+    return TaskBeyondReach(map, found) != nullptr;
 }
 
 std::array<uint32, 2> ChunkPass::LookupTotals()
@@ -808,12 +721,7 @@ void ChunkPass::FreeDeferredModels(Map& map)
 {
     // RunPhases has joined every task: the list is the tail's alone, and no ray holds a model in it
     for (GameObjectModel* const model : map._modelsToFree)
-    {
-        if (_seed.kind == SeedKind::Model && model == _seed.oldModel)
-            _seed.modelFreed = true;
-
         delete model;
-    }
 
     map._modelsToFree.clear();
 }
@@ -821,7 +729,7 @@ void ChunkPass::FreeDeferredModels(Map& map)
 void ChunkPass::NoteScriptRun(Map const& map)
 {
     if (RunningTask const* task = TaskOn(map))
-        ++task->pass._counts.phaseScripts;
+        ++task->pass._counts[LightweightPerf::ChunkPhaseScriptRun];
 }
 
 void ChunkPass::NoteRawSpawnStore(Map const& map)
@@ -831,7 +739,7 @@ void ChunkPass::NoteRawSpawnStore(Map const& map)
     if (!task)
         return;
 
-    ++task->pass._counts.phaseRawSpawnStore;
+    ++task->pass._counts[LightweightPerf::ChunkPhaseRawSpawnStore];
 
     // The getter's caller (frame 0 is this function, 1 the getter), logged once per caller as an offset into the
     // executable, so the code location resolves from its symbols: a core reader is a fault, a module's is MC14's
@@ -862,19 +770,21 @@ void ChunkPass::NoteRawSpawnStore(Map const& map)
               map.GetId(), task->map.GetId(), task->phase, task->slot, caller ? caller - base : 0);
 }
 
-static_assert(ChunkPass::BotSharedRows == ReachCounter::BotSharedCount);
+// The members' rows lie in ReachCounter's order
+static_assert(LightweightPerf::ChunkBotSharedContext - LightweightPerf::ChunkBotSharedAiMap + 1 ==
+              ReachCounter::BotSharedCount);
 
 void ChunkPass::NoteBotShared(std::size_t member)
 {
     RunningTask const* const task = runningTask;
-    if (!task || member >= BotSharedRows)
+    if (!task || member >= ReachCounter::BotSharedCount)
         return;
 
-    ++task->pass._counts.botShared[member];
+    ++task->pass._counts[static_cast<LightweightPerf::MapRow>(LightweightPerf::ChunkBotSharedAiMap + member)];
     if (member == ReachCounter::BotSharedContext)
         return;
 
-    static std::array<std::atomic<bool>, BotSharedRows> logged{};
+    static std::array<std::atomic<bool>, ReachCounter::BotSharedCount> logged{};
     if (logged[member].exchange(true, std::memory_order_relaxed))
         return;
 
@@ -919,6 +829,27 @@ bool ChunkPass::DefersSpawn(Map const& map, int cellX, int cellY)
     return task && (task->pass._handOverAll || !Grid::InWidened(cellX, cellY, task->chunk, task->pass._offset));
 }
 
+bool ChunkPass::DefersShow(Map const& map, int cellX, int cellY)
+{
+    RunningTask const* const task = TaskOn(map);
+    return task && (task->pass._handOverAll ||
+                    !Grid::AtMostOutside(cellX, cellY, task->chunk, task->pass._offset, RefreshCells));
+}
+
+GameObject* ChunkPass::FindInTaskArea(Map& map, ObjectGuid const& guid)
+{
+    GameObject* const gameObject = map.StoreFind<GameObject>(guid);
+    RunningTask const* const task = TaskOn(map);
+    if (!gameObject || !task)
+        return gameObject;
+
+    // Only the position of another task's object is read. The object is freed in the tail at the earliest, and its task
+    // moves it only inside its own widened area, which shares no cell with this one: an old and a new coordinate read
+    // together still lie in that area, so the answer does not depend on when it is read
+    SearchCell const cell = CellOf(*gameObject);
+    return Grid::InWidened(cell.x, cell.y, task->chunk, task->pass._offset) ? gameObject : nullptr;
+}
+
 void ChunkPass::QueueSpawn(Map const& map, WorldObject const* object, std::function<void()> link)
 {
     RunningTask const* const task = TaskOn(map);
@@ -934,7 +865,7 @@ void ChunkPass::QueueSpawn(Map const& map, WorldObject const* object, std::funct
     Map::ListGuard const guard(map);
     std::size_t const index = pass._spawns.size();
     pass._spawns.push_back(object);
-    ++pass._counts.deferredSpawns;
+    ++pass._counts[LightweightPerf::ChunkDeferredSpawn];
     pass.AppendWork(
         [&pass, mapOf = &map, index, link = std::move(link)]()
         {
@@ -989,12 +920,7 @@ bool ChunkPass::QueuePoolStep(Map const& map, PoolKind kind, uint32 id, std::fun
         return true;
 
     pass._poolSteps.push_back(key);
-    pass.AppendWork(
-        [&pass, key, step = std::move(step)]()
-        {
-            step();
-            pass.NotePoolStepApplied(key);
-        });
+    pass.AppendWork(std::move(step));
     return true;
 }
 
@@ -1003,11 +929,8 @@ bool ChunkPass::HasPoolStep(PoolStep step) const
     return std::find(_poolSteps.begin(), _poolSteps.end(), step) != _poolSteps.end();
 }
 
-void ChunkPass::NotePoolStepApplied(PoolStep step)
-{
-    if (_seed.kind == SeedKind::Pool && _seed.pool == step)
-        _seed.applied = true;
-}
+// The writes' rows lie in SerialWrite's order
+static_assert(LightweightPerf::ChunkPhaseZoneWide == LightweightPerf::ChunkPhasePoolStep + 2);
 
 void ChunkPass::NoteSerialWrite(Map const& map, SerialWrite write)
 {
@@ -1016,746 +939,7 @@ void ChunkPass::NoteSerialWrite(Map const& map, SerialWrite write)
     std::size_t const index = static_cast<std::size_t>(write);
     ReachCounter::Shared(Members[index]);
     if (RunningTask const* task = TaskOn(map))
-        ++task->pass._counts.phaseWrites[index];
-}
-
-bool ChunkPass::ArmSeed(std::string const& kind, uint32 mapId, uint32 gridX, uint32 gridY)
-{
-    // "listlock" runs at once on this thread (MC12a): the list lock taken twice counts one nest, does not lock again
-    // and is free after; the nest is taken back from the map's count, so the pass rows stay those of play
-    if (kind == "listlock")
-    {
-        Map* const map = sMapMgr->FindBaseMap(mapId);
-        if (!map)
-            return false;
-
-        uint32 nested = 0;
-        {
-            uint32 const before = map->_listLockNested.load(std::memory_order_relaxed);
-            Map::ListGuard const outer(*map);
-            Map::ListGuard const inner(*map);
-            nested = map->_listLockNested.load(std::memory_order_relaxed) - before;
-        }
-
-        bool const free = map->_listLock.try_lock();
-        if (free)
-            map->_listLock.unlock();
-
-        if (nested)
-            map->_listLockNested.fetch_sub(1, std::memory_order_relaxed);
-
-        std::lock_guard<std::mutex> lock(seedMutex);
-        seedResult = Acore::StringFormat("listlock map {}: {} nest counted (expected 1), lock free after: {}", mapId,
-                                         nested, free ? "yes" : "no");
-        return true;
-    }
-
-    SeedKind seedKind = SeedKind::None;
-    if (kind == "gridload" && gridX < MAX_NUMBER_OF_GRIDS && gridY < MAX_NUMBER_OF_GRIDS)
-        seedKind = SeedKind::GridLoad;
-    else if (kind == "script")
-        seedKind = SeedKind::Script;
-    else if (kind == "pool")
-        seedKind = SeedKind::Pool;
-    else if (kind == "spawn")
-        seedKind = SeedKind::Spawn;
-    else if (kind == "bones")
-        seedKind = SeedKind::Bones;
-    else if (kind == "store")
-        seedKind = SeedKind::Store;
-    else if (kind == "model")
-        seedKind = SeedKind::Model;
-    else if (kind == "farlink")
-        seedKind = SeedKind::FarLink;
-    else if (kind == "farsearch")
-        seedKind = SeedKind::FarSearch;
-    else if (kind == "navquery")
-        seedKind = SeedKind::NavQuery;
-    else if (kind == "navshared")
-        seedKind = SeedKind::NavShared;
-    else if (kind == "lookup")
-        seedKind = SeedKind::Lookup;
-    else if (kind == "farsight")
-        seedKind = SeedKind::Farsight;
-    else
-        return false;
-
-    std::lock_guard<std::mutex> lock(seedMutex);
-    armedKind = static_cast<uint8>(seedKind);
-    armedMap = mapId;
-    armedGridX = static_cast<uint16>(gridX);
-    armedGridY = static_cast<uint16>(gridY);
-    seedResult = seedKind == SeedKind::GridLoad
-                     ? Acore::StringFormat("armed gridload map {} grid {},{}", mapId, gridX, gridY)
-                     : Acore::StringFormat("armed {} map {}", kind, mapId);
-    seedArmed.store(true, std::memory_order_release);
-    return true;
-}
-
-std::string ChunkPass::SeedResult()
-{
-    std::lock_guard<std::mutex> lock(seedMutex);
-    return seedResult;
-}
-
-void ChunkPass::TakeSeed(Map& map)
-{
-    // The lookup seed's tail has asked: the head asks and reports
-    if (_seed.kind == SeedKind::Lookup && _seed.tailProbed)
-        LookupSeedHead(map);
-
-    // A seed's state is written by the task that plants it: a pass with threads leaves it armed (MC15a)
-    if (_threads > 1 || !seedArmed.load(std::memory_order_acquire))
-        return;
-
-    uint32 const mapId = map.GetId();
-    std::lock_guard<std::mutex> lock(seedMutex);
-    if (!seedArmed.load(std::memory_order_relaxed) || armedMap != mapId)
-        return;
-
-    _seed = Seed();
-    _seed.kind = static_cast<SeedKind>(armedKind);
-    _seed.mapId = mapId;
-    _seed.gridX = armedGridX;
-    _seed.gridY = armedGridY;
-    seedArmed.store(false, std::memory_order_relaxed);
-    if (_seed.kind != SeedKind::NavQuery && _seed.kind != SeedKind::NavShared)
-        return;
-
-    // MC32: the head (no phase open), so the accessor gives the map's own query, and so does the path made here
-    _seed.mapQuery = map.GetMapCollisionData().GetMMapData().GetNavMeshQuery();
-    seedPath.reset();
-    if (_seed.kind != SeedKind::NavShared)
-        return;
-
-    for (auto itr = map.GetPlayers().begin(); itr != map.GetPlayers().end(); ++itr)
-        if (Player* player = itr->GetSource(); player && player->IsInWorld())
-        {
-            _seed.pathSource = player;
-            seedPath = std::make_unique<PathGenerator>(player);
-            break;
-        }
-}
-
-bool ChunkPass::HoldsSeedScript(Map const& map)
-{
-    ScriptInfo const* const script = &SeedScript();
-    Map::ListGuard const guard(map);
-    return std::any_of(map.m_scriptSchedule.begin(), map.m_scriptSchedule.end(),
-                       [script](auto const& entry) { return entry.second.script == script; });
-}
-
-void ChunkPass::PlantSeed(Map& map, Slice const& slice)
-{
-    // One taken on one thread and not yet planted waits too: its tasks would write it from several threads
-    if (_seed.kind == SeedKind::None || _threads > 1)
-        return;
-
-    if (_seed.phase >= 0)
-    {
-        ProbeStoreSeed(map);
-        return;
-    }
-
-    RunningTask const* const task = TaskOn(map);
-    if (!task)
-        return;
-
-    if (_seed.kind == SeedKind::GridLoad)
-    {
-        GridCoord const grid(_seed.gridX, _seed.gridY);
-        _seed.loadedBefore = map.IsGridLoaded(grid);
-        if (!_seed.loadedBefore)
-        {
-            map.EnsureGridLoaded(Cell(CellCoord(_seed.gridX * MAX_NUMBER_OF_CELLS, _seed.gridY * MAX_NUMBER_OF_CELLS)));
-            _seed.queued = !map.IsGridLoaded(grid);
-        }
-    }
-    else if (_seed.kind == SeedKind::Script)
-    {
-        auto const source = std::find_if(slice.players.begin(), slice.players.end(), [&map](Player* player)
-                                         { return player->IsInWorld() && player->FindMap() == &map; });
-        if (source == slice.players.end())
-            return;
-
-        map.ScriptCommandStart(SeedScript(), 0, *source, nullptr);
-        _seed.queued = HoldsSeedScript(map);
-    }
-    else if (_seed.kind == SeedKind::Pool)
-        _seed.queued = PlantPoolStep(map);
-    else if (_seed.kind == SeedKind::Bones)
-        _seed.queued = PlantBones(map, slice);
-    else if (_seed.kind == SeedKind::Model)
-    {
-        // A task whose slice holds no game object with a model, or after another task took the seed, plants nothing
-        if (!PlantModel(map, slice))
-            return;
-    }
-    else if (_seed.kind == SeedKind::FarLink)
-    {
-        if (!PlantFarLink(map, task->chunk, slice))
-            return;
-    }
-    else if (_seed.kind == SeedKind::FarSearch)
-    {
-        if (!PlantFarSearch(map, task->chunk, slice))
-            return;
-    }
-    else if (_seed.kind == SeedKind::NavQuery || _seed.kind == SeedKind::NavShared)
-    {
-        if (!PlantNavQuery(map, slice))
-            return;
-    }
-    else if (_seed.kind == SeedKind::Lookup)
-    {
-        if (!PlantLookup(map, task->chunk, slice))
-            return;
-
-        _seed.slot = task->slot;
-    }
-    else if (_seed.kind == SeedKind::Farsight)
-    {
-        if (!PlantFarsight(map, slice))
-            return;
-    }
-    else
-    {
-        _seed.queued = PlantSpawn(map, task->chunk, slice);
-        // store: the summoning task finds its creature by guid at once; the store itself holds it only at one slot
-        if (_seed.kind == SeedKind::Store && !_seed.spawn.IsEmpty())
-        {
-            _seed.slot = task->slot;
-            _seed.foundByTask = map.GetCreature(_seed.spawn) != nullptr;
-            _seed.inStoreBefore = map.GetObjectsStore().Find<Creature>(_seed.spawn) != nullptr;
-        }
-    }
-
-    _seed.phase = task->phase;
-    _seed.chunk = task->chunk;
-}
-
-// The first pool member in the world on the map, a game object (a herb, a vein) before a creature: its step is asked
-// inside the task, which queues it. True when it is queued
-bool ChunkPass::PlantPoolStep(Map& map)
-{
-    // The task reads the spawn-id stores under the list lock (MC12e) and asks for the step after releasing it
-    PoolStep member{};
-    uint32 poolId = 0;
-    {
-        Map::ListGuard const guard(map);
-        for (auto const& entry : map._gameobjectBySpawnIdStore)
-        {
-            if ((poolId = sPoolMgr->IsPartOfAPool<GameObject>(entry.first)))
-            {
-                member = {PoolKind::GameObject, entry.first};
-                break;
-            }
-        }
-
-        if (!poolId)
-        {
-            for (auto const& entry : map._creatureBySpawnIdStore)
-            {
-                if ((poolId = sPoolMgr->IsPartOfAPool<Creature>(entry.first)))
-                {
-                    member = {PoolKind::Creature, entry.first};
-                    break;
-                }
-            }
-        }
-    }
-
-    if (!poolId)
-        return false;
-
-    _seed.pool = member;
-    _seed.poolId = poolId;
-    if (member.kind == PoolKind::GameObject)
-        sPoolMgr->UpdatePool<GameObject>(map.GetPoolData(), poolId, member.id);
-    else
-        sPoolMgr->UpdatePool<Creature>(map.GetPoolData(), poolId, member.id);
-
-    return HasPoolStep(_seed.pool);
-}
-
-// The seed creature, summoned in the row of the task's first subject one cell beyond the widened area's far side (10
-// cells outside the chunk; at the map's edge its near side). True when its cell link is queued
-bool ChunkPass::PlantSpawn(Map& map, ChunkGrid::Chunk chunk, Slice const& slice)
-{
-    WorldObject const* const subject =
-        slice.players.empty() ? slice.objects.front() : static_cast<WorldObject const*>(slice.players.front());
-    ChunkGrid::Span x;
-    ChunkGrid::Span y;
-    WidenedArea(chunk, x, y);
-    _seed.cellX = x.hi + 1 < ChunkGrid::MapCells ? x.hi + 1 : x.lo - 1;
-    _seed.cellY = CellOf(*subject).y;
-    // The middle of the search cell (Acore::ComputeCellCoord inverted)
-    float const posX = (CENTER_GRID_CELL_ID - _seed.cellX - 0.5f) * SIZE_OF_GRID_CELL;
-    float const posY = (CENTER_GRID_CELL_ID - _seed.cellY - 0.5f) * SIZE_OF_GRID_CELL;
-    float posZ = map.GetHeight(subject->GetPhaseMask(), posX, posY, MAX_HEIGHT);
-    if (posZ <= INVALID_HEIGHT)
-        posZ = subject->GetPositionZ();
-
-    TempSummon* const summon = map.SummonCreature(SeedCreature, Position(posX, posY, posZ, 0.0f), nullptr, SeedSpawnMs);
-    if (!summon)
-        return false;
-
-    _seed.spawn = summon->GetGUID();
-    _seed.foundBefore = FoundBySearch(*summon);
-    return !summon->IsInGrid();
-}
-
-// MC21: a far-sight object put 2 yd beside the slice's first player, its caster, from inside the task; a later
-// head lists it (AddObject) in the serial slice
-bool ChunkPass::PlantFarsight(Map& map, Slice const& slice)
-{
-    auto const caster = std::find_if(slice.players.begin(), slice.players.end(), [&map](Player* player)
-                                     { return player->IsInWorld() && player->FindMap() == &map; });
-    if (caster == slice.players.end())
-        return false;
-
-    Position const at((*caster)->GetPositionX() + 2.0f, (*caster)->GetPositionY(), (*caster)->GetPositionZ());
-    DynamicObject* const dynObject = new DynamicObject();
-    if (!dynObject->CreateDynamicObject(map.GenerateLowGuid<HighGuid::DynamicObject>(), *caster, FarsightSeedSpell, at,
-                                        0.0f, DYNAMIC_OBJECT_FARSIGHT_FOCUS))
-    {
-        delete dynObject;
-        return false;
-    }
-
-    dynObject->SetDuration(FarsightSeedMs);
-    _seed.spawn = dynObject->GetGUID();
-    return true;
-}
-
-// MC21: "ok" once a tail finds the object in the serial slice (the serial loop updated it there just before), "gap"
-// when it is gone or not there after FarsightSeedWaits tails; empty while it waits. The object is removed with the
-// result
-std::string ChunkPass::FarsightSeedResult(Map& map)
-{
-    DynamicObject* const dynObject = map.GetDynamicObject(_seed.spawn);
-    bool const serial = dynObject && std::find(_serial.begin(), _serial.end(), dynObject) != _serial.end();
-    if (dynObject && !serial && ++_seed.farsightWaits < FarsightSeedWaits)
-        return {};
-
-    if (dynObject)
-        dynObject->Remove();
-
-    return Acore::StringFormat("farsight map {}: {}, planted in phase {} (task {},{}), {} after {} tail(s)",
-                               _seed.mapId, serial ? "ok" : "gap", _seed.phase, _seed.chunk.column, _seed.chunk.row,
-                               !dynObject ? "gone"
-                               : serial   ? "in the serial slice, updated there"
-                                          : "not in the serial slice",
-                               _seed.farsightWaits + 1);
-}
-
-// The lookup seed (MC16): the spawn seed's creature beyond the reach of the task's first subject and one summoned
-// beside it; the task asks for both by guid as that subject, then for the far one while a sign-off holds the lookups
-// whole. False when no task could plant it
-bool ChunkPass::PlantLookup(Map& map, ChunkGrid::Chunk chunk, Slice const& slice)
-{
-    if (slice.players.empty() && slice.objects.empty())
-        return false;
-
-    WorldObject* const subject =
-        slice.players.empty() ? slice.objects.front() : static_cast<WorldObject*>(slice.players.front());
-    PlantSpawn(map, chunk, slice);
-    TempSummon* const nearOne = map.SummonCreature(
-        SeedCreature, Position(subject->GetPositionX() + 2.0f, subject->GetPositionY(), subject->GetPositionZ(), 0.0f),
-        nullptr, SeedSpawnMs);
-    Creature* const farOne = _seed.spawn.IsEmpty() ? nullptr : map.GetCreature(_seed.spawn);
-    if (!nearOne || !farOne)
-    {
-        if (nearOne)
-            nearOne->DespawnOrUnsummon();
-        if (farOne)
-            farOne->DespawnOrUnsummon();
-        _seed.spawn.Clear();
-        return false;
-    }
-
-    _seed.nearSpawn = nearOne->GetGUID();
-    std::array<uint32, 2> const before = LookupTotals();
-    {
-        ReachCounter::Scope const reach(subject);
-        _seed.nearFound = map.GetCreature(_seed.nearSpawn) != nullptr;
-        _seed.farFound = map.GetCreature(_seed.spawn) != nullptr;
-        ReachCounter::LookupWhole const whole;
-        _seed.farWhole = map.GetCreature(_seed.spawn) != nullptr;
-    }
-
-    std::array<uint32, 2> const after = LookupTotals();
-    _seed.lookupCuts = after[0] - before[0];
-    _seed.cleanupFar = after[1] - before[1];
-    return true;
-}
-
-bool ChunkPass::LookupSeedFinds(Map& map) const
-{
-    Creature const* const nearOne = map.GetCreature(_seed.nearSpawn);
-    ReachCounter::Scope const reach(nearOne);
-    return map.GetCreature(_seed.spawn) != nullptr;
-}
-
-void ChunkPass::LookupSeedHead(Map& map)
-{
-    bool const headFound = LookupSeedFinds(map);
-    for (ObjectGuid const& guid : {_seed.spawn, _seed.nearSpawn})
-        if (Creature* const summon = map.GetCreature(guid))
-            summon->DespawnOrUnsummon();
-
-    std::string const result = Acore::StringFormat(
-        "lookup map {}: near {}, far {} in the task (lookup cuts +{}), far {} while signing off (cleanup far +{}); "
-        "far {} in the head, {} in the tail (phase {}, slot {} of {}, task {},{})",
-        _seed.mapId, _seed.nearFound ? "found" : "nothing", _seed.farFound ? "found" : "nothing", _seed.lookupCuts,
-        _seed.farWhole ? "found" : "nothing", _seed.cleanupFar, headFound ? "found" : "nothing",
-        _seed.tailFound ? "found" : "nothing", _seed.phase, _seed.slot, _slots, _seed.chunk.column, _seed.chunk.row);
-    LOG_INFO("maps", "Map {} chunk seed: {}", map.GetId(), result);
-    _seed = Seed();
-    std::lock_guard<std::mutex> lock(seedMutex);
-    seedResult = result;
-}
-
-// The farlink seed: the spawn seed's creature, linked at once into its cell 10 cells outside the widened area (the
-// first one outside: 12 would lie in the same-phase neighbour's area too, and a chunk order at one task thread runs
-// one task at a time, so the write races nothing); the checked write counts once. The tail's own link finds it
-// linked, and FarSeedResult unlinks it by despawning it. False when no task could plant it
-bool ChunkPass::PlantFarLink(Map& map, ChunkGrid::Chunk chunk, Slice const& slice)
-{
-    PlantSpawn(map, chunk, slice);
-    Creature* const summon = _seed.spawn.IsEmpty() ? nullptr : map.GetCreature(_seed.spawn);
-    if (!summon || summon->IsInGrid())
-        return false;
-
-    uint32 const before = _counts.cellWriteOutside;
-    LinkSeedFar(map, summon, _seed.cellX, _seed.cellY);
-    _seed.farCounted = _counts.cellWriteOutside - before;
-    return true;
-}
-
-namespace
-{
-// A grid search that looks at nothing: its cell area is the counted thing
-struct EmptyVisitor
-{
-    template <class T>
-    void Visit(GridRefMgr<T>&)
-    {
-    }
-
-    template <class T>
-    void Visit(std::vector<T>&)
-    {
-    }
-};
-}  // namespace
-
-// The farsearch seed: a grid search of a few yards, centred in the cell 10 cells outside the widened area (read only)
-bool ChunkPass::PlantFarSearch(Map& map, ChunkGrid::Chunk chunk, Slice const& slice)
-{
-    WorldObject const* const subject =
-        slice.players.empty() ? slice.objects.front() : static_cast<WorldObject const*>(slice.players.front());
-    ChunkGrid::Span x;
-    ChunkGrid::Span y;
-    WidenedArea(chunk, x, y);
-    _seed.cellX = x.hi + 1 < ChunkGrid::MapCells ? x.hi + 1 : x.lo - 1;
-    _seed.cellY = CellOf(*subject).y;
-    float const posX = (CENTER_GRID_CELL_ID - _seed.cellX - 0.5f) * SIZE_OF_GRID_CELL;
-    float const posY = (CENTER_GRID_CELL_ID - _seed.cellY - 0.5f) * SIZE_OF_GRID_CELL;
-    EmptyVisitor visitor;
-    uint32 const before = _counts.searchOutside;
-    Cell::VisitObjects(posX, posY, &map, visitor, 5.0f);
-    _seed.farCounted = _counts.searchOutside - before;
-    return true;
-}
-
-// The far seeds' line; the farlink creature is unlinked by its despawn now (the tail: no phase, no count)
-std::string ChunkPass::FarSeedResult(Map& map) const
-{
-    bool const link = _seed.kind == SeedKind::FarLink;
-    if (link)
-        if (Creature* const summon = _seed.spawn.IsEmpty() ? nullptr : map.GetCreature(_seed.spawn))
-            summon->DespawnOrUnsummon();
-
-    return Acore::StringFormat("{} map {}: {} counted outside the widened area in phase {} (task {},{}), counter +{}",
-                               link ? "farlink" : "farsearch", _seed.mapId, link ? "cell write" : "search", _seed.phase,
-                               _seed.chunk.column, _seed.chunk.row, _seed.farCounted);
-}
-
-// The navquery seeds, inside a task. navquery: two asks of the accessor give one pointer, the thread's own, not the
-// map's. navshared, in the task whose slice holds the path's source: under the seam every ask hands out the map's own
-// query and is counted, so the calculation of the path made in the head counts only if it asks again (a kept query
-// counts none); then one ask counts exactly 1. The seam's map query in a task is safe only at one task thread (test
-// only). False while no task of the pass holds the source
-bool ChunkPass::PlantNavQuery(Map& map, Slice const& slice)
-{
-    MMapData& mmap = map.GetMapCollisionData().GetMMapData();
-    if (_seed.kind == SeedKind::NavQuery)
-    {
-        uint32 const made = _counts.navQueryMade;
-        dtNavMeshQuery const* const first = mmap.GetNavMeshQuery();
-        dtNavMeshQuery const* const second = mmap.GetNavMeshQuery();
-        _seed.sameQuery = first && first == second;
-        _seed.threadQuery = first && first != _seed.mapQuery;
-        _seed.navMade = _counts.navQueryMade - made;
-        _seed.threadMeshes = threadNavQueries.size();
-        return true;
-    }
-
-    auto const source =
-        std::find_if(slice.players.begin(), slice.players.end(), [this, &map](Player* player)
-                     { return player == _seed.pathSource && player->IsInWorld() && player->FindMap() == &map; });
-    if (!seedPath || source == slice.players.end())
-        return false;
-
-    navSharedSeam = true;
-    uint32 const before = _counts.phaseSharedNavQuery;
-    seedPath->CalculatePath((*source)->GetPositionX() + 5.0f, (*source)->GetPositionY() + 5.0f,
-                            (*source)->GetPositionZ(), false);
-    uint32 const afterPath = _counts.phaseSharedNavQuery;
-    (void)mmap.GetNavMeshQuery();
-    navSharedSeam = false;
-    _seed.pathRan = true;
-    _seed.sharedByPath = afterPath - before;
-    _seed.sharedByAsk = _counts.phaseSharedNavQuery - afterPath;
-    return true;
-}
-
-std::string ChunkPass::NavQuerySeedResult() const
-{
-    if (_seed.kind == SeedKind::NavQuery)
-        return Acore::StringFormat(
-            "navquery map {}: same pointer {}, {} the map's own, made +{}, the thread holds queries on {} meshes "
-            "(phase {}, task {},{})",
-            _seed.mapId, _seed.sameQuery ? "2/2" : "no", _seed.threadQuery ? "differs from" : "IS", _seed.navMade,
-            _seed.threadMeshes, _seed.phase, _seed.chunk.column, _seed.chunk.row);
-
-    return Acore::StringFormat(
-        "navshared map {}: the path made in the head {} in phase {} (task {},{}): shared +{} (a kept query: +0), "
-        "one ask: shared +{}",
-        _seed.mapId, _seed.pathRan ? "calculated" : "not calculated", _seed.phase, _seed.chunk.column, _seed.chunk.row,
-        _seed.sharedByPath, _seed.sharedByAsk);
-}
-
-// The bones seed's corpse: of a made-up owner, at the task's first subject, registered in the map's corpse lists but
-// not in a cell, then turned into bones inside the task. True when the conversion is queued (the corpse is still
-// registered right after the call)
-bool ChunkPass::PlantBones(Map& map, Slice const& slice)
-{
-    static constexpr ObjectGuid::LowType SeedCorpseOwner = 0xFFFFFFF0;
-    WorldObject const* const subject =
-        slice.players.empty() ? slice.objects.front() : static_cast<WorldObject const*>(slice.players.front());
-    _seed.corpseOwner = ObjectGuid::Create<HighGuid::Player>(SeedCorpseOwner);
-    if (map.GetCorpseByPlayer(_seed.corpseOwner))
-        return false;
-
-    Corpse* const corpse = new Corpse(CORPSE_RESURRECTABLE_PVE);
-    corpse->Create(SeedCorpseOwner);
-    corpse->SetGuidValue(CORPSE_FIELD_OWNER, _seed.corpseOwner);
-    corpse->Relocate(subject->GetPositionX(), subject->GetPositionY(), subject->GetPositionZ(), 0.0f);
-    corpse->SetPhaseMask(subject->GetPhaseMask(), false);
-    corpse->SetCellCoord(Acore::ComputeCellCoord(corpse->GetPositionX(), corpse->GetPositionY()));
-    map.AddCorpse(corpse);
-    map.ConvertCorpseToBones(_seed.corpseOwner);
-    return map.GetCorpseByPlayer(_seed.corpseOwner) != nullptr;
-}
-
-// The first game object of the task's slice with a collision model (transports are in the serial slice) has its
-// model replaced, as a display change does; the old one waits for the tail (queued). False when the slice has none
-// or another task took the seed
-bool ChunkPass::PlantModel(Map& map, Slice const& slice)
-{
-    auto const withModel = [](WorldObject* object)
-    {
-        GameObject const* const gameObject = object->ToGameObject();
-        return gameObject && gameObject->IsInWorld() && gameObject->m_model && !gameObject->IsTransport();
-    };
-    auto const found = std::find_if(slice.objects.begin(), slice.objects.end(), withModel);
-    if (found == slice.objects.end())
-        return false;
-
-    {
-        Map::ListGuard const guard(map);
-        if (_seed.modelTaken)
-            return false;
-
-        _seed.modelTaken = true;
-    }
-
-    GameObject* const gameObject = (*found)->ToGameObject();
-    _seed.modelEntry = gameObject->GetEntry();
-    _seed.oldModel = gameObject->m_model;
-    // The display change's path (UpdateModel is protected): the same display id leaves the field as it is
-    gameObject->SetDisplayId(gameObject->GetDisplayId());
-    Map::ListGuard const guard(map);
-    _seed.queued =
-        std::find(map._modelsToFree.begin(), map._modelsToFree.end(), _seed.oldModel) != map._modelsToFree.end();
-    return true;
-}
-
-// Whether the tail's start freed the old model of the seed's game object
-std::string ChunkPass::ModelSeedResult() const
-{
-    if (_seed.phase < 0)
-        return Acore::StringFormat("model map {}: no game object with a model on the map", _seed.mapId);
-
-    char const* const old = _seed.modelFreed ? "freed in the tail"
-                            : _seed.queued   ? "queued but left in the list"
-                                             : "not queued (released at once)";
-    return Acore::StringFormat("model map {}: game object {} replaced in phase {}, old model {} (task {},{})",
-                               _seed.mapId, _seed.modelEntry, _seed.phase, old, _seed.chunk.column, _seed.chunk.row);
-}
-
-// Whether the tail turned the seed's corpse into bones; the bones (or a corpse left over) are removed then
-std::string ChunkPass::BonesSeedResult(Map& map) const
-{
-    Corpse* const leftover = map.GetCorpseByPlayer(_seed.corpseOwner);
-    std::vector<Corpse*> bonesList;
-    {
-        Map::ListGuard const guard(map);
-        bonesList.assign(map._corpseBones.begin(), map._corpseBones.end());
-    }
-
-    ObjectGuid const owner = _seed.corpseOwner;
-    auto const bones = std::find_if(bonesList.begin(), bonesList.end(),
-                                    [owner](Corpse const* corpse) { return corpse->GetOwnerGUID() == owner; });
-    bool const made = bones != bonesList.end();
-    for (Corpse* const corpse : {made ? *bones : nullptr, leftover})
-    {
-        if (!corpse)
-            continue;
-
-        map.RemoveCorpse(corpse);
-        delete corpse;
-    }
-
-    return Acore::StringFormat("bones map {}: {} in phase {}, {} in the tail (task {},{}; bones {})", _seed.mapId,
-                               _seed.queued ? "queued" : "not queued", _seed.phase,
-                               leftover ? "not applied" : "applied", _seed.chunk.column, _seed.chunk.row,
-                               made ? "made and removed" : "not made");
-}
-
-// The store seed's probe: the first later task of the seed's phase that runs in another slot looks the creature up
-void ChunkPass::ProbeStoreSeed(Map& map)
-{
-    if (_seed.kind != SeedKind::Store || _seed.nextProbed || _seed.spawn.IsEmpty())
-        return;
-
-    RunningTask const* const task = TaskOn(map);
-    if (!task || task->phase != _seed.phase || task->slot == _seed.slot)
-        return;
-
-    _seed.nextProbed = true;
-    _seed.foundByNext = map.GetCreature(_seed.spawn) != nullptr;
-}
-
-// Whether the store holds the store seed's creature after the barriers and the tail's start; then it is unsummoned
-std::string ChunkPass::StoreSeedResult(Map& map) const
-{
-    if (_seed.spawn.IsEmpty())
-        return Acore::StringFormat("store map {}: the summon failed in phase {}", _seed.mapId, _seed.phase);
-
-    bool const inStoreAfter = map.GetObjectsStore().Find<Creature>(_seed.spawn) != nullptr;
-    if (Creature* const summon = map.GetCreature(_seed.spawn))
-        summon->DespawnOrUnsummon();
-
-    char const* const next = !_seed.nextProbed   ? "no task of another slot in the phase"
-                             : _seed.foundByNext ? "found by the next slot"
-                                                 : "not found by the next slot";
-    return Acore::StringFormat(
-        "store map {}: {} by its task, {} the store before the barrier, {} after, {} (phase {}, "
-        "slot {} of {}, task {},{})",
-        _seed.mapId, _seed.foundByTask ? "found" : "not found", _seed.inStoreBefore ? "in" : "not in",
-        inStoreAfter ? "in it" : "not in it", next, _seed.phase, _seed.slot, _slots, _seed.chunk.column,
-        _seed.chunk.row);
-}
-
-// Whether the creature is in its cell and found by a grid search after the tail; then it is unsummoned
-std::string ChunkPass::SpawnSeedResult(Map& map) const
-{
-    if (_seed.spawn.IsEmpty())
-        return Acore::StringFormat("spawn map {}: the summon failed in phase {}", _seed.mapId, _seed.phase);
-
-    Creature* const summon = map.GetCreature(_seed.spawn);
-    bool const inCell = summon && summon->IsInGrid();
-    bool const foundAfter = summon && FoundBySearch(*summon);
-    if (summon)
-        summon->DespawnOrUnsummon();
-
-    return Acore::StringFormat(
-        "spawn map {} cell {},{}: {} before the tail, {} after (queued in phase {}, task {},{}; grid search before: "
-        "{}, after: {})",
-        _seed.mapId, _seed.cellX, _seed.cellY, _seed.queued ? "not in its cell" : "in its cell",
-        inCell ? "in its cell" : "not in its cell", _seed.phase, _seed.chunk.column, _seed.chunk.row,
-        _seed.foundBefore ? "found" : "not found", foundAfter ? "found" : "not found");
-}
-
-void ChunkPass::ReportSeed(Map& map)
-{
-    // A model seed no task could plant reports so after its pass; the other kinds wait for a task that performs them
-    if (_seed.kind == SeedKind::None || (_seed.phase < 0 && _seed.kind != SeedKind::Model))
-        return;
-
-    // The lookup seed asks in the tail once and reports from the next head (LookupSeedHead)
-    if (_seed.kind == SeedKind::Lookup)
-    {
-        if (!_seed.tailProbed)
-        {
-            _seed.tailProbed = true;
-            _seed.tailFound = LookupSeedFinds(map);
-        }
-        return;
-    }
-
-    bool const gridLoad = _seed.kind == SeedKind::GridLoad;
-    std::string const what =
-        gridLoad ? Acore::StringFormat("gridload map {} grid {},{}", _seed.mapId, _seed.gridX, _seed.gridY)
-                 : Acore::StringFormat("script map {}", _seed.mapId);
-    std::string result;
-    if (_seed.kind == SeedKind::Spawn)
-        result = SpawnSeedResult(map);
-    else if (_seed.kind == SeedKind::Store)
-        result = StoreSeedResult(map);
-    else if (_seed.kind == SeedKind::Bones)
-        result = BonesSeedResult(map);
-    else if (_seed.kind == SeedKind::Model)
-        result = ModelSeedResult();
-    else if (_seed.kind == SeedKind::FarLink || _seed.kind == SeedKind::FarSearch)
-        result = FarSeedResult(map);
-    else if (_seed.kind == SeedKind::Farsight)
-    {
-        // The planting pass's head ran before the object was listed: a later tail reports
-        result = FarsightSeedResult(map);
-        if (result.empty())
-            return;
-    }
-    else if (_seed.kind == SeedKind::NavQuery || _seed.kind == SeedKind::NavShared)
-    {
-        result = NavQuerySeedResult();
-        seedPath.reset();
-    }
-    else if (_seed.kind == SeedKind::Pool && !_seed.pool.id)
-        result = Acore::StringFormat("pool map {}: no pool member in the world in phase {}", _seed.mapId, _seed.phase);
-    else if (_seed.kind == SeedKind::Pool)
-        result = Acore::StringFormat("pool map {} {} {} (pool {}): {} in phase {}, {} in the tail (task {},{})",
-                                     _seed.mapId, _seed.pool.kind == PoolKind::GameObject ? "gameobject" : "creature",
-                                     _seed.pool.id, _seed.poolId, _seed.queued ? "queued" : "not queued", _seed.phase,
-                                     _seed.applied ? "applied" : "not applied", _seed.chunk.column, _seed.chunk.row);
-    else if (_seed.loadedBefore)
-        result = Acore::StringFormat("{}: the grid was loaded already in phase {}, nothing queued", what, _seed.phase);
-    else
-    {
-        bool const applied = gridLoad ? map.IsGridLoaded(GridCoord(_seed.gridX, _seed.gridY)) : !HoldsSeedScript(map);
-        result = Acore::StringFormat("{}: {} in phase {}, {} in the tail (task {},{}{})", what,
-                                     _seed.queued ? "queued" : "not queued", _seed.phase,
-                                     applied ? "applied" : "not applied", _seed.chunk.column, _seed.chunk.row,
-                                     gridLoad ? (applied ? "; grid loaded" : "; grid not loaded") : "");
-    }
-
-    LOG_INFO("maps", "Map {} chunk seed: {}", map.GetId(), result);
-    _seed = Seed();
-    std::lock_guard<std::mutex> lock(seedMutex);
-    seedResult = result;
+        ++task->pass._counts[static_cast<LightweightPerf::MapRow>(LightweightPerf::ChunkPhasePoolStep + index)];
 }
 
 void ChunkPass::AddPlayerCell(WorldObject const& player)
@@ -1798,30 +982,24 @@ void ChunkPass::BalanceCollision(Map& map)
 {
     uint32 const before = BIHRebuildCount;
     map.Balance();
-    _counts.collisionBalance = BIHRebuildCount - before;
+    _counts[LightweightPerf::ChunkCollisionBalance] += BIHRebuildCount - before;
 }
 
-void ChunkPass::BeginAssign(uint32 chunks, bool timed, bool recheck)
+void ChunkPass::BeginAssign(uint8 threads, bool timed, bool recheck)
 {
     _counts = Counts();
     std::fill(_current.begin(), _current.end(), TaskTime());
     _handOverAll = handOverAll.load(std::memory_order_relaxed);
-    // MC15a: the threads one phase may use; each runs its tasks in a slot of its own, so a pass has at least one
-    // slot per thread. The slots are a test switch, read once per pass on four maps (MC12c): a config read is no
-    // cost here
-    _threads = static_cast<uint8>(ChunkClaim::Threads(chunks, Map::MaxChunkSlots));
-    uint32 const seam = slotsSeam.load(std::memory_order_relaxed);
-    uint32 const slots = seam ? seam : sConfigMgr->GetOption<uint32>("MapUpdate.ChunkSlots", 1, false);
-    _slots = static_cast<uint8>(std::clamp<uint32>(std::max<uint32>(slots, _threads), 1, Map::MaxChunkSlots));
+    _threads = threads;
     // MC15b: a burst of the task log begins on a recheck pass while the log is on and runs TaskLogBurst passes; the
-    // log switched off or another latched Chunks (a reload) ends it
+    // log switched off or another number of threads (a reload) ends it
     bool const logOn = taskLog.load(std::memory_order_relaxed);
-    if (!logOn || _burstChunks != chunks)
+    if (!logOn || _burstThreads != threads)
         _burstLeft = 0;
     if (logOn && recheck && !_burstLeft)
     {
         _burstLeft = TaskLogBurst;
-        _burstChunks = chunks;
+        _burstThreads = threads;
     }
 
     _timed = timed;
@@ -1921,13 +1099,13 @@ void ChunkPass::RunStoredPhases(Map& map)
         std::size_t const tickets = ChunkClaim::Tickets(tasks, _threads);
         for (std::size_t slot = 1; slot <= tickets; ++slot)
             if (ScheduleChunkHelp(map, sequence, static_cast<uint8>(slot)))
-                ++_counts.tickets;
+                ++_counts[LightweightPerf::ChunkTickets];
 
-        // This thread claims until none is left: with threads in slot 0, on one thread the slots in turn (MC12c).
-        // Then it waits for the tasks other threads claimed; it never waits for a ticket to start
+        // This thread claims in slot 0 until none is left. Then it waits for the tasks other threads claimed; it never
+        // waits for a ticket to start
         std::size_t position = 0;
         while (_running.claims.Claim(sequence, position))
-            RunTask(map, position, threaded ? 0 : static_cast<uint8>(position % _slots), false);
+            RunTask(map, position, 0, false);
 
         // MC15b: this thread's wait from its last own task to the barrier's release, with threads only; the wake of
         // the first ticket that claimed (Wait orders its write before this read)
@@ -1939,7 +1117,7 @@ void ChunkPass::RunStoredPhases(Map& map)
             _counts.barrierWait.Add(NsOf(std::chrono::steady_clock::now() - ownEnd));
         if (_running.woken.load(std::memory_order_relaxed))
             _counts.helperWake.Add(_running.wakeNs);
-        if (_slots > 1)
+        if (threaded)
             SlotBarrier(map);
 
         _counts.phaseChunks[phase] = static_cast<uint32>(tasks);
@@ -1960,7 +1138,7 @@ void ChunkPass::RunTask(Map& map, std::size_t position, uint8 slot, bool helper)
     _counts.tasks += static_cast<uint32>(slice.players.size() + slice.objects.size());
     _slotsRan.fetch_or(1u << slot, std::memory_order_relaxed);
     if (helper)
-        ++_counts.helperTasks;
+        ++_counts[LightweightPerf::ChunkHelperTasks];
 
     uint32 const rebuildsBefore = BIHRebuildCount;
     // MC15b: the task log's thread CPU time, read only while the pass logs
@@ -1991,7 +1169,7 @@ void ChunkPass::RunTask(Map& map, std::size_t position, uint8 slot, bool helper)
     }
     // The coordinator counts its own over the phases (CountRebuilds)
     if (helper)
-        _counts.phaseRebuilds += BIHRebuildCount - rebuildsBefore;
+        _counts[LightweightPerf::ChunkPhaseCollisionRebuild] += BIHRebuildCount - rebuildsBefore;
 
     slice.players.clear();
     slice.objects.clear();
@@ -2011,7 +1189,7 @@ void ChunkPass::Help(Map& map, uint64 sequence, uint8 slot)
 
     // MC15b, before the claimed task's Finish (past it the coordinator may leave): the ticket claimed, and the first
     // ticket of the phase to claim gives the phase's wake
-    ++pass._counts.ticketsClaimed;
+    ++pass._counts[LightweightPerf::ChunkTicketsClaimed];
     if (pass._running.clocked && !pass._running.woken.exchange(true, std::memory_order_relaxed))
         pass._running.wakeNs = NsOf(std::chrono::steady_clock::now() - pass._running.published);
 
@@ -2036,7 +1214,7 @@ bool ChunkPass::DefersModelMove(Map const& map)
     if (!task || task->pass._threads < 2)
         return false;
 
-    ++task->pass._counts.modelMoveQueued;
+    ++task->pass._counts[LightweightPerf::ChunkModelMoveQueued];
     return true;
 }
 
@@ -2142,7 +1320,7 @@ void ChunkPass::DrainCuts(Map& map)
         {
             Map::ListGuard const guard(map);
             _cutsTail.push_back(guid);
-            ++_counts.cutTail;
+            ++_counts[LightweightPerf::ChunkCutTail];
         }
     }
 
@@ -2259,14 +1437,14 @@ void ChunkPass::RefreshVisibility(Map& map, ChunkGrid::Chunk chunk, bool sample)
 
 void ChunkPass::SlotBarrier(Map& map)
 {
-    for (uint8 slot = 1; slot < _slots; ++slot)
+    for (uint8 slot = 1; slot < _threads; ++slot)
     {
         auto& lists = (*map._chunkSlotLists)[slot - 1];
         if (!lists.creaturesToMove.empty() || !lists.gameObjectsToMove.empty() || !lists.dynamicObjectsToMove.empty() ||
             !lists.objectsForDelayedVisibility.empty())
         {
             // An entry queued after its task's drain: the tail handles it, after what the tasks handed over
-            ++_counts.slotsLeft;
+            ++_counts[LightweightPerf::ChunkSlotLeft];
             {
                 Map::ListGuard const guard(map);
                 _creaturesTail.insert(_creaturesTail.end(), lists.creaturesToMove.begin(), lists.creaturesToMove.end());
@@ -2295,7 +1473,6 @@ void ChunkPass::SlotBarrier(Map& map)
         }
 
         MergeSlotSections(_slotSections[slot - 1]);
-        ReachCounter::MergeSlot(slot);
     }
 
     // MC17b (MC17a review NOTE 1): slot 0's notes made after its task's drain too, so they are cut in the tail and
@@ -2315,9 +1492,9 @@ void ChunkPass::SlotBarrier(Map& map)
 
 void ChunkPass::HandBack(Map& map)
 {
-    _counts.relinkTail =
+    _counts[LightweightPerf::ChunkRelinkTail] +=
         static_cast<uint32>(_creaturesTail.size() + _gameObjectsTail.size() + _dynamicObjectsTail.size());
-    _counts.visibilityTail = static_cast<uint32>(_visibilityTail.size());
+    _counts[LightweightPerf::ChunkVisibilityTail] += static_cast<uint32>(_visibilityTail.size());
     // Ahead of what the tail queued itself, in the order the entries were added
     map._creaturesToMove.insert(map._creaturesToMove.begin(), _creaturesTail.begin(), _creaturesTail.end());
     map._gameObjectsToMove.insert(map._gameObjectsToMove.begin(), _gameObjectsTail.begin(), _gameObjectsTail.end());
@@ -2337,13 +1514,13 @@ void ChunkPass::EndPass(Map const& map)
     _serial.clear();
     ++_passes;
     // MC15a: a ticket that comes after this pass counts in the next one
-    _counts.ticketsLate = _ticketsLate.exchange(0, std::memory_order_relaxed);
+    _counts[LightweightPerf::ChunkTicketsLate] += _ticketsLate.exchange(0, std::memory_order_relaxed);
     _lastSlotsRan = _slotsRan.exchange(0, std::memory_order_relaxed);
 
     uint32 const tasks = _counts.tasks;
-    bool const mismatch = tasks + _counts.serial + _counts.real != _counts.world;
-    if (mismatch)
+    if (tasks + _counts.serial + _counts.real != _counts.world)
     {
+        ++_counts[LightweightPerf::ChunkMismatch];
         ++_mismatches;
         // Logged at the map's 1st, 2nd, 4th, 8th ... mismatch
         if (!(_mismatches & (_mismatches - 1)))
@@ -2358,84 +1535,37 @@ void ChunkPass::EndPass(Map const& map)
         LOG_ERROR("maps", "Map {} chunk pass: {} grid loads and {} calls still queued after the tail", mapId,
                   _gridLoads.size(), _work.size());
 
-    // A call on every chunked pass in each row, so "0" is told apart from "no chunked pass"
-    static_assert(LightweightPerf::ChunkModelMoveQueued == LightweightPerf::ChunkMismatch + 36);
-    std::array<LightweightPerf::Row, 37> rows{};
-    rows[0].Add(mismatch ? 1 : 0);
-    rows[1].Add(_counts.playersLeft);
-    rows[2].Add(_counts.relinkTail);
-    rows[3].Add(_counts.visibilityTail);
-    rows[4].Add(_counts.serialQueued);
-    rows[5].Add(_counts.phaseGridLoads);
-    rows[6].Add(_counts.phaseScripts);
-    rows[7].Add(_counts.phaseWrites[static_cast<std::size_t>(SerialWrite::PoolStep)]);
-    rows[8].Add(_counts.phaseWrites[static_cast<std::size_t>(SerialWrite::SpawnGroup)]);
-    rows[9].Add(_counts.phaseWrites[static_cast<std::size_t>(SerialWrite::ZoneWide)]);
-    rows[10].Add(_counts.deferredSpawns);
-    rows[11].Add(_counts.collisionBalance);
-    rows[12].Add(_counts.phaseRebuilds);
-    rows[13].Add(_counts.serialRebuilds);
-    // The nests since the last chunked pass, on any thread (MC12a); the slots left at a barrier (MC12c); the store
-    // entries the slots' tables gave (MC12d); the grids created in a task (MC12f); the raw spawn-id store reads in a
-    // task (MC12e); the models freed in the tail (MC12g); the reach counter's two checks (MC12h); the Detour queries
-    // made for a task's thread and the map's own handed out in a task (MC32); the far relocations in a task (MC19);
-    // the lookups by id a task's subject made of a far object, cut and found while signing off (MC16)
-    rows[14].Add(map._listLockNested.exchange(0, std::memory_order_relaxed));
-    rows[15].Add(_counts.slotsLeft);
-    rows[16].Add(_counts.storeSlot);
-    constexpr std::size_t gridCreated = LightweightPerf::ChunkPhaseGridCreated - LightweightPerf::ChunkMismatch;
-    constexpr std::size_t rawSpawnStore = LightweightPerf::ChunkPhaseRawSpawnStore - LightweightPerf::ChunkMismatch;
-    constexpr std::size_t modelDeferred = LightweightPerf::ChunkModelDeferred - LightweightPerf::ChunkMismatch;
-    constexpr std::size_t cellWrite = LightweightPerf::ChunkCellWriteOutside - LightweightPerf::ChunkMismatch;
-    constexpr std::size_t searchOutside = LightweightPerf::ChunkSearchOutside - LightweightPerf::ChunkMismatch;
-    constexpr std::size_t farRelocation = LightweightPerf::ChunkFarRelocation - LightweightPerf::ChunkMismatch;
-    constexpr std::size_t lookupCut = LightweightPerf::ChunkLookupCut - LightweightPerf::ChunkMismatch;
-    constexpr std::size_t sharedNavQuery = LightweightPerf::ChunkPhaseSharedNavQuery - LightweightPerf::ChunkMismatch;
-    constexpr std::size_t navQueryMade = LightweightPerf::ChunkNavQueryMade - LightweightPerf::ChunkMismatch;
-    // MC14: the bot module's structures written in a task, one row each from ChunkBotSharedAiMap on
-    constexpr std::size_t botShared = LightweightPerf::ChunkBotSharedAiMap - LightweightPerf::ChunkMismatch;
-    // MC15a: the tasks helpers ran, the tickets pushed, the late ones taken above, the model moves left to the tail
-    constexpr std::size_t helperTasks = LightweightPerf::ChunkHelperTasks - LightweightPerf::ChunkMismatch;
-    rows[gridCreated].Add(_counts.phaseGridCreated);
-    rows[rawSpawnStore].Add(_counts.phaseRawSpawnStore);
-    rows[modelDeferred].Add(_counts.modelDeferred);
-    rows[cellWrite].Add(_counts.cellWriteOutside);
-    rows[searchOutside].Add(_counts.searchOutside);
-    rows[farRelocation].Add(_counts.farRelocation);
-    rows[lookupCut].Add(_counts.lookupCut);
-    rows[lookupCut + 1].Add(_counts.cleanupFar);
-    rows[sharedNavQuery].Add(_counts.phaseSharedNavQuery);
-    rows[navQueryMade].Add(_counts.navQueryMade);
-    for (std::size_t member = 0; member < BotSharedRows; ++member)
-        rows[botShared + member].Add(_counts.botShared[member]);
+    // The nests since the last chunked pass, on any thread (MC12a)
+    _counts[LightweightPerf::ChunkListLockNested] += map._listLockNested.exchange(0, std::memory_order_relaxed);
 
-    rows[helperTasks].Add(_counts.helperTasks);
-    rows[helperTasks + 1].Add(_counts.tickets);
-    rows[helperTasks + 2].Add(_counts.ticketsLate);
-    rows[helperTasks + 3].Add(_counts.modelMoveQueued);
-    LightweightPerf::MergeMapRows(mapId, LightweightPerf::ChunkMismatch, rows.data(), rows.size());
+    // A call on every chunked pass in each count row, so "0" is told apart from "no chunked pass". A Time row is filled
+    // from its own source: chunk_helper_cpu by the helpers' MapScope, the waits here
+    std::array<LightweightPerf::Row, LightweightPerf::ChunkRowCount> rows{};
+    for (std::size_t row = 0; row < LightweightPerf::ChunkRowCount; ++row)
+        if (LightweightPerf::ChunkExpects[row] != LightweightPerf::CounterExpect::Time)
+            rows[row].Add(_counts.rows[row]);
 
-    // MC15b: the tickets that claimed a task (a call per chunked pass), then the waits: calls = waits, total and
-    // maximum in ns. A wait row without a wait is left out of a take: at one thread none has one
-    static_assert(LightweightPerf::ChunkPassMutexWait == LightweightPerf::ChunkTicketsClaimed + 4);
-    std::array<LightweightPerf::Row, 5> waits{};
-    waits[0].Add(_counts.ticketsClaimed);
-    auto const fill = [](LightweightPerf::Row& row, uint64 calls, uint64 total, uint64 maximum)
+    // MC15b, the waits: calls = waits, total and maximum in ns. A wait row without a wait is left out of a take: at one
+    // thread none has one
+    auto const fill = [&rows](LightweightPerf::MapRow id, uint64 calls, uint64 total, uint64 maximum)
     {
+        LightweightPerf::Row& row = rows[id - LightweightPerf::ChunkMismatch];
         row.calls = calls;
         row.total = total;
         row.maximum = maximum;
     };
-    fill(waits[1], _counts.barrierWait.calls, _counts.barrierWait.total, _counts.barrierWait.maximum);
-    fill(waits[2], _counts.helperWake.calls, _counts.helperWake.total, _counts.helperWake.maximum);
+    fill(LightweightPerf::ChunkBarrierWait, _counts.barrierWait.calls, _counts.barrierWait.total,
+         _counts.barrierWait.maximum);
+    fill(LightweightPerf::ChunkHelperWake, _counts.helperWake.calls, _counts.helperWake.total,
+         _counts.helperWake.maximum);
     uint64 calls = 0;
     uint64 total = 0;
     uint64 maximum = 0;
     _listLockWaits.Drain(calls, total, maximum);
-    fill(waits[3], calls, total, maximum);
+    fill(LightweightPerf::ChunkListLockWait, calls, total, maximum);
     _running.claims.DrainWaits(calls, total, maximum);
-    fill(waits[4], calls, total, maximum);
-    LightweightPerf::MergeMapRows(mapId, LightweightPerf::ChunkTicketsClaimed, waits.data(), waits.size());
+    fill(LightweightPerf::ChunkPassMutexWait, calls, total, maximum);
+    LightweightPerf::MergeMapRows(mapId, LightweightPerf::ChunkMismatch, rows.data(), rows.size());
 
     // MC17a: the far links the drains cut, per named link family, and the units cut in the tail
     std::array<LightweightPerf::Row, CutFamilies> cuts{};
@@ -2443,27 +1573,6 @@ void ChunkPass::EndPass(Map const& map)
         if (ReachCounter::LinkFamilyName(family))
             cuts[family].Add(_counts.cut[family]);
     LightweightPerf::MergeMapRows(mapId, LightweightPerf::CutRows, cuts.data(), cuts.size());
-    LightweightPerf::Row cutTail;
-    cutTail.Add(_counts.cutTail);
-    LightweightPerf::MergeMapRows(mapId, LightweightPerf::ChunkCutTail, &cutTail, 1);
-    // MC23: the game events the tasks queued for the serial step
-    LightweightPerf::Row eventSerial;
-    eventSerial.Add(_counts.eventSerial);
-    LightweightPerf::MergeMapRows(mapId, LightweightPerf::ChunkEventSerial, &eventSerial, 1);
-    // MC20: the writes to a player out of a task, queued for the serial step and made in the task
-    LightweightPerf::Row farOfferSerial;
-    farOfferSerial.Add(_counts.farOfferSerial);
-    LightweightPerf::MergeMapRows(mapId, LightweightPerf::ChunkFarOfferSerial, &farOfferSerial, 1);
-    LightweightPerf::Row farWrite;
-    farWrite.Add(_counts.farWrite);
-    LightweightPerf::MergeMapRows(mapId, LightweightPerf::ChunkFarWrite, &farWrite, 1);
-    // MCL6: the fights across the reach refused or cut in the serial step, and the fight writes a task made outside
-    // its widened area (expected 0)
-    std::array<LightweightPerf::Row, 2> farFights{};
-    farFights[0].Add(_counts.farFight);
-    farFights[1].Add(_counts.farFightWrite);
-    LightweightPerf::MergeMapRows(mapId, LightweightPerf::ChunkFarFight, farFights.data(), farFights.size());
-
     // MC15b: a burst's pass logs its tasks
     if (_burstLeft)
     {
@@ -2478,14 +1587,6 @@ void ChunkPass::EndPass(Map const& map)
         _taskNs.store(0, std::memory_order_relaxed);
 
     _current.swap(_previous);
-}
-
-void ChunkPass::VoidTimes()
-{
-    std::fill(_previous.begin(), _previous.end(), TaskTime());
-    _nsPerSubject = 0;
-    // A burst's passes follow each other: one cut by passes in list order ends
-    _burstLeft = 0;
 }
 
 void ChunkPass::CloseTail()
@@ -2504,7 +1605,7 @@ void ChunkPass::WriteTaskLog(uint32 mapId) const
         if (!time.subjects)
             continue;
 
-        text += Acore::StringFormat("{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n", mapId, _passes, _burstChunks,
+        text += Acore::StringFormat("{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n", mapId, _passes, _burstThreads,
                                     _offset.x, _offset.y, time.phase, index % Grid::MaxChunksPerAxis,
                                     index / Grid::MaxChunksPerAxis, time.slot, time.subjects, time.players,
                                     time.startUs, time.us, time.cpuUs);
@@ -2543,12 +1644,14 @@ std::string ChunkPass::Status() const
             ran += Acore::StringFormat("{}{}", ran.empty() ? "" : ",", slot);
 
     return Acore::StringFormat(
-        " offset {},{} chosen {} changed {} score {} | passes {} slots {} | threads {} ran in slots {} tickets {} late "
-        "{} helper tasks {}{} | chunks per phase {}/{}/{}/{} | slices {} serial {} real {} world {} | mismatches {} | "
+        " offset {},{} chosen {} changed {} score {} | passes {} | threads {} ran in slots {} tickets {} late "
+        "{} helper tasks {} | chunks per phase {}/{}/{}/{} | slices {} serial {} real {} world {} | mismatches {} | "
         "longest task {} | far fights {} written in a task {}",
-        _offset.x, _offset.y, _offsetChoices, _offsetChanges, _offsetScore, _passes, _slots, _threads,
-        ran.empty() ? "none" : ran, _counts.tickets, _counts.ticketsLate, static_cast<uint32>(_counts.helperTasks),
-        _threads > 1 ? " (seeds wait for one thread)" : "", _counts.phaseChunks[0], _counts.phaseChunks[1],
+        _offset.x, _offset.y, _offsetChoices, _offsetChanges, _offsetScore, _passes, _threads,
+        ran.empty() ? "none" : ran, static_cast<uint32>(_counts[LightweightPerf::ChunkTickets]),
+        static_cast<uint32>(_counts[LightweightPerf::ChunkTicketsLate]),
+        static_cast<uint32>(_counts[LightweightPerf::ChunkHelperTasks]),
+        _counts.phaseChunks[0], _counts.phaseChunks[1],
         _counts.phaseChunks[2], _counts.phaseChunks[3], static_cast<uint32>(_counts.tasks), _counts.serial,
         _counts.real, _counts.world, _mismatches, task, farFightTotals[0].load(std::memory_order_relaxed),
         farFightTotals[1].load(std::memory_order_relaxed));
@@ -2590,13 +1693,6 @@ void ChunkPass::TaskLines(uint32 mapId, std::vector<std::string>& lines) const
 ChunkPass const* ChunkPass::Of(Map const& map) { return map._chunkPass.get(); }
 
 void ChunkPass::SetHandOverAll(bool all) { handOverAll.store(all, std::memory_order_relaxed); }
-
-void ChunkPass::SetSlots(uint32 slots)
-{
-    slotsSeam.store(std::min<uint32>(slots, Map::MaxChunkSlots), std::memory_order_relaxed);
-}
-
-uint32 ChunkPass::SlotsSeam() { return slotsSeam.load(std::memory_order_relaxed); }
 
 void ChunkPass::SetTaskLog(bool on) { taskLog.store(on, std::memory_order_relaxed); }
 
@@ -2666,10 +1762,22 @@ void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
 
     ChunkPass& pass = *_chunkPass;
 
-    // Off, or on a map other than the four continents, the reach scopes below cost a flag test
+    // MapUpdate.Chunks, read once a pass: the threads one of its phases may use (0 is one)
+    uint8 const threads =
+        static_cast<uint8>(ChunkClaim::Threads(sWorld->getIntConfig(CONFIG_MAP_UPDATE_CHUNKS), MaxChunkSlots));
+    bool const threaded = threads > 1;
+
+    // With the reach counter off the reach scopes below cost a flag test
     ReachCounter::TaskScope reachTask(this);
+    // The pass that rechecks the update list is the perf sample (RecheckHead): known here, before the timer moves, so
+    // the sessions' time also lands in their players' search cells. Not with chunk threads (MC15a): a cell's time is
+    // taken on one thread, and the task times of several do not add up to the pass
+    if (!threaded && ReachCounter::Enabled() && LightweightPerf::MapTimed() &&
+        _updatableObjectListRecheckTimer.GetCurrent() + static_cast<time_t>(t_diff) >=
+            _updatableObjectListRecheckTimer.GetInterval())
+        ReachCounter::SampleCells();
     uint32 const players = m_mapRefMgr.getSize();
-    bool const timed = ChunkPass::OpenPass(*this, t_diff, players);
+    bool const timed = ChunkPass::OpenPass(players);
     MapSectionClock clock(timed);
     // chunk_assign and chunk_phases span laps (a lap is exclusive), so they take their own clock reads
     using WallClock = std::chrono::steady_clock;
@@ -2705,7 +1813,9 @@ void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
     ChunkPass::Recheck const head = ChunkPass::RecheckHead(*this, t_diff, clock);
     bool const recheck = head.recheck;
     bool const sample = head.sample;
-    ReachCounter::LinkTally* const census = head.census;
+    // The census of stored links rides the sample (or the console switch); off, the flag test is all it costs. The
+    // tally is this thread's: with chunk threads each task takes the one of the thread that runs it (MC29)
+    ReachCounter::LinkTally* const census = ReachCounter::CensusDue(sample) ? ReachCounter::TaskTally() : nullptr;
 
     // H5: the update of players with a real client
     for (m_mapRefIter = m_mapRefMgr.begin(); m_mapRefIter != m_mapRefMgr.end(); ++m_mapRefIter)
@@ -2745,13 +1855,11 @@ void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
         clock.Lap(MAP_SECTION_MARK_CELLS);
     }
 
-    // H7: every subject in the world to its slice; the slots' lists are made by the first pass with more than one slot
-    pass.BeginAssign(_chunksSwitch, timed, recheck);
-    bool const threaded = pass.Threads() > 1;
-    if (pass.Slots() > 1 && !_chunkSlotLists)
+    // H7: every subject in the world to its slice; the slots' lists are made by the first pass with threads
+    pass.BeginAssign(threads, timed, recheck);
+    if (threaded && !_chunkSlotLists)
         _chunkSlotLists = std::make_unique<std::array<ChunkSlotLists, MaxChunkSlots>>();
 
-    pass.TakeSeed(*this);
     for (MapRefMgr::iterator itr = m_mapRefMgr.begin(); itr != m_mapRefMgr.end(); ++itr)
     {
         Player* player = itr->GetSource();
@@ -2790,9 +1898,8 @@ void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
         MapSectionClock own(threaded && timed);
         MapSectionClock& lap = threaded ? own : clock;
         ReachCounter::PhaseScope const phaseScope;
-        // The census tally of the thread that runs the task (MC29); on the coordinator it is head.census itself
+        // The census tally of the thread that runs the task (MC29); on the coordinator it is census itself
         ReachCounter::LinkTally* const taskCensus = census && threaded ? ReachCounter::TaskTally() : census;
-        pass.PlantSeed(*this, slice);
         for (Player* player : slice.players)
         {
             if (!onMap(player))
@@ -2860,7 +1967,6 @@ void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
 
     // L3, L4 (the scripts the tasks held run here)
     ChunkPass::SendAndScripts(*this, clock);
-    pass.ReportSeed(*this);
 
     // L5: what the tail moved and queued, with what the tasks handed over
     pass.HandBack(*this);
@@ -2895,7 +2001,7 @@ void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
 
 std::string Map::GetChunkStatus() const
 {
-    std::string status = Acore::StringFormat("map {} switch {}", GetId(), _chunksSwitch);
+    std::string status = Acore::StringFormat("map {}", GetId());
     if (_chunkPass)
         status += _chunkPass->Status();
 

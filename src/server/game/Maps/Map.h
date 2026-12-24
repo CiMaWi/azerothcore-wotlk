@@ -36,7 +36,7 @@
 #include "ObjectGuid.h"
 #include "PathGenerator.h"
 #include "Position.h"
-#include "ReachCounter.h"
+#include "ReachLimit.h"
 #include "SharedDefines.h"
 #include "SpawnData.h"
 #include "Timer.h"
@@ -215,8 +215,6 @@ public:
 
     virtual void Update(const uint32, const uint32, bool thread = true);
 
-    // MapUpdate.Chunks as this map's last pass read it; 0 on every map but the four continents (map-chunks MC.12)
-    [[nodiscard]] uint32 GetChunksSwitch() const { return _chunksSwitch; }
     // This map's line of ".debug chunks status"
     [[nodiscard]] std::string GetChunkStatus() const;
     // The running chunk task's widened area in search cells; no task running: false
@@ -277,10 +275,12 @@ public:
     void GetFullTerrainStatusForPosition(uint32 phaseMask, float x, float y, float z, float collisionHeight, PositionFullTerrainStatus& data, Optional<uint8> reqLiquidType = {});
     LiquidData const GetLiquidData(uint32 phaseMask, float x, float y, float z, float collisionHeight, Optional<uint8> ReqLiquidType);
 
-    [[nodiscard]] bool GetAreaInfo(uint32 phaseMask, float x, float y, float z, uint32& mogpflags, int32& adtId, int32& rootId, int32& groupId) const;
-    [[nodiscard]] uint32 GetAreaId(uint32 phaseMask, float x, float y, float z) const;
-    [[nodiscard]] uint32 GetZoneId(uint32 phaseMask, float x, float y, float z) const;
-    void GetZoneAndAreaId(uint32 phaseMask, uint32& zoneid, uint32& areaid, float x, float y, float z) const;
+    // withObjects false: from the terrain and the static models alone, as MapMgr's lookups by map id need it. Their
+    // caller can be another map's thread, and the spawned objects' tree is this map's own threads' to read
+    [[nodiscard]] bool GetAreaInfo(uint32 phaseMask, float x, float y, float z, uint32& mogpflags, int32& adtId, int32& rootId, int32& groupId, bool withObjects = true) const;
+    [[nodiscard]] uint32 GetAreaId(uint32 phaseMask, float x, float y, float z, bool withObjects = true) const;
+    [[nodiscard]] uint32 GetZoneId(uint32 phaseMask, float x, float y, float z, bool withObjects = true) const;
+    void GetZoneAndAreaId(uint32 phaseMask, uint32& zoneid, uint32& areaid, float x, float y, float z, bool withObjects = true) const;
 
     [[nodiscard]] float GetWaterLevel(float x, float y) const;
     [[nodiscard]] bool IsInWater(uint32 phaseMask, float x, float y, float z, float collisionHeight) const;
@@ -387,6 +387,10 @@ public:
     Transport* GetTransport(ObjectGuid const& guid);
     DynamicObject* GetDynamicObject(ObjectGuid const& guid);
     Pet* GetPet(ObjectGuid const& guid);
+    // The unit on the map that holds a pointer to the caller (its owner, charmer, an aura's caster, ..), near or far,
+    // also inside a chunk task: only to end that link, so no pointer to a departing object stays behind (map-chunks-2
+    // MD10). A far one found in a task is counted (count_chunk_cleanup_far, expected 0)
+    Unit* FindHolder(ObjectGuid const& guid);
 
     MapStoredObjectTypesContainer& GetObjectsStore() { return _objectsStore; }
 
@@ -744,7 +748,7 @@ private:
     void DeleteFromWorld(T*);
 
     void UpdateNonPlayerObjects(uint32 const diff);
-    // Today's pass in list order: MapUpdate.Chunks 0, and every map but the four continents
+    // The pass in list order: every map but the four continents
     void UpdateWhole(uint32 const t_diff, uint32 const s_diff);
     // A continent's pass in chunk order (ChunkPass.cpp)
     void UpdateChunked(uint32 const t_diff, uint32 const s_diff);
@@ -828,7 +832,6 @@ private:
     std::unordered_set<Unit*> i_objectsForDelayedVisibility;
     // A continent's chunk order, made at its first chunked pass (destroyed in ~Map, where the type is complete)
     std::unique_ptr<ChunkPass> _chunkPass;
-    uint32 _chunksSwitch = 0;
 
     TimeTrackerSmall _redirectKickTimer;
     TimeTrackerSmall _lastAnnounceRedirectKickTimer;

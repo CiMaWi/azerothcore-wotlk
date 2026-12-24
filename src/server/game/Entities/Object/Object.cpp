@@ -20,6 +20,7 @@
 #include "BattlefieldMgr.h"
 #include "CellImpl.h"
 #include "Chat.h"
+#include "ChunkPass.h"
 #include "Creature.h"
 #include "DBCStores.h"
 #include "DynamicVisibility.h"
@@ -2391,6 +2392,9 @@ TempSummon* Map::SummonCreature(uint32 entry, Position const& pos, SummonPropert
     bool summonerHasTransport = summoner && summoner->GetTransport();
     bool summonerIsVehicle = summoner && summoner->IsUnit() && summoner->ToUnit()->IsVehicle();
     bool checkTransport = summon->GetOwnerGUID().IsPlayer() || (summonerHasTransport && !summonerIsVehicle);
+    CellCoord const cell = Acore::ComputeCellCoord(summon->GetPositionX(), summon->GetPositionY());
+    bool const shownInTail =
+        ChunkPass::DefersShow(*this, static_cast<int>(cell.x_coord), static_cast<int>(cell.y_coord));
     if (!AddToMap(summon->ToCreature(), checkTransport))
     {
         // Release the seat again, so the vehicle keeps no passenger that never made it.
@@ -2405,8 +2409,23 @@ TempSummon* Map::SummonCreature(uint32 entry, Position const& pos, SummonPropert
 
     // call MoveInLineOfSight for nearby players and creatures; players are visited
     // first (grid typelist order) so aggressive summons prefer them over pets/totems
-    Acore::AIRelocationNotifier notifier(*summon, true);
-    Cell::VisitObjects(summon, notifier, GetVisibilityRange());
+    auto noticed = [this](Creature& creature)
+    {
+        Acore::AIRelocationNotifier notifier(creature, true);
+        Cell::VisitObjects(&creature, notifier, GetVisibilityRange());
+    };
+
+    // A summon outside the running task's chunk is shown in the pass's serial tail (AddToMap); those around it, who
+    // may belong to other tasks, notice it right after that
+    if (!shownInTail && summon->IsInGrid())
+        noticed(*summon);
+    else
+        RunSerial(
+            [this, noticed, guid = summon->GetGUID()]()
+            {
+                if (Creature* creature = GetCreature(guid))
+                    noticed(*creature);
+            });
 
     return summon;
 }

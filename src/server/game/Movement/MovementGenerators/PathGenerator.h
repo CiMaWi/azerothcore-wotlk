@@ -28,6 +28,7 @@
 #include "StraightStep.h"
 #include <G3D/Vector3.h>
 #include <chrono>
+#include <functional>
 #include <vector>
 
 class Map;
@@ -155,6 +156,16 @@ class PathGenerator
         // a single NavTerrain or an OR'd combination (NavTerrain values
         // implicitly convert through uint16).
         void SetExcludeFlags(uint16 flags) { _filter.setExcludeFlags(flags); }
+        // Ground the way goes round where another way leads (pathing-instances PI4): isWall is asked with a polygon's
+        // centre (the mean of its vertices, in the world's coordinates at the mesh's height) and says whether that
+        // polygon is a wall. Where that leaves no way, also because the start or the end lies in a wall, the search is
+        // asked once more without any wall, and for a bot then once more with the magma its floor leaves out; the way
+        // found so is an ordinary answer and CornerSearch::ignoredWalls is set (Acore::CornerPath::Walls). It holds
+        // for CalculatePath and CalculateRegionPath on the world's mesh, not for the ray, a vessel's deck or the
+        // questions about pieces (SamePiece), and until it is set again; an empty function takes it away. It is called
+        // on the caller's thread many times per search, so it must be cheap and safe there. Unset, nothing of this
+        // runs.
+        void SetWalls(std::function<bool(float x, float y, float z)> isWall) { _walls = std::move(isWall); }
         // The Detour query this generator's world searches use instead of its map's own, which serves the map's thread
         // alone (Detour gives a query no thread promise): a caller that searches the same mesh on threads of its own
         // gives each thread its own query on that mesh (mod-playerbots' route check pairs threads=N, pathing PA.44).
@@ -257,7 +268,8 @@ class PathGenerator
         // - water deeper than the bound: for a unit that is no bot, an end in liquid without a place stands on the
         //   liquid polygon of its floor under it. The way then leads along the bed to under the point, and from the
         //   water the line above goes on (before: the partial way to that polygon).
-        // One search per CalculatePath, on the caller's thread, with no lock: the mesh and its tables never change.
+        // One search per CalculatePath (with SetWalls up to three), on the caller's thread, with no lock: the mesh and
+        // its tables never change.
         struct CornerSearch
         {
             WorldObject const* source = nullptr;  // the unit asked for (valid during the hook's call)
@@ -275,6 +287,7 @@ class PathGenerator
             Acore::CornerPath::Caller caller = Acore::CornerPath::Caller::Other;  // SetCaller's
             bool refused = false;  // over the bound's range: no search ran (status 0), the answer is no way (PA158)
             bool answer = false;   // refused: the caller ends its chase on it (SetRefusalIsAnswer)
+            bool ignoredWalls = false;  // SetWalls left no way: this one may cross the walls (nodes: of all asks)
         };
         // A unit of the corner search: its world paths are corner searches. And whether the last CalculatePath's
         // answer is the world's: a vessel's deck answers by its own search, and a caller treats that answer as it
@@ -459,6 +472,7 @@ class PathGenerator
         float _ruleBound = 0.0f;     // the search bound's cost for this CalculatePath (SearchBound.h); 0: none
 
         dtQueryFilterExt _filter;  // use single filter for all movements, update it when needed
+        std::function<bool(float x, float y, float z)> _walls;  // SetWalls'; empty: none
 
         void SetStartPosition(G3D::Vector3 const& point) { _startPosition = point; }
         void SetEndPosition(G3D::Vector3 const& point) { _actualEndPosition = point; _endPosition = point; }
