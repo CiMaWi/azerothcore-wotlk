@@ -48,8 +48,9 @@ namespace
 {
 // A continent with nobody on it updates at most this often (milliseconds), with the time gathered since its last
 // update. An almost empty server ticks a hundred times a second and would walk the creature lists of every empty
-// continent each time; a server full of bots updates its maps no more often than this anyway
-constexpr uint32 EMPTY_MAP_UPDATE_MS = 100;
+// continent each time, and each update moves every patrol there (Northrend: 16 ms). What crosses from it to another
+// map, a ship, is late by this much at most
+constexpr uint32 EMPTY_MAP_UPDATE_MS = 500;
 }
 
 MapMgr::MapMgr()
