@@ -1438,7 +1438,8 @@ Visibility.ObjectQuestMarkers = 1
 #        Description: Minimum time (milliseconds) between two updates of the maps. Every map
 #                     updates once per world tick, sessions and players included, as soon as
 #                     this time has passed since the last map update: a loaded server updates
-#                     every map on every world tick.
+#                     every map on every world tick. A continent with nobody on it updates at
+#                     most every 500 milliseconds.
 #        Default:     10 - (0.01 second)
 
 MapUpdateInterval = 10
