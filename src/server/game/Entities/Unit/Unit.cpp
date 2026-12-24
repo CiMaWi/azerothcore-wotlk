@@ -15663,8 +15663,14 @@ void Unit::ChangeSeat(int8 seatId, bool next)
         return;
 
     m_vehicle->RemovePassenger(this);
+
+    // A script that hears of the freed seat may have ended the ride
+    if (!m_vehicle)
+        return;
+
+    // The vehicle goes away or the seat cannot be taken (its vehicle has another charmer): the passenger gets off
     if (!m_vehicle->AddPassenger(this, seatId))
-        ABORT();
+        ExitVehicle();
 }
 
 void Unit::ExitVehicle(Position const* /*exitPosition*/, bool voluntary)
