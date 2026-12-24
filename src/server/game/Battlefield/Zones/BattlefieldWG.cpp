@@ -34,6 +34,7 @@
 #include "Vehicle.h"
 #include "WorldSession.h"
 #include "WorldSessionMgr.h"
+#include <utility>
 #include "WorldStateDefines.h"
 #include "WorldStatePackets.h"
 
@@ -257,11 +258,36 @@ bool BattlefieldWG::SetupBattlefield()
 
 bool BattlefieldWG::Update(uint32 diff)
 {
+    // Before the timer is looked at: a relic taken in the last second wins the battle
+    WorkOffEvents();
     return Battlefield::Update(diff);
+}
+
+void BattlefieldWG::WorkOffEvents()
+{
+    std::vector<BuildingEvent> events;
+    events.swap(BuildingEvents);
+    bool const relicTaken = std::exchange(RelicTaken, false);
+    if (!IsWarTime())
+        return;
+
+    for (BuildingEvent const& event : events)
+    {
+        if (event.Falls)
+            event.Building->Destroyed();
+        else
+            event.Building->Damaged();
+    }
+
+    if (relicTaken)
+        EndBattle(false);
 }
 
 void BattlefieldWG::OnBattleStart()
 {
+    BuildingEvents.clear();
+    RelicTaken = false;
+
     // Spawn titan relic
     GameObject* go = SpawnGameObject(GO_WINTERGRASP_TITAN_S_RELIC, 5440.37890625f, 2840.493408203125f, 430.2816162109375, 4.45059061050415039f); // VerifiedBuild 51943
     if (go)
@@ -1166,6 +1192,8 @@ void BattlefieldWG::UpdatedDestroyedTowerCount(TeamId team, GameObject* go)
     }
 }
 
+// Only notes what happened. Its effects reach every fighter and the whole zone, and in a chunk of the map neither may be
+// written nor the far half be found, so BattlefieldWG::Update does the rest within a second
 void BattlefieldWG::ProcessEvent(WorldObject* obj, uint32 eventId)
 {
     if (!obj || !IsWarTime())
@@ -1181,7 +1209,7 @@ void BattlefieldWG::ProcessEvent(WorldObject* obj, uint32 eventId)
     {
         if (CanInteractWithRelic())
         {
-            EndBattle(false);
+            RelicTaken = true;
         }
         else if (GameObject* relic = GetRelic())
         {
@@ -1197,10 +1225,10 @@ void BattlefieldWG::ProcessEvent(WorldObject* obj, uint32 eventId)
             if (go->GetEntry() == build->GetEntry())
             {
                 if (build->GetGOInfo()->building.damagedEvent == eventId)
-                    building->Damaged();
+                    BuildingEvents.push_back({ building, false });
 
                 if (build->GetGOInfo()->building.destroyedEvent == eventId)
-                    building->Destroyed();
+                    BuildingEvents.push_back({ building, true });
 
                 break;
             }
