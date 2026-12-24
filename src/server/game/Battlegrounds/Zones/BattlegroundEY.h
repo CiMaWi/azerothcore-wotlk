@@ -400,7 +400,6 @@ private:
     void UpdatePointsState();
 
     /* Scorekeeping */
-    void AddPoints(TeamId teamId, uint32 points);
     void CheckVictory();
 
 public:
@@ -428,6 +427,10 @@ public:
         ASSERT(node < EY_POINTS_MAX);
         return _capturePointInfo[node];
     }
+
+    // For a match started from a set state: a neutral point becomes a team's
+    void OccupyPoint(uint32 point, TeamId teamId);
+    void AddPoints(TeamId teamId, uint32 points);
 
 private:
     CapturePointInfo _capturePointInfo[EY_POINTS_MAX];

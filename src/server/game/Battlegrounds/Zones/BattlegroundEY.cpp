@@ -193,6 +193,13 @@ void BattlegroundEY::UpdatePointsState()
     }
 }
 
+void BattlegroundEY::OccupyPoint(uint32 point, TeamId teamId)
+{
+    ASSERT(point < EY_POINTS_MAX && teamId != TEAM_NEUTRAL && _capturePointInfo[point].IsUncontrolled());
+    _capturePointInfo[point]._barStatus = teamId == TEAM_ALLIANCE ? BG_EY_PROGRESS_BAR_ALI_CONTROLLED : BG_EY_PROGRESS_BAR_HORDE_CONTROLLED;
+    EventTeamCapturedPoint(nullptr, teamId, point);
+}
+
 void BattlegroundEY::EndBattleground(TeamId winnerTeamId)
 {
     RewardHonorToTeam(GetBonusHonorFromKill(1), winnerTeamId);

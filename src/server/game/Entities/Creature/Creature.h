@@ -372,6 +372,7 @@ public:
     [[nodiscard]] bool IsDamageEnoughForLootingAndReward() const;
     void LowerPlayerDamageReq(uint32 unDamage, bool damagedByPlayer = true, uint8 attackerLevel = 0);
     void ResetPlayerDamageReq();
+    [[nodiscard]] bool IsDamagedByPlayer() const { return _damagedByPlayer; }
     [[nodiscard]] uint32 GetPlayerDamageReq() const;
     [[nodiscard]] uint8 GetHighestPlayerAttackerLevel() const { return _highestPlayerAttackerLevel; }
 

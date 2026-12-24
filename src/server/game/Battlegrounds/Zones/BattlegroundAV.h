@@ -1801,6 +1801,13 @@ public:
         ASSERT(node < BG_AV_NODES_MAX);
         return m_Nodes[node];
     }
+    // GetTeamScore does not know them
+    [[nodiscard]] int32 GetReinforcements(TeamId teamId) const { return m_Team_Scores[teamId]; }
+
+    // For a match started from a set state
+    void SetReinforcements(TeamId teamId, int16 count) { UpdateScore(teamId, count - m_Team_Scores[teamId]); }
+    void SetCaptureTime(uint32 node, Milliseconds left);
+
     [[nodiscard]] bool IsCaptainAlive(uint8 index) const { return index < PVP_TEAMS_COUNT && m_CaptainAlive[index]; }
     [[nodiscard]] TeamId GetMineOwner(uint8 index) const { return index < PVP_TEAMS_COUNT ? m_Mine_Owner[index] : TEAM_NEUTRAL; }
 

@@ -670,6 +670,19 @@ void BattlegroundIC::EventPlayerClickedOnFlag(Player* player, GameObject* gameOb
     }
 }
 
+void BattlegroundIC::SetReinforcements(TeamId teamId, uint16 count)
+{
+    factionReinforcements[teamId] = count;
+    UpdateWorldState(teamId == TEAM_ALLIANCE ? WORLD_STATE_BATTLEGROUND_IC_ALLIANCE_REINFORCEMENT : WORLD_STATE_BATTLEGROUND_IC_HORDE_REINFORCEMENT, count);
+}
+
+void BattlegroundIC::SetCaptureTime(uint8 node, Milliseconds left)
+{
+    ASSERT(node < MAX_NODE_TYPES);
+    if (nodePoint[node].needChange)
+        nodePoint[node].timer = left.count();
+}
+
 void BattlegroundIC::UpdateNodeWorldState(ICNodePoint* nodePoint)
 {
     //updating worldstate

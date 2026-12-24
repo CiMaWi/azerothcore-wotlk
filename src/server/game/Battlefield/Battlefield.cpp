@@ -94,11 +94,11 @@ void Battlefield::HandlePlayerEnterZone(Player* player, uint32 /*zone*/)
     // any team-based battlefield containers (such as player lists or queues) are updated.
     sScriptMgr->OnBattlefieldPlayerEnterZone(this, player);
 
-    TryRejoinAfterLogout(player); // relog: auto-rejoin, skip invite below
+    bool const rejoins = TryRejoinAfterLogout(player); // relog: auto-rejoin, skip invite below
 
     // Xinef: do not invite players on taxi
     // GMs are not invited to war (see InvitePlayerToWar), so skip queue and slot tracking too
-    if (!player->IsInFlight() && !player->IsGameMaster())
+    if (!rejoins && !player->IsInFlight() && !player->IsGameMaster())
     {
         // If battle is started,
         // If not full of players > invite player to join the war
@@ -144,7 +144,12 @@ void Battlefield::HandlePlayerLeaveZone(Player* player, uint32 /*zone*/)
 
             if (Group* group = player->GetGroup()) // Remove the player from the raid group
                 if (group->isBFGroup())
-                    group->RemoveMember(player->GetGUID());
+                {
+                    if (sBattlefieldMgr->IsWorldThread())
+                        group->RemoveMember(player->GetGUID());
+                    else
+                        RaidChanges.push_back({ group->GetGUID(), player->GetGUID() });
+                }
 
             OnPlayerLeaveWar(player);
             sScriptMgr->OnBattlefieldPlayerLeaveWar(this, player);
@@ -419,6 +424,8 @@ void Battlefield::EndBattle(bool endByTimer)
     if (!Active)
         return;
 
+    WorkOffRaidChanges();
+
     Active = false;
 
     _scheduler.CancelGroup(BATTLEFIELD_TIMER_GROUP_WAR);
@@ -504,6 +511,9 @@ void Battlefield::PlayerAcceptInviteToWar(Player* player)
 
     if (!IsWarTime())
         return;
+
+    // One that left and comes back at once is out of its old raid first
+    WorkOffRaidChanges();
 
     // Reject unknown / expired invites; the kick task only sweeps every 5s.
     TeamId const invitedTeam = player->GetTeamId();
@@ -647,7 +657,7 @@ bool Battlefield::AddOrSetPlayerToCorrectBfGroup(Player* player)
     return true;
 }
 
-void Battlefield::TryRejoinAfterLogout(Player* player)
+bool Battlefield::TryRejoinAfterLogout(Player* player)
 {
     ObjectGuid const guid = player->GetGUID();
     time_t const now = GameTime::GetGameTime().count();
@@ -664,12 +674,24 @@ void Battlefield::TryRejoinAfterLogout(Player* player)
     // Vacancy gate mirrors HandlePlayerEnterZone (full team -> queue path). Pre-hook:
     // we can't abort after JoinWar, which may already have mutated module state.
     if (!pending || !IsWarTime() || !HasWarVacancy(player->GetTeamId()))
-        return;
+        return false;
 
     if (Group* current = player->GetGroup())
         if (current->isBGGroup() || current->isBFGroup())
-            return;
+            return false;
 
+    if (!sBattlefieldMgr->IsWorldThread())
+    {
+        RaidChanges.push_back({ ObjectGuid::Empty, guid });
+        return true;
+    }
+
+    RejoinWar(player);
+    return false;
+}
+
+void Battlefield::RejoinWar(Player* player)
+{
     // Rejoin via the normal join path: firing JoinWar lets modules rebuild
     // per-session (Player*-keyed) state and pick the team before the raid bind.
     sScriptMgr->OnBattlefieldPlayerJoinWar(this, player);
@@ -677,8 +699,33 @@ void Battlefield::TryRejoinAfterLogout(Player* player)
     if (AddOrSetPlayerToCorrectBfGroup(player))
     {
         player->GetSession()->SendBfEntered(BattleId);
-        PlayersInWar[player->GetTeamId()].insert(guid);
+        PlayersInWar[player->GetTeamId()].insert(player->GetGUID());
+        // The zone's entry may have kicked one not yet back in the war; untracked, its leaving would go unnoticed
+        Players[player->GetTeamId()].insert(player->GetGUID());
         OnPlayerJoinWar(player);
+    }
+}
+
+void Battlefield::WorkOffRaidChanges()
+{
+    // Taken out first: a hook may note another
+    std::vector<RaidChange> changes;
+    changes.swap(RaidChanges);
+    for (RaidChange const& change : changes)
+    {
+        if (!change.Raid.IsEmpty())
+        {
+            Group* raid = sGroupMgr->GetGroupByGUID(change.Raid.GetCounter());
+            if (raid && raid->IsMember(change.Fighter))
+                raid->RemoveMember(change.Fighter);
+
+            continue;
+        }
+
+        Player* player = ObjectAccessor::FindPlayer(change.Fighter);
+        if (player && IsWarTime() && player->GetZoneId() == ZoneId && !IsPlayerInWarOrInvited(player)
+            && HasWarVacancy(player->GetTeamId()))
+            RejoinWar(player);
     }
 }
 
@@ -1042,7 +1089,7 @@ bool BfCapturePoint::Update(uint32 diff)
         return false;
 
     TeamId challengerId = TEAM_NEUTRAL;
-    float maxDiff = MaxSpeed * diff;
+    float maxDiff = MaxSpeed * diff / BATTLEFIELD_OBJECTIVE_UPDATE_INTERVAL;  // per second, as the difference above
 
     if (factDiff < 0)
     {

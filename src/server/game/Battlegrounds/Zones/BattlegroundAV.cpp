@@ -306,6 +306,13 @@ void BattlegroundAV::UpdateScore(TeamId teamId, int16 points)
     }
 }
 
+void BattlegroundAV::SetCaptureTime(uint32 node, Milliseconds left)
+{
+    ASSERT(node < BG_AV_NODES_MAX);
+    if (m_Nodes[node].State == POINT_ASSAULTED)
+        m_Nodes[node].Timer = left.count();
+}
+
 Creature* BattlegroundAV::AddAVCreature(uint16 cinfoid, uint16 type)
 {
     bool isStatic = false;

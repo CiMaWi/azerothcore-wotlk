@@ -931,6 +931,11 @@ public:
         ASSERT(index < MAX_NODE_TYPES);
         return nodePoint[index];
     }
+    [[nodiscard]] uint32 GetReinforcements(TeamId teamId) const { return factionReinforcements[teamId]; }
+
+    // For a match started from a set state
+    void SetReinforcements(TeamId teamId, uint16 count);
+    void SetCaptureTime(uint8 node, Milliseconds left);
 
 private:
     friend class BattlegroundICWorldStatesTest;

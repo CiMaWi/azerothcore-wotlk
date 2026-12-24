@@ -458,6 +458,19 @@ protected:
     ObjectGuid TitansRelic;
 
     bool LastBattleAttackerVictory{false};
+
+    /// World thread: does what ProcessEvent noted
+    void WorkOffEvents();
+
+    struct BuildingEvent
+    {
+        BfWGGameObjectBuilding* Building;
+        bool Falls;                                         // Destroyed, else damaged
+    };
+
+    // Noted by ProcessEvent under the script's lock, on the thread of the map or of a chunk of it
+    std::vector<BuildingEvent> BuildingEvents;
+    bool RelicTaken{false};
 };
 
 uint8 const WG_MAX_OBJ = 32;
