@@ -4690,35 +4690,6 @@ void Unit::_ApplyAura(AuraApplication* aurApp, uint8 effMask)
 }
 
 // removes aura application from lists and unapplies effects
-// MC19c: an aura's caster holds a link to it or its unit only for a single-target aura or a control or sight effect
-// (charm, possess, vehicle, bind sight); else it is known by id alone (MC16)
-static bool CasterHoldsLink(Aura const& aura)
-{
-    static constexpr AuraType Held[] = {SPELL_AURA_BIND_SIGHT,      SPELL_AURA_MOD_POSSESS, SPELL_AURA_MOD_CHARM,
-                                        SPELL_AURA_MOD_POSSESS_PET, SPELL_AURA_AOE_CHARM,   SPELL_AURA_CONTROL_VEHICLE};
-    return aura.IsSingleTarget() ||
-           std::any_of(std::begin(Held), std::end(Held), [&aura](AuraType type) { return aura.HasEffectType(type); });
-}
-
-// MC19c: while the unit signs off (ReachCounter::LookupWhole) a caster it knows by id alone is looked up as in play:
-// inside a task a far one is not found, so its state stays its own task's. A nested LookupWhole opens it again
-class LookupAsInPlay
-{
-public:
-    explicit LookupAsInPlay(bool asInPlay) : _whole(ReachCounter::lookupWhole)
-    {
-        if (asInPlay)
-            ReachCounter::lookupWhole = 0;
-    }
-
-    ~LookupAsInPlay() { ReachCounter::lookupWhole = _whole; }
-    LookupAsInPlay(LookupAsInPlay const&) = delete;
-    LookupAsInPlay& operator=(LookupAsInPlay const&) = delete;
-
-private:
-    std::uint32_t const _whole;
-};
-
 void Unit::_UnapplyAura(AuraApplicationMap::iterator& i, AuraRemoveMode removeMode)
 {
     AuraApplication* aurApp = i->second;
@@ -4735,8 +4706,8 @@ void Unit::_UnapplyAura(AuraApplicationMap::iterator& i, AuraRemoveMode removeMo
 
     ++m_removedAurasCount;
 
-    // MC19c: the caster, the effects and the scripts below meet a far caster known by id alone as in play
-    LookupAsInPlay const asInPlay(ReachCounter::lookupWhole && !CasterHoldsLink(*aura));
+    // Inside a chunk task a far caster is not found; an effect whose caster holds this unit by pointer finds it by name
+    // (Aura::FindHoldingCaster)
     Unit* caster = aura->GetCaster();
 
     // Remove all pointers from lists here to prevent possible pointer invalidation on spellcast/auraapply/auraremove
@@ -6518,6 +6489,9 @@ bool Unit::RemoveDynObject(uint32 spellId)
     return result;
 }
 
+// Unlike RemoveAllGameObjects no far object is left to the serial step here: a dynamic object holds its caster's
+// pointer, so the link is cut when the two come out of each other's reach (ReachCounter). Exception: a dynamic object
+// created beyond the reach stays linked until its caster next changes cell
 void Unit::RemoveAllDynObjects()
 {
     while (!m_dynObj.empty())
@@ -6646,15 +6620,30 @@ void Unit::RemoveGameObjectsByType(GameobjectTypes type, bool del)
 
 void Unit::RemoveAllGameObjects()
 {
-    while(!m_gameObj.empty())
+    auto const deleteOwned = [](GameObject* go)
     {
-        GameObject* go = ObjectAccessor::GetGameObject(*this, *m_gameObj.begin());
-        if (go)
+        go->SetOwnerGUID(ObjectGuid::Empty);
+        go->SetRespawnTime(0);
+        go->Delete();
+    };
+
+    while (!m_gameObj.empty())
+    {
+        Map* map = GetMap();
+        ObjectGuid const guid = m_gameObj.front();
+        if (GameObject* go = ChunkPass::FindInTaskArea(*map, guid))
+            deleteOwned(go);
+        else
         {
-            go->SetOwnerGUID(ObjectGuid::Empty);
-            go->SetRespawnTime(0);
-            go->Delete();
+            // Inside a chunk task an object outside the task's area may be updating on another thread: it is deleted in
+            // the pass's serial step, where it is looked up again. This unit may be gone by then
+            map->RunSerial([map, guid, deleteOwned]()
+            {
+                if (GameObject* go = map->GetGameObject(guid))
+                    deleteOwned(go);
+            });
         }
+
         m_gameObj.erase(m_gameObj.begin());
     }
 }
@@ -7734,13 +7723,33 @@ Player* Unit::GetAffectingPlayer() const
     return nullptr;
 }
 
+namespace
+{
+// GetFirstMinion, GetGuardianPet and GetCharm drop the guid of a unit they no longer find. One that is still on the map
+// was only cut at the reach (ChunkPass::LookupCut) and keeps it; its link ends where the far links are cut
+// (map-chunks-2 MD13). Nothing of the unit is read, so it is not counted
+bool KeepsGuid(Unit const& unit, ObjectGuid const& guid)
+{
+    if (guid.IsPlayer())
+    {
+        Player const* const player = HashMapHolder<Player>::Find(guid);
+        return player && player->IsInWorld() && player->FindMap() == unit.GetMap();
+    }
+
+    return guid.IsAnyTypeCreature() && unit.GetMap()->StoreFind<Creature>(guid);
+}
+}  // namespace
+
 Minion* Unit::GetFirstMinion() const
 {
     if (ObjectGuid pet_guid = GetMinionGUID())
     {
-        if (Creature* pet = ObjectAccessor::GetCreatureOrPetOrVehicle(*this, pet_guid))
-            if (pet->HasUnitTypeMask(UNIT_MASK_MINION))
-                return (Minion*)pet;
+        Creature* pet = ObjectAccessor::GetCreatureOrPetOrVehicle(*this, pet_guid);
+        if (pet && pet->HasUnitTypeMask(UNIT_MASK_MINION))
+            return (Minion*)pet;
+
+        if (!pet && KeepsGuid(*this, pet_guid))
+            return nullptr;
 
         LOG_ERROR("entities.unit", "Unit::GetFirstMinion: Minion {} not exist.", pet_guid.ToString());
         const_cast<Unit*>(this)->SetMinionGUID(ObjectGuid::Empty);
@@ -7753,9 +7762,12 @@ Guardian* Unit::GetGuardianPet() const
 {
     if (ObjectGuid pet_guid = GetPetGUID())
     {
-        if (Creature* pet = ObjectAccessor::GetCreatureOrPetOrVehicle(*this, pet_guid))
-            if (pet->HasUnitTypeMask(UNIT_MASK_GUARDIAN))
-                return (Guardian*)pet;
+        Creature* pet = ObjectAccessor::GetCreatureOrPetOrVehicle(*this, pet_guid);
+        if (pet && pet->HasUnitTypeMask(UNIT_MASK_GUARDIAN))
+            return (Guardian*)pet;
+
+        if (!pet && KeepsGuid(*this, pet_guid))
+            return nullptr;
 
         LOG_FATAL("entities.unit", "Unit::GetGuardianPet: Guardian {} not exist.", pet_guid.ToString());
         const_cast<Unit*>(this)->SetPetGUID(ObjectGuid::Empty);
@@ -7775,6 +7787,9 @@ Unit* Unit::GetCharm() const
     {
         if (Unit* pet = ObjectAccessor::GetUnit(*this, charm_guid))
             return pet;
+
+        if (KeepsGuid(*this, charm_guid))
+            return nullptr;
 
         LOG_ERROR("entities.unit", "Unit::GetCharm: Charmed creature {} not exist.", charm_guid.ToString());
         const_cast<Unit*>(this)->SetGuidValue(UNIT_FIELD_CHARM, ObjectGuid::Empty);
@@ -11401,10 +11416,7 @@ void Unit::setDeathState(DeathState s, bool despawn)
 
         // players in instance don't have ZoneScript, but they have InstanceScript
         if (ZoneScript* zoneScript = GetZoneScript() ? GetZoneScript() : (ZoneScript*)GetInstanceScript())
-        {
-            ZoneScriptGuard const scriptGuard(zoneScript);  // map-chunks MC23
-            zoneScript->OnUnitDeath(this);
-        }
+            zoneScript->CallOnUnitDeath(this);
     }
     else if (s == DeathState::JustRespawned)
     {
@@ -12473,7 +12485,7 @@ void Unit::RemoveFromWorld()
             ABORT();
         }
 
-        if (Unit* owner = GetOwner())
+        if (Unit* owner = GetMap()->FindHolder(GetOwnerGUID()))
         {
             if (owner->m_Controlled.find(this) != owner->m_Controlled.end())
             {
@@ -12493,9 +12505,6 @@ void Unit::CleanupBeforeRemoveFromMap(bool finalCleanup)
 {
     if (IsDuringRemoveFromWorld())
         return;
-
-    // MC16: the unit signs off at its far links by id (ReachCounter::LookupWhole)
-    ReachCounter::LookupWhole const whole;
 
     // This needs to be before RemoveFromWorld to make GetCaster() return a valid pointer on aura removal
     InterruptNonMeleeSpells(true);
@@ -14166,18 +14175,11 @@ void Unit::Kill(Unit* killer, Unit* victim, bool durabilityLoss, WeaponAttackTyp
     // handle player kill only if not suicide (spirit of redemption for example)
     if (player && killer != victim)
     {
-        // map-chunks MC23: under the script's lock, as every call into a zone script
         if (OutdoorPvP* pvp = player->GetOutdoorPvP())
-        {
-            ZoneScriptGuard const scriptGuard(pvp);
-            pvp->HandleKill(player, victim);
-        }
+            pvp->CallHandleKill(player, victim);
 
         if (Battlefield* bf = sBattlefieldMgr->GetBattlefieldToZoneId(player->GetZoneId()))
-        {
-            ZoneScriptGuard const scriptGuard(bf);
-            bf->HandleKill(player, victim);
-        }
+            bf->CallHandleKill(player, victim);
     }
 
     //if (victim->IsPlayer())
@@ -14762,9 +14764,11 @@ void Unit::RemoveCharmedBy(Unit* charmer)
     if (!IsCharmed())
         return;
 
+    // The charmer holds this unit by pointer (m_Controlled)
+    Unit* const holder = GetMap()->FindHolder(GetCharmerGUID());
     if (!charmer)
-        charmer = GetCharmer();
-    if (charmer != GetCharmer()) // one aura overrides another?
+        charmer = holder;
+    if (charmer != holder) // one aura overrides another?
     {
         //        LOG_FATAL("entities.unit", "Unit::RemoveCharmedBy: this: {} true charmer: {} false charmer: {}",
         //            GetGUID().ToString(), GetCharmerGUID().ToString(), charmer->GetGUID().ToString());

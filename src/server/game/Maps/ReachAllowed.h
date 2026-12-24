@@ -35,7 +35,8 @@ class WorldObject;
 //   unexplained_link:<family>:<subject type>  a far link no cell change explains: far in a phase (the census, or the
 //                                             cut's walk keeping it for the tail) and still far after the pass's last
 //                                             drain, which cuts every link a noted cell change made far
-//   outside:<site>:<function>|<caller>        a search or a cell write outside the running task's widened area
+//   outside:<site>:<function>|<caller>        a cell write outside the running task's widened area, or a search clipped
+//                                             to it: search_clip up to SmallClip cells, search_outside beyond
 // The functions are the first two frames above the lookup, the counter and the grid machinery, without file and
 // line. Pure: the selftest (tests/reach-allowed-selftest.cpp) compiles ReachAllowed.cpp alone.
 namespace ReachCheck
@@ -43,6 +44,9 @@ namespace ReachCheck
 constexpr std::string_view KindUncut = "uncut_lookup";
 constexpr std::string_view KindLink = "unexplained_link";
 constexpr std::string_view KindOutside = "outside";
+
+// The cells a clipped search may lose and stay allowed (site search_clip)
+constexpr int SmallClip = 2;
 
 // One allowed place: the key's kind and site (or family), a prefix of its function part ("*": any), why it may
 // reach, and the step that owns the reason
@@ -79,7 +83,7 @@ struct Classified
 Classified Classify(Table table, std::vector<std::pair<std::string, std::uint64_t>> const& keys);
 }  // namespace ReachCheck
 
-// The checker's game side, declared here so that ReachCounter.h, which most of the core includes, stays unchanged
+// The checker's game side, declared here so that ReachLimit.h, which most of the core includes, stays unchanged
 namespace ReachCounter
 {
 // The far find would be cut by ChunkPass::LookupCut (defined beside it in ChunkPass.cpp, without its counts)

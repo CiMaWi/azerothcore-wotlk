@@ -2536,7 +2536,8 @@ public:
     // Temporarily removed pet cache
     [[nodiscard]] uint32 GetTemporaryUnsummonedPetNumber() const { return m_temporaryUnsummonedPetNumber; }
     void SetTemporaryUnsummonedPetNumber(uint32 petnumber) { m_temporaryUnsummonedPetNumber = petnumber; }
-    void UnsummonPetTemporaryIfAny();
+    // leavingMap: the pet, which holds the player by pointer, is found near or far (Map::FindHolder)
+    void UnsummonPetTemporaryIfAny(bool leavingMap = false);
     void ResummonPetTemporaryUnSummonedIfAny();
     [[nodiscard]] bool IsPetNeedBeTemporaryUnsummoned() const { return GetSession()->PlayerLogout() || !IsInWorld() || !IsAlive() || IsMounted()/*+in flight*/ || GetVehicle() || IsBeingTeleported(); }
     bool CanResummonPet(uint32 spellid);

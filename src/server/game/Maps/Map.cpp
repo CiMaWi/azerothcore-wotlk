@@ -447,6 +447,22 @@ void ShowOnCreate(T* obj)
         if (Vehicle* vehicle = obj->ToCreature()->GetVehicleKit())
             vehicle->Reset();
 }
+
+// A spawn whose showing waited for the tail, found again by id: it may have left the map since
+template <class T>
+T* FindSpawn(Map& map, ObjectGuid guid)
+{
+    if constexpr (std::is_same_v<T, Corpse>)
+        return map.GetCorpse(guid);
+    else if constexpr (std::is_same_v<T, GameObject>)
+        return map.GetGameObject(guid);
+    else if constexpr (std::is_same_v<T, DynamicObject>)
+        return map.GetDynamicObject(guid);
+    else if (guid.IsPet())
+        return map.GetPet(guid);
+    else
+        return map.GetCreature(guid);
+}
 }  // namespace
 
 template<class T>
@@ -509,7 +525,17 @@ bool Map::AddToMap(T* obj, bool checkTransport)
 
     if (!linkInTail)
     {
-        ShowOnCreate(obj);
+        // Linked, but so far outside its chunk that the task's searches around it are clipped: shown in the tail
+        if (ChunkPass::DefersShow(*this, static_cast<int>(cellCoord.x_coord), static_cast<int>(cellCoord.y_coord)))
+            RunSerial(
+                [this, guid = obj->GetGUID()]()
+                {
+                    if (T* const spawn = FindSpawn<T>(*this, guid))
+                        ShowOnCreate(spawn);
+                });
+        else
+            ShowOnCreate(obj);
+
         return true;
     }
 
@@ -645,12 +671,6 @@ void Map::UnlinkPlayer(Player* player)
     player->GetMapRef().unlink();
 }
 
-namespace ReachCounter
-{
-// Defined in ReachCounter.cpp; declared here so the widely included ReachCounter.h stays as it is (MC29)
-void RecordMapWide(std::vector<Player*> const& players);
-}  // namespace ReachCounter
-
 template <class Fn>
 void Map::ForEachPlayer(Fn&& fn) const
 {
@@ -741,29 +761,9 @@ static void SampleDelayedVisibility(std::unordered_set<Unit*>& movers)
 
 void Map::Update(const uint32 t_diff, const uint32 s_diff, bool  /*thread*/)
 {
-    // MapUpdate.Chunks, read once at the start of the pass; only the four continents run in chunks (MC.12)
-    bool const wasChunked = _chunksSwitch != 0;
-    _chunksSwitch = ReachCounter::CountsMap(this) ? sWorld->getIntConfig(CONFIG_MAP_UPDATE_CHUNKS) : 0;
-    if (_chunksSwitch)
-    {
-        // Task times from before passes in list order say nothing about this one (MC.24)
-        if (!wasChunked && _chunkPass)
-            _chunkPass->VoidTimes();
-
-        // A switch from 0 (MC.34 checks a link only when an end changes its cell): the links made while the map ran
-        // whole were never checked, and a teleport ends fights but leaves combo points on their far holder. Every
-        // unit is noted once; the head's drain cuts what is far
-        if (!wasChunked)
-        {
-            for (auto const& reference : m_mapRefMgr)
-                if (Player const* player = reference.GetSource())
-                    _cellChanges.push_back(player->GetGUID());
-            for (auto const& [guid, creature] : TableOf<Creature>(_objectsStore))
-                _cellChanges.push_back(guid);
-        }
-
+    // The map decides: a continent updates in chunks (ChunkPass.cpp), every other map in list order
+    if (ReachCounter::CountsMap(this))
         UpdateChunked(t_diff, s_diff);
-    }
     else
         UpdateWhole(t_diff, s_diff);
 }
@@ -771,10 +771,8 @@ void Map::Update(const uint32 t_diff, const uint32 s_diff, bool  /*thread*/)
 // The serial sections are ChunkPass's static helpers (below), which the chunk order (ChunkPass.cpp) shares
 void Map::UpdateWhole(uint32 const t_diff, uint32 const s_diff)
 {
-    // Off, or on a map other than the four continents, the reach scopes below cost a flag test
-    ReachCounter::TaskScope reachTask(this);
     uint32 const players = m_mapRefMgr.getSize();
-    MapSectionClock clock(ChunkPass::OpenPass(*this, t_diff, players));
+    MapSectionClock clock(ChunkPass::OpenPass(players));
 
     if (t_diff)
         _mapCollisionData.GetDynamicTree().update(t_diff);
@@ -790,7 +788,6 @@ void Map::UpdateWhole(uint32 const t_diff, uint32 const s_diff)
             // Update session
             WorldSession* session = player->GetSession();
             MapSessionFilter updater(session);
-            ReachCounter::Scope reach(player);
             session->Update(s_diff, updater);
             clock.Lap(MAP_SECTION_SESSIONS);
         }
@@ -799,9 +796,7 @@ void Map::UpdateWhole(uint32 const t_diff, uint32 const s_diff)
     ChunkPass::EventsAndRespawns(*this, t_diff, clock);
 
     // The recheck update is also the perf sample (UpdateNonPlayerObjects): only it times unit phases and relocations
-    ChunkPass::Recheck const head = ChunkPass::RecheckHead(*this, t_diff, clock);
-    bool const sample = head.sample;
-    ReachCounter::LinkTally* const census = head.census;
+    bool const sample = ChunkPass::RecheckHead(*this, t_diff, clock).sample;
 
     // Update players
     for (m_mapRefIter = m_mapRefMgr.begin(); m_mapRefIter != m_mapRefMgr.end(); ++m_mapRefIter)
@@ -811,7 +806,7 @@ void Map::UpdateWhole(uint32 const t_diff, uint32 const s_diff)
         if (!player || !player->IsInWorld())
             continue;
 
-        UpdatePlayerSubject(player, s_diff, sample, census, clock);
+        UpdatePlayerSubject(player, s_diff, sample, nullptr, clock);
 
         if (_updatableObjectListRecheckTimer.Passed())
         {
@@ -840,15 +835,8 @@ void Map::UpdateWhole(uint32 const t_diff, uint32 const s_diff)
 
 // UpdateWhole's serial sections in their order, which the chunk order shares (ChunkPass.h): kept here, so an
 // upstream change to Map::Update lands where both orders read it
-bool ChunkPass::OpenPass(Map& map, uint32 t_diff, uint32 players)
+bool ChunkPass::OpenPass(uint32 players)
 {
-    // The pass that rechecks the update list is the perf sample (below): known here, before the timer moves, so the
-    // sessions' time also lands in their players' search cells. Not with chunk threads (MapUpdate.Chunks 2 or more,
-    // MC15a): a cell's time is taken on one thread, and the task times of several do not add up to the pass
-    if (ReachCounter::Enabled() && LightweightPerf::MapTimed() && map._chunksSwitch < 2 &&
-        map._updatableObjectListRecheckTimer.GetCurrent() + static_cast<time_t>(t_diff) >=
-            map._updatableObjectListRecheckTimer.GetInterval())
-        ReachCounter::SampleCells();
     bool const metrics = players && sMetric->IsEnabled();
     bool const timed = metrics || LightweightPerf::Enabled();
     if (timed)
@@ -884,9 +872,6 @@ ChunkPass::Recheck ChunkPass::RecheckHead(Map& map, uint32 t_diff, MapSectionClo
     map._updatableObjectListRecheckTimer.Update(t_diff);
     head.recheck = map._updatableObjectListRecheckTimer.Passed();
     head.sample = head.recheck && LightweightPerf::MapTimed();
-    // The census of stored links rides the sample (or the console switch); off, the flag test is all it costs. The
-    // tally is this thread's: with chunk threads each task takes the one of the thread that runs it (MC29)
-    head.census = ReachCounter::CensusDue(head.sample) ? ReachCounter::TaskTally() : nullptr;
     map.resetMarkedCells();
     clock.Lap(MAP_SECTION_MARK_CELLS);
     return head;
@@ -1096,7 +1081,6 @@ void Map::UpdateNonPlayerObjects(uint32 const diff)
         // The recheck pass is also the perf sample: only here are the cells near players marked, and one pass in
         // 30 s costs nothing
         bool const sampled = LightweightPerf::MapTimed();
-        ReachCounter::LinkTally* const census = ReachCounter::CensusDue(sampled) ? ReachCounter::TaskTally() : nullptr;
         std::array<LightweightPerf::Row, LightweightPerf::ObjectKindCount> kinds{};
         for (uint32 i = 0; i < _updatableObjectList.size();)
         {
@@ -1107,7 +1091,7 @@ void Map::UpdateNonPlayerObjects(uint32 const diff)
                 continue;
             }
 
-            UpdateObjectSubject(obj, diff, unseenInterval, census, true, sampled ? kinds.data() : nullptr);
+            UpdateObjectSubject(obj, diff, unseenInterval, nullptr, true, sampled ? kinds.data() : nullptr);
 
             if (!obj->IsUpdateNeeded())
             {
@@ -1124,14 +1108,13 @@ void Map::UpdateNonPlayerObjects(uint32 const diff)
     }
     else
     {
-        ReachCounter::LinkTally* const census = ReachCounter::CensusDue(false) ? ReachCounter::TaskTally() : nullptr;
         for (uint32 i = 0; i < _updatableObjectList.size(); ++i)
         {
             WorldObject* obj = _updatableObjectList[i];
             if (!obj->IsInWorld())
                 continue;
 
-            UpdateObjectSubject(obj, diff, unseenInterval, census, false, nullptr);
+            UpdateObjectSubject(obj, diff, unseenInterval, nullptr, false, nullptr);
         }
     }
 }
@@ -1357,11 +1340,7 @@ void Map::RemovePlayerFromMap(Player* player, bool remove)
 
     player->GetThreatMgr().RemoveMeFromThreatLists(); // pussywizard: multithreading crashfix
 
-    {
-        // MC16: the player signs off at its far links by id (ReachCounter::LookupWhole)
-        ReachCounter::LookupWhole const whole;
-        player->RemoveFromWorld();
-    }
+    player->RemoveFromWorld();
     SendRemoveTransports(player);
 
     if (player->IsInGrid())
@@ -1386,11 +1365,7 @@ void Map::AfterPlayerUnlinkFromMap()
 template<class T>
 void Map::RemoveFromMap(T* obj, bool remove)
 {
-    {
-        // MC16: the object signs off at its far owners and links by id (ReachCounter::LookupWhole)
-        ReachCounter::LookupWhole const whole;
-        obj->RemoveFromWorld();
-    }
+    obj->RemoveFromWorld();
 
     // A spawn whose cell link waits for the chunk order's tail (map-chunks MC10b) is in no cell: the link is dropped
     if (obj->IsInGrid() || !ChunkPass::CancelSpawn(*this, obj))
@@ -1531,8 +1506,8 @@ void Map::CreatureRelocation(Creature* creature, float x, float y, float z, floa
 
 void Map::NoteCellChange(Unit const& unit)
 {
-    // Only where the chunk pass runs (the continents at MapUpdate.Chunks 1 or more, MC.13): it drains the notes
-    if (!_chunksSwitch)
+    // Only where the chunk pass runs (the continents, MC.13): it drains the notes
+    if (!ReachCounter::CountsMap(this))
         return;
 
     uint8 const slot = ChunkPass::SlotOn(*this);
@@ -2540,11 +2515,7 @@ void Map::AddObjectToRemoveList(WorldObject* obj)
 {
     ASSERT(obj->GetMapId() == GetId() && obj->GetInstanceId() == GetInstanceId());
 
-    {
-        // MC16: the object signs off at its far owners and links by id (ReachCounter::LookupWhole)
-        ReachCounter::LookupWhole const whole;
-        obj->CleanupsBeforeDelete(false);  // remove or simplify at least cross referenced links
-    }
+    obj->CleanupsBeforeDelete(false);  // remove or simplify at least cross referenced links
 
     ReachCounter::Shared(ReachCounter::SharedRemoveList);
     ListGuard const guard(*this);
@@ -3309,6 +3280,9 @@ template void Map::StoreRemove<Creature>(ObjectGuid const&);
 template void Map::StoreRemove<GameObject>(ObjectGuid const&);
 template void Map::StoreRemove<DynamicObject>(ObjectGuid const&);
 template void Map::StoreRemove<Corpse>(ObjectGuid const&);
+// ChunkPass::FindInTaskArea and Unit.cpp's KeepsGuid
+template GameObject* Map::StoreFind<GameObject>(ObjectGuid const&);
+template Creature* Map::StoreFind<Creature>(ObjectGuid const&);
 
 // On the coordinator, outside the tasks (each barrier, the tail's start): slot 0's table, then slots 1 to 16, into
 // the store; within one table an entry's last write wins. Across the tables every removal goes first, then the inserts
@@ -3407,6 +3381,22 @@ Transport* Map::GetTransport(ObjectGuid const& guid)
 
     GameObject* go = GetGameObject(guid);
     return go ? go->ToTransport() : nullptr;
+}
+
+Unit* Map::FindHolder(ObjectGuid const& guid)
+{
+    Unit* holder = nullptr;
+    if (guid.IsPlayer())
+    {
+        Player* const player = HashMapHolder<Player>::Find(guid);
+        if (player && player->IsInWorld() && player->GetMap() == this)
+            holder = player;
+    }
+    else if (guid.IsAnyTypeCreature())
+        holder = StoreFind<Creature>(guid);
+
+    ChunkPass::NoteFarHolder(*this, holder);
+    return holder;
 }
 
 // Not cut (MC16): not in MC16's list; the dynamic objects' far links are cut since MC18

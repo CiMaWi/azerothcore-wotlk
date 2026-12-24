@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -46,6 +47,46 @@ struct Span
     constexpr bool Contains(int cell) const { return cell >= lo && cell <= hi; }
     constexpr int Size() const { return hi < lo ? 0 : hi - lo + 1; }
 };
+
+// A rectangle of cells; empty when one of its spans is
+struct Area
+{
+    Span x;
+    Span y;
+
+    constexpr bool Contains(int cellX, int cellY) const { return x.Contains(cellX) && y.Contains(cellY); }
+};
+
+// The cells a grid search reads (Cell::Visit), in its order: the whole rectangle of the search, or its octagon when
+// both sides are longer than 5 cells. limit (none: null) skips the cells outside it: inside a chunk task the first
+// cell beyond the task's widened area belongs to another running task. The octagon is that of the whole search:
+// clipping the rectangle first would move its cut corners inside the limit and lose cells there.
+template <class Visitor>
+void ForEachSearchCell(Area const& search, Area const* limit, Visitor&& visit)
+{
+    auto const visitInside = [limit, &visit](int x, int y)
+    {
+        if (!limit || limit->Contains(x, y))
+            visit(x, y);
+    };
+
+    bool const octagon = search.x.hi > search.x.lo + 4 && search.y.hi > search.y.lo + 4;
+    // How many columns on each side lose cells at both ends, one more with each column outwards
+    int const cut =
+        octagon ? static_cast<int>(std::ceil(static_cast<float>(search.x.hi - search.x.lo) * 0.3f - 0.5f)) : 0;
+    int const firstFull = search.x.lo + cut;
+    int const lastFull = search.x.hi - cut;
+    for (int x = firstFull; x <= lastFull; ++x)
+        for (int y = search.y.lo; y <= search.y.hi; ++y)
+            visitInside(x, y);
+
+    for (int step = 1; step <= cut; ++step)
+        for (int y = search.y.hi - step; y >= search.y.lo + step; --y)
+        {
+            visitInside(firstFull - step, y);
+            visitInside(lastFull + step, y);
+        }
+}
 
 // The grid's shift in cells, each 0 to Side - 1
 struct Offset
