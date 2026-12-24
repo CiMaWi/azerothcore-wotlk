@@ -16359,8 +16359,13 @@ void Player::RefundItem(Item* item)
         if (count && itemid)
         {
             ItemPosCountVec dest;
-            InventoryResult msg = CanStoreNewItem(NULL_BAG, NULL_SLOT, dest, itemid, count);
-            ASSERT(msg == EQUIP_ERR_OK); /// Already checked before
+            // The check above looked at each cost alone, the costs before this one may have taken the last free slots
+            if (CanStoreNewItem(NULL_BAG, NULL_SLOT, dest, itemid, count) != EQUIP_ERR_OK)
+            {
+                SendItemRetrievalMail(itemid, count);
+                continue;
+            }
+
             Item* it = StoreNewItem(dest, itemid, true, true);
             SendNewItem(it, count, true, false, true);
         }
