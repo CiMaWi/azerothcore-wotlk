@@ -288,6 +288,9 @@ struct npc_supervisor_raelen : public ScriptedAI
 
     void CallPeasent()
     {
+        if (_PeasentId >= peasentGUIDs.size())
+            return;
+
         if (Creature* peasent = ObjectAccessor::GetCreature(*me, peasentGUIDs[_PeasentId]))
             peasent->AI()->SetData(1, 1);
     }
@@ -308,6 +311,12 @@ struct npc_supervisor_raelen : public ScriptedAI
                     for (Creature* peasent : peasents)
                     {
                         tempGUIDs.push_back(peasent->GetGUID());
+                    }
+                    // Too far from them, as after an evade: look again once she is back
+                    if (tempGUIDs.size() < 5)
+                    {
+                        _events.ScheduleEvent(EVENT_FIND_PEASENTS, 10s);
+                        break;
                     }
                     peasentGUIDs.push_back(tempGUIDs[2]);
                     peasentGUIDs.push_back(tempGUIDs[3]);
