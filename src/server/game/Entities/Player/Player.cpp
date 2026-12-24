@@ -1650,6 +1650,9 @@ bool Player::TeleportTo(uint32 mapid, float x, float y, float z, float orientati
                 SendDirectMessage(&data);
             }
 
+            // the two traders would be updated by different map threads
+            TradeCancel(true);
+
             // remove from old map now
             if (oldmap)
                 oldmap->RemovePlayerFromMap(this, false);
