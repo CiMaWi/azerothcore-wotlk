@@ -115,6 +115,19 @@
 //     such a search costs what lies within the bound, not the whole piece of floor its two places lie on. Places the
 //     pieces hold apart are NO_CONNECTION as without a bound.
 //
+// 11. Out of a lake that hurts. A start that is no floor may lie in a liquid that Settings::lakeFilter passes and the
+//     filter does not (lava under a bot). Its way has two parts. The first is FindShore's: the shortest way over the
+//     liquid's polygons to a floor polygon, wherever the goal lies; no water is priced on it. With pieces, floor that
+//     they hold apart from the goal (from every end of a region) is no shore but a wall: a rock in the middle of the
+//     lake would hold the bot for good. The second is the ordinary answer from that place on the shore, so the way
+//     never goes back in, however short that would be. A region that no shore is joined to is answered SHORT from the
+//     nearest shore of all; a goal that none is joined to is NO_CONNECTION. The answer
+//     lists the shore's place (PointKind::SHORE) also where the way goes straight on, unless the way ends there. Its
+//     lengths, its cost and its counters are the sums of both; a cost bound and maxNodes hold for each part by itself,
+//     the bound for the second alone: leaving the liquid is not the walk that a caller bounds. A goal is always floor
+//     (rule 1), and a start on floor never gets a way through the liquid. FindPath and FindRegion know the rule; for
+//     the other questions such a start is no place.
+//
 // What the rules lean on: two things about the mesh, which Detour's own searches need as well.
 //
 // Every polygon is convex on the map. The search takes the straight line between two points of a polygon's border for
@@ -200,6 +213,9 @@ struct Settings
     dtQueryFilter const* filter = nullptr;
     // Optional: which polygons that are no floor may still be named for the start (rule 1). Null: only floor.
     dtQueryFilter const* startFilter = nullptr;
+    // Optional: the liquid that hurts, which a start may lie in and which its way leaves first (rule 11). A polygon
+    // that filter or startFilter passes is no such start.
+    dtQueryFilter const* lakeFilter = nullptr;
     // The polygon flags that mean water (NAV_WATER of MapDefines.h; on generated tiles flags == area).
     unsigned short waterFlags = 0x08;
     // Yards per entry into water (rule 6): the price of every entry under the flat rule, and what the other rules
@@ -222,7 +238,8 @@ enum class PointKind : std::uint8_t
     CONNECTION_START,  // the vertex of an off-mesh connection where the way steps onto it
     CONNECTION_END,    // the vertex where it steps off
     END,
-    FOLD  // a point of an edge that the way touches from one floor and leaves into another (rule 8)
+    FOLD,  // a point of an edge that the way touches from one floor and leaves into another (rule 8)
+    SHORE  // where the way out of a lake that hurts comes to floor (rule 11)
 };
 
 struct PathPoint
@@ -413,6 +430,14 @@ Rims BuildRims(dtNavMesh const& mesh);
 Answer FindPath(dtNavMesh const& mesh, Settings const& settings, Place const& start, Place const& goal,
                 Pieces const* pieces = nullptr, Rims const* rims = nullptr);
 
+// The first part of rule 11: outward from a start in the liquid that settings.lakeFilter passes, over its polygons, to
+// the nearest point of a floor polygon that is linked to them. The answer's END lies on that polygon's edge and names
+// it. NO_CONNECTION when no floor is linked to that liquid, LIMIT as rule 9, BAD_INPUT for a start that is no place in
+// it. Neither maxCost nor the water's price is asked. serves: which floor polygons are a shore, asked often; the others
+// are walls. Empty: all.
+Answer FindShore(dtNavMesh const& mesh, Settings const& settings, Place const& start, Rims const* rims = nullptr,
+                 std::function<bool(dtPolyRef)> const& serves = {});
+
 // Outward from start, with no estimate, to the end that is cheapest to reach; it stops at the first end it reaches.
 // Ends that are not good places are left out. BAD_INPUT when the start is bad or no end is good; NO_CONNECTION when
 // no good end can be reached. Several ends may lie in one polygon, also in the start's. Every water rule holds here
@@ -586,7 +611,7 @@ enum class PlaceFault : std::uint8_t
     NO_FILTER,     // the settings name no filter
     NO_POLYGON,    // the mesh holds no polygon of that reference
     CONNECTION,    // the polygon is an off-mesh connection
-    NOT_FLOOR,     // the filter does not pass the polygon (nor, for a start, Settings::startFilter)
+    NOT_FLOOR,     // the filter does not pass the polygon (nor, for a start, Settings::startFilter or lakeFilter)
     FEW_VERTICES,  // the polygon has fewer than three vertices
     OUTSIDE        // the position lies more than PLACE_SLACK outside the polygon on the map
 };

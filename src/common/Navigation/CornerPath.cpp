@@ -1278,6 +1278,17 @@ public:
         return true;
     }
 
+    // Makes the next Run a search for the nearest polygon of this floor (FindShore); the settings' filter passes the
+    // liquid and the floor.
+    void Seek(dtQueryFilter const& floor) { _shore = &floor; }
+
+    // After Aim: whether the pieces join this floor polygon to a point of the region.
+    bool Serves(Pieces const& pieces, dtPolyRef ref)
+    {
+        bool wet = false;
+        return !RegionApart(pieces, {ref}, wet);
+    }
+
     // After a region search with pieces that did not search, because the region's floor lies apart from the start:
     // true, and the floor point of the start's piece nearest the centre (ref 0 when there is none).
     bool Apart(Place& nearest) const
@@ -1449,7 +1460,7 @@ public:
                 _ends.push_back(
                     {ends[i].ref, Into(there, MapOf(ends[i].pos)), static_cast<std::uint32_t>(i), there.wet});
         }
-        if (_ends.empty() && !_region)
+        if (_ends.empty() && !_region && !_shore)
         {
             answer.status = Status::BAD_INPUT;
             return answer;
@@ -1555,7 +1566,7 @@ public:
             {
                 if (!several)
                 {
-                    Trace(index, start, _region ? _regionEnds.data() : ends, answer);
+                    Trace(index, start, _region || _shore ? _regionEnds.data() : ends, answer);
                     break;
                 }
                 // An end leaves the list first by its cheapest way: what comes later for the same end is not read
@@ -2658,6 +2669,11 @@ private:
         Root const root = _roots[node.root];
         View view;
         Fill(view, node.poly);
+        if (_shore && _shore->passFilter(view.ref, view.tile, view.poly))
+        {
+            ShoreEnd(index, node, root, view);
+            return;  // the way ends on the first floor it comes to
+        }
         // the edge a window has come in by
         int entered = -1;
         for (int i = 0; i < view.count && !node.atRoot && entered < 0; ++i)
@@ -3115,12 +3131,34 @@ private:
         answer.cost = answer.mapLength + WaterCost(_settings, soaks.size(), Wet(endPoly));
         answer.end = static_cast<int>(_nodes[last].pens);
         answer.status = Status::FOUND;
+        if (_shore)
+            answer.end = 0;
         if (_region)
         {
             answer.endPrice = _endPrice[_nodes[last].pens];
             answer.cost += answer.endPrice;
             answer.end = 0;
         }
+    }
+
+    // The point of the doorway into a floor polygon that lies nearest the node's root, put in the list as an end
+    // (FindShore)
+    void ShoreEnd(std::uint32_t index, Node const& node, Root const& root, View const& view)
+    {
+        Vec const at = OnSegment(root.at, node.a, node.b);
+        Place end;
+        end.ref = view.ref;
+        end.pos[0] = static_cast<float>(at.x);
+        end.pos[1] = static_cast<float>(NavHeights::GroundHeight(view.tile, view.poly, at.x, at.z, 0.0, 0.0));
+        end.pos[2] = static_cast<float>(at.z);
+        _regionEnds.push_back(end);
+        Node last;
+        last.poly = view.ref;
+        last.parent = index;
+        last.root = node.root;
+        last.pens = static_cast<std::uint32_t>(_regionEnds.size() - 1);
+        last.step = Step::END;
+        Push(last, root.cost + Dist(root.at, at));
     }
 
     // The cheapest point of the region that the node's root sees in its polygon (with listed ends, ListedEnd's), put in
@@ -3552,6 +3590,7 @@ private:
     double _nearCost = 0.0;
     std::uint32_t _nearNode = NONE;
     Place _nearPlace;
+    dtQueryFilter const* _shore = nullptr;  // the search for the nearest floor (FindShore): what is floor
     bool _apart = false;  // with pieces: the region's floor lies apart from the start, and was not searched
     Place _apartEnd;
     std::vector<std::unique_ptr<Rim>> _rims;  // the tiles that _known does not hold, read by this search
@@ -3777,9 +3816,123 @@ Rims BuildRims(dtNavMesh const& mesh)
     return rims;
 }
 
+namespace
+{
+// What the way out of a lake may walk: the liquid, and the floor it ends on
+class LakeFilter : public dtQueryFilter
+{
+public:
+    LakeFilter(dtQueryFilter const& lake, dtQueryFilter const& floor, std::function<bool(dtPolyRef)> const& serves)
+        : _lake(lake), _floor(floor), _serves(serves)
+    {
+    }
+
+    bool passFilter(dtPolyRef const ref, dtMeshTile const* tile, dtPoly const* poly) const override
+    {
+        return _lake.passFilter(ref, tile, poly) ||
+               (_floor.passFilter(ref, tile, poly) &&
+                (!_serves || poly->getType() == DT_POLYTYPE_OFFMESH_CONNECTION || _serves(ref)));
+    }
+
+private:
+    dtQueryFilter const& _lake;
+    dtQueryFilter const& _floor;
+    std::function<bool(dtPolyRef)> const& _serves;
+};
+
+// Whether a way from this start leaves a lake first (rule 11).
+bool InLake(dtNavMesh const& mesh, Settings const& settings, Place const& start)
+{
+    dtMeshTile const* tile = nullptr;
+    dtPoly const* poly = nullptr;
+    return settings.lakeFilter && settings.filter && start.ref &&
+           dtStatusSucceed(mesh.getTileAndPolyByRef(start.ref, &tile, &poly)) &&
+           settings.lakeFilter->passFilter(start.ref, tile, poly) &&
+           !settings.filter->passFilter(start.ref, tile, poly) &&
+           !(settings.startFilter && settings.startFilter->passFilter(start.ref, tile, poly));
+}
+
+// Rule 11's two parts as one answer: way is FindShore's, ask(place) answers the question from the place on the shore.
+template <class Ask>
+Answer AskFromShore(Answer way, Ask const& ask)
+{
+    if (way.status != Status::FOUND)
+        return way;
+
+    Place shore;
+    shore.ref = way.polys.back();
+    std::copy(way.points.back().pos, way.points.back().pos + 3, shore.pos);
+    Answer rest = ask(shore);
+    rest.counters.nodesMade += way.counters.nodesMade;
+    rest.counters.polysTouched += way.counters.polysTouched;
+    rest.counters.bytes += way.counters.bytes;
+    if (rest.points.empty())
+        return rest;
+
+    std::uint32_t const points = static_cast<std::uint32_t>(way.points.size() - 1);
+    std::uint32_t const polys = static_cast<std::uint32_t>(way.polys.size() - 1);
+    way.points.back().kind = PointKind::SHORE;
+    // a way that ends on the shore's place ends there once
+    bool const here = rest.points.size() == 1 || (rest.points.size() == 2 && rest.mapLength <= 0.0);
+    if (here)
+    {
+        way.points.back().kind = PointKind::END;
+        way.points.back().firstPoly = polys + rest.points.back().firstPoly;
+    }
+    else
+        for (std::size_t i = 1; i < rest.points.size(); ++i)
+        {
+            PathPoint& added = way.points.emplace_back(rest.points[i]);
+            added.firstPoly += polys;
+        }
+
+    way.polys.insert(way.polys.end(), rest.polys.begin() + 1, rest.polys.end());
+    way.waterEntries = std::move(rest.waterEntries);
+    for (WaterEntry& entry : way.waterEntries)
+        entry.segment = here ? points - 1 : entry.segment + points;
+
+    way.status = rest.status;
+    way.cost = way.mapLength + rest.cost;
+    way.mapLength += rest.mapLength;
+    way.endPrice = rest.endPrice;
+    way.end = rest.end;
+    way.counters = rest.counters;
+    return way;
+}
+}  // namespace
+
+Answer FindShore(dtNavMesh const& mesh, Settings const& settings, Place const& start, Rims const* rims,
+                 std::function<bool(dtPolyRef)> const& serves)
+{
+    if (!InLake(mesh, settings, start))
+    {
+        Answer bad;
+        bad.status = Status::BAD_INPUT;
+        return bad;
+    }
+    LakeFilter const lake(*settings.lakeFilter, *settings.filter, serves);
+    Settings out;
+    out.filter = &lake;
+    out.waterFlags = 0;
+    out.waterEntryPenalty = 0.0;
+    out.maxNodes = settings.maxNodes;
+    Search search(mesh, out, rims);
+    search.Seek(*settings.filter);
+    return search.Run(start, nullptr, 0, false, nullptr);
+}
+
 Answer FindPath(dtNavMesh const& mesh, Settings const& settings, Place const& start, Place const& goal,
                 Pieces const* pieces, Rims const* rims)
 {
+    if (InLake(mesh, settings, start))
+    {
+        std::function<bool(dtPolyRef)> joined;
+        if (pieces && pieces->BuiltFor(*settings.filter))
+            joined = [pieces, &goal](dtPolyRef ref) { return !pieces->Apart(ref, goal.ref); };
+        return AskFromShore(FindShore(mesh, settings, start, rims, joined), [&](Place const& shore)
+                            { return FindPath(mesh, settings, shore, goal, pieces, rims); });
+    }
+
     Search search(mesh, settings, rims);
     // Most ways of the game are straight. The counters of such an answer stay 0: no search ran
     Answer line;
@@ -3792,6 +3945,29 @@ Answer FindPath(dtNavMesh const& mesh, Settings const& settings, Place const& st
 Answer FindRegion(dtNavMesh const& mesh, Settings const& settings, Place const& start, Region const& region,
                   Pieces const* pieces, Rims const* rims)
 {
+    if (InLake(mesh, settings, start))
+    {
+        auto const ask = [&](Place const& shore) { return FindRegion(mesh, settings, shore, region, pieces, rims); };
+        Search ends(mesh, settings, rims);
+        Answer way;
+        if (pieces && pieces->BuiltFor(*settings.filter) && ends.Aim(region))
+        {
+            // each piece of floor round the lake is held against the region once
+            std::vector<std::pair<dtPolyRef, bool>> judged;
+            way = FindShore(mesh, settings, start, rims, [&](dtPolyRef ref)
+                            {
+                                for (auto const& [known, serves] : judged)
+                                    if (pieces->Same(known, ref))
+                                        return serves;
+                                judged.emplace_back(ref, ends.Serves(*pieces, ref));
+                                return judged.back().second;
+                            });
+        }
+        if (way.status != Status::FOUND && way.status != Status::LIMIT)
+            way = FindShore(mesh, settings, start, rims);
+        return AskFromShore(std::move(way), ask);
+    }
+
     Search search(mesh, settings, rims);
     if (!search.Aim(region))
     {
@@ -3911,7 +4087,10 @@ Answer FindRegion(dtNavMesh const& mesh, Settings const& settings, Walls const& 
 
 PlaceFault JudgePlace(dtNavMesh const& mesh, Settings const& settings, Place const& place, bool start, double* off)
 {
-    Search search(mesh, settings, nullptr);
+    Settings judged = settings;
+    if (start && InLake(mesh, settings, place))
+        judged.startFilter = settings.lakeFilter;
+    Search search(mesh, judged, nullptr);
     double outside = 0.0;
     PlaceFault const fault = search.Judge(place, start, outside);
     if (off)

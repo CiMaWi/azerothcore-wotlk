@@ -156,6 +156,10 @@ class PathGenerator
         // a single NavTerrain or an OR'd combination (NavTerrain values
         // implicitly convert through uint16).
         void SetExcludeFlags(uint16 flags) { _filter.setExcludeFlags(flags); }
+        // The bots' rules of the start and the end (the steep start; no line and no liquid place off the floor) for an
+        // owner that is no player: a check that asks as a bot does. The filter stays the caller's, and a start in a
+        // liquid that hurts stays none.
+        void SetBotRules() { _cornerBot = true; }
         // Ground the way goes round where another way leads (pathing-instances PI4): isWall is asked with a polygon's
         // centre (the mean of its vertices, in the world's coordinates at the mesh's height) and says whether that
         // polygon is a wall. Where that leaves no way, also because the start or the end lies in a wall, the search is
@@ -254,9 +258,10 @@ class PathGenerator
         //   steep is PATHFIND_NOPATH, GetSearchStatus DT_SLOPE_TOO_STEEP.
         // - no way: PATHFIND_NOPATH and the two points of a shortcut, as a caller that reads points expects them;
         //   nobody may walk them. Why: no polygon of the floor within CORNER_PATH_PLACE_YARDS of the start (nor, for
-        //   a bot, the steep polygon under it, pathing PA107) adds PATHFIND_FARFROMPOLY_START, none at the end
-        //   PATHFIND_FARFROMPOLY_END, and no search runs; the search's "no way joins the two" is GetSearchStatus
-        //   DT_PARTIAL_RESULT, its node limit DT_OUT_OF_NODES ("nothing is known"), bad input DT_INVALID_PARAM.
+        //   a bot, the steep polygon under it, pathing PA107, or the liquid that hurts, below) adds
+        //   PATHFIND_FARFROMPOLY_START, none at the end PATHFIND_FARFROMPOLY_END, and no search runs; the search's "no
+        //   way joins the two" is GetSearchStatus DT_PARTIAL_RESULT, its node limit DT_OUT_OF_NODES ("nothing is
+        //   known"), bad input DT_INVALID_PARAM.
         //   An end outside every tile of the map's mesh has no floor either: its FARFROMPOLY bit, no search (pathing
         //   PA115b; before, a straight line). There is no partial way, for no unit.
         // - the line instead of "no way" (pathing PA115d1): PATHFIND_NORMAL | PATHFIND_NOT_USING_PATH, two points, with
@@ -265,6 +270,10 @@ class PathGenerator
         //   place with forceDest (a script's point, a waypoint, an escort's path, home), and then the line ends at
         //   the stated point itself. What picks its own point (chase, follow, flee, confused, random) gets "no way"
         //   and orders nothing. A bot never gets the line: the module owns its swimming and flying (pathing PA115b).
+        // - a bot in a liquid that hurts (lava), with no floor within the bound that is joined to the end's (pathing-2
+        //   PB57c): the way leads over the liquid to the nearest shore from which the end can be reached, wherever the
+        //   end lies, and from there on as any way; it never leads back in. A region's too: one round the bot itself is
+        //   the way out alone. A limit or a bound of the caller's counts from the shore.
         // - water deeper than the bound: for a unit that is no bot, an end in liquid without a place stands on the
         //   liquid polygon of its floor under it. The way then leads along the bed to under the point, and from the
         //   water the line above goes on (before: the partial way to that polygon).

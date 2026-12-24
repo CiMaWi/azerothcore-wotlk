@@ -1156,6 +1156,9 @@ static bool LiquidPlaceOf(dtNavMesh const* mesh, dtNavMeshQuery const* query, fl
     return false;
 }
 
+// The liquids that hurt and that a bot's floor leaves out (NavTerrain)
+static constexpr uint16 HURTING_LIQUIDS = NAV_MAGMA | NAV_SLIME;
+
 // The points of a corner search's answer after its first, in game order: the way's turns and its end, and with
 // stepped between two of them a point every SMOOTH_PATH_STEP_SIZE on the map (callers count on that step: chase's
 // ShortenPathUntilDist, the flee's slope check). Heights are the mesh's along each straight piece, lift above it.
@@ -1336,11 +1339,18 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
     // polygon under it within the same bound, which the way leaves for the floor; nothing else is a start. An end is
     // a place on the floor within the bound; a region's ends are the search's. On a top that moved, the start is the
     // top under the unit and an end a point on a top of its kind (IslandPlace).
+    // A bot in a liquid that hurts, with no floor within the bound that is joined to the end's, starts on the liquid's
+    // polygon under it, however deep it is: its way leads to the nearest shore first (Acore::CornerPath, rule 11;
+    // pathing-2 PB57c). It is asked before the steep ground, which under such a liquid leads nowhere. An end never lies
+    // there.
     Acore::EventFloor::Filter steepFilter = floor;
     steepFilter.setIncludeFlags(uint16(floor.getIncludeFlags() | NAV_GROUND_STEEP));
     steepFilter.setExcludeFlags(uint16(floor.getExcludeFlags() & ~NAV_GROUND_STEEP));
     CP::Place start = island.start;
     CP::Place goal;
+    dtQueryFilter lake;
+    lake.setIncludeFlags(HURTING_LIQUIDS);
+    lake.setExcludeFlags(uint16(~HURTING_LIQUIDS));
     bool steepStart = false;
     bool haveStart = start.ref != INVALID_POLYREF;
     bool haveEnd = region != nullptr;
@@ -1349,10 +1359,19 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
     else
     {
         haveStart = OpenPlaceOf(*_navMesh, _navMeshQuery, startPoint, floor, start.ref, start.pos);
+        haveEnd = haveEnd || OpenPlaceOf(*_navMesh, _navMeshQuery, endPoint, floor, goal.ref, goal.pos);
+        // not for an owner that only asks as a bot (SetBotRules): a place in lava is no place to start a link from
+        CP::Place liquid;
+        if (_cornerBot && _source->IsPlayer() &&
+            (!haveStart || (goal.ref && _cornerTables->Floor(kinds).Apart(start.ref, goal.ref))) &&
+            LiquidPlaceOf(_navMesh, _navMeshQuery, startPoint, lake, liquid.ref, liquid.pos) && InLiquid(startPos))
+        {
+            start = liquid;
+            haveStart = true;
+        }
+
         if (!haveStart && _cornerBot)
             haveStart = steepStart = CornerPlace(startPoint, steepFilter, start.ref, start.pos);
-
-        haveEnd = haveEnd || OpenPlaceOf(*_navMesh, _navMeshQuery, endPoint, floor, goal.ref, goal.pos);
     }
     if (!haveStart || !haveEnd)
     {
@@ -1381,6 +1400,7 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
     CP::Settings settings;
     settings.filter = &floor;
     settings.startFilter = steepStart ? &steepFilter : nullptr;
+    settings.lakeFilter = &lake;
     settings.waterFlags = NAV_WATER;
     settings.waterEntryPenalty = CORNER_PATH_WATER_ENTRY_YARDS;
     settings.waterRule = CP::WaterRule::FLAT;
