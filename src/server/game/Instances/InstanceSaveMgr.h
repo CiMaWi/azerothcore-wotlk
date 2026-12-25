@@ -26,6 +26,7 @@
 #include <list>
 #include <map>
 #include <mutex>
+#include <shared_mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -225,6 +226,8 @@ private:
     void _ResetSave(InstanceSaveHashMap::iterator& itr);
     bool lock_instLists{false};
     InstanceSaveHashMap m_instanceSaveById;
+    // An instance that ends takes its save out in its map's update, while other instances look theirs up
+    mutable std::shared_mutex _savesLock;
     ResetTimeByMapDifficultyMap m_resetTimeByMapDifficulty;
     ResetTimeByMapDifficultyMap m_resetExtendedTimeByMapDifficulty;
     ResetTimeQueue m_resetTimeQueue;

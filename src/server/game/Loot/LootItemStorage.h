@@ -22,6 +22,7 @@
 #include "Item.h"
 #include "LootMgr.h"
 #include <list>
+#include <mutex>
 
 struct StoredLootItem
 {
@@ -69,6 +70,9 @@ public:
     void RemoveStoredLoot(ObjectGuid containerGUID, CharacterDatabaseTransaction trans = nullptr);
 
 private:
+    // Every map's thread opens, empties and deletes containers. Recursive: filling a loot may store a currency item at
+    // once, and removing the last item removes the container
+    mutable std::recursive_mutex _lock;
     LootItemContainer lootItemStore;
 };
 

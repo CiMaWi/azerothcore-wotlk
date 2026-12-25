@@ -1200,7 +1200,8 @@ void SmartScript::ProcessAction(SmartScriptHolder& e, Unit* unit, uint32 var0, u
                 if (!me)
                     break;
 
-                if (Player* player = me->GetLootRecipient())
+                // Another map's thread updates a player who has left
+                if (Player* player = me->GetLootRecipient(); player && player->IsInMap(me))
                 {
                     player->RewardPlayerAndGroupAtEvent(e.action.killedMonster.creature, player);
                     LOG_DEBUG("sql.sql", "SmartScript::ProcessAction: SMART_ACTION_CALL_KILLEDMONSTER: Player {}, Killcredit: {}",
@@ -2551,8 +2552,9 @@ void SmartScript::ProcessAction(SmartScriptHolder& e, Unit* unit, uint32 var0, u
         case SMART_ACTION_GAME_EVENT_STOP:
         case SMART_ACTION_GAME_EVENT_START:
         {
-            // A game event spawns and removes map-wide: inside a chunk task it starts or stops in the serial step,
-            // where the event's state is read again (map-chunks MC23); outside a task at once
+            // A game event spawns, removes and runs scripts on every map, and the other maps update on their own threads
+            // meanwhile: it starts or stops on the world thread once every map has updated, where its state is read
+            // again
             bool const start = e.GetActionType() == SMART_ACTION_GAME_EVENT_START;
             uint32 const eventId = start ? e.action.gameEventStart.id : e.action.gameEventStop.id;
             auto const change = [eventId, start]()
@@ -2572,15 +2574,10 @@ void SmartScript::ProcessAction(SmartScriptHolder& e, Unit* unit, uint32 var0, u
             };
 
             WorldObject* obj = GetBaseObject();
-            Map* map = obj ? obj->FindMap() : nullptr;
-            if (!map)
-            {
-                change();
-                break;
-            }
+            if (Map* map = obj ? obj->FindMap() : nullptr)
+                ChunkPass::NoteEventSerial(*map);
 
-            ChunkPass::NoteEventSerial(*map);
-            map->RunSerial(change);
+            sGameEventMgr->RunAfterMaps(change);
             break;
         }
         case SMART_ACTION_START_CLOSEST_WAYPOINT:
@@ -4149,7 +4146,7 @@ void SmartScript::GetTargets(ObjectVector& targets, SmartScriptHolder const& e, 
                 {
                     for (GroupReference* it = lootGroup->GetFirstMember(); it != nullptr; it = it->next())
                     {
-                        if (Player* recipient = it->GetSource())
+                        if (Player* recipient = it->GetSource(); recipient && recipient->IsInMap(me))
                         {
                             targets.push_back(recipient);
                         }
@@ -4157,7 +4154,7 @@ void SmartScript::GetTargets(ObjectVector& targets, SmartScriptHolder const& e, 
                 }
                 else
                 {
-                    if (Player* recipient = me->GetLootRecipient())
+                    if (Player* recipient = me->GetLootRecipient(); recipient && recipient->IsInMap(me))
                     {
                         targets.push_back(recipient);
                     }

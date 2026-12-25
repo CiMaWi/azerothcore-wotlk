@@ -221,7 +221,7 @@ void Player::Update(uint32 p_time)
                 if (!victimIsVehicleBase && !IsWithinMeleeRange(victim))
                     setAttackTimer(OFF_ATTACK, 100);
                 else if (victimRidesMe || (!victimIsVehicleBase && !IsWithinBoundaryRadius(victim) && !HasInArc(2 * float(M_PI) / 3, victim)))
-                    setAttackTimer(BASE_ATTACK, 100);
+                    setAttackTimer(OFF_ATTACK, 100);
                 else
                 {
                     // do attack
@@ -2501,10 +2501,23 @@ void Player::ExecuteOrCancelSpellCastRequest(PendingSpellCastRequest* request, b
 
     if (WorldSession* session = GetSession())
     {
-        if (request->isItem)
-            session->HandleUseItemOpcode(request->requestPacket);
-        else
-            session->HandleCastSpellOpcode(request->requestPacket);
+        // The handler may clear the queue (the player's death) while it still reads the packet
+        bool const isItem = request->isItem;
+        WorldPacket packet(std::move(request->requestPacket));
+
+        // The queued packet's targets are read here for the first time, outside WorldSession::Update and its catch
+        try
+        {
+            if (isItem)
+                session->HandleUseItemOpcode(packet);
+            else
+                session->HandleCastSpellOpcode(packet);
+        }
+        catch (ByteBufferException const&)
+        {
+            LOG_DEBUG("network", "Player::ExecuteOrCancelSpellCastRequest: a queued packet (opcode: {}) of {} could not "
+                "be read. Skipped packet.", packet.GetOpcode(), session->GetPlayerInfo());
+        }
     }
 }
 
