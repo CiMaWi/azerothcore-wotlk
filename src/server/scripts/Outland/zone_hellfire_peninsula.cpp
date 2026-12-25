@@ -308,7 +308,9 @@ public:
         void Reset() override
         {
             me->SetReactState(REACT_PASSIVE);
-            me->FindNearestGameObject(ARAKKOA_CAGE, 10.0f)->SetGoState(GO_STATE_READY);
+            // She can evade far from her cage
+            if (GameObject* cage = me->FindNearestGameObject(ARAKKOA_CAGE, 10.0f))
+                cage->SetGoState(GO_STATE_READY);
         }
 
         void JustEngagedWith(Unit* /*who*/) override
@@ -344,7 +346,8 @@ public:
             {
                 case 0:
                     Talk(SAY_ELF_START, player);
-                    me->FindNearestGameObject(ARAKKOA_CAGE, 10.0f)->SetGoState(GO_STATE_ACTIVE);
+                    if (GameObject* cage = me->FindNearestGameObject(ARAKKOA_CAGE, 10.0f))
+                        cage->SetGoState(GO_STATE_ACTIVE);
                     break;
                 case 9:
                     Talk(SAY_ELF_SUMMON1, player);

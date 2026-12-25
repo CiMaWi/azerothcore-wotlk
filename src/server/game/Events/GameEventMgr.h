@@ -22,8 +22,11 @@
 #include "EventCalendar.h"
 #include "ObjectGuid.h"
 #include "SharedDefines.h"
+#include <functional>
 #include <map>
+#include <mutex>
 #include <unordered_map>
+#include <vector>
 
 #define max_ge_check_delay DAY          // 1 day in seconds
 
@@ -120,6 +123,10 @@ public:
     bool StartEvent(uint16 event_id, bool overwrite = false);
     void StopEvent(uint16 event_id, bool overwrite = false);
     void HandleQuestComplete(uint32 quest_id);  // called on world event type quest completions
+    // Starting or stopping an event writes every map and the event lists, which map threads read. What asks for it
+    // inside a map's update hands it over here; it runs on the world thread once every map has updated
+    void RunAfterMaps(std::function<void()> change);
+    void RunHandedOver();
     uint32 GetNPCFlag(Creature* cr);
     // Load the game event npc vendor table from the DB
     void LoadEventVendors();
@@ -132,6 +139,9 @@ public:
     // Stores the phase the next start goes on with; the running one stays
     void SetNextCalendarState(uint32 phaseId, uint32 elapsedSeconds);
 private:
+    void CountQuestComplete(uint32 quest_id);
+    std::mutex _handedOverLock;
+    std::vector<std::function<void()>> _handedOver;
     void AdvanceCalendar();
     void LoadEvents();
     void LoadEventSaveData();

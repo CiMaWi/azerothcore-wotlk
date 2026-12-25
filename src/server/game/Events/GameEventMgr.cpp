@@ -1836,7 +1836,32 @@ GameEventMgr::GameEventMgr() : _isSystemInit(false)
 {
 }
 
+void GameEventMgr::RunAfterMaps(std::function<void()> change)
+{
+    std::lock_guard<std::mutex> guard(_handedOverLock);
+    _handedOver.push_back(std::move(change));
+}
+
+void GameEventMgr::RunHandedOver()
+{
+    std::vector<std::function<void()>> changes;
+    {
+        std::lock_guard<std::mutex> guard(_handedOverLock);
+        changes.swap(_handedOver);
+    }
+
+    for (std::function<void()> const& change : changes)
+        change();
+}
+
 void GameEventMgr::HandleQuestComplete(uint32 quest_id)
+{
+    // The table is written at the load only. A met condition updates the events, so the count is the world thread's
+    if (_questToEventConditions.contains(quest_id))
+        RunAfterMaps([this, quest_id] { CountQuestComplete(quest_id); });
+}
+
+void GameEventMgr::CountQuestComplete(uint32 quest_id)
 {
     // translate the quest to event and condition
     QuestIdToEventConditionMap::iterator itr = _questToEventConditions.find(quest_id);

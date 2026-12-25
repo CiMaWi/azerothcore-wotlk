@@ -6550,7 +6550,7 @@ void AuraEffect::HandlePeriodicHealthLeechAuraTick(Unit* target, Unit* caster) c
 
     if (target->GetHealth() < dmgInfo.GetDamage())
     {
-        dmgInfo.ModifyDamage(dmgInfo.GetDamage() - target->GetHealth());
+        dmgInfo.ModifyDamage(int32(target->GetHealth()) - int32(dmgInfo.GetDamage())); // without the overkill
     }
 
     damage = dmgInfo.GetDamage();

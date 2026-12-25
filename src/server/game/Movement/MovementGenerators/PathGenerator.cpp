@@ -1302,10 +1302,9 @@ PathType PathGenerator::BuildVesselPath(G3D::Vector3 const& start, G3D::Vector3 
     uint32 untold = 0;
     if (answer.status == CP::Status::LIMIT && TellCutSearch(untold))
         LOG_ERROR("movement",
-                  "PathGenerator::BuildVesselPath: {} (bot {}, caller {}) corner search cut at {} nodes on a vessel of "
-                  "map {} from ({}, {}, {}) to ({}, {}, {}) in the vessel's frame; {} cut searches untold before",
-                  _source->GetGUID().ToString(), _cornerBot, CP::CallerWord(_caller), answer.counters.nodesMade,
-                  _source->GetMapId(), start.x, start.y, start.z, end.x, end.y, end.z, untold);
+                  "PathGenerator::BuildVesselPath: corner search cut at {} nodes on a vessel's mesh from ({}, {}, {}) to "
+                  "({}, {}, {}) in the vessel's frame; {} cut searches untold before",
+                  answer.counters.nodesMade, start.x, start.y, start.z, end.x, end.y, end.z, untold);
     if (answer.status == CP::Status::TOO_LONG)
         return PathType(PATHFIND_NOPATH | PATHFIND_SHORT);
 

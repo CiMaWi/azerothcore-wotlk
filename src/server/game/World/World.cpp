@@ -1347,6 +1347,8 @@ void World::Update(uint32 diff)
         sMapMgr->Update(diff);
     }
 
+    sGameEventMgr->RunHandedOver();
+
     sGroupMgr->ProcessPendingEndRolls();
 
     if (getBoolConfig(CONFIG_AUTOBROADCAST))
