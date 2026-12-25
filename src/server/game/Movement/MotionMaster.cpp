@@ -506,11 +506,13 @@ void MotionMaster::MovePoint(uint32 id, float x, float y, float z, ForcedMovemen
  */
 void MotionMaster::MoveCornerWay(uint32 id, PathGenerator const& path, ForcedMovement forcedMovement)
 {
-    if (_owner->HasUnitFlag(UNIT_FLAG_DISABLE_MOVE))
-        return;
+    if (path.IsCornerSearch() && !(path.GetPathType() & PATHFIND_NOPATH))
+        MoveCornerWay(id, path.GetPath(), forcedMovement);
+}
 
-    Movement::PointsArray const& way = path.GetPath();
-    if (!path.IsCornerSearch() || (path.GetPathType() & PATHFIND_NOPATH) || way.size() < 2)
+void MotionMaster::MoveCornerWay(uint32 id, Movement::PointsArray const& way, ForcedMovement forcedMovement)
+{
+    if (_owner->HasUnitFlag(UNIT_FLAG_DISABLE_MOVE) || way.size() < 2)
         return;
 
     G3D::Vector3 const& end = way.back();

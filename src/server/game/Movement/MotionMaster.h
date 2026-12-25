@@ -245,6 +245,9 @@ public:
     // it is, without a second search. Only for an answer of the corner search that found a way; any other orders
     // nothing. A unit that cannot move or is not at the way's start when the order begins searches as with MovePoint.
     void MoveCornerWay(uint32 id, PathGenerator const& path, ForcedMovement forcedMovement = FORCED_MOVEMENT_NONE);
+    // The same for a way the caller made from such a search's (mod-playerbots rounds its corners): its first point the
+    // unit's place, its last the order's end
+    void MoveCornerWay(uint32 id, Movement::PointsArray const& way, ForcedMovement forcedMovement);
     void MoveSplinePath(Movement::PointsArray* path, ForcedMovement forcedMovement = FORCED_MOVEMENT_NONE);
     void MovePath(uint32 path_id, ForcedMovement forcedMovement = FORCED_MOVEMENT_NONE, PathSource pathSource = PathSource::WAYPOINT_MGR);
 
