@@ -64,15 +64,12 @@ namespace MMAP
         float baseUnitDim;
         float cellSizeHorizontal;
         float cellSizeVertical;
-        float maxSimplificationError; // in cells of the actual grid, never scaled
         // reference cell / actual cell, horizontally and vertically: 1 at verticesPerMapEdge 2000, and in a direction
         // whose cell size a map sets in yards (cellSizeHorizontal, cellSizeVertical)
         float cellScaleHorizontal;
         float cellScaleVertical;
         // the cells between the floors the ledge filter's slope check compares (one reference cell's width)
         int ledgeReach;
-
-        MmapTileRecastConfig toMMAPTileRecastConfig() const;
     };
 
     class Config {
@@ -82,9 +79,6 @@ namespace MMAP
         ~Config() = default;
 
         ResolvedMeshConfig GetConfigForTile(uint32 mapID, uint32 tileX, uint32 tileY) const;
-
-        // The global meshSettings alone, with no map or tile override: a vessel's tile (--vessels).
-        ResolvedMeshConfig GetGlobalConfig() const;
 
         bool ShouldSkipLiquid() const { return _skipLiquid; }
         bool ShouldSkipContinents() const { return _skipContinents; }
@@ -96,8 +90,6 @@ namespace MMAP
         std::string MapsPath() const { return (_dataDir / "maps").string(); }
         std::string MMapsPath() const { return (_dataDir / "mmaps").string(); }
         std::string DataDirPath() const { return _dataDir.string(); }
-
-        std::vector<std::string> const& OffMeshConnections() const { return _offmeshConnections; }
 
         // A marked area (mmapsConfig.markedAreas), in every tile the area touches (the tiles' border overlap keeps
         // them consistent). Walkable acts on the source triangles whose centroid lies inside and in the ledge filter;
@@ -123,7 +115,6 @@ namespace MMAP
             std::optional<int> walkableRadius;
             std::optional<int> walkableHeight;
             std::optional<int> walkableClimb;
-            std::optional<float> maxSimplificationError;
         };
 
         struct MapOverride {
@@ -133,7 +124,6 @@ namespace MMAP
             std::optional<int> walkableClimb;
             std::optional<int> vertexPerMapEdge;
             std::optional<int> vertexPerTileEdge;
-            std::optional<float> maxSimplificationError;
 
             // The width/depth of each cell in the XZ-plane grid used for voxelization. [Units: world units]
             // A smaller value increases navmesh resolution but also memory and CPU usage.
@@ -176,10 +166,6 @@ namespace MMAP
             // A higher vertex count per tile means fewer total tiles,
             // reducing runtime work to load, unload, and manage tiles.
             int vertexPerTileEdge = 80;
-
-            // Tolerance for how much a polygon can deviate from the original geometry when simplified.
-            // Higher values produce simpler (faster) meshes but can reduce accuracy.
-            float maxSimplificationError = 1.8f;
         };
 
         // Resolves each value in order: tile override, map override, global.
@@ -196,7 +182,6 @@ namespace MMAP
 
         std::filesystem::path _dataDir;
 
-        std::vector<std::string> _offmeshConnections;
         std::vector<MarkedArea> _markedAreas;
     };
 }

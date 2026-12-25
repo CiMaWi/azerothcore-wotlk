@@ -71,13 +71,6 @@ namespace MMAP
         G3D::Array<int> liquidTris;
         G3D::Array<uint8> liquidType;
 
-        // offmesh connection data
-        G3D::Array<float> offMeshConnections;   // [p0y,p0z,p0x,p1y,p1z,p1x] - per connection
-        G3D::Array<float> offMeshConnectionRads;
-        G3D::Array<unsigned char> offMeshConnectionDirs;
-        G3D::Array<unsigned char> offMeshConnectionsAreas;
-        G3D::Array<unsigned short> offMeshConnectionsFlags;
-
         // The face stage (pathing PA140): where each triangle comes from, filled by the loaders only when
         // trackSources is set (one Source per triangle of solidTris, liquidTris and hiddenTris; the placed models
         // in `models`, a model Source's owner its place there). hiddenTris: the terrain loadMap drops because a
@@ -100,13 +93,11 @@ namespace MMAP
 
         TerrainBuilder(TerrainBuilder const& tb) = delete;
 
-        void loadMap(uint32 mapID, uint32 tileX, uint32 tileY, MeshData& meshData);
-        // the tile, a strip of each tile beside it and a corner square of each tile at its corners (stage 1's input,
-        // MeshBorders::takesSquare with one square)
+        // the tile, a strip of each tile beside it and a corner square of each tile at its corners (the face stage's
+        // input)
         void loadMapAround(uint32 mapID, uint32 tileX, uint32 tileY, MeshData& meshData);
         // `around` > 0: the spawns of the vmap tiles that far around it too, each once
         bool loadVMap(uint32 mapID, uint32 tileX, uint32 tileY, MeshData& meshData, int around = 0);
-        void loadOffMeshConnections(uint32 mapID, uint32 tileX, uint32 tileY, MeshData& meshData, std::vector<std::string> const& offMeshLines);
 
         [[nodiscard]] bool usesLiquids() const { return !m_skipLiquid; }
 
