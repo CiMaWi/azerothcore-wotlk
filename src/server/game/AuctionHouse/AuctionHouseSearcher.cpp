@@ -24,10 +24,11 @@
 
 AuctionHouseWorkerThread::AuctionHouseWorkerThread(ProducerConsumerQueue<AuctionSearcherRequest*>* requestQueue, MPSCQueue<AuctionSearcherResponse>* responseQueue)
 {
-    _workerThread = std::thread(&AuctionHouseWorkerThread::Run, this);
     _requestQueue = requestQueue;
     _responseQueue = responseQueue;
     _stopped = false;
+    // last: the thread reads the members above
+    _workerThread = std::thread(&AuctionHouseWorkerThread::Run, this);
 }
 
 void AuctionHouseWorkerThread::Stop()
