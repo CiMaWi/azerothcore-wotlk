@@ -29,6 +29,7 @@ enum ArenaTeamHook
     ARENATEAMHOOK_ON_TYPEID_TO_QUEUEID,
     ARENATEAMHOOK_ON_QUEUEID_TO_ARENA_TYPE,
     ARENATEAMHOOK_ON_SET_ARENA_MAX_PLAYERS_PER_TEAM,
+    ARENATEAMHOOK_CAN_INVITE_TEAM_MEMBER,
     ARENATEAMHOOK_END
 };
 
@@ -45,6 +46,20 @@ public:
     virtual void OnTypeIDToQueueID(const BattlegroundTypeId /*bgTypeId*/, const uint8 /*arenaType*/, uint32& /*queueTypeID*/) {}
     virtual void OnQueueIdToArenaType(const BattlegroundQueueTypeId /*bgQueueTypeId*/, uint8& /*ArenaType*/) {}
     virtual void OnSetArenaMaxPlayersPerTeam(const uint8 /*arenaType*/, uint32& /*maxPlayerPerTeam*/) {}
+
+    /**
+     * @brief Whether a player may be invited to an arena team although they are in another one of that size
+     *
+     * The core refuses such an invitation unless a script allows it. The target must leave the other team before they
+     * accept: the core still refuses an acceptance while they are in it.
+     *
+     * @param inviter Contains information about the inviting Player
+     * @param target Contains information about the invited Player
+     * @param targetTeamId The id of the target's own arena team of that size
+     *
+     * @return true to let the invitation through
+     */
+    [[nodiscard]] virtual bool CanInviteTeamMember(Player* /*inviter*/, Player* /*target*/, uint32 /*targetTeamId*/) { return false; }
 };
 
 #endif
