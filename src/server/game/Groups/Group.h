@@ -325,6 +325,8 @@ public:
     Rolls::iterator GetRoll(ObjectGuid Guid);
     // A roll taken out of RollId (DetachRoll) is settled and deleted, outside _rollLock
     void CountTheRoll(Roll* roll);
+    // Settles the roll of that item if it is still open and every vote is in
+    void SettleRoll(ObjectGuid Guid);
     bool CountRollVote(ObjectGuid playerGUID, ObjectGuid Guid, uint8 Choise);
     void EndRoll(Loot* loot);
     void EndRoll(ObjectGuid lootSourceGuid);
@@ -402,6 +404,7 @@ protected:
 
     void AddMemberWithGuid(ObjectGuid guid);
     void ForcedDisband(bool hideDestroy = false);
+    void SettleOpenRolls();
     void FinishRolls(std::function<bool(Loot const*)> const& ends);
 
     MemberSlotList      m_memberSlots;

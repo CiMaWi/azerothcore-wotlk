@@ -394,7 +394,7 @@ public:
                         if (Creature* bear = me->FindNearestCreature(NPC_RABID_THISTLE_BEAR, 1.0f))
                         {
                             bear->CastSpell(bear, SPELL_BEAR_CAPTURED_IN_TRAP);
-                            me->RemoveFromWorld();
+                            me->DespawnOrUnsummon();
                         }
                         else
                         {

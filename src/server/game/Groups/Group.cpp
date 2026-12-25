@@ -901,12 +901,10 @@ void Group::ChangeLeader(ObjectGuid newLeaderGuid)
     sScriptMgr->OnGroupChangeLeader(this, newLeaderGuid, oldLeaderGuid); // This hook should be executed at the end
 }
 
-void Group::ForcedDisband(bool hideDestroy /* = false */)
+// Only CountTheRoll unblocks a rolled item, and the looted object's roll timer can't once the group is gone, so the
+// item would stay locked
+void Group::SettleOpenRolls()
 {
-    sScriptMgr->OnGroupDisband(this);
-
-    // Settle open rolls: only CountTheRoll unblocks a rolled item, and the looted object's roll timer
-    // can't once the group is gone, so the item would stay locked
     std::vector<Roll*> open;
     {
         std::lock_guard<std::mutex> const lock(_rollLock);
@@ -916,6 +914,13 @@ void Group::ForcedDisband(bool hideDestroy /* = false */)
 
     for (Roll* roll : open)
         CountTheRoll(roll);
+}
+
+void Group::ForcedDisband(bool hideDestroy /* = false */)
+{
+    sScriptMgr->OnGroupDisband(this);
+
+    SettleOpenRolls();
 
     Player* player;
     uint32 instanceId = 0;
@@ -1634,7 +1639,7 @@ bool Group::CountRollVote(ObjectGuid playerGUID, ObjectGuid Guid, uint8 Choice)
 {
     // MC33: the vote is counted under _rollLock; its packets go and a finished roll is settled after the release
     RollPackets out;
-    Roll* finished = nullptr;
+    bool complete = false;
     {
         std::lock_guard<std::mutex> const lock(_rollLock);
         Rolls::iterator rollI = GetRoll(Guid);
@@ -1678,27 +1683,47 @@ bool Group::CountRollVote(ObjectGuid playerGUID, ObjectGuid Guid, uint8 Choice)
                 break;
         }
 
-        if (RollIsComplete(*roll))
-            finished = DetachRoll(rollI);
+        complete = RollIsComplete(*roll);
     }
 
     SendRollPackets(out);
-    if (!finished)
+    if (!complete)
         return true;
 
-    // A bot votes on its map's thread, while the winner and the loot may be on other maps by now
+    // A bot votes on its map's thread, while the winner and the loot may be on other maps by now. The roll stays in
+    // RollId until then: a disband or a leaving member still finds it and settles it
     if (isBGGroup() || isBFGroup())
-        CountTheRoll(finished);
+        SettleRoll(Guid);
     else
-        sGameEventMgr->RunAfterMaps([groupGuid = GetGUID().GetCounter(), finished]
+        sGameEventMgr->RunAfterMaps([groupGuid = GetGUID().GetCounter(), Guid]
         {
             if (Group* group = sGroupMgr->GetGroupByGUID(groupGuid))
-                group->CountTheRoll(finished);
-            else
-                delete finished;
+                group->SettleRoll(Guid);
         });
 
     return true;
+}
+
+void Group::SettleRoll(ObjectGuid Guid)
+{
+    Roll* finished = nullptr;
+    {
+        std::lock_guard<std::mutex> const lock(_rollLock);
+        // Not GetRoll: a roll whose loot is gone has to end too
+        for (Rolls::iterator itr = RollId.begin(); itr != RollId.end(); ++itr)
+        {
+            if ((*itr)->itemGUID != Guid)
+                continue;
+
+            if (RollIsComplete(**itr))
+                finished = DetachRoll(itr);
+
+            break;
+        }
+    }
+
+    if (finished)
+        CountTheRoll(finished);
 }
 
 //called when roll timer expires
