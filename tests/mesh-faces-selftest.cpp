@@ -159,7 +159,8 @@ Classes Classify(Scene const& s, std::vector<MeshRules::MarkedBox const*> const&
     return c;
 }
 
-// today's calls exactly as MeshBorders.cpp makes them, written out here: the reference of the class function
+// the calls of the old generator's stage borders (gone since pathing-2 PB34a), written out here: the
+// reference of the class function
 std::vector<unsigned char> TodaysCalls(Scene const& s, std::vector<MeshRules::MarkedBox const*> const& marked)
 {
     std::vector<MeshRules::MarkedBox const*> walkable;

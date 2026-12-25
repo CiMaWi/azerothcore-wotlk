@@ -138,18 +138,6 @@ namespace MMAP
     }
 
     /**************************************************************************/
-    void TerrainBuilder::loadMap(uint32 mapID, uint32 tileX, uint32 tileY, MeshData& meshData)
-    {
-        if (loadMap(mapID, tileX, tileY, meshData, ENTIRE))
-        {
-            loadMap(mapID, tileX + 1, tileY, meshData, LEFT);
-            loadMap(mapID, tileX - 1, tileY, meshData, RIGHT);
-            loadMap(mapID, tileX, tileY + 1, meshData, TOP);
-            loadMap(mapID, tileX, tileY - 1, meshData, BOTTOM);
-        }
-    }
-
-    /**************************************************************************/
     void TerrainBuilder::loadMapAround(uint32 mapID, uint32 tileX, uint32 tileY, MeshData& meshData)
     {
         if (loadMap(mapID, tileX, tileY, meshData, ENTIRE))
@@ -877,18 +865,28 @@ namespace MMAP
                         float* data = liquid->GetHeightStorage();
                         uint8 type = NAV_EMPTY;
 
-                        switch (liquid->GetType() & 3)
+                        // a building's liquid is named by its LiquidType.dbc id, so the id decides, not its low bits
+                        switch (liquid->GetType())
                         {
-                            case 0:
                             case 1:
+                            case 2:
+                            case 13:
+                            case 14:
+                            case 17:
                                 type = NAV_WATER;
                                 break;
-                            case 2:
+                            case 3:
+                            case 19:
                                 type = NAV_MAGMA;
                                 break;
-                            case 3:
+                            case 4:
+                            case 20:
                                 type = NAV_SLIME;
                                 break;
+                            default:
+                                printf("TerrainBuilder::loadVMap: unknown liquid type %u\n", uint32(liquid->GetType()));
+                                fflush(stdout);
+                                std::_Exit(1);
                         }
 
                         // indexing is weird...
@@ -1057,53 +1055,5 @@ namespace MMAP
         }
 
         vertMap.clear();
-    }
-
-    /**************************************************************************/
-    void TerrainBuilder::loadOffMeshConnections(uint32 mapID, uint32 tileX, uint32 tileY,
-                                                MeshData& meshData,
-                                                std::vector<std::string> const& offMeshLines)
-    {
-        if (offMeshLines.empty())
-            return;
-
-        for (std::string const& line : offMeshLines)
-        {
-            float p0[3], p1[3];
-            uint32 mid, tx, ty;
-            float size;
-            int dir = 1; // an optional 11th number: 1 both directions (the default), 0 one way from start to end
-
-            int const read = sscanf(line.c_str(),
-                                    "%u %u,%u (%f %f %f) (%f %f %f) %f %d",
-                                    &mid, &tx, &ty,
-                                    &p0[0], &p0[1], &p0[2],
-                                    &p1[0], &p1[1], &p1[2],
-                                    &size, &dir);
-            if ((read != 10 && read != 11) || (dir != 0 && dir != 1))
-            {
-                printf("Skipped off-mesh connection '%s': invalid format\n", line.c_str());
-                continue;
-            }
-
-            if (mapID == mid && tileX == tx && tileY == ty)
-            {
-                meshData.offMeshConnections.append(p0[1]);
-                meshData.offMeshConnections.append(p0[2]);
-                meshData.offMeshConnections.append(p0[0]);
-
-                meshData.offMeshConnections.append(p1[1]);
-                meshData.offMeshConnections.append(p1[2]);
-                meshData.offMeshConnections.append(p1[0]);
-
-                meshData.offMeshConnectionDirs.append(static_cast<unsigned char>(dir)); // 1 both directions, 0 one way
-                meshData.offMeshConnectionRads.append(size);   // agent radius equivalent
-                // A link is plain ground: the server copies a polygon's area into its flags, and the bots' query
-                // filter (PathGenerator::CreateFilter) excludes NAV_GROUND_STEEP, NAV_MAGMA and NAV_SLIME. The old
-                // 0xFF carried those bits, so no bot took a link; creatures and players include ground too.
-                meshData.offMeshConnectionsAreas.append(static_cast<unsigned char>(NAV_GROUND));
-                meshData.offMeshConnectionsFlags.append(static_cast<unsigned short>(NAV_GROUND));
-            }
-        }
     }
 }

@@ -148,15 +148,22 @@ class PathGenerator
             _caller = caller;
             _toldBound = told;
         }
+        // A refusal at the range would be the caller's answer, not a fault (RangeRefusal): it is not told, and the
+        // count rows hold it apart
+        void SetRefusalIsAnswer(bool answer) { _refusalIsAnswer = answer; }
         void SetUseRaycast(bool useRaycast) { _useRaycast = useRaycast; }
         // Replace the active filter's exclude bitmask. Caller may pass
         // a single NavTerrain or an OR'd combination (NavTerrain values
         // implicitly convert through uint16).
         void SetExcludeFlags(uint16 flags) { _filter.setExcludeFlags(flags); }
+        // The bots' rules of the start and the end (the steep start; no line and no liquid place off the floor) for an
+        // owner that is no player: a check that asks as a bot does. The filter stays the caller's, and a start in a
+        // liquid that hurts stays none.
+        void SetBotRules() { _cornerBot = true; }
         // Ground the way goes round where another way leads (pathing-instances PI4): isWall is asked with a polygon's
         // centre (the mean of its vertices, in the world's coordinates at the mesh's height) and says whether that
         // polygon is a wall. Where that leaves no way, also because the start or the end lies in a wall, the search is
-        // asked once more without any wall, and for a bot then once more with the magma its floor leaves out; the way
+        // asked once more without any wall (never through a liquid that hurts: pathing-2 PB57c); the way
         // found so is an ordinary answer and CornerSearch::ignoredWalls is set (Acore::CornerPath::Walls). It holds
         // for CalculatePath and CalculateRegionPath on the world's mesh, not for the ray, a vessel's deck or the
         // questions about pieces (SamePiece), and until it is set again; an empty function takes it away. It is called
@@ -251,9 +258,10 @@ class PathGenerator
         //   steep is PATHFIND_NOPATH, GetSearchStatus DT_SLOPE_TOO_STEEP.
         // - no way: PATHFIND_NOPATH and the two points of a shortcut, as a caller that reads points expects them;
         //   nobody may walk them. Why: no polygon of the floor within CORNER_PATH_PLACE_YARDS of the start (nor, for
-        //   a bot, the steep polygon under it, pathing PA107) adds PATHFIND_FARFROMPOLY_START, none at the end
-        //   PATHFIND_FARFROMPOLY_END, and no search runs; the search's "no way joins the two" is GetSearchStatus
-        //   DT_PARTIAL_RESULT, its node limit DT_OUT_OF_NODES ("nothing is known"), bad input DT_INVALID_PARAM.
+        //   a bot, the steep polygon under it, pathing PA107, or the liquid that hurts, below) adds
+        //   PATHFIND_FARFROMPOLY_START, none at the end PATHFIND_FARFROMPOLY_END, and no search runs; the search's "no
+        //   way joins the two" is GetSearchStatus DT_PARTIAL_RESULT, its node limit DT_OUT_OF_NODES ("nothing is
+        //   known"), bad input DT_INVALID_PARAM.
         //   An end outside every tile of the map's mesh has no floor either: its FARFROMPOLY bit, no search (pathing
         //   PA115b; before, a straight line). There is no partial way, for no unit.
         // - the line instead of "no way" (pathing PA115d1): PATHFIND_NORMAL | PATHFIND_NOT_USING_PATH, two points, with
@@ -262,10 +270,14 @@ class PathGenerator
         //   place with forceDest (a script's point, a waypoint, an escort's path, home), and then the line ends at
         //   the stated point itself. What picks its own point (chase, follow, flee, confused, random) gets "no way"
         //   and orders nothing. A bot never gets the line: the module owns its swimming and flying (pathing PA115b).
+        // - a bot in a liquid that hurts (lava), with no floor within the bound that is joined to the end's (pathing-2
+        //   PB57c): the way leads over the liquid to the nearest shore from which the end can be reached, wherever the
+        //   end lies, and from there on as any way; it never leads back in. A region's too: one round the bot itself is
+        //   the way out alone. A limit or a bound of the caller's counts from the shore.
         // - water deeper than the bound: for a unit that is no bot, an end in liquid without a place stands on the
         //   liquid polygon of its floor under it. The way then leads along the bed to under the point, and from the
         //   water the line above goes on (before: the partial way to that polygon).
-        // One search per CalculatePath (with SetWalls up to three), on the caller's thread, with no lock: the mesh and
+        // One search per CalculatePath (with SetWalls up to two), on the caller's thread, with no lock: the mesh and
         // its tables never change.
         struct CornerSearch
         {
@@ -283,6 +295,9 @@ class PathGenerator
                                       // the ground lookup puts the end on the ground (pathing PA155)
             Acore::CornerPath::Caller caller = Acore::CornerPath::Caller::Other;  // SetCaller's
             bool refused = false;  // over the bound's range: no search ran (status 0), the answer is no way (PA158)
+            bool answer = false;   // refused: the caller ends its chase on it (SetRefusalIsAnswer)
+            uint32 shore = 0;  // out of a liquid that hurts: GetPath's point on the shore, those between it and the
+                               // start lie in the liquid; 0 for any other way (Acore::CornerPath, rule 11)
             bool ignoredWalls = false;  // SetWalls left no way: this one may cross the walls (nodes: of all asks)
         };
         // A unit of the corner search: its world paths are corner searches. And whether the last CalculatePath's
@@ -464,6 +479,7 @@ class PathGenerator
         float _costLimit = 0.0f;                          // SetPathCostLimit's cost; 0: none
         Acore::CornerPath::Caller _caller = Acore::CornerPath::Caller::Other;  // SetCaller's
         bool* _toldBound = nullptr;  // SetCaller's told mark; none: told every time (within the minute's budget)
+        bool _refusalIsAnswer = false;  // SetRefusalIsAnswer's
         float _ruleBound = 0.0f;     // the search bound's cost for this CalculatePath (SearchBound.h); 0: none
 
         dtQueryFilterExt _filter;  // use single filter for all movements, update it when needed

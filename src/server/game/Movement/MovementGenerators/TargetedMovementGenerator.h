@@ -75,6 +75,7 @@ private:
     bool _mutualChase = true;
     bool _fallbackPositioning = false;
     bool _toldBound = false;  // the search bound's row was told for this target (PathGenerator::SetCaller)
+    Acore::CornerPath::RangeRefusal _rangeRefusal;  // a creature's chase refused at the search bound's range
 
     ChaseMovementMode m_currentMode;
 };
