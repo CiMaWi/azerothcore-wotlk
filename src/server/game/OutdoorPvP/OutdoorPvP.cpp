@@ -668,11 +668,11 @@ void OutdoorPvP::TeamCastSpell(TeamId team, int32 spellId, Player* sameMapPlr)
         // the zone then
         if (ChunkPass::PlayerOutOfTask(*_map, *player))
             ChunkPass::WritePlayerSerial(*_map, guid,
-                [this, apply](Player& far)
+                [this, apply](Player& distant)
                 {
                     std::lock_guard<std::recursive_mutex> const guard(sOutdoorPvPMgr->_lock);
-                    if (HasPlayer(&far))
-                        apply(far);
+                    if (HasPlayer(&distant))
+                        apply(distant);
                 });
         else
             apply(*player);
