@@ -243,10 +243,12 @@ public:
     void MovePoint(uint32 id, Position const& pos, ForcedMovement forcedMovement = FORCED_MOVEMENT_NONE, float speed = 0.f, bool generatePath = true, bool forceDestination = true, std::optional<AnimTier> animTier = std::nullopt)
     { MovePoint(id, pos.m_positionX, pos.m_positionY, pos.m_positionZ, forcedMovement, speed, pos.GetOrientation(), generatePath, forceDestination, MOTION_SLOT_ACTIVE, animTier); }
     void MovePoint(uint32 id, float x, float y, float z, ForcedMovement forcedMovement = FORCED_MOVEMENT_NONE, float speed = 0.f, float orientation = 0.0f, bool generatePath = true, bool forceDestination = true, MovementSlot slot = MOTION_SLOT_ACTIVE, std::optional<AnimTier> animTier = std::nullopt);
-    // MovePoint to the end of a way the caller has just searched for this unit (pathing-cost PC4): the way is walked as
-    // it is, without a second search. Only for an answer of the corner search that found a way; any other orders
-    // nothing. A unit that cannot move or is not at the way's start when the order begins searches as with MovePoint.
-    void MoveCornerWay(uint32 id, PathGenerator const& path, ForcedMovement forcedMovement = FORCED_MOVEMENT_NONE);
+    // MovePoint to the end of a way of the corner search the caller has just made for this unit (pathing-cost PC4;
+    // mod-playerbots rounds its corners first): the way is walked as it is, without a second search. Its first point is
+    // the unit's place, its last the order's end; a way of fewer than two points orders nothing. A unit that cannot move
+    // or is not at the way's start when the order begins searches as with MovePoint.
+    void MoveCornerWay(uint32 id, Movement::PointsArray const& way,
+        ForcedMovement forcedMovement = FORCED_MOVEMENT_NONE);
     void MoveSplinePath(Movement::PointsArray* path, ForcedMovement forcedMovement = FORCED_MOVEMENT_NONE);
     void MovePath(uint32 path_id, ForcedMovement forcedMovement = FORCED_MOVEMENT_NONE, PathSource pathSource = PathSource::WAYPOINT_MGR);
 
