@@ -989,8 +989,24 @@ static LightweightPerf::ObjectKind ObjectKindOf(WorldObject* obj, bool cell)
     return DynamicObjects;
 }
 
+namespace
+{
+// What walks on with nobody looking (a waypoint path, a formation, an evade home) updates at most this often
+// (milliseconds): a server full of bots gives it no more, an almost empty one ten times as much for nothing
+constexpr uint32 UNSEEN_WALKER_INTERVAL_MS = 100;
+
+// Nobody sees it, and nothing it does can meet a player before one does: it does not fight, and it is no trigger,
+// summon or active object, whose scripts may run on short timers
+bool WalksUnseen(Creature* creature)
+{
+    return creature->GetObjectVisibilityContainer().GetVisiblePlayersMap().empty() && !creature->IsTrigger() &&
+        !creature->IsInCombat() && !creature->ToTempSummon() && !creature->isActiveObject();
+}
+}
+
 // A creature on the update list that no player sees and that has no reason of its own to update on every pass
-// updates at most once per MapUpdate.UnseenCreatureInterval, with the map time gathered since its last update
+// updates at most once per MapUpdate.UnseenCreatureInterval, with the map time gathered since its last update; one
+// that only walks unseen, at most once per UNSEEN_WALKER_INTERVAL_MS
 bool Map::TakeUpdateDiff(WorldObject* obj, uint32 diff, uint32 unseenInterval, uint32& updateDiff)
 {
     Creature* creature = obj->ToCreature();
@@ -1003,7 +1019,8 @@ bool Map::TakeUpdateDiff(WorldObject* obj, uint32 diff, uint32 unseenInterval, u
 
     UpdatableMapObject* updatable = creature;
     uint32 const pending = updatable->_pendingUpdateDiff + diff;
-    if (!unseenInterval || pending >= unseenInterval || creature->NeedsEveryMapUpdate())
+    if (!unseenInterval || pending >= unseenInterval ||
+        (creature->NeedsEveryMapUpdate() && (pending >= UNSEEN_WALKER_INTERVAL_MS || !WalksUnseen(creature))))
     {
         updatable->_pendingUpdateDiff = 0;
         updateDiff = pending;

@@ -1273,7 +1273,7 @@ bool Player::BuildEnumData(PreparedQueryResult result, WorldPacket* data)
     uint32 petFamily = 0;
 
     // show pet at selection character in character list only for non-ghost character
-    if (result && !(playerFlags & PLAYER_FLAGS_GHOST) && (plrClass == CLASS_WARLOCK || plrClass == CLASS_HUNTER || (plrClass == CLASS_DEATH_KNIGHT && (fields[21].Get<uint32>()&PLAYER_EXTRA_SHOW_DK_PET))))
+    if (result && !(playerFlags & PLAYER_FLAGS_GHOST) && (plrClass == CLASS_WARLOCK || plrClass == CLASS_HUNTER || (plrClass == CLASS_DEATH_KNIGHT && (fields[24].Get<uint32>() & PLAYER_EXTRA_SHOW_DK_PET))))
     {
         uint32 entry = fields[19].Get<uint32>();
         CreatureTemplate const* creatureInfo = sObjectMgr->GetCreatureTemplate(entry);
@@ -1649,6 +1649,9 @@ bool Player::TeleportTo(uint32 mapid, float x, float y, float z, float orientati
 
                 SendDirectMessage(&data);
             }
+
+            // the two traders would be updated by different map threads
+            TradeCancel(true);
 
             // remove from old map now
             if (oldmap)
@@ -16359,8 +16362,13 @@ void Player::RefundItem(Item* item)
         if (count && itemid)
         {
             ItemPosCountVec dest;
-            InventoryResult msg = CanStoreNewItem(NULL_BAG, NULL_SLOT, dest, itemid, count);
-            ASSERT(msg == EQUIP_ERR_OK); /// Already checked before
+            // The check above looked at each cost alone, the costs before this one may have taken the last free slots
+            if (CanStoreNewItem(NULL_BAG, NULL_SLOT, dest, itemid, count) != EQUIP_ERR_OK)
+            {
+                SendItemRetrievalMail(itemid, count);
+                continue;
+            }
+
             Item* it = StoreNewItem(dest, itemid, true, true);
             SendNewItem(it, count, true, false, true);
         }

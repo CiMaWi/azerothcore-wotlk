@@ -40,6 +40,8 @@ namespace
     constexpr uint32 TEST_VEHICLE_ID = 90121;
     constexpr uint32 TEST_SEAT_ID = 90122;
     constexpr uint32 TEST_VEHICLE_ENTRY = 90123;
+    constexpr uint32 TEST_DRIVER_SEAT_ID = 90124;
+    constexpr uint32 TEST_TWO_SEAT_VEHICLE_ID = 90125;
     constexpr uint32 RIDE_VEHICLE_SPELL_ID = 46598;
 
     Position const VehiclePos(10.0f, 20.0f, 30.0f, 1.0f);
@@ -116,10 +118,23 @@ namespace
             vehicle->m_ID = TEST_VEHICLE_ID;
             vehicle->m_seatID[0] = TEST_SEAT_ID;
             sVehicleStore.SetEntry(TEST_VEHICLE_ID, vehicle);
+
+            auto* driverSeat = new VehicleSeatEntry{};
+            driverSeat->m_ID = TEST_DRIVER_SEAT_ID;
+            driverSeat->m_flags = VEHICLE_SEAT_FLAG_CAN_ENTER_OR_EXIT | VEHICLE_SEAT_FLAG_CAN_CONTROL;
+            sVehicleSeatStore.SetEntry(TEST_DRIVER_SEAT_ID, driverSeat);
+
+            auto* twoSeats = new VehicleEntry{};
+            twoSeats->m_ID = TEST_TWO_SEAT_VEHICLE_ID;
+            twoSeats->m_seatID[0] = TEST_SEAT_ID;
+            twoSeats->m_seatID[1] = TEST_DRIVER_SEAT_ID;
+            sVehicleStore.SetEntry(TEST_TWO_SEAT_VEHICLE_ID, twoSeats);
         }
 
         static void TearDownTestSuite()
         {
+            sVehicleStore.SetEntry(TEST_TWO_SEAT_VEHICLE_ID, nullptr);
+            sVehicleSeatStore.SetEntry(TEST_DRIVER_SEAT_ID, nullptr);
             sVehicleStore.SetEntry(TEST_VEHICLE_ID, nullptr);
             sVehicleSeatStore.SetEntry(TEST_SEAT_ID, nullptr);
             sCreatureDisplayInfoStore.SetEntry(TEST_DISPLAY_ID, nullptr);
@@ -193,7 +208,7 @@ namespace
         }
 
         // Seats the passenger the way a spellclick does: its CONTROL_VEHICLE aura on the vehicle.
-        void BoardVehicle()
+        void BoardVehicle(uint32 vehicleId = TEST_VEHICLE_ID)
         {
             if (!_vehicle)
             {
@@ -202,7 +217,7 @@ namespace
                 _vehicle->SetUInt32Value(UNIT_FIELD_NATIVEDISPLAYID, TEST_DISPLAY_ID);
                 _vehicle->Relocate(VehiclePos);
                 GetTestMap()->GetObjectsStore().Insert<Creature>(_vehicle->GetGUID(), _vehicle);
-                ASSERT_TRUE(_vehicle->CreateVehicleKit(TEST_VEHICLE_ID, TEST_VEHICLE_ENTRY));
+                ASSERT_TRUE(_vehicle->CreateVehicleKit(vehicleId, TEST_VEHICLE_ENTRY));
             }
 
             ASSERT_NE(_passenger->AddAura(_rideVehicleInfo.get(), 0x1, _vehicle), nullptr);
@@ -325,4 +340,17 @@ TEST_F(VehicleExitVoluntaryTest, OnlyTheSplineMarkedVoluntaryCarriesTheFlag)
     _passenger->ClearSentPackets();
     Movement::MoveSplineInit(_passenger).Stop();
     EXPECT_EQ(LastMonsterMoveExitByte(_passenger), std::optional<uint8>(0));
+}
+
+// The driver's seat of a vehicle somebody else charms cannot be taken: the passenger gets off, the server goes on.
+// cppcheck-suppress syntaxError
+TEST_F(VehicleExitVoluntaryTest, RefusedSeatChangeLetsThePassengerOff)
+{
+    BoardVehicle(TEST_TWO_SEAT_VEHICLE_ID);
+    _vehicle->SetGuidValue(UNIT_FIELD_CHARMEDBY, ObjectGuid::Create<HighGuid::Player>(9853));
+
+    _passenger->ChangeSeat(1);
+
+    EXPECT_EQ(_passenger->GetVehicle(), nullptr);
+    _vehicle->SetGuidValue(UNIT_FIELD_CHARMEDBY, ObjectGuid::Empty);
 }

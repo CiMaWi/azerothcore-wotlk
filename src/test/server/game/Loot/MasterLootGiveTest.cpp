@@ -484,3 +484,19 @@ TEST_F(MasterLootGiveTest, RefusesMemberWithPendingBind)
     ASSERT_EQ(MasterLootPacketCapture::Errors.size(), 1u);
     EXPECT_EQ(MasterLootPacketCapture::Errors[0].Error, LOOT_ERROR_MASTER_OTHER);
 }
+
+// cppcheck-suppress syntaxError
+TEST_F(MasterLootGiveTest, KeepsMoneyWhileLooterHasPendingBind)
+{
+    GetTestMap()->SetIsDungeon(true);
+    Corpse->loot.gold = 90;
+    Master->SetPendingBind(1, 60000);
+
+    WorldPacket pkt(CMSG_LOOT_MONEY, 0);
+    Master->GetSession()->HandleLootMoneyOpcode(pkt);
+
+    EXPECT_EQ(Corpse->loot.gold, 90u);
+    EXPECT_EQ(Master->GetMoney(), 0u);
+    ASSERT_EQ(MasterLootPacketCapture::Errors.size(), 1u);
+    EXPECT_EQ(MasterLootPacketCapture::Errors[0].Error, LOOT_ERROR_DIDNT_KILL);
+}

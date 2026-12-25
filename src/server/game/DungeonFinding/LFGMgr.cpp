@@ -2658,6 +2658,12 @@ namespace lfg
         return roles;
     }
 
+    LfgRolesMap const* LFGMgr::GetRoleCheckRoles(ObjectGuid gguid) const
+    {
+        LfgRoleCheckContainer::const_iterator itRoleCheck = RoleChecksStore.find(gguid);
+        return itRoleCheck != RoleChecksStore.end() ? &itRoleCheck->second.roles : nullptr;
+    }
+
     std::string const& LFGMgr::GetComment(ObjectGuid guid)
     {
         LOG_DEBUG("lfg", "LFGMgr::GetComment: [{}] = {}", guid.ToString(), PlayersStore[guid].GetComment());

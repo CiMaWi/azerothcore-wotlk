@@ -6081,7 +6081,7 @@ uint32 Unit::GetDiseasesByCaster(ObjectGuid casterGUID, uint8 mode)
         {
             // Get auras with disease dispel type by caster
             if ((*i)->GetSpellInfo()->Dispel == DISPEL_DISEASE
-                    && ((*i)->GetCasterGUID() == casterGUID || (*i)->GetCasterGUID() == drwGUID)) // if its caster or his dancing rune weapon
+                    && ((*i)->GetCasterGUID() == casterGUID || (drwGUID && (*i)->GetCasterGUID() == drwGUID))) // if its caster or his dancing rune weapon
             {
                 ++diseases;
 
@@ -6098,8 +6098,9 @@ uint32 Unit::GetDiseasesByCaster(ObjectGuid casterGUID, uint8 mode)
                     uint32 countMin = aura->GetMaxDuration();
                     uint32 countMax = aura->GetSpellInfo()->GetMaxDuration() + 9000;
 
-                    if (AuraEffect const* epidemic = (*i)->GetCaster()->GetAuraEffectOfRankedSpell(49036, EFFECT_0))
-                        countMax += epidemic->GetAmount();
+                    if (Unit* diseaseCaster = (*i)->GetCaster())
+                        if (AuraEffect const* epidemic = diseaseCaster->GetAuraEffectOfRankedSpell(49036, EFFECT_0))
+                            countMax += epidemic->GetAmount();
 
                     if (countMin < countMax)
                     {
@@ -8739,7 +8740,8 @@ uint32 Unit::SpellDamageBonusDone(Unit* victim, SpellInfo const* spellProto, uin
         else if (GetEntry() == 27893)
         {
             if (Unit* owner = GetOwner())
-                return owner->SpellDamageBonusDone(victim, spellProto, pdamage, damagetype, TotalMod, stack) / 2;
+                return owner->SpellDamageBonusDone(
+                           victim, spellProto, pdamage, damagetype, effIndex, TotalMod, stack) / 2;
         }
     }
 
@@ -15662,8 +15664,14 @@ void Unit::ChangeSeat(int8 seatId, bool next)
         return;
 
     m_vehicle->RemovePassenger(this);
+
+    // A script that hears of the freed seat may have ended the ride
+    if (!m_vehicle)
+        return;
+
+    // The vehicle goes away or the seat cannot be taken (its vehicle has another charmer): the passenger gets off
     if (!m_vehicle->AddPassenger(this, seatId))
-        ABORT();
+        ExitVehicle();
 }
 
 void Unit::ExitVehicle(Position const* /*exitPosition*/, bool voluntary)
@@ -15713,7 +15721,15 @@ void Unit::_ExitVehicle(Position const* exitPosition)
 
     // This should be done before dismiss, because there may be some aura removal
     VehicleSeatAddon const* seatAddon = m_vehicle->GetSeatAddonForSeatOfPassenger(this);
-    m_vehicle->RemovePassenger(this);
+    Vehicle* vehicle = m_vehicle;
+    Unit* vehicleBase = vehicle->GetBase();
+    VehicleEntry const* vehicleInfo = vehicle->GetVehicleInfo();
+    vehicle->RemovePassenger(this);
+
+    // A script that hears of the freed seat may have despawned the vehicle: its kit is deleted then, the unit itself
+    // lives until the map has updated
+    if (vehicleBase && vehicleBase->GetVehicleKit() != vehicle)
+        vehicle = nullptr;
 
     Player* player = ToPlayer();
 
@@ -15721,8 +15737,6 @@ void Unit::_ExitVehicle(Position const* exitPosition)
     if (player && player->duel && player->duel->IsMounted)
         player->DuelComplete(DUEL_FLED);
 
-    Vehicle* vehicle = m_vehicle;
-    Unit* vehicleBase = m_vehicle->GetBase();
     m_vehicle = nullptr;
 
     if (!vehicleBase)
@@ -15777,7 +15791,6 @@ void Unit::_ExitVehicle(Position const* exitPosition)
     }
 
     // xinef: hack for flameleviathan seat vehicle
-    VehicleEntry const* vehicleInfo = vehicle->GetVehicleInfo();
     if (!vehicleInfo || vehicleInfo->m_ID != 341)
     {
         Movement::MoveSplineInit init(this);
@@ -15821,7 +15834,8 @@ void Unit::_ExitVehicle(Position const* exitPosition)
         GetMotionMaster()->MoveFall();
     }
 
-    if ((!player || !(player->GetDelayedOperations() & DELAYED_VEHICLE_TELEPORT)) && vehicle->GetBase()->HasUnitTypeMask(UNIT_MASK_MINION))
+    if (vehicle && (!player || !(player->GetDelayedOperations() & DELAYED_VEHICLE_TELEPORT)) &&
+        vehicleBase->HasUnitTypeMask(UNIT_MASK_MINION))
         if (((Minion*)vehicleBase)->GetOwner() == this)
         {
             if (!vehicleInfo || (vehicleInfo->m_ID != 349 && vehicleBase->GetEntry() != 28192))

@@ -706,7 +706,8 @@ public:
     DiminishingGroup m_diminishGroup;
 
     // -------------------------------------------
-    GameObject* focusObject;
+    GameObject* focusObject;                            // cached pointer for m_focusObjectGUID, see UpdatePointers()
+    ObjectGuid m_focusObjectGUID;
 
     // Damage and healing in effects need just calculate
     int32 m_damage;           // Damge   in effects count here
