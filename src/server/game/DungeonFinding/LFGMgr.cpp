@@ -955,7 +955,8 @@ namespace lfg
                 else if (state != LFG_STATE_BOOT)
                 {
                     // A group that lives on after its dungeon is no longer in it once no member stands there: it
-                    // drops the dungeon, also from its saved row, so a later join is a new one
+                    // drops the dungeon, also from its saved row, so a later join is a new one. It is an ordinary group
+                    // again: a finder group without a dungeon would be refused every instance (PlayerCannotEnter)
                     uint32 const mapId = GetDungeonMapId(gguid);
                     Group* group = sGroupMgr->GetGroupByGUID(gguid.GetCounter());
                     bool inside = false;
@@ -969,6 +970,8 @@ namespace lfg
                         SetState(gguid, LFG_STATE_NONE);
                         SetDungeon(gguid, 0);
                         _SaveToDB(gguid);
+                        if (group)
+                            group->ConvertFromLFG();
                     }
                 }
                 break;

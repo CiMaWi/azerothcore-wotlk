@@ -137,6 +137,13 @@ void GroupMgr::LoadGroups()
         // Delete all groups with less than 2 members
         CharacterDatabase.DirectExecute("DELETE FROM `groups` WHERE guid NOT IN (SELECT guid FROM group_member GROUP BY guid HAVING COUNT(guid) > 1)");
 
+        // A finder group (GROUPTYPE_LFG 8, GROUPTYPE_LFG_RESTRICTED 4) that loads no dungeon is an ordinary group again:
+        // marked, it would be refused every instance (PlayerCannotEnter)
+        CharacterDatabase.DirectExecute("UPDATE `groups` LEFT JOIN lfg_data ON lfg_data.guid = groups.guid "
+                                        "SET groups.groupType = groups.groupType & ~12 "
+                                        "WHERE (groups.groupType & 8) <> 0 "
+                                        "AND (COALESCE(lfg_data.dungeon, 0) = 0 OR lfg_data.state = 0)");
+
         // Delete invalid lfg_data. GROUPTYPE_LFG (8) is a flag: premade Dungeon Finder groups are saved
         // without GROUPTYPE_LFG_RESTRICTED (4), so matching exactly 12 dropped their dungeon on restart.
         CharacterDatabase.DirectExecute("DELETE lfg_data FROM lfg_data "
