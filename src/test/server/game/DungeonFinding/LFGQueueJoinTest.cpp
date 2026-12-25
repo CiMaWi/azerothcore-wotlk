@@ -15,9 +15,13 @@
  * with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "DatabaseEnv.h"
+#include "GameEventMgr.h"
 #include "GameTime.h"
 #include "Group.h"
+#include "GroupMgr.h"
 #include "LFGMgr.h"
+#include "LFGQueue.h"
 #include "IntegrationTestFixture.h"
 #include "RBAC.h"
 #include "SpellAuras.h"
@@ -147,6 +151,54 @@ protected:
         }
     }
 
+    // The queue's pass works on the one finder, so the entries are there and not in _manager
+    void ExpireEntries(ObjectGuid player, ObjectGuid group)
+    {
+        time_t const joined = GameTime::GetGameTime().count() - 2 * HOUR - 1;
+        sLFGMgr->SetGroup(player, group);
+        sLFGMgr->AddPlayerToGroup(group, player);
+        LFGQueue& queue = sLFGMgr->GetQueue(group);
+        for (ObjectGuid const& guid : { player, group })
+        {
+            sLFGMgr->SetState(guid, LFG_STATE_QUEUED);
+            queue.AddQueueData(guid, joined, { SPECIFIC_DUNGEON }, { { player, PLAYER_ROLE_DAMAGE } });
+        }
+
+        queue.UpdateQueueTimers(0);
+        sGameEventMgr->RunHandedOver();
+
+        for (ObjectGuid const& guid : { player, group })
+        {
+            EXPECT_EQ(sLFGMgr->GetState(guid), LFG_STATE_NONE);
+            // An entry that is gone answers with a new one's time
+            EXPECT_GT(queue.GetJoinTime(guid), joined);
+            queue.RemoveFromQueue(guid);
+        }
+        sLFGMgr->RemoveGroupData(group);
+        sLFGMgr->PlayersStore.erase(player);
+    }
+
+    // A finder group in its dungeon queues for a replacement, then the guid leaves the queue
+    void LeaveReplacementQueue(ObjectGuid leaver)
+    {
+        CharacterDatabase.InitPreparedStatementSizesForTest(MAX_CHARACTERDATABASE_STATEMENTS, 32);
+        ObjectGuid const gguid = _group->GetGUID();
+        for (Player* player : _players)
+        {
+            _manager->SetGroup(player->GetGUID(), gguid);
+            _manager->AddPlayerToGroup(gguid, player->GetGUID());
+            _manager->SetState(player->GetGUID(), LFG_STATE_DUNGEON);
+            _manager->SetState(player->GetGUID(), LFG_STATE_QUEUED);
+        }
+        _manager->SetState(gguid, LFG_STATE_QUEUED);
+
+        sGroupMgr->AddGroup(_group.get());
+        _manager->LeaveLfg(leaver);
+        sGroupMgr->RemoveGroup(_group.get());
+        while (SQLOperation* op = CharacterDatabase.PopQueuedOperationForTest())
+            delete op;
+    }
+
     LFGMgr* _manager = nullptr;
     std::vector<Player*> _players;
     std::unique_ptr<QueueTestGroup> _group;
@@ -249,5 +301,34 @@ TEST_F(LFGQueueJoinTest, QueueStateResetDoesNotClearDeclinePenalty)
     _manager->LeaveLfg(player->GetGUID());
     EXPECT_EQ(Join(player, SPECIFIC_DUNGEON), LFG_STATE_NONE);
     EXPECT_TRUE(HasDeclineCooldown(player, GameTime::GetGameTime().count()));
+}
+
+TEST_F(LFGQueueJoinTest, ExpiredPlayerAndItsGroupLeaveInOnePass)
+{
+    ExpireEntries(ObjectGuid::Create<HighGuid::Player>(900101), ObjectGuid::Create<HighGuid::Group>(900101));
+}
+
+TEST_F(LFGQueueJoinTest, MemberLeavingTheReplacementQueueKeepsTheGroupInItsDungeon)
+{
+    Player* leader = NewPlayer();
+    Player* member = NewPlayer();
+    MakeGroup(leader, member, true);
+    LeaveReplacementQueue(member->GetGUID());
+    EXPECT_EQ(_manager->GetState(_group->GetGUID()), LFG_STATE_DUNGEON);
+    EXPECT_EQ(_manager->GetDungeon(_group->GetGUID()), SPECIFIC_DUNGEON);
+    EXPECT_EQ(_manager->GetState(leader->GetGUID()), LFG_STATE_DUNGEON);
+    EXPECT_EQ(_manager->GetState(member->GetGUID()), LFG_STATE_NONE);
+    EXPECT_TRUE(_group->isLFGGroup());
+}
+
+TEST_F(LFGQueueJoinTest, GroupLeavingTheReplacementQueueOutsideDropsTheDungeonAndTheMark)
+{
+    Player* leader = NewPlayer();
+    Player* member = NewPlayer();
+    MakeGroup(leader, member, true);
+    LeaveReplacementQueue(_group->GetGUID());
+    EXPECT_EQ(_manager->GetState(_group->GetGUID()), LFG_STATE_NONE);
+    EXPECT_EQ(_manager->GetDungeon(_group->GetGUID()), 0u);
+    EXPECT_FALSE(_group->isLFGGroup());
 }
 }

@@ -24,6 +24,7 @@
 #include "CreatureGroups.h"
 #include "DisableMgr.h"
 #include "DynamicTree.h"
+#include "GameEventMgr.h"
 #include "GameTime.h"
 #include "Geometry.h"
 #include "GridNotifiers.h"
@@ -33,6 +34,7 @@
 #include "LFGMgr.h"
 #include "MapGrid.h"
 #include "MapInstanced.h"
+#include "MapMgr.h"
 #include "MapSectionStats.h"
 #include "LightweightPerf.h"
 #include "Metric.h"
@@ -4019,7 +4021,13 @@ void Map::UpdateEncounterState(EncounterCreditType type, uint32 creditEntry, Uni
                 if (Group* grp = player->GetGroup())
                     if (grp->isLFGGroup())
                     {
-                        sLFGMgr->FinishDungeon(grp->GetGUID(), dungeonId, this);
+                        // The finder's stores are no map's own: finished once every map has updated
+                        sGameEventMgr->RunAfterMaps([groupGuid = grp->GetGUID(), dungeonId, mapId = GetId(),
+                                                        instanceId = GetInstanceId()]
+                        {
+                            if (Map const* map = sMapMgr->FindMap(mapId, instanceId))
+                                sLFGMgr->FinishDungeon(groupGuid, dungeonId, map);
+                        });
                         return;
                     }
         }
