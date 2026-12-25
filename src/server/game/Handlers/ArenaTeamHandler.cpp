@@ -21,6 +21,7 @@
 #include "ObjectMgr.h"
 #include "Opcodes.h"
 #include "Player.h"
+#include "ScriptMgr.h"
 #include "SocialMgr.h"
 #include "World.h"
 #include "WorldPacket.h"
@@ -135,7 +136,8 @@ void WorldSession::HandleArenaTeamInviteOpcode(WorldPacket& recvData)
         return;
     }
 
-    if (player->GetArenaTeamId(arenaTeam->GetSlot()))
+    uint32 const targetTeamId = player->GetArenaTeamId(arenaTeam->GetSlot());
+    if (targetTeamId && !sScriptMgr->CanInviteArenaTeamMember(GetPlayer(), player, targetTeamId))
     {
         SendArenaTeamCommandResult(ERR_ARENA_TEAM_INVITE_SS, "", invitedName, ERR_ALREADY_IN_ARENA_TEAM_S);
         return;
