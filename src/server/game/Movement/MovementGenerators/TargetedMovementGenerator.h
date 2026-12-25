@@ -63,6 +63,9 @@ public:
     void DistanceYourself(T* owner, float distance);
     bool DispatchSplineToPosition(T* owner, float x, float y, float z, bool walk, bool cutPath, float maxTarget, bool forceDest, bool target = false);
 private:
+    bool Reaches(T* owner) const;
+    bool MarkUnreached(T* owner);
+
     TimeTrackerSmall i_leashExtensionTimer;
     std::unique_ptr<PathGenerator> i_path;
     TimeTrackerSmall i_recheckDistance;

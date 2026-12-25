@@ -63,6 +63,35 @@ bool ChaseMovementGenerator<T>::PositionOkay(T* owner, Unit* target, Optional<fl
     return true;
 }
 
+// Whether the owner can fight its target from where it stands: within the chase's range and in sight
+template<class T>
+bool ChaseMovementGenerator<T>::Reaches(T* owner) const
+{
+    Unit const* target = GetTarget();
+    // melee range already includes hitboxes
+    float const reach = _range ? _range->MaxRange + GetChaseRange(owner, target) : owner->GetMeleeRange(target);
+    return Acore::Chase::InReach(owner->GetExactDist(target), reach, owner->IsWithinLOSInMap(target));
+}
+
+// The one place that marks the target "cannot reach": a target in reach and in sight never is, whatever way failed,
+// and loses a mark it has. Returns whether it is marked now
+template<class T>
+bool ChaseMovementGenerator<T>::MarkUnreached(T* owner)
+{
+    Creature* cOwner = owner->ToCreature();
+    if (!cOwner)
+        return false;
+
+    if (Reaches(owner))
+    {
+        cOwner->SetCannotReachTarget();
+        return false;
+    }
+
+    cOwner->SetCannotReachTarget(GetTarget()->GetGUID());
+    return true;
+}
+
 template<class T>
 void ChaseMovementGenerator<T>::SetOffsetAndAngle(std::optional<ChaseRange> dist, std::optional<ChaseAngle> angle)
 {
@@ -111,6 +140,14 @@ static void OrderPath(Movement::MoveSplineInit& init, PathGenerator const& path)
         init.MovebyPath(Movement::PointsArray(points.begin(), points.begin() + reach));
     else
         init.MovebyPath(points);
+}
+
+// Whether the owner's finished spline was a way ordered in part (OrderPath) that ended short of its end: the rest is
+// searched from here, whether or not the target has moved
+static bool EndedShort(Unit const* owner, PathGenerator const* path)
+{
+    return path && path->IsCornerSearch() && !(path->GetPathType() & PATHFIND_NOPATH) && !path->GetPath().empty() &&
+        (owner->movespline->FinalDestination() - path->GetPath().back()).squaredLength() > 1.0f;
 }
 
 template<class T>
@@ -186,20 +223,23 @@ bool ChaseMovementGenerator<T>::DispatchSplineToPosition(T* owner, float x, floa
         _fallbackPositioning = false;
         if (cOwner)
         {
-            cOwner->SetCannotReachTarget(GetTarget()->GetGUID());
-            bool const controlled = cOwner->IsPet() || cOwner->IsControlledByPlayer();
-
-            // A victim over the range is not reached within the engine's 10 s: the evade comes at the creature's next
-            // update (this generator still runs here). In an instance the timer stands; a pet goes back by its AI
-            if (i_path->GetCornerSearch().refused)
-            {
+            bool const refused = i_path->GetCornerSearch().refused;
+            if (refused)
                 _rangeRefusal.Refuse();
-                if (!instance && !controlled)
-                    cOwner->GetCombatManager().ExpireEvadeTimer();
-            }
 
-            if (controlled)
-                cOwner->AttackStop();
+            if (MarkUnreached(owner))
+            {
+                bool const controlled = cOwner->IsPet() || cOwner->IsControlledByPlayer();
+
+                // A victim over the range is not reached within the engine's 10 s: the evade comes at the creature's
+                // next update (this generator still runs here). In an instance the timer stands; a pet goes back by
+                // its AI
+                if (refused && !instance && !controlled)
+                    cOwner->GetCombatManager().ExpireEvadeTimer();
+
+                if (controlled)
+                    cOwner->AttackStop();
+            }
         }
 
         owner->StopMoving();
@@ -275,7 +315,6 @@ bool ChaseMovementGenerator<T>::DoUpdate(T* owner, uint32 time_diff)
     float const chaseRange = GetChaseRange(owner, target);
     float const meleeRange = owner->GetMeleeRange(target);
     float const minTarget = (_range ? _range->MinTolerance : 0.0f) + chaseRange;
-    float const maxRange = _range ? _range->MaxRange + chaseRange : meleeRange; // melee range already includes hitboxes
     float const maxTarget = _range ? _range->MaxTolerance + chaseRange : CONTACT_DISTANCE + chaseRange;
 
     Optional<ChaseAngle> angle = (mutualChase || _fallbackPositioning) ? Optional<ChaseAngle>() : _angle;
@@ -297,9 +336,14 @@ bool ChaseMovementGenerator<T>::DoUpdate(T* owner, uint32 time_diff)
 
     // periodically check if we're already in the expected range...
     i_recheckDistance.Update(time_diff);
-    if (i_recheckDistance.Passed())
+    bool const recheckDue = i_recheckDistance.Passed();
+    if (recheckDue)
     {
         i_recheckDistance.Reset(400); // Sniffed value
+
+        // a marked target that came into reach by itself: no way is ordered to it that would end the mark
+        if (cOwner && cOwner->GetCannotReachTarget() && Reaches(owner))
+            cOwner->SetCannotReachTarget();
 
         if (m_currentMode != CHASE_MODE_DISTANCING)
         {
@@ -323,11 +367,7 @@ bool ChaseMovementGenerator<T>::DoUpdate(T* owner, uint32 time_diff)
     // if we're done moving, we want to clean up
     if (owner->HasUnitState(UNIT_STATE_CHASE_MOVE) && owner->movespline->Finalized())
     {
-        // a way that was ordered in part (OrderPath) ended short of its end: the rest is searched from here, whether
-        // or not the target has moved
-        if (i_path && i_path->IsCornerSearch() && !(i_path->GetPathType() & PATHFIND_NOPATH) &&
-            !i_path->GetPath().empty() &&
-            (owner->movespline->FinalDestination() - i_path->GetPath().back()).squaredLength() > 1.0f)
+        if (EndedShort(owner, i_path.get()))
             _lastTargetPosition.reset();
 
         i_recalculateTravel = false;
@@ -348,7 +388,16 @@ bool ChaseMovementGenerator<T>::DoUpdate(T* owner, uint32 time_diff)
     }
 
     if (m_currentMode == CHASE_MODE_DISTANCING)
-        return true;
+    {
+        if (owner->HasUnitState(UNIT_STATE_CHASE_MOVE))
+            return true;
+
+        // Stopped on its way (a cast, a stun, a script's pause, another generator): Unit::StopMoving took the state
+        // that the end of the step is told by, so the step is over here. The AI is not told: DistancingEnded would
+        // set the range from before the step over one the script has set meanwhile
+        m_currentMode = CHASE_MODE_NORMAL;
+        _lastTargetPosition.reset();
+    }
 
     // a chase refused at the range asks again only after a pause
     _rangeRefusal.Update(time_diff);
@@ -356,7 +405,15 @@ bool ChaseMovementGenerator<T>::DoUpdate(T* owner, uint32 time_diff)
         return true;
 
     // if the target moved, we have to consider whether to adjust
-    if (!_lastTargetPosition || target->GetPosition() != _lastTargetPosition.value() || mutualChase != _mutualChase || !owner->IsWithinLOSInMap(target))
+    Acore::Chase::AskFacts facts;
+    facts.NeverAsked = !_lastTargetPosition;
+    facts.Moved = _lastTargetPosition && target->GetPosition() != _lastTargetPosition.value();
+    facts.MutualChanged = mutualChase != _mutualChase;
+    facts.RecheckDue = recheckDue;
+    facts.Stands = !owner->HasUnitState(UNIT_STATE_CHASE_MOVE);
+    // the sight line is asked only where it counts
+    facts.Sees = !(facts.RecheckDue && facts.Stands) || owner->IsWithinLOSInMap(target);
+    if (Acore::Chase::AsksAgain(facts))
     {
         _lastTargetPosition = target->GetPosition();
         _mutualChase = mutualChase;
@@ -367,7 +424,7 @@ bool ChaseMovementGenerator<T>::DoUpdate(T* owner, uint32 time_diff)
             // can we get to the target?
             if (cOwner && !target->isInAccessiblePlaceFor(cOwner))
             {
-                cOwner->SetCannotReachTarget(target->GetGUID());
+                MarkUnreached(owner);
                 cOwner->StopMoving();
                 i_path = nullptr;
                 return true;
@@ -376,9 +433,7 @@ bool ChaseMovementGenerator<T>::DoUpdate(T* owner, uint32 time_diff)
             // figure out which way we want to move
             float x, y, z;
             target->GetPosition(x, y, z);
-            bool withinRange = owner->IsInDist(target, maxRange);
-            bool withinLOS = owner->IsWithinLOS(x, y, z);
-            bool moveToward = !(withinRange && withinLOS);
+            bool moveToward = !Reaches(owner);
 
             // make a new path if we have to...
             if (!i_path || moveToward != _movingTowards)
@@ -698,6 +753,9 @@ bool FollowMovementGenerator<T>::DoUpdate(T* owner, uint32 time_diff)
     {
         if (owner->HasUnitState(UNIT_STATE_FOLLOW_MOVE) && owner->movespline->Finalized())
         {
+            if (EndedShort(owner, i_path.get()))
+                _lastTargetPosition.reset();
+
             owner->ClearUnitState(UNIT_STATE_FOLLOW_MOVE);
             i_path = nullptr;
             MovementInform(owner);
