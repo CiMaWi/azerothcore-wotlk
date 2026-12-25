@@ -1162,11 +1162,13 @@ static constexpr uint16 HURTING_LIQUIDS = NAV_MAGMA | NAV_SLIME;
 // The points of a corner search's answer after its first, in game order: the way's turns and its end, and with
 // stepped between two of them a point every SMOOTH_PATH_STEP_SIZE on the map (callers count on that step: chase's
 // ShortenPathUntilDist, the flee's slope check). Heights are the mesh's along each straight piece, lift above it.
-static void AppendCornerPoints(dtNavMesh const& mesh, Acore::CornerPath::Answer const& answer, bool stepped, float lift,
-                               Movement::PointsArray& points)
+// Returns the index in points of the shore where the way leaves a liquid that hurts, 0 without one.
+static uint32 AppendCornerPoints(dtNavMesh const& mesh, Acore::CornerPath::Answer const& answer, bool stepped,
+                                 float lift, Movement::PointsArray& points)
 {
     namespace CP = Acore::CornerPath;
 
+    uint32 shore = 0;
     for (std::size_t i = 0; i + 1 < answer.points.size(); ++i)
     {
         CP::PathPoint const& from = answer.points[i];
@@ -1189,7 +1191,11 @@ static void AppendCornerPoints(dtNavMesh const& mesh, Acore::CornerPath::Answer 
         }
 
         points.emplace_back(to.pos[2], to.pos[0], to.pos[1] + lift);
+        if (to.kind == CP::PointKind::SHORE)
+            shore = uint32(points.size() - 1);
     }
+
+    return shore;
 }
 
 bool PathGenerator::CornerPlace(float const* point, dtQueryFilter const& filter, dtPolyRef& ref, float* onPoly) const
@@ -1352,6 +1358,7 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
     lake.setIncludeFlags(HURTING_LIQUIDS);
     lake.setExcludeFlags(uint16(~HURTING_LIQUIDS));
     bool steepStart = false;
+    bool lakeStart = false;
     bool haveStart = start.ref != INVALID_POLYREF;
     bool haveEnd = region != nullptr;
     if (haveStart)
@@ -1367,7 +1374,7 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
             LiquidPlaceOf(_navMesh, _navMeshQuery, startPoint, lake, liquid.ref, liquid.pos) && InLiquid(startPos))
         {
             start = liquid;
-            haveStart = true;
+            haveStart = lakeStart = true;
         }
 
         if (!haveStart && _cornerBot)
@@ -1558,8 +1565,12 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
     if (dtVdist2DSqr(first, startPoint) > 0.01f)
         _pathPoints.emplace_back(first[2], first[0], first[1] + lift);
 
-    AppendCornerPoints(*_navMesh, answer, !_useStraightPath, lift, _pathPoints);
+    uint32 const shore = AppendCornerPoints(*_navMesh, answer, !_useStraightPath, lift, _pathPoints);
     std::size_t const onMesh = _pathPoints.size();
+    // a way that ends on the shore names no other place there (rule 11)
+    if (lakeStart)
+        _cornerSearch.shore = shore ? shore : uint32(onMesh - 1);
+
     if (_pathPoints.size() < 2)
         _pathPoints.push_back(_pathPoints.back());
 

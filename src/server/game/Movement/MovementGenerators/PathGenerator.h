@@ -296,6 +296,8 @@ class PathGenerator
             Acore::CornerPath::Caller caller = Acore::CornerPath::Caller::Other;  // SetCaller's
             bool refused = false;  // over the bound's range: no search ran (status 0), the answer is no way (PA158)
             bool answer = false;   // refused: the caller ends its chase on it (SetRefusalIsAnswer)
+            uint32 shore = 0;  // out of a liquid that hurts: GetPath's point on the shore, those between it and the
+                               // start lie in the liquid; 0 for any other way (Acore::CornerPath, rule 11)
             bool ignoredWalls = false;  // SetWalls left no way: this one may cross the walls (nodes: of all asks)
         };
         // A unit of the corner search: its world paths are corner searches. And whether the last CalculatePath's
