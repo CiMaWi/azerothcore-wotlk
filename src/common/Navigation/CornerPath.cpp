@@ -4150,35 +4150,20 @@ Answer AskRoundWalls(Settings const& settings, Walls const& walls, Pieces const*
     walled.startFilter = settings.startFilter ? &startFloor : nullptr;
     Answer answer = ask(walled, pieces, true);
 
-    auto const again = [&answer, &ask](Settings const& asked, Pieces const* askedPieces)
-    {
-        Counters const before = answer.counters;
-        Answer next = ask(asked, askedPieces, false);
-        next.ignoredWalls = next.status == Status::FOUND || next.status == Status::SHORT;
-        if (answer.status != Status::SHORT || next.status == Status::FOUND)
-            answer = std::move(next);
-        else
-            answer.counters = next.counters;
+    if (answer.status == Status::FOUND || answer.status == Status::LIMIT)
+        return answer;
 
-        answer.counters.nodesMade += before.nodesMade;
-        answer.counters.polysTouched += before.polysTouched;
-        answer.counters.bytes += before.bytes;
-    };
-    auto const done = [&answer] { return answer.status == Status::FOUND || answer.status == Status::LIMIT; };
+    Counters const before = answer.counters;
+    Answer next = ask(settings, pieces, false);
+    next.ignoredWalls = next.status == Status::FOUND || next.status == Status::SHORT;
+    if (answer.status != Status::SHORT || next.status == Status::FOUND)
+        answer = std::move(next);
+    else
+        answer.counters = next.counters;
 
-    if (!done())
-        again(settings, pieces);
-
-    if (!done() && walls.spare)
-    {
-        dtQueryFilter wide = *settings.filter;
-        wide.setIncludeFlags(static_cast<unsigned short>(wide.getIncludeFlags() | walls.spare));
-        wide.setExcludeFlags(static_cast<unsigned short>(wide.getExcludeFlags() & ~walls.spare));
-        Settings spared = settings;
-        spared.filter = &wide;
-        again(spared, walls.sparePieces ? walls.sparePieces() : nullptr);
-    }
-
+    answer.counters.nodesMade += before.nodesMade;
+    answer.counters.polysTouched += before.polysTouched;
+    answer.counters.bytes += before.bytes;
     return answer;
 }
 }  // namespace

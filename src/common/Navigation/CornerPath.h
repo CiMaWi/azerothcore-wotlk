@@ -582,22 +582,16 @@ struct Walls
     // Whether the polygon with this centre (the mean of its vertices, Detour's order) is a wall. Asked on the caller's
     // thread, for one polygon as often as the search meets it. Empty: no walls.
     std::function<bool(float const* centre)> wall;
-    // Polygon flags the filter leaves out that the last ask lets pass. 0: there is no last ask.
-    unsigned short spare = 0;
-    // The pieces of the floor with `spare` let pass, asked for only when the last ask comes. Empty: none are used.
-    std::function<Pieces const*()> sparePieces;
 };
 
-// FindPath and FindRegion round walls. The question is asked up to three times, each time only where the one before
-// found no way:
+// FindPath and FindRegion round walls. The question is asked a second time only where the first found no way:
 //   1. a walled polygon is no floor (rule 1), also for the start and the ends;
-//   2. without the walls, all of them: the only way is still a way, and so is one from or to a walled place;
-//   3. without the walls and with the flags of Walls::spare let pass, when there are any.
+//   2. without the walls, all of them: the only way is still a way, and so is one from or to a walled place.
 // The first way found is the answer; ignoredWalls says that it is not the first ask's. Without one:
-//   - the last ask's answer, except that a region's SHORT is given up for a FOUND only: it leads to the nearest point
+//   - the second ask's answer, except that a region's SHORT is given up for a FOUND only: it leads to the nearest point
 //     that is reached round the walls;
 //   - a search that gives up (LIMIT) ends the asking, as nothing is known then.
-// Settings::maxNodes bounds each ask; the counters are the sum of all. pieces are those of the floor without walls:
+// Settings::maxNodes bounds each ask; the counters are the sum of both. pieces are those of the floor without walls:
 // what they hold apart is apart with walls too, and neither they nor any question asked of them knows of walls.
 Answer FindPath(dtNavMesh const& mesh, Settings const& settings, Walls const& walls, Place const& start,
                 Place const& goal, Pieces const* pieces = nullptr, Rims const* rims = nullptr);

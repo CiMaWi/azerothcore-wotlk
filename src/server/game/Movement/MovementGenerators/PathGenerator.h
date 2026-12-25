@@ -163,7 +163,7 @@ class PathGenerator
         // Ground the way goes round where another way leads (pathing-instances PI4): isWall is asked with a polygon's
         // centre (the mean of its vertices, in the world's coordinates at the mesh's height) and says whether that
         // polygon is a wall. Where that leaves no way, also because the start or the end lies in a wall, the search is
-        // asked once more without any wall, and for a bot then once more with the magma its floor leaves out; the way
+        // asked once more without any wall (never through a liquid that hurts: pathing-2 PB57c); the way
         // found so is an ordinary answer and CornerSearch::ignoredWalls is set (Acore::CornerPath::Walls). It holds
         // for CalculatePath and CalculateRegionPath on the world's mesh, not for the ray, a vessel's deck or the
         // questions about pieces (SamePiece), and until it is set again; an empty function takes it away. It is called
@@ -277,7 +277,7 @@ class PathGenerator
         // - water deeper than the bound: for a unit that is no bot, an end in liquid without a place stands on the
         //   liquid polygon of its floor under it. The way then leads along the bed to under the point, and from the
         //   water the line above goes on (before: the partial way to that polygon).
-        // One search per CalculatePath (with SetWalls up to three), on the caller's thread, with no lock: the mesh and
+        // One search per CalculatePath (with SetWalls up to two), on the caller's thread, with no lock: the mesh and
         // its tables never change.
         struct CornerSearch
         {

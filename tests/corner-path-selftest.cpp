@@ -8110,28 +8110,6 @@ int Run(Options const& options)
                       pieces.Apart(start.ref, land.ref),
                   "walls/land that no way joins: no connection, from the pieces alone");
 
-            // the last ask: the slime strip between the field and the land, asked for its pieces only then
-            dtQueryFilter const wide = MakeFilter(GROUND | WATER | SLIME, MAGMA | STEEP);
-            Pieces const widePieces = BuildPieces(*m.nav, wide);
-            int asked = 0;
-            Walls spare = between;
-            spare.spare = SLIME;
-            spare.sparePieces = [&asked, &widePieces]
-            {
-                ++asked;
-                return &widePieces;
-            };
-            Place const near = At(m, magma.fel, 50, 5);
-            judge("a goal without the spare ground", FindPath(*m.nav, settings, spare, start, near, &pieces),
-                  Status::FOUND, over.cost, true);
-            Check(asked == 0, "walls/the spare ground's pieces are not asked for while a way is found without it");
-            judge("the spare ground, by the last ask", FindPath(*m.nav, settings, spare, near, land, &pieces),
-                  Status::FOUND, 20.0, true);
-            Check(asked == 1, "walls/the spare ground's pieces are asked for once");
-            judge("magma is not spared by slime's flag",
-                  FindPath(*m.nav, settings, spare, start, At(m, magma.isle, 95, 5), &pieces), Status::NO_CONNECTION,
-                  0.0, false);
-
             // a region apart from the start, whose nearest point lies behind the wall: the nearest point before it
             Region isle;
             std::copy(m.origin, m.origin + 3, isle.centre);
