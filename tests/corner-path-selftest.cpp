@@ -7166,9 +7166,11 @@ int Run(Options const& options)
             std::uint64_t outward;
             std::uint64_t isle;
         };
-        static constexpr FieldCase FIELDS[4] = {{512, 0, 336.5828, 700, 135000, 135000},
+        // open ground outward: every corner of a cell cuts the start's sight in two, and behind it the halves are one
+        // window again. Never joined they made 97,381 and 97,585 nodes; joined 7,257 and 16,655 (pathing-2 PBL3)
+        static constexpr FieldCase FIELDS[4] = {{512, 0, 336.5828, 700, 10000, 25000},
                                                 {512, 12, 467.0594, 500000, 2140000, 2680000},
-                                                {32, 0, 336.5828, 700, 135000, 135000},
+                                                {32, 0, 336.5828, 700, 10000, 25000},
                                                 {32, 12, 467.0594, 500000, 2140000, 2680000}};
         for (FieldCase const& f : FIELDS)
         {
@@ -7202,6 +7204,20 @@ int Run(Options const& options)
             ask("to the goal", f.goal, false, field.to, Status::FOUND);
             ask("outward to the same end", f.outward, true, field.to, Status::FOUND);
             ask("to an island, without the pieces", f.isle, false, field.isle, Status::NO_CONNECTION);
+            // the joined windows of open ground came through many cells: the row names those the line crosses
+            if (!f.percent)
+                for (std::size_t i = 0; i < field.spots.size(); ++i)
+                {
+                    XZ const from = field.mesh->MapOf(field.from.pos);
+                    XZ const to = field.mesh->MapOf(field.spots[i].pos);
+                    Case const c = Outward(label + ", outward to spot " + std::to_string(i), *field.mesh, field.from,
+                                           {field.spots[i]})
+                                       .ByHand()
+                                       .Costs(Dist(from, to))
+                                       .Turns({});
+                    std::string const why = Judge(c, Ask(c));
+                    Check(why.empty(), c.name + ": " + why);
+                }
             // A region round the goal (FindRegion, PA.40): a disc, a ring, and a ring with three occupants on the
             // start's side, each in no more nodes than the way to the goal is allowed
             {

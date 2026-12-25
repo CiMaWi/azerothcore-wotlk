@@ -8,9 +8,11 @@
 #include "MapHeights.h"
 
 #include <algorithm>
+#include <array>
 #include <cfloat>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -66,6 +68,9 @@
 //     every end taken by ON_LINE: the window that holds such an end covers a window from which the end is seen
 //     exactly, and what only the second would see behind the doorway is seen from that turn (pathing-2 PB48a: a wall
 //     that bent by 0.0003 yd in a yard hid its own end, and the way went round by twice the length).
+//   - The two halves into which a corner cuts a root's sight are one window again where they come to one doorway side
+//     by side (Join). A joined window keeps its parts, and the answer's line passes one of them (Before): so the row
+//     names the polygons the line crosses and no others.
 //   - The open list's order never goes back (_floor, Floored). A node stands in the list no lower than the node it was
 //     made from, and a root costs no less than that order allows. On a mesh that lies flat on the map this changes
 //     nothing: along a way the cost and its estimate only grow. Where floor lies over itself on the map (a polygon
@@ -182,6 +187,7 @@ constexpr std::uint64_t KEY_RING = 6ull << 56;
 constexpr std::uint64_t KEY_MIRROR = 7ull << 56;
 constexpr std::uint64_t KEY_CROSSED = 8ull << 56;
 constexpr std::uint64_t KEY_DOOR = 9ull << 56;
+constexpr std::uint64_t KEY_WAITS = 10ull << 56;
 
 struct Vec
 {
@@ -778,6 +784,18 @@ struct Node
     bool atRoot = false;
     bool entry = false;     // the step was an entry into water
     bool entryOff = false;  // a hop: stepping off the connection was one
+    bool opened = false;
+    std::uint32_t waits = NONE;  // the window before it that came through the same doorway from the same root (Join)
+    std::uint32_t parts = NONE;  // the windows it was joined of; NONE: it is one, and `parent` is its parent
+};
+
+// One of the windows a joined window is made of (Search::Join): its stretch of the doorway and where it came from.
+struct Part
+{
+    Vec a;
+    Vec b;
+    std::uint32_t parent = NONE;
+    std::uint32_t next = NONE;
 };
 
 struct Open
@@ -1116,6 +1134,7 @@ struct Memory
         _roots.clear();
         _states.clear();
         _nodes.clear();
+        _parts.clear();
         _open.clear();
         _seen.clear();
         _doors.clear();
@@ -1151,6 +1170,7 @@ struct Memory
     std::vector<Root> _roots;
     std::vector<State> _states;
     std::vector<Node> _nodes;
+    std::vector<Part> _parts;
     std::vector<Open> _open;
     std::vector<Seen> _seen;
     std::vector<Door> _doors;
@@ -1587,6 +1607,9 @@ public:
                     break;
                 continue;
             }
+            if (_nodes[index].opened)
+                continue;  // a joined window stands in the list once for each of its parts
+            _nodes[index].opened = true;
             Root const& root = _roots[_nodes[index].root];
             if (root.cost > _states[root.state].best + SAME_COST)
                 continue;  // its root has been reached cheaper since
@@ -1615,10 +1638,10 @@ public:
         if (answer.status == Status::NOT_ANSWERED)
             answer.status = Status::NO_CONNECTION;
         answer.counters.nodesMade = _nodes.size();
-        answer.counters.bytes = _nodes.capacity() * sizeof(Node) + _open.capacity() * sizeof(Open) +
-                                _roots.capacity() * sizeof(Root) + _states.capacity() * sizeof(State) +
-                                _sectors.capacity() * sizeof(Sector) + _seats.capacity() * sizeof(Seat) +
-                                _seen.capacity() * sizeof(Seen) + _table.Bytes();
+        answer.counters.bytes = _nodes.capacity() * sizeof(Node) + _parts.capacity() * sizeof(Part) +
+                                _open.capacity() * sizeof(Open) + _roots.capacity() * sizeof(Root) +
+                                _states.capacity() * sizeof(State) + _sectors.capacity() * sizeof(Sector) +
+                                _seats.capacity() * sizeof(Seat) + _seen.capacity() * sizeof(Seen) + _table.Bytes();
         answer.counters.polysTouched = _touched;
         return answer;
     }
@@ -2459,18 +2482,61 @@ private:
         return std::max(cost, _floor - Ahead(at, wet, layer));
     }
 
-    // Whether the straight piece from the root, up to the node `from`, has been in the polygon (a piece crosses a
-    // polygon once). The table answers at once for a polygon the root has never stepped into.
-    bool Crossed(std::uint32_t from, std::uint32_t root, dtPolyRef poly)
+    // The node before this one on the way that goes on from it straight to `to`. A joined window came from several: it
+    // is the part the line passes. `to` becomes the place the piece before that node is aimed at.
+    std::uint32_t Before(Node const& node, Vec& to) const
+    {
+        Root const& root = _roots[node.root];
+        std::uint32_t before = node.parent;
+        if (node.parts != NONE)
+        {
+            Vec const at = Meet(root.at, to, node.a, node.b);
+            double nearest = std::numeric_limits<double>::max();
+            for (std::uint32_t i = node.parts; i != NONE; i = _parts[i].next)
+            {
+                double const off = DistToSegment(at, _parts[i].a, _parts[i].b);
+                if (off < nearest)
+                {
+                    nearest = off;
+                    before = _parts[i].parent;
+                }
+            }
+        }
+        if (node.step == Step::TURN)
+            to = root.at;
+        else if (node.step == Step::HOP)
+            to = _roots[root.on].at;
+        else if (node.step == Step::FOLD)
+            to = Meet(root.at, to, node.a, node.b);
+        return before;
+    }
+
+    // A window's two outer lines, a hair inside it: at the end itself a line may run along the seam of two parts.
+    static std::array<Vec, 2> Outer(Vec a, Vec b)
+    {
+        double const length = Dist(a, b);
+        double const in = length > 2.0 * LINE_MARGIN ? LINE_MARGIN / length : 0.5;
+        return {Along(a, b, in), Along(b, a, in)};
+    }
+
+    // Whether the straight piece from the root, up to the node `from` and on through the stretch a .. b, has been in
+    // the polygon (a piece crosses a polygon once): both outer lines of it, since the parts of a joined window came
+    // different ways. The table answers at once for a polygon the root has never stepped into.
+    bool Crossed(std::uint32_t from, std::uint32_t root, dtPolyRef poly, Vec a, Vec b)
     {
         bool fresh = false;
         _table.At(Key{{KEY_CROSSED | root, poly, 0, 0}}, 0, fresh);
         if (fresh)
             return false;
-        for (std::uint32_t at = from; at != NONE && _nodes[at].root == root; at = _nodes[at].parent)
-            if (_nodes[at].poly == poly)
-                return true;
-        return false;
+        for (Vec to : Outer(a, b))
+        {
+            std::uint32_t at = from;
+            while (at != NONE && _nodes[at].root == root && _nodes[at].poly != poly)
+                at = Before(_nodes[at], to);
+            if (at == NONE || _nodes[at].root != root)
+                return false;
+        }
+        return true;
     }
 
     // The list's order never goes back: a node stands in it no lower than the node it was made from (_floor), and a
@@ -2791,13 +2857,62 @@ private:
         }
     }
 
+    // Puts the window in the list, or joins it to one that waits there: a window of the same root through the same
+    // doorway (from the polygon `from`, over its edge `edge`) that shares an end with it and has not been opened. A
+    // corner on the way cuts a root's sight in two, and where nothing but floor lies behind the corner the two halves
+    // are one window again. Without this each corner doubles what every doorway behind it costs. The joined window
+    // sees what its parts saw: they pay the same up to here and share the line through their common end. Each part
+    // keeps where it came from, and the answer's line says which one it passed (Before). An edge's image (Fold) sees
+    // its windows apart: the row's rule against going round there reads one way for each.
+    std::uint32_t Join(Node const& next, dtPolyRef from, int edge, double key)
+    {
+        if (next.wedge.ray || _roots[next.root].mirror)
+            return Push(next, key);
+        bool fresh = false;
+        std::uint32_t& last =
+            _table.At(Key{{KEY_WAITS | next.root, from, next.poly, static_cast<std::uint64_t>(edge)}}, NONE, fresh);
+        for (std::uint32_t i = last; i != NONE; i = _nodes[i].waits)
+        {
+            Node& other = _nodes[i];
+            if (other.opened || other.pens != next.pens)
+                continue;
+            bool const left = Dist(other.a, next.b) <= AT;
+            if (!left && Dist(other.b, next.a) > AT)
+                continue;
+            if (other.parts == NONE)
+            {
+                other.parts = static_cast<std::uint32_t>(_parts.size());
+                _parts.push_back({other.a, other.b, other.parent, NONE});
+            }
+            _parts.push_back({next.a, next.b, next.parent, other.parts});
+            other.parts = static_cast<std::uint32_t>(_parts.size() - 1);
+            if (left)
+            {
+                other.a = next.a;
+                other.wedge.left = next.wedge.left;
+            }
+            else
+            {
+                other.b = next.b;
+                other.wedge.right = next.wedge.right;
+            }
+            other.wedge.from = std::min(other.wedge.from, next.wedge.from);
+            _open.push_back({std::max(key, _floor), i});
+            std::push_heap(_open.begin(), _open.end(), Later);
+            return i;
+        }
+        std::uint32_t const made = Push(next, key);
+        _nodes[made].waits = last;
+        last = made;
+        return made;
+    }
+
     // Cuts the doorway to the wedge and steps through what is left of it; the way may turn at the doorway's own ends.
     void Leave(Node next, View const& view, Door const& door, Root const& root, Wedge const& wedge, double cost)
     {
-        if (Crossed(next.parent, next.root, next.poly))
-            return;
         Cut cut;
-        if (!Clip(door.a.at, door.b.at, root.at, wedge, cut))
+        if (!Clip(door.a.at, door.b.at, root.at, wedge, cut) ||
+            Crossed(next.parent, next.root, next.poly, cut.a, cut.b))
             return;
         if (cut.wedge.ray)
         {
@@ -2822,7 +2937,7 @@ private:
         // may turn whatever the fan says: Reached leans on it.
         std::uint32_t made = NONE;
         if (!Reached(view.ref, next, door.a.at, door.b.at))
-            made = Push(next, cost + ahead);
+            made = Join(next, view.ref, door.edge, cost + ahead);
         std::uint32_t const had = Layer(root.had, next.pens);
         if (cut.ownA && (cut.besideA || cut.acrossA || Turns(view, door.a)))
             Turn(made, next, view, door, door.a, true, root, cost, had, cut.besideA, cut.acrossA);
@@ -2959,13 +3074,20 @@ private:
         // line, seen from the root's images, and the polygon is convex: from where the line was in it to where it
         // would come back, the straight piece inside the polygon is no longer and makes no entry. Without this the
         // row would go round at one touch of an edge, and to and fro for ever between two borders that both fold.
-        for (std::uint32_t at = node.parent; at != NONE; at = _nodes[at].parent)
+        auto const been = [&](Vec to)
         {
-            if (_nodes[at].poly == door.to)
-                return;
-            if (_nodes[at].step != Step::DOOR && _nodes[at].step != Step::FOLD)
-                break;
-        }
+            for (std::uint32_t at = Before(node, to); at != NONE; at = Before(_nodes[at], to))
+            {
+                if (_nodes[at].poly == door.to)
+                    return true;
+                if (_nodes[at].step != Step::DOOR && _nodes[at].step != Step::FOLD)
+                    break;
+            }
+            return false;
+        };
+        std::array<Vec, 2> const outer = Outer(node.a, node.b);
+        if (been(outer[0]) && been(outer[1]))
+            return;
         Vec const va = view.v[door.edge];
         Vec const vb = view.v[(door.edge + 1) % view.count];
         bool fresh = false;
@@ -3003,7 +3125,8 @@ private:
         Place const& goal = ends[_nodes[last].pens];
         std::vector<std::uint32_t>& chain = _chain;
         chain.clear();
-        for (std::uint32_t i = _nodes[last].parent; i != NONE; i = _nodes[i].parent)
+        Vec to = MapOf(goal.pos);
+        for (std::uint32_t i = _nodes[last].parent; i != NONE; i = Before(_nodes[i], to))
             chain.push_back(i);
         std::reverse(chain.begin(), chain.end());
 
