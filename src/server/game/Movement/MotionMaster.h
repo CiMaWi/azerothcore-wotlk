@@ -159,12 +159,14 @@ private:
     }
     void InitTop();
 public:
-    explicit MotionMaster(Unit* unit) : _expList(nullptr), _top(-1), _owner(unit), _cleanFlag(MMCF_NONE)
+    explicit MotionMaster(Unit* unit) : _expList(nullptr), _top(-1), _owner(unit), _cleanFlag(MMCF_NONE),
+        _lastOrderNumber(0)
     {
         for (uint8 i = 0; i < MAX_MOTION_SLOT; ++i)
         {
             Impl[i] = nullptr;
             _needInit[i] = true;
+            _orderNumber[i] = 0;
         }
     }
     ~MotionMaster();
@@ -280,6 +282,11 @@ public:
     [[nodiscard]] MovementGeneratorType GetMotionSlotType(int slot) const;
     bool HasMovementGeneratorType(MovementGeneratorType type) const;
     [[nodiscard]] uint32 GetCurrentSplineId() const; // Xinef: Escort system
+    // Every order gets its own number, never 0, which stays the same while its generator relaunches splines.
+    // The number of the slot's order, running or waiting under a higher slot; 0 for an empty slot.
+    [[nodiscard]] uint32 GetOrderNumber(MovementSlot slot) const;
+    // The number of the order that moves the unit now; 0 when there is none or it has not been initialized yet.
+    [[nodiscard]] uint32 GetRunningOrderNumber() const;
 
     void propagateSpeedChange();
     // Every generator searches its way again (MovementGenerator::FloorMoved)
@@ -306,5 +313,7 @@ private:
     Unit* _owner;
     bool _needInit[MAX_MOTION_SLOT];
     uint8 _cleanFlag;
+    uint32 _orderNumber[MAX_MOTION_SLOT]; // beside the generators, as all units share the idle one
+    uint32 _lastOrderNumber;
 };
 #endif

@@ -1027,6 +1027,13 @@ void MotionMaster::Mutate(MovementGenerator* m, MovementSlot slot)
         _top = slot;
 
     Impl[slot] = m;
+
+    // Only now: a Finalize above may have given an order to this slot itself
+    if (!++_lastOrderNumber)
+        ++_lastOrderNumber;
+
+    _orderNumber[slot] = _lastOrderNumber;
+
     if (_top > slot)
         _needInit[slot] = true;
     else
@@ -1156,6 +1163,22 @@ uint32 MotionMaster::GetCurrentSplineId() const
         return 0;
 
     return top()->GetSplineId();
+}
+
+uint32 MotionMaster::GetOrderNumber(MovementSlot slot) const
+{
+    if (slot >= MAX_MOTION_SLOT || !Impl[slot])
+        return 0;
+
+    return _orderNumber[slot];
+}
+
+uint32 MotionMaster::GetRunningOrderNumber() const
+{
+    if (empty() || needInitTop())
+        return 0;
+
+    return _orderNumber[_top];
 }
 
 void MotionMaster::InitTop()
