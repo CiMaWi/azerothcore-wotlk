@@ -504,12 +504,6 @@ void MotionMaster::MovePoint(uint32 id, float x, float y, float z, ForcedMovemen
 /**
  * @brief The unit will walk a way of the corner search to its end. Doesn't work with UNIT_FLAG_DISABLE_MOVE
  */
-void MotionMaster::MoveCornerWay(uint32 id, PathGenerator const& path, ForcedMovement forcedMovement)
-{
-    if (path.IsCornerSearch() && !(path.GetPathType() & PATHFIND_NOPATH))
-        MoveCornerWay(id, path.GetPath(), forcedMovement);
-}
-
 void MotionMaster::MoveCornerWay(uint32 id, Movement::PointsArray const& way, ForcedMovement forcedMovement)
 {
     if (_owner->HasUnitFlag(UNIT_FLAG_DISABLE_MOVE) || way.size() < 2)
