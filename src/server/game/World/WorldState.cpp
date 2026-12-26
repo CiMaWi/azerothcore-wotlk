@@ -138,6 +138,11 @@ void WorldState::LoadData()
                             LOG_ERROR("scripts", "WorldState::Load: Exception reading ScourgeInvasion data {}", e.what());
                             m_siData.Reset();
                         }
+
+                        // Switched off for this start (SetScourgeInvasionStateAtNextStart): the next invasion begins
+                        // anew, as after StopScourgeInvasion
+                        if (m_siData.m_state == STATE_0_DISABLED)
+                            m_siData.Reset();
                     }
                     break;
             }
