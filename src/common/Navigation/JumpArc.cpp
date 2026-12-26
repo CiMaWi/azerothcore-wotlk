@@ -436,4 +436,67 @@ Segment Remainder(Segment const& segment, uint32 elapsedMs)
     return {PositionAt(segment, elapsedMs), segment.end, segment.durationMs - elapsedMs,
             VerticalSpeedAt(segment, elapsedMs), segment.kind};
 }
+
+float FallDamageShare(float fall, int32 safeFall)
+{
+    if (fall < MIN_FALL_DMG_DIST)
+        return 0.0f;
+
+    return std::max(0.0f, FALL_DMG_EQU_SLOPE * (fall - safeFall) + FALL_DMG_EQU_INTERCEPT);
+}
+
+float ApexHeight(float upSpeed)
+{
+    return upSpeed * upSpeed / (2.0f * GRAVITY);
+}
+
+std::optional<float> AirTime(float rise, float upSpeed)
+{
+    float const fall = ApexHeight(upSpeed) - rise;
+    if (fall < 0.0f)
+        return std::nullopt;
+
+    float const rising = upSpeed / GRAVITY;
+    float const terminalDrop = ApexHeight(TERMINAL_VELOCITY);
+    if (fall <= terminalDrop)
+        return rising + std::sqrt(2.0f * fall / GRAVITY);
+
+    return rising + TERMINAL_VELOCITY / GRAVITY + (fall - terminalDrop) / TERMINAL_VELOCITY;
+}
+
+bool Reaches(float distance, float rise, float speed, float upSpeed)
+{
+    std::optional<float> const time = AirTime(rise, upSpeed);
+    return time && speed * *time >= distance;
+}
+
+CrossingPlan HowToCross(float distance, float rise, float unitSpeed, bool fromWater, bool intoWater,
+                        CrossingRules const& rules)
+{
+    CrossingPlan const walk{Crossing::Walk, unitSpeed, 0.0f};
+    if (rules.water && fromWater)
+        return walk;
+
+    if (std::fabs(rise) <= rules.walkRise && distance <= rules.walkGap)
+        return walk;
+
+    std::optional<float> const runOff = AirTime(rise, rules.runOffUpSpeed);
+    if (rules.water && intoWater && rise <= 0.0f)
+    {
+        // Any spot of the water takes the fall, so the unit need not reach the far end.
+        float const time = runOff.value_or(0.0f);
+        float const speed = time > 0.0f ? std::min(unitSpeed, distance / time) : unitSpeed;
+        return {Crossing::RunOff, speed, time};
+    }
+
+    if (rise < -rules.walkRise && runOff && unitSpeed * *runOff >= distance)
+        return {Crossing::RunOff, distance / *runOff, *runOff};
+
+    std::optional<float> const jump = AirTime(rise, rules.jumpUpSpeed);
+    if (!jump || *jump <= 0.0f)
+        return {Crossing::NoArc, 0.0f, 0.0f};
+
+    float const speed = distance / *jump;
+    return {speed <= unitSpeed ? Crossing::Jump : Crossing::TooSlow, speed, *jump};
+}
 }  // namespace Acore::JumpArc

@@ -155,6 +155,17 @@
       ],
       "args": [],
       "success": "mesh-classes: \\d+ passed, 0 failed"
+    },
+    {
+      "file": "jump-arc-selftest.cpp",
+      "includes": [
+        "src/common",
+        "src/common/Navigation"
+      ],
+      "sources": [
+        "src/common/Navigation/JumpArc.cpp"
+      ],
+      "success": "jump-arc: \\d+ passed, 0 failed"
     }
   ]
 }

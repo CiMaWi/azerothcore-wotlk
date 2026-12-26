@@ -7,6 +7,7 @@
 #ifndef ACORE_JUMPARC_H
 #define ACORE_JUMPARC_H
 
+#include <optional>
 #include <vector>
 
 #include "Define.h"
@@ -124,6 +125,54 @@ Point PositionAt(Segment const& segment, uint32 elapsedMs);
 float VerticalSpeedAt(Segment const& segment, uint32 elapsedMs);
 // The rest of a segment after `elapsedMs`, which follows the same path when launched from where the bot is.
 Segment Remainder(Segment const& segment, uint32 elapsedMs);
+
+// The fall damage of Player::HandleFall, per yard of fall from the flight's highest point.
+constexpr float FALL_DMG_EQU_SLOPE = 0.018f;
+constexpr float FALL_DMG_EQU_INTERCEPT = -0.2426f;
+// Minimum fall distance that deals damage: the equation resolves to 0 damage there, without safe fall.
+constexpr float MIN_FALL_DMG_DIST = 13.48f;
+
+// The share of the maximum health a fall costs, before the server's rate; `safeFall` in yards off the fall.
+float FallDamageShare(float fall, int32 safeFall = 0);
+
+// Closed numbers of a flight that leaves the ground at `upSpeed` (yd/s; 0: runs off), with nothing in its way. `rise`
+// is the landing's height above the take-off (below: negative).
+float ApexHeight(float upSpeed);
+// Seconds in the air; none when the arc never gets that high.
+std::optional<float> AirTime(float rise, float upSpeed);
+// Whether a body moving at `speed` over the ground gets `distance` yards far before it comes down to `rise`.
+bool Reaches(float distance, float rise, float speed, float upSpeed);
+
+enum class Crossing : uint8
+{
+    Walk,     // as today: walked, or a bank climbed out of the water
+    Jump,
+    RunOff,
+    TooSlow,  // an arc makes it, but not at the unit's speed: it waits at the take-off
+    NoArc     // no jump gets that high
+};
+
+struct CrossingRules
+{
+    float walkRise = 1.07f;  // a walking step, up or down
+    float walkGap = 2.0f;    // ends this close on the map are walked
+    float jumpUpSpeed = JUMP_VELOCITY;
+    float runOffUpSpeed = 0.0f;
+    bool water = true;  // water is a landing to run off into, and a bank is climbed out of it
+};
+
+struct CrossingPlan
+{
+    Crossing how = Crossing::Walk;
+    float speed = 0.0f;    // over the ground at take-off; for TooSlow the speed it would take
+    float airTime = 0.0f;  // seconds; 0 for a walk
+};
+
+// How the two ends of a connection are crossed: `distance` on the map and `rise` from take-off to landing, by a unit
+// that moves at `unitSpeed`. A flight is never faster than that. It does not look at the world: walls, rails and
+// ceilings are the sweep's.
+CrossingPlan HowToCross(float distance, float rise, float unitSpeed, bool fromWater = false, bool intoWater = false,
+                        CrossingRules const& rules = {});
 }  // namespace Acore::JumpArc
 
 #endif
