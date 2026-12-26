@@ -30,6 +30,11 @@
 class MovementGenerator;
 class Unit;
 
+namespace Acore::JumpArc
+{
+    struct Trajectory;
+}
+
 // Creature Entry ID used for waypoints show, visible only for GMs
 #define VISUAL_WAYPOINT 1
 
@@ -160,7 +165,7 @@ private:
     void InitTop();
 public:
     explicit MotionMaster(Unit* unit) : _expList(nullptr), _top(-1), _owner(unit), _cleanFlag(MMCF_NONE),
-        _lastOrderNumber(0)
+        _lastOrderNumber(0), _arcOrderNumber(0)
     {
         for (uint8 i = 0; i < MAX_MOTION_SLOT; ++i)
         {
@@ -265,6 +270,13 @@ public:
     void MoveJump(Position const& pos, float speedXY, float speedZ, uint32 id = 0)
     { MoveJump(pos.m_positionX, pos.m_positionY, pos.m_positionZ, speedXY, speedZ, id); };
     void MoveJump(float x, float y, float z, float speedXY, float speedZ, uint32 id = 0, Unit const* target = nullptr);
+    // Flies a swept arc (JumpProbe.h) from the unit's place to its landing; for a unit no client moves. False, and
+    // nothing happens: rooted, stunned, another move holds the controlled slot, or the arc leads nowhere.
+    bool MoveArc(Acore::JumpArc::Trajectory const& arc);
+    // From MoveArc until the landing; whatever takes the slot from the arc ends it too.
+    [[nodiscard]] bool IsArcInFlight() const;
+    // The arc's own generator, at its landing
+    void EndArc() { _arcOrderNumber = 0; }
     void MoveCirclePath(float x, float y, float z, float radius, bool clockwise, uint8 stepCount,
         ForcedMovement forcedMovement = FORCED_MOVEMENT_NONE, float speed = 0.0f);
     void MoveFall(uint32 id = 0, bool addFlagForNPC = false);
@@ -315,5 +327,6 @@ private:
     uint8 _cleanFlag;
     uint32 _orderNumber[MAX_MOTION_SLOT]; // beside the generators, as all units share the idle one
     uint32 _lastOrderNumber;
+    uint32 _arcOrderNumber; // of the last arc, 0 once it has landed
 };
 #endif

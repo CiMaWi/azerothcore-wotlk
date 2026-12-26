@@ -46,22 +46,6 @@ float DeepestLanding(Question const& question)
     return std::max(NO_HEIGHT, question.from.z - fall - walkedDown - DEPTH_MARGIN);
 }
 
-float HighestPoint(Trajectory const& arc)
-{
-    float highest = arc.takeoff.z;
-    for (Segment const& segment : arc.segments)
-    {
-        if (segment.startVz <= 0.0f)
-            continue;
-
-        // A ceiling can end a segment before its apex.
-        bool const reachesApex = segment.startVz / GRAVITY * 1000.0f < static_cast<float>(segment.durationMs);
-        highest = std::max(highest, reachesApex ? segment.start.z + ApexHeight(segment.startVz) : segment.end.z);
-    }
-
-    return highest;
-}
-
 Block BlockOf(Question const& question, Trajectory const& arc, float damage)
 {
     if (!question.forced && arc.contact != Contact::None)

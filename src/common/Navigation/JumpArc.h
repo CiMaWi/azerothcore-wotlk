@@ -143,6 +143,9 @@ constexpr float MIN_FALL_DMG_DIST = 13.48f;
 
 // The share of the maximum health a fall costs, before the server's rate; `safeFall` in yards off the fall.
 float FallDamageShare(float fall, int32 safeFall = 0);
+// The highest point of the flight, inside a segment too: what the fall counts from. The walk to an edge is not
+// part of it.
+float HighestPoint(Trajectory const& arc);
 
 // Closed numbers of a flight that leaves the ground at `upSpeed` (yd/s; 0: runs off), with nothing in its way. `rise`
 // is the landing's height above the take-off (below: negative).

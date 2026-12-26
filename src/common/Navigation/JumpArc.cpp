@@ -496,6 +496,22 @@ float ApexHeight(float upSpeed)
     return upSpeed * upSpeed / (2.0f * GRAVITY);
 }
 
+float HighestPoint(Trajectory const& arc)
+{
+    float highest = arc.takeoff.z;
+    for (Segment const& segment : arc.segments)
+    {
+        if (segment.startVz <= 0.0f)
+            continue;
+
+        // A ceiling can end a segment before its apex.
+        bool const reachesApex = segment.startVz / GRAVITY * 1000.0f < static_cast<float>(segment.durationMs);
+        highest = std::max(highest, reachesApex ? segment.start.z + ApexHeight(segment.startVz) : segment.end.z);
+    }
+
+    return highest;
+}
+
 std::optional<float> AirTime(float rise, float upSpeed)
 {
     float const fall = ApexHeight(upSpeed) - rise;

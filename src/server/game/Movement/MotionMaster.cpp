@@ -25,6 +25,7 @@
 #include "GameTime.h"
 #include "HomeMovementGenerator.h"
 #include "IdleMovementGenerator.h"
+#include "JumpMovementGenerator.h"
 #include "Log.h"
 #include "MoveSpline.h"
 #include "MoveSplineInit.h"
@@ -708,6 +709,24 @@ void MotionMaster::MoveJump(float x, float y, float z, float speedXY, float spee
         init.SetFacing(target);
 
     Mutate(new EffectMovementGenerator(init, id), MOTION_SLOT_CONTROLLED);
+}
+
+bool MotionMaster::MoveArc(Acore::JumpArc::Trajectory const& arc)
+{
+    if (!Acore::JumpArc::Flight::CanFly(arc) || _owner->HasUnitState(UNIT_STATE_ROOT | UNIT_STATE_STUNNED))
+        return false;
+
+    if (Impl[MOTION_SLOT_CONTROLLED] && Impl[MOTION_SLOT_CONTROLLED]->GetMovementGeneratorType() != DISTRACT_MOTION_TYPE)
+        return false;
+
+    Mutate(new JumpMovementGenerator(arc), MOTION_SLOT_CONTROLLED);
+    _arcOrderNumber = _orderNumber[MOTION_SLOT_CONTROLLED];
+    return true;
+}
+
+bool MotionMaster::IsArcInFlight() const
+{
+    return _arcOrderNumber && _arcOrderNumber == GetOrderNumber(MOTION_SLOT_CONTROLLED);
 }
 
 /**
