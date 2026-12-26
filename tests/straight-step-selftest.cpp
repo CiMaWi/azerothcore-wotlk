@@ -13,12 +13,14 @@
 //      end's height is the mesh's), a start on no polygon (beside the mesh, over it, in a hole, on refused floor), a
 //      length of zero, a line across tile borders (also with a tile a rounding step off its place, as about a quarter
 //      of real border vertices are), and lines through a vertex that polygons share, along a shared edge and through
-//      a vertex where two polygons touch only;
+//      a vertex where two polygons touch only; a polygon with two edges in one line (or bent by 1.6 cm) and an opening
+//      behind either, and an opening 3 cm beside a wall's corner (pathing-3 PD6a);
 //   3. random grid meshes from a logged seed (walls, cliffs, holes, refused and water cells, four tiles, each built a
 //      second time with a tile a rounding step off its place) and the invariant on every line: an answered end lies
 //      on a polygon the filter passes, the stretch from the start to it crosses no edge the filter or the mesh
 //      forbids, and it stops no earlier than the walk back from the first such edge (or runs the whole length). The
-//      judge walks the plan's grid, not Detour;
+//      judge walks the plan's grid, not Detour. The second batch joins cells to polygons of two, whose long sides are
+//      two edges in one line; there a line that meets a wall within 5 cm of its corner may pass (PD.9);
 //   4. the cost per call (placement and line) for lines of 4 and 20 yd on a field of 2 yd polygons.
 // Run by the hub's tools/selftests.js (tests/selftests.json).
 //
@@ -96,6 +98,7 @@ char const* NameOf(Ground ground)
 
 constexpr int CELLS = 4;  // cells per yard: a cell of 0.25 yd and whole origins keep every vertex an exact float
 constexpr float CELL = 0.25f;
+constexpr int FINE = 64;  // points and cells per yard of a fine plan, exact floats too
 constexpr float CLIMB = 1.0f;
 
 // The areas of MapDefines.h; flags == area, as on generated tiles.
@@ -143,6 +146,7 @@ struct BuiltMesh
 // polygons that lie side by side is made by another height or another weld number, and two polygons that share one
 // vertex only are not linked. An edge on the tile's border becomes a portal, and Detour links it to what it finds in
 // the neighbour tile (within the climb, whatever the weld). A polygon goes to the tile its middle lies in.
+// Fine() draws in 64ths of a yard (1.6 cm) instead: x and z of the points, not h.
 class MeshPlan
 {
 public:
@@ -165,6 +169,12 @@ public:
     // Builds one tile so many yards off its place on the map: its vertices no longer meet the next tile's exactly.
     void Nudge(int tileX, int tileZ, float dx, float dz) { _nudges[{tileX, tileZ}] = {dx, dz}; }
 
+    void Fine()
+    {
+        _pointsPerYard = FINE;
+        _cellsPerPoint = 1;
+    }
+
     std::string const& Describe() const { return _name; }
 
     std::unique_ptr<BuiltMesh> Build() const
@@ -179,7 +189,7 @@ public:
                 x += p.x;
                 z += p.z;
             }
-            double const count = static_cast<double>(_polys[i].pts.size());
+            double const count = static_cast<double>(_polys[i].pts.size()) * _pointsPerYard;
             tiles[{TileOf(x / count), TileOf(z / count)}].push_back(static_cast<int>(i));
         }
 
@@ -235,7 +245,8 @@ private:
     bool BuildTile(BuiltMesh& built, int tileX, int tileZ, std::vector<int> const& polys) const
     {
         int const nvp = DT_VERTS_PER_POLYGON;
-        int const tileCells = _tileYards * CELLS;
+        int const cellsPerYard = _pointsPerYard * _cellsPerPoint;
+        int const tileCells = _tileYards * cellsPerYard;
         std::map<std::array<int, 4>, unsigned int> vertexOf;
         std::vector<unsigned short> verts;
         std::vector<std::vector<unsigned int>> rings;
@@ -259,8 +270,8 @@ private:
             std::vector<unsigned int> ring;
             for (P3 const& p : pts)
             {
-                std::array<int, 4> const key = {(p.x - tileX * _tileYards) * CELLS, p.h * CELLS,
-                                                (p.z - tileZ * _tileYards) * CELLS, plan.weld};
+                std::array<int, 4> const key = {p.x * _cellsPerPoint - tileX * tileCells, p.h * CELLS,
+                                                p.z * _cellsPerPoint - tileZ * tileCells, plan.weld};
                 if (key[0] < 0 || key[0] > tileCells || key[2] < 0 || key[2] > tileCells || key[1] < 0)
                     return false;
                 auto found = vertexOf.find(key);
@@ -320,7 +331,7 @@ private:
         create.walkableHeight = 2.0f;
         create.walkableRadius = 0.5f;
         create.walkableClimb = CLIMB;
-        create.cs = CELL;
+        create.cs = 1.0f / static_cast<float>(cellsPerYard);
         create.ch = CELL;
         create.buildBvTree = true;
 
@@ -345,6 +356,8 @@ private:
 
     std::string _name;
     int _tileYards;
+    int _pointsPerYard = 1;
+    int _cellsPerPoint = CELLS;
     std::array<float, 3> _origin;
     std::vector<PlanPoly> _polys;
     std::map<std::array<int, 2>, std::array<float, 2>> _nudges;
@@ -598,6 +611,91 @@ void SharedVertices()
            35 + Back(s) / std::sqrt(2.0), 5 + Back(s) / std::sqrt(2.0), 0, touchSw);
 }
 
+// The line from (x, z) through (px, pz) for so many yards, its answer against "stops at the wall" or "runs full"
+void ExpectThrough(BuiltMesh const& mesh, std::string const& what, double x, double z, double px, double pz,
+                   double yards, bool full, double slack = SLACK)
+{
+    double const reach = std::sqrt((px - x) * (px - x) + (pz - z) * (pz - z));
+    double const want = full ? yards : Back(reach);
+    Step const step = Line(mesh, BOTS, x, z, 0, std::atan2(pz - z, px - x), yards);
+    Check(step.ground == Ground::FLOOR && std::fabs(step.yards - want) <= slack,
+          mesh.name + ", " + what + ": " + NameOf(step.ground) + " " + Num(step.yards) + " yd, wanted " + Num(want));
+}
+
+// The room (0, 0) to (12, 4) whose far side is two edges that meet at x 6, its vertices listed from `first` on: which
+// of two edges in one line Detour names depends on their order. The middle vertex lies `bend` points off the line.
+std::vector<P3> Room(int bend, std::size_t first)
+{
+    std::vector<P3> points = {{0, 0, 0},
+                              {0, 4 * FINE, 0},
+                              {6 * FINE, 4 * FINE + bend, 0},
+                              {12 * FINE, 4 * FINE, 0},
+                              {12 * FINE, 0, 0}};
+    std::rotate(points.begin(), points.begin() + static_cast<std::ptrdiff_t>(first), points.end());
+    return points;
+}
+
+// Pathing-3 PD6a: the line leaves over the edge it really crosses, not over one that ends yards away
+void EdgesInOneLine()
+{
+    for (int bend : {0, 1, -1})
+        for (bool left : {true, false})
+            for (std::size_t first = 0; first < 5; ++first)
+            {
+                std::string const name = std::string("two edges in one line, bend ") + std::to_string(bend) +
+                                         ", opening " + (left ? "left" : "right") + ", first vertex " +
+                                         std::to_string(first);
+                MeshPlan plan(name, 64, ORIGIN_X, ORIGIN_Y, ORIGIN_Z);
+                plan.Fine();
+                plan.Poly(Room(bend, first));
+                int const side = left ? 0 : 12 * FINE;
+                plan.Poly({{side, 4 * FINE, 0},
+                           {side, 12 * FINE, 0},
+                           {6 * FINE, 12 * FINE, 0},
+                           {6 * FINE, 4 * FINE + bend, 0}});
+                auto const mesh = MustBuild(plan, name);
+                if (!mesh)
+                    continue;
+                for (double px : {1.0, 3.0, 5.0, 7.0, 9.0, 11.0})
+                {
+                    // a bent side is met up to 3 cm off the straight one, more along a slant line
+                    double const slack = bend ? 0.03 * std::hypot(px - 6, 3.5) / 3.5 : SLACK;
+                    ExpectThrough(*mesh, "through x " + Num(px), 6, 0.5, px, 4, 7.0, (px < 6) == left, slack);
+                }
+            }
+}
+
+// Pathing-3 PD6a, PD.9: an opening from x 6 on beside a wall that ends there
+void BesideACorner()
+{
+    for (std::size_t first = 0; first < 5; ++first)
+    {
+        std::string const name = "an opening beside a corner, first vertex " + std::to_string(first);
+        MeshPlan plan(name, 64, ORIGIN_X, ORIGIN_Y, ORIGIN_Z);
+        plan.Fine();
+        plan.Poly(Room(0, first));
+        plan.Poly({{6 * FINE, 4 * FINE, 0},
+                   {6 * FINE, 8 * FINE, 0},
+                   {12 * FINE, 8 * FINE, 0},
+                   {12 * FINE, 4 * FINE, 0}});
+        plan.Poly({{12 * FINE, 0, 0}, {12 * FINE, 4 * FINE, 0}, {16 * FINE, 4 * FINE, 0}, {16 * FINE, 0, 0}});
+        plan.Poly({{12 * FINE, 4 * FINE, 0},
+                   {12 * FINE, 8 * FINE, 0},
+                   {16 * FINE, 8 * FINE, 0},
+                   {16 * FINE, 4 * FINE, 0}});
+        auto const mesh = MustBuild(plan, name);
+        if (!mesh)
+            continue;
+        ExpectThrough(*mesh, "3 cm over the corner", 4, 1, 5.97, 4, 6.0, true);
+        ExpectThrough(*mesh, "10 cm over the corner", 4, 1, 5.90, 4, 6.0, false);
+        ExpectThrough(*mesh, "3 cm over the corner, straight at the wall", 5.97, 1, 5.97, 4, 6.0, false);
+        ExpectThrough(*mesh, "3 cm inside the opening", 4, 1, 6.03, 4, 6.0, true);
+        // 3 cm before the corner of three polygons: over the far side, not into the polygon to the right
+        ExpectThrough(*mesh, "3 cm before a shared corner", 10, 1, 11.97, 4, 6.0, true);
+        ExpectThrough(*mesh, "3 cm behind a shared corner", 10, 1, 12.03, 4, 6.0, true);
+    }
+}
+
 // More polygons on the line than one call lists: unknown, never a guessed end
 void TooManyPolygons()
 {
@@ -662,7 +760,8 @@ bool Linked(Grid const& grid, int c0, int r0, int c1, int r1)
 
 // What the judge expects of a line from (x, z) in the cell (c, r): how far it runs before it meets an edge it may not
 // cross (or `yards` when it meets none). False when the line comes within `near` of a vertex, or crosses a grid line
-// within `near` of its end or of its start (either answer is right there).
+// within `near` of its end or of its start, or meets a wall within `corner` of the wall's end (either answer is right
+// there).
 struct Judged
 {
     double edge = 0.0;
@@ -670,7 +769,7 @@ struct Judged
 };
 
 bool Judge(Grid const& grid, dtQueryFilter const& filter, double x, double z, double dx, double dz, double yards,
-           double near, Judged& judged)
+           double near, double corner, Judged& judged)
 {
     int c = static_cast<int>(std::floor(x / CELL_YARDS));
     int r = static_cast<int>(std::floor(z / CELL_YARDS));
@@ -696,8 +795,10 @@ bool Judge(Grid const& grid, dtQueryFilter const& filter, double x, double z, do
         Cell const* to = grid.At(c1, r1);
         if (!to || !Passes(*to, filter) || !Linked(grid, c, r, c1, r1))
         {
-            if (next < near)
+            double const beside = sx < sz ? z + dz * next : x + dx * next;
+            if (next < near || std::fabs(beside - std::round(beside / CELL_YARDS) * CELL_YARDS) < corner)
                 return false;
+
             judged.edge = next;
             judged.full = false;
             return true;
@@ -722,8 +823,47 @@ struct RandomTally
     int reds = 0;
 };
 
-void RandomMeshes(std::uint32_t seed, int meshes)
+// Lays the grid's cells as polygons. With `joined`, about half the pairs of like cells side by side in one tile become
+// one polygon of six vertices, so that both its long sides are two edges in one line.
+void Lay(MeshPlan& plan, Grid& grid, bool joined, std::uint32_t seed)
 {
+    std::mt19937 random(seed);
+    auto const twin = [&grid](int c, int r, int c1, int r1)
+    {
+        Cell const* a = grid.At(c, r);
+        Cell const* b = grid.At(c1, r1);
+        return b && b->poly < 0 && a->area == b->area && a->h == b->h && a->weld == b->weld &&
+               TileOfCell(c) == TileOfCell(c1) && TileOfCell(r) == TileOfCell(r1);
+    };
+    for (int c = 0; c < GRID; ++c)
+        for (int r = 0; r < GRID; ++r)
+        {
+            Cell& cell = grid.cells[c][r];
+            if (!cell.exists || cell.poly >= 0)
+                continue;
+
+            int const x = c * CELL_YARDS;
+            int const z = r * CELL_YARDS;
+            int const s = CELL_YARDS;
+            int const l = 2 * s;
+            int const h = cell.h;
+            std::uint32_t const pick = joined ? random() % 4 : 0;
+            if (pick == 1 && twin(c, r, c + 1, r))
+                grid.cells[c + 1][r].poly = cell.poly = plan.Poly(
+                    {{x, z, h}, {x, z + s, h}, {x + s, z + s, h}, {x + l, z + s, h}, {x + l, z, h}, {x + s, z, h}},
+                    cell.area, cell.weld);
+            else if (pick >= 2 && twin(c, r, c, r + 1))
+                grid.cells[c][r + 1].poly = cell.poly = plan.Poly(
+                    {{x, z, h}, {x, z + s, h}, {x, z + l, h}, {x + s, z + l, h}, {x + s, z + s, h}, {x + s, z, h}},
+                    cell.area, cell.weld);
+            else
+                cell.poly = plan.Rect(x, z, x + s, z + s, h, cell.area, cell.weld);
+        }
+}
+
+void RandomMeshes(std::uint32_t seed, int meshes, bool joined)
+{
+    std::string const batch = joined ? "random joined meshes" : "random meshes";
     std::mt19937 random(seed);
     std::uniform_real_distribution<double> unit(0.0, 1.0);
     RandomTally plain;
@@ -751,17 +891,11 @@ void RandomMeshes(std::uint32_t seed, int meshes)
         {
             bool const nudged = copy == 1;
             RandomTally& tally = nudged ? moved : plain;
-            MeshPlan plan("random mesh " + std::to_string(m) + (nudged ? " nudged" : ""), TILE_YARDS, ORIGIN_X,
-                          ORIGIN_Y, ORIGIN_Z);
+            std::string const name =
+                (joined ? "random joined mesh " : "random mesh ") + std::to_string(m) + (nudged ? " nudged" : "");
+            MeshPlan plan(name, TILE_YARDS, ORIGIN_X, ORIGIN_Y, ORIGIN_Z);
             Grid built = grid;
-            for (int c = 0; c < GRID; ++c)
-                for (int r = 0; r < GRID; ++r)
-                {
-                    Cell& cell = built.cells[c][r];
-                    if (cell.exists)
-                        cell.poly = plan.Rect(c * CELL_YARDS, r * CELL_YARDS, (c + 1) * CELL_YARDS,
-                                              (r + 1) * CELL_YARDS, cell.h, cell.area, cell.weld);
-                }
+            Lay(plan, built, joined, seed + static_cast<std::uint32_t>(m));
             if (nudged)
                 plan.Nudge(1, 1, static_cast<float>(0.000125 + unit(random) * 0.000825),
                            static_cast<float>(-0.000125 - unit(random) * 0.000825));
@@ -773,6 +907,8 @@ void RandomMeshes(std::uint32_t seed, int meshes)
             }
 
             double const near = nudged ? 0.005 : 0.001;
+            // Detour's slack at a wall's corner (PD.9), and the floats beside it
+            double const corner = joined ? 0.05 + near : 0.0;
             for (int line = 0; line < 40; ++line)
             {
                 dtQueryFilter const& filter = line % 2 ? ALL : BOTS;
@@ -792,7 +928,7 @@ void RandomMeshes(std::uint32_t seed, int meshes)
                 double const dz = std::sin(angle);
                 Judged judged;
                 ++tally.lines;
-                if (!Judge(built, filter, x, z, dx, dz, yards, near, judged))
+                if (!Judge(built, filter, x, z, dx, dz, yards, near, corner, judged))
                 {
                     ++tally.skipped;
                     continue;
@@ -818,7 +954,7 @@ void RandomMeshes(std::uint32_t seed, int meshes)
                 if (!ok)
                 {
                     ++tally.reds;
-                    if (!nudged || toldReds++ < 6)
+                    if (toldReds++ < 6)
                         std::cout << "  red: " << mesh->name << ", line from (" << Num(x) << ", " << Num(z)
                                   << ") at " << Num(angle * 180.0 / PI) << " deg, " << Num(yards) << " yd, "
                                   << (&filter == &ALL ? "wide" : "bots") << " filter: " << NameOf(step.ground) << " "
@@ -829,13 +965,13 @@ void RandomMeshes(std::uint32_t seed, int meshes)
             }
         }
     }
-    std::cout << "random meshes: seed " << seed << ", " << meshes << " meshes; plain: " << plain.lines << " lines ("
+    std::cout << batch << ": seed " << seed << ", " << meshes << " meshes; plain: " << plain.lines << " lines ("
               << plain.full << " full, " << plain.stopped << " stopped, " << plain.skipped << " on a tie), "
               << plain.reds << " red; nudged: " << moved.lines << " lines (" << moved.full << " full, "
               << moved.stopped << " stopped, " << moved.skipped << " on a tie), " << moved.reds << " red\n";
-    Check(plain.reds == 0, "random meshes: every line holds the invariant");
-    Check(moved.reds == 0, "random meshes with a tile nudged: every line holds the invariant");
-    Check(plain.full > 0 && plain.stopped > 0, "random meshes: lines that run full and lines that stop both occur");
+    Check(plain.reds == 0, batch + ": every line holds the invariant");
+    Check(moved.reds == 0, batch + " with a tile nudged: every line holds the invariant");
+    Check(plain.full > 0 && plain.stopped > 0, batch + ": lines that run full and lines that stop both occur");
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -899,8 +1035,11 @@ int main(int argc, char** argv)
     TileBorders(false);
     TileBorders(true);
     SharedVertices();
+    EdgesInOneLine();
+    BesideACorner();
     TooManyPolygons();
-    RandomMeshes(seed, meshes);
+    RandomMeshes(seed, meshes, false);
+    RandomMeshes(seed, meshes, true);
     Cost(calls);
 
     std::cout << "straight-step: " << passed << " passed, " << failed << " failed\n";

@@ -16,7 +16,9 @@
 // The straight line on the mesh (awareness-2 AS.18, AS5a): how far a walk from a point in one direction stays on the
 // floor a filter passes, and at what height it ends, with no search. Detour's raycast walks the line from polygon to
 // polygon and stops at an edge it cannot cross: a wall, a cliff (polygons the mesh does not link), a polygon the
-// filter refuses or the mesh's border. Off-mesh connections, area costs, doors and jumps play no part.
+// filter refuses or the mesh's border. It may pass a wall's corner by up to 5 cm where the floor beside it holds the
+// line (pathing-3 PD6a: our Detour asks the polygons beside an edge's end, upstream's reports a wall there). Off-mesh
+// connections, area costs, doors and jumps play no part.
 // Positions are Detour's (x, y, z) = world (y, height, x); lengths are on the map, heights the mesh's. Nothing is
 // allocated or kept between calls: a caller hands the query of its own thread. Detour, CornerPath and the standard
 // library only: the core's selftest compiles it (tests/straight-step-selftest.cpp). PathGenerator::StraightStep is

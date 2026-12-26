@@ -2340,6 +2340,48 @@ dtStatus dtNavMeshQuery::getEdgeMidPoint(dtPolyRef from, const dtPoly* fromPoly,
 
 
 
+// How near an edge's end (in yards on the map) a line counts as leaving over that end: the mesh keeps the walker's
+// radius from walls, so a line may pass a wall's corner by this much.
+static const float RAYCAST_EDGE_SLACK = 0.05f;
+
+// Whether a point of an edge's endless line lies on the edge itself, over the slack from both its ends.
+static bool raycastInsideEdge(const float* pos, const float* va, const float* vb)
+{
+	const float ex = vb[0] - va[0];
+	const float ez = vb[2] - va[2];
+	const float lenSqr = ex*ex + ez*ez;
+	const float fromA = (pos[0] - va[0])*ex + (pos[2] - va[2])*ez;
+	const float fromB = lenSqr - fromA;
+	const float slack = dtSqr(RAYCAST_EDGE_SLACK)*lenSqr;
+	return fromA > 0 && fromB > 0 && fromA*fromA > slack && fromB*fromB > slack;
+}
+
+// Whether the line crosses a link's part of its edge at t: a link inside the tile, or one over the whole edge, always.
+static bool raycastInLink(const dtMeshTile* tile, const dtPoly* poly, const dtLink* link,
+						  const float* startPos, const float* endPos, const float t)
+{
+	if (link->side == 0xff || (link->bmin == 0 && link->bmax == 255))
+		return true;
+
+	int axis;
+	if (link->side == 0 || link->side == 4)
+		axis = 2;
+	else if (link->side == 2 || link->side == 6)
+		axis = 0;
+	else
+		return false;
+
+	const float left = tile->verts[poly->verts[link->edge]*3 + axis];
+	const float right = tile->verts[poly->verts[(link->edge+1) % poly->vertCount]*3 + axis];
+	const float s = 1.0f/255.0f;
+	float lmin = left + (right - left)*(link->bmin*s);
+	float lmax = left + (right - left)*(link->bmax*s);
+	if (lmin > lmax) dtSwap(lmin, lmax);
+
+	const float p = startPos[axis] + (endPos[axis]-startPos[axis])*t;
+	return p >= lmin && p <= lmax;
+}
+
 /// @par
 ///
 /// This method is meant to be used for quick, short distance checks.
@@ -2552,61 +2594,74 @@ dtStatus dtNavMeshQuery::raycast(dtPolyRef startRef, const float* startPos, cons
 			if (!filter->passFilter(link->ref, nextTile, nextPoly))
 				continue;
 			
-			// If the link is internal, just return the ref.
-			if (link->side == 0xff)
-			{
-				nextRef = link->ref;
-				break;
-			}
-			
-			// If the link is at tile boundary,
-			
-			// Check if the link spans the whole edge, and accept.
-			if (link->bmin == 0 && link->bmax == 255)
-			{
-				nextRef = link->ref;
-				break;
-			}
-			
-			// Check for partial edge links.
-			const int v0 = poly->verts[link->edge];
-			const int v1 = poly->verts[(link->edge+1) % poly->vertCount];
-			const float* left = &tile->verts[v0*3];
-			const float* right = &tile->verts[v1*3];
-			
 			// Check that the intersection lies inside the link portal.
-			if (link->side == 0 || link->side == 4)
+			if (raycastInLink(tile, poly, link, startPos, endPos, tmax))
 			{
-				// Calculate link size.
-				const float s = 1.0f/255.0f;
-				float lmin = left[2] + (right[2] - left[2])*(link->bmin*s);
-				float lmax = left[2] + (right[2] - left[2])*(link->bmax*s);
-				if (lmin > lmax) dtSwap(lmin, lmax);
-				
-				// Find Z intersection.
-				float z = startPos[2] + (endPos[2]-startPos[2])*tmax;
-				if (z >= lmin && z <= lmax)
+				nextRef = link->ref;
+				break;
+			}
+		}
+
+		// The polygon's edges are tested as endless lines: near an edge's end, or beyond it, the line may leave over
+		// another edge than the one named (pathing-3 PD6a; upstream reports a wall there). The link over the named
+		// edge stands where that edge comes within the slack of the exit point and its polygon holds the line beyond
+		// it; else, of all links whose edge comes that near, take the one whose polygon holds the line farthest.
+		float exitPos[3];
+		dtVlerp(exitPos, startPos, endPos, tmax);
+		if (!raycastInsideEdge(exitPos, &verts[segMax*3], &verts[((segMax+1)%nv)*3]))
+		{
+			const dtPolyRef namedRef = nextRef;
+			const int namedEdge = segMax;
+			float farthest = tmax;
+			nextRef = 0;
+
+			for (unsigned int i = poly->firstLink; i != DT_NULL_LINK; i = tile->links[i].next)
+			{
+				const dtLink* link = &tile->links[i];
+
+				// Skip off-mesh connections (no edge of this polygon) and the way back.
+				if ((int)link->edge >= nv || link->ref == prevRef)
+					continue;
+
+				float along;
+				if (dtDistancePtSegSqr2D(exitPos, &verts[link->edge*3], &verts[((link->edge+1)%nv)*3], along) >
+					dtSqr(RAYCAST_EDGE_SLACK))
+					continue;
+
+				const dtMeshTile* sideTile = 0;
+				const dtPoly* sidePoly = 0;
+				m_nav->getTileAndPolyByRefUnsafe(link->ref, &sideTile, &sidePoly);
+				if (sidePoly->getType() == DT_POLYTYPE_OFFMESH_CONNECTION ||
+					!filter->passFilter(link->ref, sideTile, sidePoly) ||
+					!raycastInLink(tile, poly, link, startPos, endPos, tmax))
+					continue;
+
+				float sideVerts[DT_VERTS_PER_POLYGON*3];
+				for (int k = 0; k < (int)sidePoly->vertCount; ++k)
+					dtVcopy(&sideVerts[k*3], &sideTile->verts[sidePoly->verts[k]*3]);
+
+				float sideMin, sideMax;
+				int sideSegMin, sideSegMax;
+				if (!dtIntersectSegmentPoly2D(startPos, endPos, sideVerts, (int)sidePoly->vertCount,
+					sideMin, sideMax, sideSegMin, sideSegMax))
+					continue;
+
+				// A polygon the line only touches leads on through a shared vertex, over the named edge alone: such
+				// steps make no way, so a free choice among them could go round the vertex for ever.
+				const bool named = link->ref == namedRef && (int)link->edge == namedEdge;
+				if (sideMax > farthest || (named && (sideMax > tmax || !nextRef)))
 				{
+					farthest = dtMax(farthest, sideMax);
 					nextRef = link->ref;
-					break;
+					nextTile = sideTile;
+					nextPoly = sidePoly;
+					segMax = (int)link->edge;
+					if (named && sideMax > tmax)
+						break;
 				}
 			}
-			else if (link->side == 2 || link->side == 6)
-			{
-				// Calculate link size.
-				const float s = 1.0f/255.0f;
-				float lmin = left[0] + (right[0] - left[0])*(link->bmin*s);
-				float lmax = left[0] + (right[0] - left[0])*(link->bmax*s);
-				if (lmin > lmax) dtSwap(lmin, lmax);
-				
-				// Find X intersection.
-				float x = startPos[0] + (endPos[0]-startPos[0])*tmax;
-				if (x >= lmin && x <= lmax)
-				{
-					nextRef = link->ref;
-					break;
-				}
-			}
+
+			hit->hitEdgeIndex = segMax;
 		}
 		
 		// add the cost
