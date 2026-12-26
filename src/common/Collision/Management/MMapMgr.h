@@ -23,10 +23,11 @@
 #include "DetourAlloc.h"
 #include "DetourExtended.h"
 #include "DetourNavMesh.h"
-#include "EventFloor.h"
 #include "MapDefines.h"
 #include <bitset>
 #include <memory>
+#include <string>
+#include <vector>
 
 //  memory management
 inline void* dtCustomAlloc(std::size_t size, dtAllocHint /*hint*/)
@@ -49,8 +50,6 @@ namespace MMAP
         MMAP_LOAD_RESULT_IGNORED,
     };
 
-    // which game events close which polygons of the map's event floor (EventFloor.h); a map without any has no file
-    static char const* const EVENTS_FILE_NAME_FORMAT = "{}/mmaps/{:03}.events";
     static char const* const MAP_FILE_NAME_FORMAT = "{}/mmaps/{:03}.mmap";
     static char const* const TILE_FILE_NAME_FORMAT = "{}/mmaps/{:03}{:02}{:02}.mmtile";
     // a vessel's tile: one navmesh per collision model (display id), written by the hub's tools/nav/vessel-navmesh.js
@@ -75,28 +74,26 @@ namespace MMAP
     // The moving floors (NAV_MOVING_FLOOR_*) are ground wherever ground is walked. While one is away from its rest,
     // the path search leaves it out for every unit but one standing on it (PathGenerator, pathing PA.42 item 4).
     constexpr uint16 NAV_MOVING_FLOORS = NAV_MOVING_FLOOR_1 | NAV_MOVING_FLOOR_2;
-    static_assert(Acore::EventFloor::FLAG == NAV_EVENT_FLOOR, "the event floor's flag is NavTerrain's");
     // The floor of the units that walk by the corner search (CornerPath.h; today the bots, whose filter
-    // PathGenerator::CreateFilter makes): ground, the moving floors, the event floor and water; magma, slime and steep
-    // ground are walls.
-    constexpr uint16 CORNER_FLOOR_INCLUDE = NAV_GROUND | NAV_WATER | NAV_MOVING_FLOORS | NAV_EVENT_FLOOR;
+    // PathGenerator::CreateFilter makes): ground, the moving floors and water; magma, slime and steep ground are walls.
+    constexpr uint16 CORNER_FLOOR_INCLUDE = NAV_GROUND | NAV_WATER | NAV_MOVING_FLOORS;
     constexpr uint16 CORNER_FLOOR_EXCLUDE = NAV_MAGMA | NAV_SLIME | NAV_GROUND_STEEP;
     // The kinds of polygon a mesh holds: each polygon carries one of these bits (its NavTerrain). A unit's floor is
     // the set of kinds its filter lets pass (Acore::CornerPath::Floors; pathing PA115d1).
     constexpr uint16 NAV_KINDS =
-        NAV_GROUND | NAV_MAGMA | NAV_SLIME | NAV_WATER | NAV_GROUND_STEEP | NAV_MOVING_FLOORS | NAV_EVENT_FLOOR;
+        NAV_GROUND | NAV_MAGMA | NAV_SLIME | NAV_WATER | NAV_GROUND_STEEP | NAV_MOVING_FLOORS;
     // The floors every map has at once: a creature that walks, and one that also enters water (a real player's too)
-    constexpr uint16 WALKER_FLOOR = NAV_GROUND | NAV_GROUND_STEEP | NAV_MOVING_FLOORS | NAV_EVENT_FLOOR;
+    constexpr uint16 WALKER_FLOOR = NAV_GROUND | NAV_GROUND_STEEP | NAV_MOVING_FLOORS;
     constexpr uint16 WALKER_SWIMMER_FLOOR = WALKER_FLOOR | NAV_WATER | NAV_MAGMA;
     static_assert(CORNER_FLOOR_EXCLUDE == (NAV_KINDS & ~CORNER_FLOOR_INCLUDE),
                   "the bots' filter must be their floor's own (Acore::CornerPath::Floors::SetFlags)");
 
-    // What a map's mesh has besides its tiles once all of them are loaded (MMapMgr::LoadWholeMesh, pathing PA115a),
-    // for the corner search: which tile files it took, the tiles' border vertices (the same for every filter), the
-    // pieces of its floors, and which game events close which of its polygons. Made once the mesh holds its tiles,
-    // before any reader sees it; the mesh never changes afterwards, and of the tables only the floors grow: the bots'
-    // floor and the two above are built at once, any other when a unit first searches on it (one flood of the mesh on
-    // that unit's thread, logged). Any thread may read it. It refers to the mesh, so its owner keeps the two together.
+    // What a map's mesh has besides its tiles once all of them are loaded (MMapMgr::LoadWholeMesh, pathing PA115a), for
+    // the corner search: which tile files it took, the tiles' border vertices (the same for every filter) and the
+    // pieces of its floors. Made once the mesh holds its tiles, before any reader sees it; the mesh never changes
+    // afterwards, and of the tables only the floors grow: the bots' floor and the two above are built at once, any
+    // other when a unit first searches on it (one flood of the mesh on that unit's thread, logged). Any thread may read
+    // it. It refers to the mesh, so its owner keeps the two together.
     struct MeshTables
     {
         MeshTables(dtNavMesh const& mesh, uint32 mapId);
@@ -107,7 +104,6 @@ namespace MMAP
         Acore::CornerPath::Rims const rims;
         Acore::CornerPath::Floors const floors;
         Acore::CornerPath::Pieces const& cornerFloor;  // the bots' floor: floors' CORNER_FLOOR_INCLUDE
-        Acore::EventFloor::Table events;                // empty on a map without event floor
 
         [[nodiscard]] bool HasTile(uint32 x, uint32 y) const { return x < 64 && y < 64 && tiles.test(x * 64 + y); }
         // The pieces of the floor of these kinds (Acore::CornerPath::Floors::KindsOf)
@@ -128,11 +124,19 @@ namespace MMAP
         ~MMapMgr() = default;
 
         static std::shared_ptr<dtNavMesh> LoadNavMesh(uint32 mapId);
-        static bool LoadTile(dtNavMesh* navMesh, uint32 mapId, int32 x, int32 y);
+        // The game events that run at this start decide which version each tile is read in (EventTileSets.h): the
+        // folders mmaps/events/<set> whose events all run, before mmaps/. Called once, by
+        // GameEventMgr::StartSystem, before the map threads run; they read the answer freely. A later
+        // .event start or stop changes spawns, never a mesh: the next start does.
+        static void SetRunningEvents(std::vector<uint32> const& events);
+        // The tile file MMMXXYY.mmtile of this folder, added to the mesh
+        static bool LoadTile(dtNavMesh* navMesh, uint32 mapId, int32 x, int32 y, std::string const& folder);
         // Every tile file of the map loaded into its mesh, then the tables over them. For a map's creation only: it
         // reads the disk (map 0: 515 tiles, 0.9 GB) and walks every polygon twice. The mesh must hold no tile yet
         // and have no reader; afterwards nothing changes it, so a search on it needs no lock and "no way" is true
         // for the whole map, not for the tiles some grid happened to load.
+        // Null, and nothing read, before SetRunningEvents: a map that a loading step creates earlier waits for its mesh
+        // (MapCollisionData::LoadMesh).
         static std::shared_ptr<MeshTables const> LoadWholeMesh(dtNavMesh* navMesh, uint32 mapId);
         // A query on navMesh for the surface (nearest polygon, heights, ray, a random point), with a node pool of
         // SURFACE_QUERY_NODES

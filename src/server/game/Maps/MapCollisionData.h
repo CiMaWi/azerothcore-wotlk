@@ -62,7 +62,8 @@ class MMapData
 public:
     dtNavMesh const* GetNavMesh() const { return _navMesh.get(); }
     // The mesh's tables for the corner search (MMAP::MeshTables); null on a map without a mesh or with path finding
-    // off. A map's mesh holds every tile from the map's creation and is never changed (pathing PA115a).
+    // off, and on a map made while the server loads, until StartSystem names the running events and loads its mesh.
+    // A loaded mesh holds every tile of the map and is never changed (pathing PA115a).
     MMAP::MeshTables const* GetMeshTables() const { return _meshTables.get(); }
     dtNavMeshQuery const* GetNavMeshQuery();
     // The query on a vessel's mesh (MMapMgr::GetVesselNavMesh) for this map, made on the first request. A vessel
@@ -94,6 +95,9 @@ public:
     MapCollisionData(Map const& map, Map const* parentMap);
     ~MapCollisionData() = default;
 
+    // The base map's whole mesh, unless it has it already. The map's creation asks for it; for a map created before
+    // the start's events are known GameEventMgr::StartSystem asks again (MMAP::MMapMgr::LoadWholeMesh).
+    void LoadMesh();
     int LoadVMapTile(uint32 tileX, uint32 tileY);
     int LoadMMapTile(uint32 tileX, uint32 tileY);
 
