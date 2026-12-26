@@ -341,6 +341,13 @@ class PathGenerator
         [[nodiscard]] static StraightLine StraightStep(WorldObject const* unit, G3D::Vector3 const& from, float angle,
                                                        float yards);
 
+        // The polygon of the filter's floor at a world point by CalculatePath's place rule (CornerPlace), or
+        // INVALID_POLYREF. Of the mesh alone: a moving floor's polygon lies where the floor rests. On the query's thread.
+        [[nodiscard]] static dtPolyRef FloorPolygon(dtNavMeshQuery const& query, dtQueryFilter const& filter,
+                                                    G3D::Vector3 const& at);
+        // The kinds of floor the unit walks
+        [[nodiscard]] dtQueryFilter const& GetFilter() const { return _filter; }
+
         // The ends a bot's walk from one point reaches first (pathing PA115b; PA.23 item 4: a route's end node is
         // picked by walked distance): one Acore::CornerPath::FindNearestEnds outward from `from` over the bots' floor
         // (MMAP::CORNER_FLOOR_*) of the map's whole mesh, to at most `most` of `ends`, the nearest first by the

@@ -166,6 +166,19 @@
         "src/common/Navigation/JumpArc.cpp"
       ],
       "success": "jump-arc: \\d+ passed, 0 failed"
+    },
+    {
+      "file": "jump-arc-ask-selftest.cpp",
+      "includes": [
+        "src/common",
+        "src/common/Navigation",
+        "src/server/game/Movement"
+      ],
+      "sources": [
+        "src/common/Navigation/JumpArc.cpp",
+        "src/server/game/Movement/JumpAsk.cpp"
+      ],
+      "success": "jump-arc-ask: \\d+ passed, 0 failed"
     }
   ]
 }

@@ -1203,6 +1203,14 @@ bool PathGenerator::CornerPlace(float const* point, dtQueryFilter const& filter,
     return CornerPlaceOf(_navMeshQuery, point, filter, ref, onPoly);
 }
 
+dtPolyRef PathGenerator::FloorPolygon(dtNavMeshQuery const& query, dtQueryFilter const& filter, G3D::Vector3 const& at)
+{
+    float const point[VERTEX_SIZE] = { at.y, at.z, at.x };
+    float onPoly[VERTEX_SIZE];
+    dtPolyRef ref = INVALID_POLYREF;
+    return CornerPlaceOf(&query, point, filter, ref, onPoly) ? ref : INVALID_POLYREF;
+}
+
 // The search on a vessel's mesh, in offsets: the corner search (pathing PA115d2), as in the world but without tables
 // (a deck is a handful of polygons) and without the world's lookups. Where the world's search looks at the world or
 // draws a straight line, this one answers as follows:

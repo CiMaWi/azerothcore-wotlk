@@ -1,0 +1,121 @@
+/*
+ * This file is part of the AzerothCore Project. See AUTHORS file for Copyright information
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+ * more details.
+ *
+ * You should have received a copy of the GNU General Public License along
+ * with this program. If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#include "JumpProbe.h"
+#include "Map.h"
+#include "PathGenerator.h"
+#include "Unit.h"
+#include "World.h"
+
+namespace Acore::JumpArc
+{
+namespace
+{
+constexpr float WALL_BACKOFF = 0.3f;  // a hit is told this far before the surface
+
+// The core's lookups tell "no height" by more than one value.
+float Normalized(float height)
+{
+    return height > INVALID_HEIGHT ? height : NO_HEIGHT;
+}
+}  // namespace
+
+bool MapProbe::RayHit(Point const& from, Point const& to, Point& hit) const
+{
+    MapCollisionData const& collision = _map.GetMapCollisionData();
+    Point nearest = to;
+    Point met;
+    bool found = false;
+    if (collision.GetStaticTree().GetObjectHitPos(from.x, from.y, from.z, nearest.x, nearest.y, nearest.z, met.x, met.y,
+                                                  met.z, -WALL_BACKOFF))
+    {
+        nearest = met;
+        found = true;
+    }
+
+    // An object behind the static hit does not matter, so the second ray ends there.
+    if (collision.GetDynamicTree().GetObjectHitPos(_phaseMask, from.x, from.y, from.z, nearest.x, nearest.y, nearest.z,
+                                                   met.x, met.y, met.z, -WALL_BACKOFF))
+    {
+        nearest = met;
+        found = true;
+    }
+
+    if (found)
+        hit = nearest;
+
+    return found;
+}
+
+float MapProbe::TerrainZ(float x, float y) const
+{
+    return Normalized(_map.GetGridHeight(x, y));
+}
+
+float MapProbe::FloorZ(float x, float y, float zFrom, float maxSearch) const
+{
+    return Normalized(_map.GetHeight(_phaseMask, x, y, zFrom, true, maxSearch));
+}
+
+float MapProbe::LiquidZ(float x, float y, float z) const
+{
+    LiquidData const liquid = _map.GetLiquidData(_phaseMask, x, y, z, _collisionHeight, {});
+    return (liquid.Status & MAP_LIQUID_STATUS_SWIMMING) ? liquid.Level : NO_HEIGHT;
+}
+
+float MapProbe::MinZ(float x, float y) const
+{
+    return _map.GetMinHeight(x, y);
+}
+
+uint64 MeshPlaces::PolygonAt(Point const& point) const
+{
+    return _query ? PathGenerator::FloorPolygon(*_query, _filter, G3D::Vector3(point.x, point.y, point.z)) : 0;
+}
+
+Question QuestionOf(Unit const& unit, Point const& from, float angle, float speed, Takeoff how, float damageLimit)
+{
+    bool const slowFall = unit.HasFeatherFallAura() || unit.HasHoverAura();
+    Question question;
+    question.from = from;
+    question.angle = angle;
+    question.speed = speed;
+    question.how = how;
+    question.damageLimit = damageLimit;
+    question.damageRate = sWorld->getRate(RATE_DAMAGE_FALL);
+    question.safeFall = unit.GetTotalAuraModifier(SPELL_AURA_SAFE_FALL);
+    // Player::HandleFall's rules; no other unit takes fall damage.
+    question.harmlessFall = slowFall || !unit.IsPlayer() || unit.HasFlyAura() ||
+                            unit.IsImmunedToDamageOrSchool(SPELL_SCHOOL_MASK_NORMAL);
+    question.terminalVelocity = slowFall ? SAFE_FALL_TERMINAL_VELOCITY : TERMINAL_VELOCITY;
+    question.collisionHeight = unit.GetCollisionHeight();
+    // The bounding radius is the model's collision radius the client uses.
+    question.stepHeight = unit.GetBoundaryRadius() * STEP_HEIGHT_PER_RADIUS;
+    question.hoverHeight = unit.GetHoverHeight();
+    question.waterWalking = unit.HasWaterWalkAura();
+    return question;
+}
+
+Answer Ask(Unit const& unit, Question const& question)
+{
+    Map& map = *unit.GetMap();
+    PathGenerator const path(&unit);
+    MapProbe const probe(map, unit.GetPhaseMask(), question.collisionHeight);
+    MeshPlaces const places(map.GetMapCollisionData().GetMMapData().GetNavMeshQuery(), path.GetFilter());
+    return Ask(question, probe, places);
+}
+}  // namespace Acore::JumpArc

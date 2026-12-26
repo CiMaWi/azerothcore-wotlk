@@ -17,13 +17,6 @@ namespace
 constexpr float EPSILON = 0.0001f;
 constexpr uint32 CONTACT_ITERATIONS = 8;  // halvings that place a contact along a chord
 
-enum class Contact : uint8
-{
-    None,
-    Wall,
-    Ceiling
-};
-
 Point Lerp(Point const& from, Point const& to, float fraction)
 {
     return {from.x + (to.x - from.x) * fraction, from.y + (to.y - from.y) * fraction,
@@ -157,6 +150,11 @@ Trajectory Sweep(Launch const& launch, CollisionProbe const& probe)
         return !underTerrain && probe.TerrainZ(point.x, point.y) > point.z;
     };
     auto onFloor = [&](Point const& point) { return sunkAt(point, floorAt(point)); };
+    auto noteContact = [&](Contact met)
+    {
+        if (trajectory.contact == Contact::None)
+            trajectory.contact = met;
+    };
 
     for (uint32 step = 0; step < MAX_STEPS; ++step)
     {
@@ -299,9 +297,11 @@ Trajectory Sweep(Launch const& launch, CollisionProbe const& probe)
             chordTime *= clear;
             chordEnd = arcAt(chordTime);
             contact = Contact::Wall;
+            noteContact(contact);
         }
         else
         {
+            noteContact(contact);
             if (chordEnd.z < launch.minZ && !overLiquid)
             {
                 overLiquid = LiquidBelow(probe, chordEnd);
@@ -358,7 +358,11 @@ Trajectory WalkOff(Launch const& launch, CollisionProbe const& probe, float maxW
         Point const next{position.x + stepX, position.y + stepY, position.z};
         Point hit;
         if (probe.RayHit({position.x, position.y, position.z + halfHeight}, {next.x, next.y, next.z + halfHeight}, hit))
-            return {};
+        {
+            Trajectory blocked;
+            blocked.contact = Contact::Wall;
+            return blocked;
+        }
 
         // Searched as the sweep searches at takeoff, so the floor the walk steps off is one the fall leaves behind.
         float const floor = probe.FloorZ(next.x, next.y, next.z + halfHeight, halfHeight + FLOOR_SEARCH_MARGIN);

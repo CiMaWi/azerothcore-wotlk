@@ -70,6 +70,13 @@ enum class Outcome : uint8
     StepCap   // still airborne after MAX_STEPS chords
 };
 
+enum class Contact : uint8
+{
+    None,
+    Wall,
+    Ceiling
+};
+
 struct Launch
 {
     Point position;
@@ -105,6 +112,8 @@ struct Trajectory
     std::vector<Segment> segments;  // empty when the bot lands where it is
     Point takeoff;                  // where the bot leaves the ground
     Point landing;
+    // The first wall or ceiling met before the landing: the flight goes on, down the wall or under the ceiling.
+    Contact contact = Contact::None;
 
     bool Landed() const { return outcome == Outcome::Landed || outcome == Outcome::Liquid; }
     // Lands, or falls into the void: either way the fall plays out.
@@ -113,7 +122,7 @@ struct Trajectory
 
 Trajectory Sweep(Launch const& launch, CollisionProbe const& probe);
 // Walks at the launch's horizontal speed until the floor drops away, then falls from there, as a client walking off a
-// ledge does. StepCap when a wall or maxWalk comes first.
+// ledge does. StepCap when a wall (its contact) or maxWalk comes first.
 Trajectory WalkOff(Launch const& launch, CollisionProbe const& probe, float maxWalk);
 
 // The parabolic amplitude that makes the spline's vertical acceleration exactly GRAVITY over the duration.

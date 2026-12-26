@@ -1,0 +1,76 @@
+/*
+ * This file is part of the AzerothCore Project. See AUTHORS file for Copyright information
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+ * more details.
+ *
+ * You should have received a copy of the GNU General Public License along
+ * with this program. If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#ifndef ACORE_JUMPPROBE_H
+#define ACORE_JUMPPROBE_H
+
+#include "DetourNavMeshQuery.h"
+#include "JumpAsk.h"
+
+class Map;
+class Unit;
+
+// The arc's question (JumpAsk.h) asked of a map. The objects below look at the map while they live and must not
+// outlive the call they are made for.
+namespace Acore::JumpArc
+{
+// The sweep's five questions, from the terrain, the static models and the map's spawned objects (doors, lifts,
+// transports) where they are now. On the map's thread; on another one only while the map stands still, its grids round
+// the arc are loaded and its objects' tree is balanced (Map::Balance).
+class MapProbe : public CollisionProbe
+{
+public:
+    MapProbe(Map& map, uint32 phaseMask, float collisionHeight)
+        : _map(map), _phaseMask(phaseMask), _collisionHeight(collisionHeight)
+    {
+    }
+
+    bool RayHit(Point const& from, Point const& to, Point& hit) const override;
+    float TerrainZ(float x, float y) const override;
+    float FloorZ(float x, float y, float zFrom, float maxSearch) const override;
+    float LiquidZ(float x, float y, float z) const override;
+    float MinZ(float x, float y) const override;
+
+private:
+    Map& _map;
+    uint32 _phaseMask;
+    float _collisionHeight;
+};
+
+// The polygon by the place rule CalculatePath uses (PathGenerator::FloorPolygon): 3 yd to the side and within 7 yd in
+// all. A moving floor's polygon lies where the floor rests, so on one that moved farther the landing has none. No query
+// (a map without a mesh): no polygon anywhere. On the query's thread.
+class MeshPlaces : public FloorPlaces
+{
+public:
+    MeshPlaces(dtNavMeshQuery const* query, dtQueryFilter const& filter) : _query(query), _filter(filter) { }
+
+    uint64 PolygonAt(Point const& point) const override;
+
+private:
+    dtNavMeshQuery const* _query;
+    dtQueryFilter const& _filter;
+};
+
+// The question with the unit's body, its auras and the server's fall damage; the caller may change it before it asks.
+Question QuestionOf(Unit const& unit, Point const& from, float angle, float speed, Takeoff how, float damageLimit);
+// The question asked of the unit's map, in its phase and by its own path filter. On the unit's map thread. The world's
+// coordinates and the world's mesh: not for a unit aboard a transport.
+Answer Ask(Unit const& unit, Question const& question);
+}  // namespace Acore::JumpArc
+
+#endif
