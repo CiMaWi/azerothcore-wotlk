@@ -54,6 +54,11 @@ namespace
             running.push_back(GAME_EVENT_SCOURGE_INVASION);
 
         MMAP::MMapMgr::SetRunningEvents(running);
+
+        // a loading step may have created a map already (a guild member without a saved zone): its mesh waited
+        for (MapEntry const* entry : sMapStore)
+            if (Map* map = sMapMgr->FindBaseMap(entry->MapID))
+                map->GetMapCollisionData().LoadMesh();
     }
 }
 
@@ -1289,7 +1294,7 @@ uint32 GameEventMgr::StartSystem()                           // return the next 
 {
     _activeEvents.clear();
     AdvanceCalendar();
-    // before Update and WorldState::Load: their spawns create maps, and a map reads its mesh at its creation
+    // before Update and WorldState::Load: their spawns move on the mesh, and no mesh is read before this
     SetMeshEvents(*this);
     uint32 delay = Update();
     _isSystemInit = true;

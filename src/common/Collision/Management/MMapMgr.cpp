@@ -23,7 +23,6 @@
 #include "MapDefines.h"
 #include "Timer.h"
 #include <algorithm>
-#include <atomic>
 #include <bitset>
 #include <cctype>
 #include <filesystem>
@@ -35,9 +34,9 @@
 namespace
 {
     // The folders of event tiles the running events choose, largest set first (MMapMgr::SetRunningEvents). Written
-    // once before the first map, read by the threads that create maps.
+    // once before any mesh is read, read by the threads that create maps.
     std::vector<std::string> eventTileFolders;
-    std::atomic<bool> wholeMeshRead = false;
+    bool runningEventsKnown = false;
 
     // The vessel meshes by display id. An entry without a mesh is a model that was asked for and has no usable file.
     std::mutex vesselNavMeshLock;
@@ -159,9 +158,7 @@ namespace MMAP
 
     void MMapMgr::SetRunningEvents(std::vector<uint32> const& events)
     {
-        if (wholeMeshRead)
-            LOG_ERROR("server.loading", "MMAP: a map's mesh was read before the running events were known: it holds "
-                      "the normal tiles whatever runs");
+        runningEventsKnown = true;
 
         std::string const folder =
             Acore::StringFormat("{}/mmaps/events", sConfigMgr->GetOption<std::string>("DataDir", "."));
@@ -287,11 +284,13 @@ namespace MMAP
 
     std::shared_ptr<MeshTables const> MMapMgr::LoadWholeMesh(dtNavMesh* navMesh, uint32 mapId)
     {
+        if (!runningEventsKnown)
+            return nullptr;
+
         uint32 const startMs = getMSTime();
         std::bitset<64 * 64> tiles;
         uint32 tileCount = 0;
         uint32 versionCount = 0;
-        wholeMeshRead = true;
 
         // the folder is listed once: a map's tiles are the files MMMXXYY.mmtile of its id
         std::string const folder = Acore::StringFormat("{}/mmaps", sConfigMgr->GetOption<std::string>("DataDir", "."));

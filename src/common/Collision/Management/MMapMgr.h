@@ -132,7 +132,7 @@ namespace MMAP
         static std::shared_ptr<dtNavMesh> LoadNavMesh(uint32 mapId);
         // The game events that run at this start decide which version each tile is read in (EventTileSets.h): the
         // folders mmaps/events/<set> whose events all run, before mmaps/. Called once, by
-        // GameEventMgr::StartSystem, before anything creates a map; map threads read the answer freely. A later
+        // GameEventMgr::StartSystem, before the map threads run; they read the answer freely. A later
         // .event start or stop changes spawns, never a mesh: the next start does.
         static void SetRunningEvents(std::vector<uint32> const& events);
         // The tile file MMMXXYY.mmtile of this folder, added to the mesh
@@ -141,6 +141,8 @@ namespace MMAP
         // reads the disk (map 0: 515 tiles, 0.9 GB) and walks every polygon twice. The mesh must hold no tile yet
         // and have no reader; afterwards nothing changes it, so a search on it needs no lock and "no way" is true
         // for the whole map, not for the tiles some grid happened to load.
+        // Null, and nothing read, before SetRunningEvents: a map that a loading step creates earlier waits for its mesh
+        // (MapCollisionData::LoadMesh).
         static std::shared_ptr<MeshTables const> LoadWholeMesh(dtNavMesh* navMesh, uint32 mapId);
         // A query on navMesh for the surface (nearest polygon, heights, ray, a random point), with a node pool of
         // SURFACE_QUERY_NODES

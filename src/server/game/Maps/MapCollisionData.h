@@ -94,6 +94,9 @@ public:
     MapCollisionData(Map const& map, Map const* parentMap);
     ~MapCollisionData() = default;
 
+    // The base map's whole mesh, unless it has it already. The map's creation asks for it; for a map created before
+    // the start's events are known GameEventMgr::StartSystem asks again (MMAP::MMapMgr::LoadWholeMesh).
+    void LoadMesh();
     int LoadVMapTile(uint32 tileX, uint32 tileY);
     int LoadMMapTile(uint32 tileX, uint32 tileY);
 
