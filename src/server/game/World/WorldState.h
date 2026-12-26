@@ -195,6 +195,7 @@ struct ScourgeInvasionData
     };
 
     SIState m_state;
+    SIState m_nextState; // the saved one, which the next start applies
 
     TimePoint m_timers[SI_TIMER_MAX];
     uint32 m_battlesWon;
@@ -333,6 +334,8 @@ class WorldState
         // Scourge Invasion
     public:
         void SetScourgeInvasionState(SIState state);
+        void SetScourgeInvasionStateAtNextStart(SIState state);
+        [[nodiscard]] SIState GetScourgeInvasionNextState() const { return m_siData.m_nextState; }
         void StartScourgeInvasion(bool sendMail);
         void StopScourgeInvasion();
         [[nodiscard]] uint32 GetSIRemaining(SIRemaining remaining) const;
