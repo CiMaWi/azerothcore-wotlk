@@ -66,7 +66,7 @@ WorldState::~WorldState()
 {
 }
 
-void WorldState::Load()
+void WorldState::LoadData()
 {
     CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_SEL_WORLD_STATE);
     PreparedQueryResult result = CharacterDatabase.Query(stmt);
@@ -143,6 +143,10 @@ void WorldState::Load()
             }
         } while (result->NextRow());
     }
+}
+
+void WorldState::Load()
+{
     StartSunsReachPhase(true);
     StartSunwellGatePhase();
     HandleSunsReachSubPhaseTransition(m_sunsReachData.m_subphaseMask, true);

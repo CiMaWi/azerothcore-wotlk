@@ -289,6 +289,9 @@ class WorldState
         WorldState();
         virtual ~WorldState();
         static WorldState* instance();
+        // Reads the saved states. Before the event system starts: it asks for the invasion's.
+        void LoadData();
+        // Starts what the saved states hold. After the event system.
         void Load();
         void LoadWorldStates();
         void setWorldState(uint32 index, uint64 value);

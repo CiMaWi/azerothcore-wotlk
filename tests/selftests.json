@@ -35,6 +35,13 @@
       "success": "event-calendar: \\d+ passed, 0 failed"
     },
     {
+      "file": "event-tile-sets-selftest.cpp",
+      "includes": [
+        "src/common/Collision/Management"
+      ],
+      "success": "event-tile-sets: \\d+ passed, 0 failed"
+    },
+    {
       "file": "search-bound-selftest.cpp",
       "includes": [
         "src/common/Navigation"

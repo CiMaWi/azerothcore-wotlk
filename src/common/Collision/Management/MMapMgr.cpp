@@ -18,10 +18,12 @@
 #include "MMapMgr.h"
 #include "Config.h"
 #include "Errors.h"
+#include "EventTileSets.h"
 #include "Log.h"
 #include "MapDefines.h"
 #include "Timer.h"
 #include <algorithm>
+#include <atomic>
 #include <bitset>
 #include <cctype>
 #include <filesystem>
@@ -32,6 +34,11 @@
 
 namespace
 {
+    // The folders of event tiles the running events choose, largest set first (MMapMgr::SetRunningEvents). Written
+    // once before the first map, read by the threads that create maps.
+    std::vector<std::string> eventTileFolders;
+    std::atomic<bool> wholeMeshRead = false;
+
     // The vessel meshes by display id. An entry without a mesh is a model that was asked for and has no usable file.
     std::mutex vesselNavMeshLock;
     std::unordered_map<uint32, std::shared_ptr<dtNavMesh const>> vesselNavMeshes;
@@ -150,10 +157,40 @@ namespace MMAP
         return uint32(x << 16 | y);
     }
 
-    bool MMapMgr::LoadTile(dtNavMesh* navMesh, uint32 mapId, int32 x, int32 y)
+    void MMapMgr::SetRunningEvents(std::vector<uint32> const& events)
     {
-        // load this tile :: mmaps/MMMXXYY.mmtile
-        std::string fileName = Acore::StringFormat(TILE_FILE_NAME_FORMAT, sConfigMgr->GetOption<std::string>("DataDir", "."), mapId, x, y);
+        if (wholeMeshRead)
+            LOG_ERROR("server.loading", "MMAP: a map's mesh was read before the running events were known: it holds "
+                      "the normal tiles whatever runs");
+
+        std::string const folder =
+            Acore::StringFormat("{}/mmaps/events", sConfigMgr->GetOption<std::string>("DataDir", "."));
+        std::vector<std::string> names;
+        std::error_code error;
+        for (std::filesystem::directory_iterator it(folder, error), end; !error && it != end; it.increment(error))
+            if (it->is_directory(error))
+                names.push_back(it->path().filename().string());
+
+        eventTileFolders.clear();
+        if (names.empty())
+        {
+            LOG_DEBUG("maps", "MMAP: the dataset has no event tiles");
+            return;
+        }
+
+        std::string list;
+        for (std::string const& set : Acore::EventTiles::RunningSets(names, events))
+        {
+            eventTileFolders.push_back(Acore::StringFormat("{}/{}", folder, set));
+            list += (list.empty() ? "" : ", ") + set;
+        }
+
+        LOG_INFO("server.loading", "MMAP: event tile sets for the running events: {}", list.empty() ? "none" : list);
+    }
+
+    bool MMapMgr::LoadTile(dtNavMesh* navMesh, uint32 mapId, int32 x, int32 y, std::string const& folder)
+    {
+        std::string const fileName = Acore::StringFormat("{}/{:03}{:02}{:02}.mmtile", folder, mapId, x, y);
         FILE* file = fopen(fileName.c_str(), "rb");
         if (!file)
         {
@@ -253,6 +290,8 @@ namespace MMAP
         uint32 const startMs = getMSTime();
         std::bitset<64 * 64> tiles;
         uint32 tileCount = 0;
+        uint32 versionCount = 0;
+        wholeMeshRead = true;
 
         // the folder is listed once: a map's tiles are the files MMMXXYY.mmtile of its id
         std::string const folder = Acore::StringFormat("{}/mmaps", sConfigMgr->GetOption<std::string>("DataDir", "."));
@@ -268,8 +307,18 @@ namespace MMAP
 
             uint32 const x = uint32(name[3] - '0') * 10 + uint32(name[4] - '0');
             uint32 const y = uint32(name[5] - '0') * 10 + uint32(name[6] - '0');
-            if (x >= 64 || y >= 64 || !LoadTile(navMesh, mapId, int32(x), int32(y)))
+            if (x >= 64 || y >= 64)
                 continue;
+
+            // the first chosen event folder that holds the tile, else the normal one
+            auto const version = std::find_if(eventTileFolders.begin(), eventTileFolders.end(),
+                [&name](std::string const& set) { std::error_code none; return std::filesystem::exists(set + "/" + name, none); });
+            bool const isVersion = version != eventTileFolders.end();
+            if (!LoadTile(navMesh, mapId, int32(x), int32(y), isVersion ? *version : folder))
+                continue;
+
+            if (isVersion)
+                ++versionCount;
 
             tiles.set(x * 64 + y);
             ++tileCount;
@@ -282,6 +331,9 @@ namespace MMAP
         tables->tileCount = tileCount;
         if (!tileCount)
             return tables;
+
+        if (versionCount)
+            LOG_INFO("server.loading", "MMAP: map {:03}: {} version tiles for the running events", mapId, versionCount);
 
         std::ifstream events(
             Acore::StringFormat(EVENTS_FILE_NAME_FORMAT, sConfigMgr->GetOption<std::string>("DataDir", "."), mapId));

@@ -25,6 +25,7 @@
 #include "HolidayDateCalculator.h"
 #include "Language.h"
 #include "Log.h"
+#include "MMapMgr.h"
 #include "MapMgr.h"
 #include "ObjectMgr.h"
 #include "Player.h"
@@ -37,6 +38,24 @@
 #include "WorldState.h"
 #include "WorldStatePackets.h"
 #include <chrono>
+
+namespace
+{
+    // Tells the mesh loader which events run from this start on (MMapMgr::SetRunningEvents)
+    void SetMeshEvents(GameEventMgr const& mgr)
+    {
+        std::vector<uint32> running;
+        for (uint32 entry = 1; entry < mgr.GetEventMap().size(); ++entry)
+            if (mgr.CheckOneGameEvent(uint16(entry)))
+                running.push_back(entry);
+
+        // the invasion is not on any calendar: WorldState::Load starts it from its saved state
+        if (sWorldState->GetScourgeInvasionNextState() == STATE_1_ENABLED)
+            running.push_back(GAME_EVENT_SCOURGE_INVASION);
+
+        MMAP::MMapMgr::SetRunningEvents(running);
+    }
+}
 
 GameEventMgr* GameEventMgr::instance()
 {
@@ -1270,6 +1289,8 @@ uint32 GameEventMgr::StartSystem()                           // return the next 
 {
     _activeEvents.clear();
     AdvanceCalendar();
+    // before Update and WorldState::Load: their spawns create maps, and a map reads its mesh at its creation
+    SetMeshEvents(*this);
     uint32 delay = Update();
     _isSystemInit = true;
     return delay;

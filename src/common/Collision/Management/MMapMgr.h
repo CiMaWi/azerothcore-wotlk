@@ -27,6 +27,8 @@
 #include "MapDefines.h"
 #include <bitset>
 #include <memory>
+#include <string>
+#include <vector>
 
 //  memory management
 inline void* dtCustomAlloc(std::size_t size, dtAllocHint /*hint*/)
@@ -128,7 +130,13 @@ namespace MMAP
         ~MMapMgr() = default;
 
         static std::shared_ptr<dtNavMesh> LoadNavMesh(uint32 mapId);
-        static bool LoadTile(dtNavMesh* navMesh, uint32 mapId, int32 x, int32 y);
+        // The game events that run at this start decide which version each tile is read in (EventTileSets.h): the
+        // folders mmaps/events/<set> whose events all run, before mmaps/. Called once, by
+        // GameEventMgr::StartSystem, before anything creates a map; map threads read the answer freely. A later
+        // .event start or stop changes spawns, never a mesh: the next start does.
+        static void SetRunningEvents(std::vector<uint32> const& events);
+        // The tile file MMMXXYY.mmtile of this folder, added to the mesh
+        static bool LoadTile(dtNavMesh* navMesh, uint32 mapId, int32 x, int32 y, std::string const& folder);
         // Every tile file of the map loaded into its mesh, then the tables over them. For a map's creation only: it
         // reads the disk (map 0: 515 tiles, 0.9 GB) and walks every polygon twice. The mesh must hold no tile yet
         // and have no reader; afterwards nothing changes it, so a search on it needs no lock and "no way" is true
