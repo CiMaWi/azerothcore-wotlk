@@ -97,10 +97,7 @@ enum NavTerrain
     // floor round them, and are floor only while it rests there (Battleground::GetMovingFloorsAway). One bit per set
     // of things that move together.
     NAV_MOVING_FLOOR_1 = 0x20,
-    NAV_MOVING_FLOOR_2 = 0x40,
-    // Floor under an object of a game event: floor like any other while none of its events runs, and none while one
-    // does (EventFloor.h).
-    NAV_EVENT_FLOOR  = 0x80
+    NAV_MOVING_FLOOR_2 = 0x40
                   // we only have 8 bits
 };
 
