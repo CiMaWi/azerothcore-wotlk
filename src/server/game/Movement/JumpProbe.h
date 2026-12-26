@@ -44,6 +44,8 @@ public:
     float FloorZ(float x, float y, float zFrom, float maxSearch) const override;
     float LiquidZ(float x, float y, float z) const override;
     float MinZ(float x, float y) const override;
+    // Lava or slime at the point
+    bool Burns(Point const& point) const;
 
 private:
     Map& _map;
@@ -52,16 +54,21 @@ private:
 };
 
 // The polygon by the place rule CalculatePath uses (PathGenerator::FloorPolygon): 3 yd to the side and within 7 yd in
-// all. A moving floor's polygon lies where the floor rests, so on one that moved farther the landing has none. No query
-// (a map without a mesh): no polygon anywhere. On the query's thread.
+// all. None in lava or slime, whose bank may lie that near, unless the filter takes them. A moving floor's polygon lies
+// where the floor rests, so on one that moved farther the landing has none. No query (a map without a mesh): no polygon
+// anywhere. On the query's thread.
 class MeshPlaces : public FloorPlaces
 {
 public:
-    MeshPlaces(dtNavMeshQuery const* query, dtQueryFilter const& filter) : _query(query), _filter(filter) { }
+    MeshPlaces(MapProbe const& probe, dtNavMeshQuery const* query, dtQueryFilter const& filter)
+        : _probe(probe), _query(query), _filter(filter)
+    {
+    }
 
     uint64 PolygonAt(Point const& point) const override;
 
 private:
+    MapProbe const& _probe;
     dtNavMeshQuery const* _query;
     dtQueryFilter const& _filter;
 };

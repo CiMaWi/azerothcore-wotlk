@@ -578,7 +578,7 @@ TEST(JumpArc, SlowFallGlidesFarWithFewRays)
     ASSERT_EQ(trajectory.outcome, Outcome::Landed);
     EXPECT_GT(trajectory.landing.x, 40.0f);
     EXPECT_EQ(trajectory.segments.back().kind, SegmentKind::Linear);
-    EXPECT_LT(world.rays, 60u);
+    EXPECT_LT(world.rays, 85u);  // upstream's 60 and our low ray per chord
 }
 
 TEST(JumpArc, HoverLandsAboveTheFloor)

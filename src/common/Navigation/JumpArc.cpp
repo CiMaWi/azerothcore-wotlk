@@ -254,7 +254,38 @@ Trajectory Sweep(Launch const& launch, CollisionProbe const& probe)
             return finish(landing, chordTime * crossing, outcome);
         };
 
-        float const floor = floorAt(chordEnd);
+        float floor = floorAt(chordEnd);
+
+        // Ours, not #3014's: the chord as the body's lower end flies it, a step above the feet and no farther than the
+        // floor. Without it a thin rail lower than the body's middle is seen only where a chord happens to end on it.
+        // Costs one ray per chord.
+        if (horizontal)
+        {
+            Point feet = chordEnd;
+            float const surface = floor + launch.landingOffset;
+            if (floor > NO_HEIGHT && feet.z < surface)
+            {
+                if (position.z > surface)
+                    feet = Lerp(position, chordEnd, (position.z - surface) / (position.z - chordEnd.z));
+
+                feet.z = surface;
+            }
+
+            if (probe.RayHit({position.x, position.y, position.z + launch.stepHeight},
+                             {feet.x, feet.y, feet.z + launch.stepHeight}, hit))
+            {
+                chordTime *= ChordFraction(position, chordEnd, hit);
+                chordEnd = arcAt(chordTime);
+                contact = Contact::Wall;
+                floor = floorAt(chordEnd);
+            }
+        }
+
+        // Ours too: a wall or ceiling so close to the take-off that the chord ends on its floor. On the way down such
+        // an end is a landing: what the ray met may be the floor itself.
+        if (vz > 0.0f)
+            noteContact(contact);
+
         bool const reachesFloor = sunkAt(chordEnd, floor);
 
         // A long chord can pass through liquid and end below its bed, so ask at the floor: the core finds no liquid
@@ -366,6 +397,17 @@ Trajectory WalkOff(Launch const& launch, CollisionProbe const& probe, float maxW
 
         // Searched as the sweep searches at takeoff, so the floor the walk steps off is one the fall leaves behind.
         float const floor = probe.FloorZ(next.x, next.y, next.z + halfHeight, halfHeight + FLOOR_SEARCH_MARGIN);
+
+        // Ours, not #3014's: a rail lower than the body's middle, as in the sweep; a step above the higher of the two
+        // floors, so a ledge the walk climbs is none.
+        float const low = std::max(position.z, floor + launch.landingOffset) + launch.stepHeight;
+        if (probe.RayHit({position.x, position.y, low}, {next.x, next.y, low}, hit))
+        {
+            Trajectory blocked;
+            blocked.contact = Contact::Wall;
+            return blocked;
+        }
+
         if (floor > NO_HEIGHT && floor + launch.landingOffset >= next.z - FLOOR_SEARCH_MARGIN)
         {
             position = {next.x, next.y, floor + launch.landingOffset};

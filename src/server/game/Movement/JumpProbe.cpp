@@ -82,8 +82,19 @@ float MapProbe::MinZ(float x, float y) const
     return _map.GetMinHeight(x, y);
 }
 
+bool MapProbe::Burns(Point const& point) const
+{
+    LiquidData const liquid = _map.GetLiquidData(_phaseMask, point.x, point.y, point.z, _collisionHeight, {});
+    return (liquid.Status & MAP_LIQUID_STATUS_IN_CONTACT) &&
+           (liquid.Flags & (MAP_LIQUID_TYPE_MAGMA | MAP_LIQUID_TYPE_SLIME));
+}
+
 uint64 MeshPlaces::PolygonAt(Point const& point) const
 {
+    // NAV_MAGMA stands for both, as in PathGenerator::GetNavTerrain.
+    if (!(_filter.getIncludeFlags() & NAV_MAGMA) && _probe.Burns(point))
+        return 0;
+
     return _query ? PathGenerator::FloorPolygon(*_query, _filter, G3D::Vector3(point.x, point.y, point.z)) : 0;
 }
 
@@ -115,7 +126,7 @@ Answer Ask(Unit const& unit, Question const& question)
     Map& map = *unit.GetMap();
     PathGenerator const path(&unit);
     MapProbe const probe(map, unit.GetPhaseMask(), question.collisionHeight);
-    MeshPlaces const places(map.GetMapCollisionData().GetMMapData().GetNavMeshQuery(), path.GetFilter());
+    MeshPlaces const places(probe, map.GetMapCollisionData().GetMMapData().GetNavMeshQuery(), path.GetFilter());
     return Ask(question, probe, places);
 }
 }  // namespace Acore::JumpArc

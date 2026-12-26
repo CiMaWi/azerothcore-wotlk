@@ -285,6 +285,63 @@ void Blocks()
     Blocked("nothing under the arc", Ask(Jump(0.0f), pit, EVERYWHERE), "void");
 }
 
+// Every thin rail that stands higher than the body's lower end where the arc passes blocks, and no lower one does,
+// wherever the sweep's pieces end.
+void Rails()
+{
+    float const step = Question().stepHeight;
+    auto const feet = [](float x)
+    {
+        float const time = x / RUN_SPEED;
+        return JUMP_VELOCITY * time - 0.5f * GRAVITY * time * time;
+    };
+    for (int height = 7; height <= 24; ++height)
+        for (int i = 5; i < 283; ++i)
+        {
+            float const top = 0.1f * static_cast<float>(height);
+            float const at = 0.02f * static_cast<float>(i);
+            // Between its two edges the arc rises or sinks past the rail's top: either answer is right there.
+            float const lower = std::min(feet(at), feet(at + 0.1f)) + step;
+            float const upper = std::max(feet(at), feet(at + 0.1f)) + step;
+            if (top > lower - 0.05f && top < upper + 0.05f)
+                continue;
+
+            BoxWorld world = Flat();
+            world.Add(at, at + 0.1f, 0.0f, top);
+            Question const question = Jump(0.0f);
+            Answer const answer = Ask(question, world, EVERYWHERE);
+            // One higher than the body can meet the head first.
+            bool const blocked =
+                answer.block == Block::Wall || (answer.block == Block::Ceiling && top > question.collisionHeight);
+            Check(top > lower ? blocked : answer.block == Block::None,
+                  "a rail " + std::to_string(top) + " high at " + std::to_string(at), answer);
+        }
+
+    // On a slope the way goes along the floor: no wall, up or down.
+    for (float slope : {-1.0f, -0.5f, 0.5f, 1.0f})
+        for (int start = 0; start < 20; ++start)
+        {
+            BoxWorld world;
+            for (int i = -20; i < 400; ++i)
+            {
+                float const x = 0.05f * static_cast<float>(i);
+                world.Add(x, x + 0.05f, -60.0f, slope * x);
+            }
+
+            Question question = Jump(0.017f * static_cast<float>(start));
+            question.from.z = world.FloorZ(question.from.x, 0.0f, 10.0f, 100.0f);
+            Answer const answer = Ask(question, world, EVERYWHERE);
+            Check(answer.block == Block::None, "a jump on a slope of " + std::to_string(slope), answer);
+        }
+
+    BoxWorld edge = Bank();
+    edge.Add(-0.4f, -0.3f, 0.0f, 0.9f);
+    Blocked("a rail on the walk to the edge", Ask(RunOff(-0.6f), edge, EVERYWHERE), "wall");
+    BoxWorld curb = Cliff(5.0f);
+    curb.Add(-0.4f, -0.3f, 0.0f, 0.5f);
+    Lands("a curb on the walk to the edge", Ask(RunOff(-0.6f), curb, EVERYWHERE), 0.4f, -5.0f, 0.0f);
+}
+
 void MeshAnswers()
 {
     Mesh banks;
@@ -385,6 +442,7 @@ int main()
 {
     Landings();
     Blocks();
+    Rails();
     MeshAnswers();
     Damage();
     std::cout << "jump-arc-ask: " << passed << " passed, " << failed << " failed\n";
