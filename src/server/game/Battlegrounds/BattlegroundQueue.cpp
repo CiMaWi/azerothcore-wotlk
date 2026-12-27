@@ -729,6 +729,10 @@ bool BattlegroundQueue::CheckSkirmishForSameFaction(BattlegroundBracketId bracke
     //clear other team's selection
     m_SelectionPools[otherTeam].Init();
 
+    // Under `.debug arena` the minimum is one player, so the pool picked here may hold nobody
+    if (m_SelectionPools[teamIndex].SelectedGroups.empty())
+        return false;
+
     //store last ginfo pointer
     GroupQueueInfo* ginfo = m_SelectionPools[teamIndex].SelectedGroups.back();
 

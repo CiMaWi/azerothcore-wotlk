@@ -20,7 +20,6 @@
 #include "CornerPath.h"
 #include "Creature.h"
 #include "DetourCommon.h"
-#include "EventFloor.h"
 #include "FloorGrid.h"
 #include "GameTime.h"
 #include "Geometry.h"
@@ -45,8 +44,7 @@ void (*PathGenerator::CalculatePathTimeHook)(PathGenerator::PathCall const& call
 void (*PathGenerator::CornerSearchHook)(PathGenerator::CornerSearch const& search) = nullptr;
 
 // The map's pieces table is built for the floor that CreateFilter gives a bot
-static_assert(MMAP::CORNER_FLOOR_INCLUDE == (NAV_GROUND | NAV_WATER | MMAP::NAV_MOVING_FLOORS |
-                                             NAV_EVENT_FLOOR) &&
+static_assert(MMAP::CORNER_FLOOR_INCLUDE == (NAV_GROUND | NAV_WATER | MMAP::NAV_MOVING_FLOORS) &&
               MMAP::CORNER_FLOOR_EXCLUDE == (NAV_MAGMA | NAV_SLIME | NAV_GROUND_STEEP),
               "MMAP::CORNER_FLOOR_* must be the headless player's filter of PathGenerator::CreateFilter");
 
@@ -751,18 +749,13 @@ void PathGenerator::BuildRayPath(G3D::Vector3 const& startPos, G3D::Vector3 cons
     // cast at the top's resting height, and its points are lifted to the top's
     uint16 const kinds = _cornerTables->floors.KindsOf(_filter);
     Island const island = IslandOf(_source->GetMap(), *_navMeshQuery, startPoint, kinds);
-    Acore::EventFloor::Filter rayFilter(_filter, &_cornerTables->events);
+    dtQueryFilter rayFilter = _filter;
     rayFilter.setExcludeFlags(uint16(_filter.getExcludeFlags() | (kinds & ~island.kinds)));
     startPoint[1] -= island.rise;
     endPoint[1] -= island.rise;
 
-    // An event's objects stop the ray, not its places: the end may lie under one (the ray stops before it), and from a
-    // start under one the ray knows no object, so that the unit gets out
-    dtQueryFilter const placeFilter = rayFilter.Open();
-    dtPolyRef startPoly = GetPolyByLocation(startPoint, placeFilter, &distToStartPoly);
-    dtPolyRef endPoly = GetPolyByLocation(endPoint, placeFilter, &distToEndPoly);
-    bool const underObject = rayFilter.Closes(*_navMesh, startPoly);
-    dtQueryFilter const& way = underObject ? placeFilter : rayFilter;
+    dtPolyRef startPoly = GetPolyByLocation(startPoint, rayFilter, &distToStartPoly);
+    dtPolyRef endPoly = GetPolyByLocation(endPoint, rayFilter, &distToEndPoly);
 
     _type = PathType(PATHFIND_NORMAL);
 
@@ -853,8 +846,8 @@ void PathGenerator::BuildRayPath(G3D::Vector3 const& startPos, G3D::Vector3 cons
 
     dtPolyRef rayPolys[RAY_MAX_POLYS];
     int rayPolyCount = 0;
-    dtStatus const dtResult = _navMeshQuery->raycast(startPoly, startPoint, endPoint, &way, &hit, hitNormal, rayPolys,
-                                                     &rayPolyCount, RAY_MAX_POLYS);
+    dtStatus const dtResult = _navMeshQuery->raycast(startPoly, startPoint, endPoint, &rayFilter, &hit, hitNormal,
+                                                     rayPolys, &rayPolyCount, RAY_MAX_POLYS);
 
     if (!rayPolyCount || dtStatusFailed(dtResult))
     {
@@ -1084,25 +1077,12 @@ static bool CornerPlaceOf(dtNavMeshQuery const* query, float const* point, dtQue
     return false;
 }
 
-// The start or the goal of a search on a floor that game events may close (EventFloor.h): CornerPlaceOf's place, and
-// for one under an object that stands now the nearest open floor beside it. A unit there walks straight out to it, and
-// a way to such a goal ends before the object: no trip is refused for the object.
-static bool OpenPlaceOf(dtNavMesh const& mesh, dtNavMeshQuery const* query, float const* point,
-                        Acore::EventFloor::Filter const& floor, dtPolyRef& ref, float* onPoly)
-{
-    if (!floor.Closing())
-        return CornerPlaceOf(query, point, floor, ref, onPoly);
-
-    return CornerPlaceOf(query, point, floor.Open(), ref, onPoly) &&
-           floor.LeaveClosed(mesh, *query, point, ref, onPoly);
-}
-
 // The corner search's region (Acore::CornerPath::Region) of a PathRegion: Detour's positions, rise yards lower (a
 // search from a top that moved runs at the top's resting height, IslandOf). A listed point of ref 0 takes its place
-// by the query and the filter (CornerPlaceOf); without one, or under a game event's object, it stays at ref 0, which
-// the search leaves out, so the list keeps saying that the ends are listed.
-static Acore::CornerPath::Region CornerRegionOf(PathRegion const& region, float rise, dtNavMesh const& mesh,
-                                                dtNavMeshQuery const* query, Acore::EventFloor::Filter const& filter)
+// by the query and the filter (CornerPlaceOf); without one it stays at ref 0, which the search leaves out, so
+// the list keeps saying that the ends are listed.
+static Acore::CornerPath::Region CornerRegionOf(PathRegion const& region, float rise, dtNavMeshQuery const* query,
+                                                dtQueryFilter const& filter)
 {
     Acore::CornerPath::Region out;
     out.centre[0] = region.centre.y;
@@ -1134,7 +1114,7 @@ static Acore::CornerPath::Region CornerRegionOf(PathRegion const& region, float 
         if (added.ref == INVALID_POLYREF)
         {
             float const at[VERTEX_SIZE] = { added.pos[0], added.pos[1], added.pos[2] };
-            if (!CornerPlaceOf(query, at, filter.Open(), added.ref, added.pos) || filter.Closes(mesh, added.ref))
+            if (!CornerPlaceOf(query, at, filter, added.ref, added.pos))
                 added.ref = INVALID_POLYREF;
         }
     }
@@ -1340,12 +1320,11 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
 
     // The unit's floor (pathing PA115d1): the kinds of polygon its filter lets pass, whichever flags say so, less the
     // moving floors that are away (IslandOf; on a top that moved: that top alone). The places and the search are asked
-    // with the floor's own filter: it passes the same polygons, and the floor's pieces are built for it. It refuses the
-    // floor under a game event's objects while they stand (EventFloor.h).
+    // with the floor's own filter: it passes the same polygons, and the floor's pieces are built for it.
     CP::Floors const& floors = _cornerTables->floors;
     Island const island = IslandOf(_source->GetMap(), *_navMeshQuery, startPoint, floors.KindsOf(_filter));
     uint16 const kinds = island.kinds;
-    Acore::EventFloor::Filter floor(_filter, &_cornerTables->events);
+    dtQueryFilter floor = _filter;
     floors.SetFlags(kinds, floor);
 
     // The start rule (pathing PA107): a polygon of the unit's floor within the bound; else, for a bot, the steep
@@ -1356,7 +1335,7 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
     // polygon under it, however deep it is: its way leads to the nearest shore first (Acore::CornerPath, rule 11;
     // pathing-2 PB57c). It is asked before the steep ground, which under such a liquid leads nowhere. An end never lies
     // there.
-    Acore::EventFloor::Filter steepFilter = floor;
+    dtQueryFilter steepFilter = floor;
     steepFilter.setIncludeFlags(uint16(floor.getIncludeFlags() | NAV_GROUND_STEEP));
     steepFilter.setExcludeFlags(uint16(floor.getExcludeFlags() & ~NAV_GROUND_STEEP));
     CP::Place start = island.start;
@@ -1372,8 +1351,8 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
         haveEnd = haveEnd || IslandPlace(*_navMeshQuery, island, endPoint, goal);
     else
     {
-        haveStart = OpenPlaceOf(*_navMesh, _navMeshQuery, startPoint, floor, start.ref, start.pos);
-        haveEnd = haveEnd || OpenPlaceOf(*_navMesh, _navMeshQuery, endPoint, floor, goal.ref, goal.pos);
+        haveStart = CornerPlaceOf(_navMeshQuery, startPoint, floor, start.ref, start.pos);
+        haveEnd = haveEnd || CornerPlaceOf(_navMeshQuery, endPoint, floor, goal.ref, goal.pos);
         // not for an owner that only asks as a bot (SetBotRules): a place in lava is no place to start a link from
         CP::Place liquid;
         if (_cornerBot && _source->IsPlayer() &&
@@ -1444,7 +1423,7 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
     // without walls each is the plain search
     CP::Answer const answer =
         region ? CP::FindRegion(*_navMesh, settings, walls, start,
-                                CornerRegionOf(*region, island.rise, *_navMesh, _navMeshQuery, floor),
+                                CornerRegionOf(*region, island.rise, _navMeshQuery, floor),
                                 &_cornerTables->Floor(kinds), &_cornerTables->rims)
                : CP::FindPath(*_navMesh, settings, walls, start, goal, &_cornerTables->Floor(kinds),
                               &_cornerTables->rims);
@@ -1739,21 +1718,18 @@ PathGenerator::StraightLine PathGenerator::StraightStep(WorldObject const* unit,
     // height, and every other start walks round the tops that are away
     uint16 const kinds = path._cornerTables->floors.KindsOf(path._filter);
     Island const island = IslandOf(unit->GetMap(), *path._navMeshQuery, point, kinds);
-    Acore::EventFloor::Filter filter(path._filter, &path._cornerTables->events);
+    dtQueryFilter filter = path._filter;
     filter.setExcludeFlags(uint16(path._filter.getExcludeFlags() | (kinds & ~island.kinds)));
-    // a game event's objects stop the line, but not one that starts under them (BuildRayPath)
-    dtQueryFilter const open = filter.Open();
     Acore::CornerPath::Place start = island.start;
-    if (start.ref == INVALID_POLYREF && !Acore::Straight::PlaceOf(*path._navMeshQuery, open, point, start))
+    if (start.ref == INVALID_POLYREF && !Acore::Straight::PlaceOf(*path._navMeshQuery, filter, point, start))
     {
         answer.ground = Acore::Straight::Ground::NO_FLOOR;
         return answer;
     }
 
-    dtQueryFilter const& way = filter.Closes(*path._navMesh, start.ref) ? open : filter;
     // the game's angle on Detour's axes: game x is Detour's z, game y Detour's x
     Acore::Straight::Step const step =
-        Acore::Straight::Walk(*path._navMeshQuery, way, start, std::sin(angle), std::cos(angle), yards);
+        Acore::Straight::Walk(*path._navMeshQuery, filter, start, std::sin(angle), std::cos(angle), yards);
     answer.ground = step.ground;
     if (step.ground == Acore::Straight::Ground::FLOOR)
     {
@@ -1791,15 +1767,15 @@ PathGenerator::WalkEnds PathGenerator::NearestByWalk(Map const* map, G3D::Vector
     // the moving floors (IslandOf): on a top that moved the start is the top and the ends are on tops of its kind
     float const startPoint[VERTEX_SIZE] = {from.y, from.z, from.x};
     Island const island = IslandOf(map, *query, startPoint, tables->floors.KindsOf(flags));
-    Acore::EventFloor::Filter floor(flags, &tables->events);
+    dtQueryFilter floor = flags;
     tables->floors.SetFlags(island.kinds, floor);
-    Acore::EventFloor::Filter steepFilter = floor;
+    dtQueryFilter steepFilter = floor;
     steepFilter.setIncludeFlags(uint16(floor.getIncludeFlags() | NAV_GROUND_STEEP));
     steepFilter.setExcludeFlags(uint16(floor.getExcludeFlags() & ~NAV_GROUND_STEEP));
     CP::Place start = island.start;
     bool steep = false;
     bool haveStart = start.ref != INVALID_POLYREF ||
-                     OpenPlaceOf(*mesh, query.get(), startPoint, floor, start.ref, start.pos);
+                     CornerPlaceOf(query.get(), startPoint, floor, start.ref, start.pos);
     if (!haveStart && steepStart)
         haveStart = steep = CornerPlaceOf(query.get(), startPoint, steepFilter, start.ref, start.pos);
     if (!haveStart)
@@ -1812,7 +1788,7 @@ PathGenerator::WalkEnds PathGenerator::NearestByWalk(Map const* map, G3D::Vector
         float const point[VERTEX_SIZE] = {ends[i].y, ends[i].z, ends[i].x};
         CP::Place place;
         if (island.start.ref ? !IslandPlace(*query, island, point, place)
-                             : !OpenPlaceOf(*mesh, query.get(), point, floor, place.ref, place.pos))
+                             : !CornerPlaceOf(query.get(), point, floor, place.ref, place.pos))
             continue;
 
         places.push_back(place);
@@ -1889,15 +1865,15 @@ PathGenerator::RegionWay PathGenerator::FindRegionWay(Map const* map, G3D::Vecto
     // the moving floors (IslandOf): on a top that moved the start is the top, the region lies at its resting height
     float const startPoint[VERTEX_SIZE] = {from.y, from.z, from.x};
     Island const island = IslandOf(map, *query, startPoint, tables->floors.KindsOf(flags));
-    Acore::EventFloor::Filter floor(flags, &tables->events);
+    dtQueryFilter floor = flags;
     tables->floors.SetFlags(island.kinds, floor);
-    Acore::EventFloor::Filter steepFilter = floor;
+    dtQueryFilter steepFilter = floor;
     steepFilter.setIncludeFlags(uint16(floor.getIncludeFlags() | NAV_GROUND_STEEP));
     steepFilter.setExcludeFlags(uint16(floor.getExcludeFlags() & ~NAV_GROUND_STEEP));
     CP::Place start = island.start;
     bool steep = false;
     bool haveStart = start.ref != INVALID_POLYREF ||
-                     OpenPlaceOf(*mesh, query.get(), startPoint, floor, start.ref, start.pos);
+                     CornerPlaceOf(query.get(), startPoint, floor, start.ref, start.pos);
     if (!haveStart && steepStart)
         haveStart = steep = CornerPlaceOf(query.get(), startPoint, steepFilter, start.ref, start.pos);
     if (!haveStart)
@@ -1911,7 +1887,7 @@ PathGenerator::RegionWay PathGenerator::FindRegionWay(Map const* map, G3D::Vecto
     settings.waterRule = CP::WaterRule::FLAT;
     settings.maxNodes = CORNER_PATH_MAX_NODES;
     CP::Answer const way =
-        CP::FindRegion(*mesh, settings, start, CornerRegionOf(region, island.rise, *mesh, query.get(), floor),
+        CP::FindRegion(*mesh, settings, start, CornerRegionOf(region, island.rise, query.get(), floor),
                        &tables->Floor(island.kinds), &tables->rims);
     answer.nodes = way.counters.nodesMade;
     if ((way.status != CP::Status::FOUND && way.status != CP::Status::SHORT) || way.points.empty())
@@ -1945,8 +1921,7 @@ std::vector<PathRegion::Point> PathGenerator::FloorPoints(Map const* map, PathRe
     dtQueryFilter flags;
     flags.setIncludeFlags(MMAP::CORNER_FLOOR_INCLUDE);
     flags.setExcludeFlags(MMAP::CORNER_FLOOR_EXCLUDE);
-    // no point under a game event's object that stands now
-    Acore::EventFloor::Filter floor(flags, tables ? &tables->events : nullptr);
+    dtQueryFilter floor = flags;
     // the moving floors (IslandOf), with the centre as the start: a centre on a top that moved (it stands on the same
     // top as the region's ends) takes that top's points, found at its resting height and raised by its rise to where
     // it stands now, so a ray from them starts at the live height and CornerRegionOf lowers them once; a centre
@@ -2023,7 +1998,7 @@ void PathGenerator::CreateFilter()
     {
         Creature* creature = (Creature*)_source;
         if (creature->CanWalk())
-            includeFlags |= (NAV_GROUND | NAV_GROUND_STEEP | MMAP::NAV_MOVING_FLOORS | NAV_EVENT_FLOOR);
+            includeFlags |= (NAV_GROUND | NAV_GROUND_STEEP | MMAP::NAV_MOVING_FLOORS);
 
         // creatures don't take environmental damage
         if (creature->CanEnterWater())
@@ -2038,7 +2013,7 @@ void PathGenerator::CreateFilter()
         Player const* player = _source->ToPlayer();
         if (player && player->GetSession() && player->GetSession()->IsHeadless())
         {
-            includeFlags |= (NAV_GROUND | NAV_WATER | MMAP::NAV_MOVING_FLOORS | NAV_EVENT_FLOOR);
+            includeFlags |= (NAV_GROUND | NAV_WATER | MMAP::NAV_MOVING_FLOORS);
             excludeFlags |= (NAV_MAGMA | NAV_SLIME | NAV_GROUND_STEEP);
             isHeadless = true;
         }
