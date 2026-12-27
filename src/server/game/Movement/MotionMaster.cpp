@@ -752,6 +752,19 @@ void MotionMaster::MoveJump(float x, float y, float z, float speedXY, float spee
     if (target)
         init.SetFacing(target);
 
+    // The same jump, and a fall from its end if that is not on floor; one that leads nowhere leaves the arc as it is
+    if (IsArcInFlight())
+    {
+        Acore::JumpArc::Point const from{_owner->GetPositionX(), _owner->GetPositionY(), _owner->GetPositionZ()};
+        Acore::JumpArc::Point const to{x, y, z};
+        Acore::JumpArc::Trajectory const arc =
+            Acore::JumpArc::CarryThenFall(from, to, Acore::JumpArc::FallFrom(*_owner, to, {}));
+        if (Acore::JumpArc::Flight::CanFly(arc))
+            Mutate(new JumpMovementGenerator(arc, init, id), MOTION_SLOT_CONTROLLED, true);
+
+        return;
+    }
+
     Mutate(new EffectMovementGenerator(init, id), MOTION_SLOT_CONTROLLED);
 }
 

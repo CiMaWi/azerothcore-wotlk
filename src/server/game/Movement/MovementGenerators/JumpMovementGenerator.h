@@ -19,7 +19,9 @@
 #define ACORE_JUMPMOVEMENTGENERATOR_H
 
 #include "JumpFlight.h"
+#include "MoveSplineInit.h"
 #include "MovementGenerator.h"
+#include <optional>
 
 // Flies a swept arc (JumpProbe.h), one spline per segment, and lands: the server's side of what a client reports of its
 // own jump. Ordered by MotionMaster::MoveArc. It never leaves its unit in the air: a spline that something takes or
@@ -28,6 +30,9 @@ class JumpMovementGenerator : public MovementGenerator
 {
 public:
     explicit JumpMovementGenerator(Acore::JumpArc::Trajectory const& arc) : _flight(arc) { }
+    // A spell's jump in the air: its own spline first, then the arc's other segments (CarryThenFall)
+    JumpMovementGenerator(Acore::JumpArc::Trajectory const& arc, Movement::MoveSplineInit const& jump, uint32 id)
+        : _flight(arc), _jump(jump), _id(id) { }
 
     void Initialize(Unit* unit) override;
     void Finalize(Unit* unit) override;
@@ -46,6 +51,8 @@ private:
     void FallOn(Unit* unit);
 
     Acore::JumpArc::Flight _flight;
+    std::optional<Movement::MoveSplineInit> _jump; // until it is launched
+    uint32 _id = 0; // told at the end
     uint32 _splineId = 0; // of the segment launched last; 0: it was refused
 };
 

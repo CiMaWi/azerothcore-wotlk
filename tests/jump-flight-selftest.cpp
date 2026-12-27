@@ -257,6 +257,50 @@ void Losses()
     Check(landing && Near(landing->highest, apex), "on floor already: the fall until there counts");
 }
 
+// A spell's jump ordered in the air: its own spline first, then the fall from its end
+void Carried()
+{
+    Trajectory const jump = CarryThenFall({0.0f, 0.0f, 90.0f}, {9.0f, 0.0f, 60.0f}, Fall({9.0f, 0.0f, 60.0f}, 40.0f));
+    Check(Flight::CanFly(jump), "a jump and its fall fly");
+    Flight whole(jump);
+    Segment const* segment = whole.Next();
+    Check(segment && Near(segment->end.x, 9.0f) && Near(segment->end.z, 60.0f), "the jump comes first");
+    Check(!whole.OnFoot(), "a jump is not on foot");
+    segment = whole.Next();
+    Check(segment && segment->durationMs == 1000 && !whole.Next(), "then the fall");
+    std::optional<FlightLanding> landing = whole.Land();
+    Check(landing && Near(landing->highest, 60.0f), "the fall counts from the jump's end");
+
+    // Its end is on floor, or where the unit already is
+    Trajectory here;
+    here.outcome = Outcome::Landed;
+    here.takeoff = here.landing = {9.0f, 0.0f, 60.0f};
+    Flight grounded(CarryThenFall({0.0f, 0.0f, 90.0f}, here.landing, here));
+    Check(grounded.Next() && !grounded.Next(), "a jump to floor has no fall");
+    landing = grounded.Land();
+    Check(landing && Near(landing->highest, 60.0f), "a jump to floor costs nothing");
+
+    // Lost on the way up to its end, which it never reached
+    Flight lost(CarryThenFall({0.0f, 0.0f, 30.0f}, {9.0f, 0.0f, 60.0f}, Fall({9.0f, 0.0f, 60.0f}, 0.0f)));
+    lost.Next();
+    lost.SetFlown(0.5f);
+    Check(Near(lost.Velocity().x, 0.0f) && Near(lost.Velocity().z, 0.0f), "a carried unit has no speed of its own");
+    lost.FallOn(Fall({4.0f, 0.0f, 45.0f}, 0.0f));
+    landing = LandingOf(lost);
+    Check(landing && Near(landing->highest, 45.0f), "a fall from the jump counts from there");
+
+    // Lost in the fall after it: the fall's start counts, the jump's does not
+    Flight late(jump);
+    late.Next();
+    late.Next();
+    late.SetFlown(0.5f);
+    late.FallOn(Fall({9.0f, 0.0f, 50.0f}, 40.0f));
+    landing = LandingOf(late);
+    Check(landing && Near(landing->highest, 60.0f), "a fall lost after the jump counts from the jump's end");
+
+    Check(!Flight::CanFly(CarryThenFall({}, {}, ThreeSegments(Outcome::StepCap))), "a jump to nowhere does not fly");
+}
+
 // Where a stun, a root or a death still finds the unit on floor
 void Walks()
 {
@@ -342,6 +386,7 @@ int main()
     Updates();
     Losses();
     Walks();
+    Carried();
     NoEndlessLosses();
     Refusals();
     std::cout << "jump-flight: " << passed << " passed, " << failed << " failed\n";

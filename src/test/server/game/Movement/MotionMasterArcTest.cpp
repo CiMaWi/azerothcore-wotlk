@@ -208,6 +208,13 @@ namespace
                 MoveOn(_player, 2000);
         }
 
+        // An order that is no arc, in the arc's own slot
+        void TakeTheSlot()
+        {
+            Motion().MovePoint(1, 5.0f, 0.0f, 30.0f, FORCED_MOVEMENT_NONE, 0.0f, 0.0f, false, true,
+                MOTION_SLOT_CONTROLLED);
+        }
+
         // On the walk to an edge, so many milliseconds in
         void WalkTo(uint32 ms)
         {
@@ -797,8 +804,9 @@ namespace
     TEST_F(MotionMasterArcTest, ARootWaitsForTheEndOfWhatTookTheArcsPlace)
     {
         FlyTo(Phase::OnTheWay);
-        _player->SetControlled(true, UNIT_STATE_STUNNED);
-        Motion().MoveJump(5.0f, 0.0f, 30.0f, 10.0f, 5.0f);
+        // Without a stun, under which the order would not start
+        _player->SendMoveRoot(true);
+        TakeTheSlot();
         ASSERT_FALSE(Motion().IsArcInFlight());
         Fly(50);
         EXPECT_FALSE(_player->movespline->Finalized());
@@ -958,6 +966,129 @@ namespace
         ExpectLands();
     }
 
+    // A pull, or a jump of the unit's own. Its fall counts from its end, as a client falls from there.
+    TEST_F(MotionMasterArcTest, AJumpOrderedInTheAirGoesOnToTheFloor)
+    {
+        GiveFloor();
+        for (float height : {20.0f, 5.0f, 0.0f})
+            for (bool rooted : {false, true})
+                for (Phase phase : PHASES)
+                {
+                    FlyTo(phase);
+                    uint32 const arc = Motion().GetOrderNumber(MOTION_SLOT_CONTROLLED);
+                    uint32 const below = Motion().GetOrderNumber(MOTION_SLOT_ACTIVE);
+                    Position const start = _player->GetPosition();
+                    if (rooted)
+                        _player->SetControlled(true, UNIT_STATE_STUNNED);
+
+                    Motion().MoveJump(start.GetPositionX(), -20.0f, height, 20.0f, 10.0f);
+                    EXPECT_TRUE(Motion().IsArcInFlight());
+                    EXPECT_NE(Motion().GetOrderNumber(MOTION_SLOT_CONTROLLED), arc);
+                    EXPECT_EQ(Motion().GetOrderNumber(MOTION_SLOT_ACTIVE), below);
+                    EXPECT_NEAR(_player->GetOrientation(), 1.5f * float(M_PI), 0.01f);
+
+                    // The spell's own parabola: its speed along the line, its height over the middle
+                    float const rise = height - start.GetPositionZ();
+                    int32 const duration = _player->movespline->Duration();
+                    EXPECT_NEAR(float(duration), std::hypot(20.0f, rise) / 20.0f * 1000.0f, 3.0f);
+                    Fly(duration / 2);
+                    EXPECT_NEAR(_player->GetPositionY(), -10.0f, 0.1f);
+                    EXPECT_NEAR(_player->GetPositionZ(), start.GetPositionZ() + rise / 2.0f + ApexHeight(10.0f), 0.1f);
+                    ExpectNoRootYet();
+
+                    for (int update = 0; update < 100 && Motion().IsArcInFlight(); ++update)
+                    {
+                        EXPECT_FALSE(_player->IsRooted());
+                        Fly(100);
+                    }
+
+                    EXPECT_FALSE(Motion().IsArcInFlight());
+                    EXPECT_EQ(Motion().GetMotionSlotType(MOTION_SLOT_CONTROLLED), NULL_MOTION_TYPE);
+                    EXPECT_NEAR(_player->GetPositionX(), start.GetPositionX(), 0.1f);
+                    EXPECT_NEAR(_player->GetPositionY(), -20.0f, 0.1f);
+                    EXPECT_NEAR(_player->GetPositionZ(), 0.0f, 0.1f);
+                    EXPECT_NEAR(float(_player->GetHealth()), 1000.0f - FallDamageShare(height) * 1000.0f, 3.0f);
+                    EXPECT_EQ(_player->IsRooted(), rooted);
+                    _player->SetControlled(false, UNIT_STATE_STUNNED);
+                }
+    }
+
+    TEST_F(MotionMasterArcTest, AJumpInTheAirThatLosesItsSplineFallsFromThere)
+    {
+        GiveFloor();
+        FlyTo(Phase::OnTheWay);
+        Motion().MoveJump(0.0f, 20.0f, 60.0f, 20.0f, 0.0f);
+        Fly(100);
+        float const y = _player->GetPositionY();
+        float const z = _player->GetPositionZ();
+        _player->DisableSpline();
+        Fly(50);
+        EXPECT_TRUE(Motion().IsArcInFlight());
+        for (int update = 0; update < 100 && Motion().IsArcInFlight(); ++update)
+            Fly(100);
+
+        EXPECT_NEAR(_player->GetPositionY(), y, 0.1f);
+        EXPECT_NEAR(_player->GetPositionZ(), 0.0f, 0.1f);
+        EXPECT_NEAR(float(_player->GetHealth()), 1000.0f - FallDamageShare(z) * 1000.0f, 3.0f);
+    }
+
+    TEST_F(MotionMasterArcTest, AJumpInTheAirThatLeadsNowhereLeavesTheArc)
+    {
+        GiveFloor();
+        FlyTo(Phase::OnTheWay);
+        uint32 const arc = Motion().GetOrderNumber(MOTION_SLOT_CONTROLLED);
+        uint32 const spline = _player->movespline->GetId();
+        Motion().MoveJump(5.0f, 0.0f, 9000.0f, 20.0f, 5.0f);
+        EXPECT_EQ(Motion().GetOrderNumber(MOTION_SLOT_CONTROLLED), arc);
+        EXPECT_EQ(_player->movespline->GetId(), spline);
+        ExpectLands();
+    }
+
+    // What its caller waits for or shows
+    TEST_F(MotionMasterArcTest, AJumpInTheAirKeepsItsIdAndItsFacing)
+    {
+        struct ListeningAI : NullCreatureAI
+        {
+            using NullCreatureAI::NullCreatureAI;
+            void MovementInform(uint32 type, uint32 id) override
+            {
+                if (type == EFFECT_MOTION_TYPE)
+                    told.push_back(id);
+            }
+
+            std::vector<uint32> told;
+        };
+
+        GiveFloor();
+        TestCreature* creature = FlyingCreature(Phase::OnTheWay);
+        ListeningAI* ai = new ListeningAI(creature);
+        creature->SetAI(ai);
+        MotionMaster& motion = *creature->GetMotionMaster();
+        motion.MoveJump(5.0f, 0.0f, 5.0f, 10.0f, 5.0f, 77, _player);
+        EXPECT_NE(creature->movespline->ToString().find("facing target"), std::string::npos);
+        EXPECT_EQ(ai->told, std::vector<uint32>{0}); // the arc it replaced
+
+        Fly(creature, creature->movespline->Duration());
+        EXPECT_TRUE(motion.IsArcInFlight());
+        EXPECT_EQ(ai->told.size(), 1u);
+        for (int update = 0; update < 100 && motion.IsArcInFlight(); ++update)
+            Fly(creature, 100);
+
+        EXPECT_EQ(ai->told, (std::vector<uint32>{0, 77}));
+        EXPECT_NEAR(creature->GetPositionZ(), 0.0f, 0.1f);
+    }
+
+    TEST_F(MotionMasterArcTest, WithoutAnArcAJumpIsNoArc)
+    {
+        GiveFloor();
+        Motion().MoveJump(5.0f, 0.0f, 5.0f, 10.0f, 5.0f);
+        EXPECT_EQ(Motion().GetMotionSlotType(MOTION_SLOT_CONTROLLED), EFFECT_MOTION_TYPE);
+        EXPECT_FALSE(Motion().IsArcInFlight());
+        Fly(10000);
+        EXPECT_NEAR(_player->GetPositionZ(), 5.0f, 0.1f);
+        EXPECT_EQ(Motion().GetMotionSlotType(MOTION_SLOT_CONTROLLED), NULL_MOTION_TYPE);
+    }
+
     TEST_F(MotionMasterArcTest, WithoutAnArcAKnockIsNoArc)
     {
         Motion().MoveKnockbackFrom(-1.0f, 0.0f, 10.0f, 8.0f, true);
@@ -1088,7 +1219,7 @@ namespace
     TEST_F(MotionMasterArcTest, WhatTakesTheSlotEndsTheArc)
     {
         ASSERT_TRUE(Motion().MoveArc(Drop()));
-        Motion().MoveJump(5.0f, 0.0f, 30.0f, 10.0f, 5.0f);
+        TakeTheSlot();
         EXPECT_FALSE(Motion().IsArcInFlight());
         Motion().MovementExpiredOnSlot(MOTION_SLOT_CONTROLLED);
         EXPECT_FALSE(Motion().IsArcInFlight());

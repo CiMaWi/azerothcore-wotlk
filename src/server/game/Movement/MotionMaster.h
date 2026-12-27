@@ -280,6 +280,7 @@ public:
     void MoveCharge(PathGenerator const& path, float speed = SPEED_CHARGE, ObjectGuid targetGUID = ObjectGuid::Empty);
     // In the air (IsArcInFlight) the knock takes the arc's place and is an arc itself, down to where it lands.
     void MoveKnockbackFrom(float srcX, float srcY, float speedXY, float speedZ, bool allowClientControlled = false);
+    // So does a jump: to its point as ever, and down to floor from there. Its id is told once it has landed.
     void MoveJumpTo(float angle, float speedXY, float speedZ);
     void MoveJump(Position const& pos, float speedXY, float speedZ, uint32 id = 0)
     { MoveJump(pos.m_positionX, pos.m_positionY, pos.m_positionZ, speedXY, speedZ, id); };
@@ -288,10 +289,11 @@ public:
     // nothing happens: rooted (its flag alone counts), stunned, another move holds the controlled slot, or the arc
     // leads nowhere.
     bool MoveArc(Acore::JumpArc::Trajectory const& arc);
-    // From MoveArc until the landing; whatever takes the slot from the arc ends it too (another order in it, a taxi,
-    // Initialize, MovementExpiredOnSlot). Nothing else stops or steers a unit in the air: Clear, MovementExpired and
-    // Unit::StopMoving spare the arc, MoveFall leaves it alone, and an order for a lower slot waits for the landing.
-    // So do MoveFleeing and MoveConfused, whose order is dropped if the fear or the confusion ends before.
+    // From MoveArc until the landing. A knock or a jump that takes its place is an arc in flight in turn; whatever else
+    // takes the slot ends it (another order in it, a taxi, Initialize, MovementExpiredOnSlot). Nothing else stops or
+    // steers a unit in the air: Clear, MovementExpired and Unit::StopMoving spare the arc, MoveFall leaves it alone,
+    // and an order for a lower slot waits for the landing. So do MoveFleeing and MoveConfused, whose order is dropped
+    // if the fear or the confusion ends before.
     [[nodiscard]] bool IsArcInFlight() const;
     // The arc is over: at its landing (its own generator), or without one for a unit that is elsewhere now (a teleport
     // that takes place, the removal from the world). The generator then leaves the slot at its next update, without

@@ -133,7 +133,11 @@ Answer Ask(Unit const& unit, Question const& question)
 
 Trajectory FallFrom(Unit const& unit, Point const& velocity)
 {
-    Point const from{unit.GetPositionX(), unit.GetPositionY(), unit.GetPositionZ()};
+    return FallFrom(unit, {unit.GetPositionX(), unit.GetPositionY(), unit.GetPositionZ()}, velocity);
+}
+
+Trajectory FallFrom(Unit const& unit, Point const& from, Point const& velocity)
+{
     float const anyDamage = std::numeric_limits<float>::infinity();
     Launch launch = LaunchOf(QuestionOf(unit, from, 0.0f, 0.0f, Takeoff::Jump, anyDamage));
     launch.velocity = velocity;

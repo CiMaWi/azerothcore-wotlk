@@ -43,6 +43,19 @@ inline bool IsWalk(Segment const& segment)
     return segment.kind == SegmentKind::Linear && segment.startVz >= 0.0f;
 }
 
+// A move the arc did not sweep: a spell's jump, on a spline of its own. It has neither time nor speed here.
+inline bool IsCarried(Segment const& segment)
+{
+    return !segment.durationMs;
+}
+
+// A spell's jump and the fall from its end. It is no fall itself: a client's, too, begins where the spline ends.
+inline Trajectory CarryThenFall(Point const& from, Point const& to, Trajectory fall)
+{
+    fall.segments.insert(fall.segments.begin(), {from, to, 0, 0.0f, SegmentKind::Parabolic});
+    return fall;
+}
+
 // What the flight meets at an update of its unit.
 struct Moment
 {
@@ -126,7 +139,7 @@ public:
         return length * (1.0f - _flown) > WALK_STEP - 0.01f;
     }
 
-    // The speed the unit has there.
+    // The speed the unit has there; none of its own while it is carried.
     Point Velocity() const
     {
         if (!_next || !Current().durationMs)
@@ -176,8 +189,8 @@ private:
 
     float HighestSoFar() const
     {
-        // On the walk to an edge it has not left the ground yet.
-        if (!_next || IsWalk(Current()))
+        // On the walk to an edge it has not left the ground yet; a carried unit does not fall.
+        if (!_next || IsWalk(Current()) || IsCarried(Current()))
             return std::numeric_limits<float>::lowest();
 
         Trajectory flown = _arc;

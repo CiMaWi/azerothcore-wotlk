@@ -22,7 +22,6 @@
 #include "JumpProbe.h"
 #include "Log.h"
 #include "MoveSpline.h"
-#include "MoveSplineInit.h"
 #include "Player.h"
 
 namespace
@@ -102,7 +101,7 @@ void JumpMovementGenerator::Finalize(Unit* unit)
 {
     if (Creature* creature = unit->ToCreature())
         if (creature->AI())
-            creature->AI()->MovementInform(EFFECT_MOTION_TYPE, 0);
+            creature->AI()->MovementInform(EFFECT_MOTION_TYPE, _id);
 }
 
 bool JumpMovementGenerator::IsOnFoot(Unit const* unit)
@@ -157,6 +156,15 @@ bool JumpMovementGenerator::LaunchNext(Unit* unit)
     Acore::JumpArc::Segment const* segment = _flight.Next();
     if (!segment)
         return false;
+
+    if (_jump)
+    {
+        _splineId = _jump->Launch() ? unit->movespline->GetId() : 0;
+        _jump.reset();
+        // Clients turn it along the jump, but an arc's spline turns nobody here (Unit::UpdateSplinePosition)
+        unit->SetOrientation(unit->GetAngle(segment->end.x, segment->end.y));
+        return true;
+    }
 
     // Launch caps the speed; a deep fall then takes longer, on the same path, as the parabola goes by the spline's
     // own duration

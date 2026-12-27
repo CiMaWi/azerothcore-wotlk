@@ -81,6 +81,8 @@ Answer Ask(Unit const& unit, Question const& question);
 // The fall of a unit that is in the air at this speed (z up positive): down walls to floor, water or the void, whatever
 // it costs. Asks no mesh; the unit's map thread and no transport, as above.
 Trajectory FallFrom(Unit const& unit, Point const& velocity);
+// The same from another place, where something is about to take the unit
+Trajectory FallFrom(Unit const& unit, Point const& from, Point const& velocity);
 }  // namespace Acore::JumpArc
 
 #endif
