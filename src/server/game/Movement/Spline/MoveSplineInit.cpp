@@ -16,6 +16,7 @@
  */
 
 #include "MoveSplineInit.h"
+#include "JumpProbe.h"
 #include "MoveSpline.h"
 #include "MovePieces.h"
 #include "MovementPacketBuilder.h"
@@ -243,6 +244,7 @@ namespace Movement
         {
             MovebyPath(path.GetPath());
             byPieces = true;
+            Acore::JumpArc::NoteGlides(*unit, path.GetPath(), path.GetStretches(), path.GetPath().size(), "own_search");
         }
 
         return true;

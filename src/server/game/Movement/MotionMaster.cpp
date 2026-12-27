@@ -1014,6 +1014,7 @@ void MotionMaster::MoveCharge(PathGenerator const& path, float speed /*= SPEED_C
     // Charge movement is not started when using EVENT_CHARGE_PREPATH
     Movement::MoveSplineInit init(_owner);
     init.MovebyPath(path.GetPath());
+    Acore::JumpArc::NoteGlides(*_owner, path.GetPath(), path.GetStretches(), path.GetPath().size(), "charge");
     init.SetVelocity(speed);
     init.Launch();
 }

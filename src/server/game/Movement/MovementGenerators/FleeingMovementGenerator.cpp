@@ -18,6 +18,7 @@
 #include "FleeingMovementGenerator.h"
 #include "Creature.h"
 #include "CreatureAI.h"
+#include "JumpProbe.h"
 #include "MapMgr.h"
 #include "MoveSplineInit.h"
 #include "ObjectAccessor.h"
@@ -166,6 +167,7 @@ void FleeingMovementGenerator<T>::SetTargetLocation(T* owner)
 
     Movement::MoveSplineInit init(owner);
     init.MovebyPath(_path->GetPath());
+    Acore::JumpArc::NoteGlides(*owner, _path->GetPath(), _path->GetStretches(), _path->GetPath().size(), "fear");
     init.SetWalk(false);
     int32 traveltime = init.Launch();
     _timer.Reset(traveltime + urand(800, 1500));

@@ -93,7 +93,9 @@ struct SpellModifier;
 
 namespace Acore::JumpArc
 {
+    struct Answer;
     struct FlightLanding;
+    struct Point;
 }
 
 namespace Acore::ChatCommands
@@ -596,6 +598,8 @@ public: /* UnitScript */
     void OnUnitExitCombat(Unit* unit);
     void OnUnitDeath(Unit* unit, Unit* killer);
     void OnUnitSetShapeshiftForm(Unit* unit, uint8 form);
+    void OnUnitArcTakeoff(Unit* unit, Acore::JumpArc::Answer const& answer);
+    void OnUnitGlide(Unit* unit, Acore::JumpArc::Point const& from, Acore::JumpArc::Point const& to, char const* why);
     void OnUnitArcLanding(Unit* unit, Acore::JumpArc::FlightLanding const& landing, uint32 damage);
 
 public: /* MovementHandlerScript */

@@ -30,9 +30,6 @@
 #include <limits>
 #include <utility>
 
-// A unit slowed too much to jump waits this long at a take-off, in ms
-constexpr uint32 TAKEOFF_WAIT = 10 * IN_MILLISECONDS;
-
 // Whether an order without a path of its own is still searched on the ground. Not for a flying player: its point is in
 // the air, where the corner search finds no way, and a bot without a way gets no order at all and hovers in place.
 template<class T>
@@ -224,7 +221,12 @@ void PointMovementGenerator<T>::OrderPrecomputedPath(T* unit, Movement::MoveSpli
             return Acore::JumpArc::IsWalkedOver(*unit, {from.x, from.y, from.z}, {to.x, to.y, to.z});
         });
     else if (_cornerPath)
+    {
         reach = Movement::MoveSplineInit::PacketReach(m_precomputedPath);
+        // Of the units that fly arcs only one in the controlled slot comes here
+        if (!_onConnection)
+            Acore::JumpArc::NoteGlides(*unit, m_precomputedPath, _stretches, reach, "controlled");
+    }
 
     if (reach == 1)
     {
@@ -294,6 +296,7 @@ bool PointMovementGenerator<T>::CrossConnection(T* unit, uint32 diff)
     switch (choice.step)
     {
         case Acore::JumpArc::CrossingStep::AsToday:
+            Acore::JumpArc::NoteGlide(*unit, {to.x, to.y, to.z}, choice);
             _crossing = Crossing::InLine;
             return true;
         case Acore::JumpArc::CrossingStep::Refuse:
@@ -301,7 +304,7 @@ bool PointMovementGenerator<T>::CrossConnection(T* unit, uint32 diff)
             return false;
         case Acore::JumpArc::CrossingStep::Fly:
             _landing = choice.answer.arc.landing;
-            if (unit->GetMotionMaster()->MoveArc(choice.answer.arc))
+            if (Acore::JumpArc::TakeOff(*unit, choice))
             {
                 _crossing = Crossing::InAir;
                 return true;
@@ -313,7 +316,7 @@ bool PointMovementGenerator<T>::CrossConnection(T* unit, uint32 diff)
     }
 
     _waited += diff;
-    _endsShort = _waited >= TAKEOFF_WAIT;
+    _endsShort = _waited >= Acore::JumpArc::TAKEOFF_WAIT;
     return !_endsShort;
 }
 

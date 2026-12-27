@@ -24,6 +24,7 @@
 #include "PathGenerator.h"
 #include "Timer.h"
 #include "Unit.h"
+#include "WayCrossing.h"
 
 enum ChaseMovementMode
 {
@@ -65,6 +66,8 @@ public:
 private:
     bool Reaches(T* owner) const;
     bool MarkUnreached(T* owner);
+    void GiveUpWay(T* owner, bool refused);
+    void LaunchWay(T* owner, bool line);
 
     TimeTrackerSmall i_leashExtensionTimer;
     std::unique_ptr<PathGenerator> i_path;
@@ -79,6 +82,10 @@ private:
     bool _fallbackPositioning = false;
     bool _toldBound = false;  // the search bound's row was told for this target (PathGenerator::SetCaller)
     Acore::CornerPath::RangeRefusal _rangeRefusal;  // a creature's chase refused at the search bound's range
+
+    WayCrossing _crossing;
+    bool _walks = false;       // how the way at hand was ordered (DispatchSplineToPosition), for its next piece
+    bool _facesTarget = false;
 
     ChaseMovementMode m_currentMode;
 };
@@ -111,6 +118,10 @@ public:
     float GetFollowRange() const { return _range; }
 
 private:
+    void FetchFollower(T* owner);
+    void LaunchWay(T* owner, bool line);
+
+    WayCrossing _crossing;
     std::unique_ptr<PathGenerator> i_path;
     TimeTrackerSmall i_recheckPredictedDistanceTimer;
     bool i_recheckPredictedDistance;

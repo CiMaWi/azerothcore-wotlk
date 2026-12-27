@@ -21,9 +21,16 @@
 #include "DetourNavMeshQuery.h"
 #include "JumpAsk.h"
 #include "JumpCrossing.h"
+#include "PathStretches.h"
+#include <vector>
 
 class Map;
 class Unit;
+
+namespace G3D
+{
+class Vector3;
+}
 
 // The arc's question (JumpAsk.h) asked of a map. The objects below look at the map while they live and must not
 // outlive the call they are made for.
@@ -93,6 +100,15 @@ bool CrossesByArc(Unit const& unit);
 bool IsWalkedOver(Unit const& unit, Point const& from, Point const& to);
 // How the unit gets from where it stands over the connection to its far end. On the unit's map thread.
 CrossingChoice Cross(Unit const& unit, Point const& to, bool jumpLink);
+// Sends the unit onto the choice's arc and tells the scripts (OnUnitArcTakeoff). False: it cannot leave now.
+bool TakeOff(Unit& unit, CrossingChoice const& choice);
+// Tells the scripts that the unit goes from where it stands to the connection's far end in a line (OnUnitGlide). A
+// connection that is walked is none.
+void NoteGlide(Unit& unit, Point const& to, CrossingChoice const& choice);
+// The same for a way that is ordered over its connections, its first count points: one glide for each that is not
+// walked. Only of a bot, or a creature of a bot, on foot.
+void NoteGlides(Unit& unit, std::vector<G3D::Vector3> const& way, PathStretches::Stretches const& stretches,
+                std::size_t count, char const* why);
 }  // namespace Acore::JumpArc
 
 #endif

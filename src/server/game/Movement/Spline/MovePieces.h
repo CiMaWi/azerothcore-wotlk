@@ -103,6 +103,14 @@ std::size_t PieceReachOf(Points const& path, Acore::PathStretches::Stretches con
     return reach;
 }
 
+// The way from its point first on: what is left where a piece ends
+template <class Points>
+void CutPassedPoints(Points& path, Acore::PathStretches::Stretches& stretches, std::size_t first)
+{
+    path.erase(path.begin(), path.begin() + first);
+    Acore::PathStretches::CutFront(stretches, std::uint32_t(first));
+}
+
 // The rest of a way (not empty) from the unit's place, which a spline must begin with: it takes the place of the first
 // passed points. The way's last point always stays.
 template <class Points>

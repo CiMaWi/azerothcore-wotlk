@@ -227,6 +227,45 @@ std::string Go(Way way, PS::Stretches stretches, JA::BoxWorld const& world, floa
     return log + ", without end";
 }
 
+// A chase or follow keeps the way from the take-off on while it stands there (WayCrossing), and takes it over the
+// connection in a line when no arc is due. After an arc it searches again, so its way ends with "fly" here.
+std::string Follow(Way way, PS::Stretches stretches, JA::BoxWorld const& world, float speed = RUN_SPEED)
+{
+    std::string log;
+    auto const note = [&log](std::string const& what) { log += (log.empty() ? "" : ", ") + what; };
+    bool line = false;
+    for (int guard = 0; guard < 20; ++guard)
+    {
+        std::size_t const reach = Movement::PieceReachOf(way, stretches, [&](PS::Stretch const& stretch)
+        {
+            Point const& from = way[stretch.from];
+            Point const& to = way[stretch.to];
+            return (!stretch.from && line) ||
+                   JA::HowToCross(std::hypot(to.x - from.x, to.y - from.y), to.z - from.z, speed).how ==
+                       JA::Crossing::Walk;
+        });
+        if (reach > 1)
+            note("walk " + std::to_string(reach));
+
+        if (reach == way.size())
+            return log + ", there";
+
+        Point const takeoff = way[reach - 1];
+        Movement::CutPassedPoints(way, stretches, reach - 1);
+        Check(Same(way.front(), takeoff) && PS::StartsWithConnection(stretches), "the kept way starts at the take-off");
+        JA::CrossingChoice const choice =
+            Choose(world, Between(way.front(), way[stretches.front().to], stretches.front().jumpLink), speed);
+        line = choice.step == JA::CrossingStep::AsToday;
+        note(line ? "line" : choice.step == JA::CrossingStep::Fly ? "fly"
+                         : choice.step == JA::CrossingStep::Wait  ? "wait"
+                                                                  : "refuse");
+        if (!line)
+            return log;
+    }
+
+    return log + ", without end";
+}
+
 void Goes(std::string const& name, std::string const& log, std::string const& expected)
 {
     Check(log == expected, name + ": " + log + " (expected " + expected + ")");
@@ -276,6 +315,15 @@ void Connections()
     Goes("a rail across a link", Go(two, {Link(2)}, rail), "walk 3, refuse");
     // The line leads over the one connection only
     Goes("a rail, then a gap", Go(two, {Join(2), Join(5)}, rail), "walk 3, line, walk 4, fly, walk 2, there");
+
+    // The same for a chase or follow
+    Goes("follow, none", Follow({{0, 0, 0}, {5, 0, 0}, {9, 0, 0}}, {}, gaps), "walk 3, there");
+    Goes("follow, two", Follow(two, {Join(2), Join(5)}, gaps), "walk 3, fly");
+    Goes("follow, at the first point", Follow({two.begin() + 2, two.begin() + 5}, {Join(0)}, gaps), "fly");
+    Goes("follow, slowed", Follow(two, {Join(2)}, gaps, 3.5f), "walk 3, wait");
+    Goes("follow, a rail across a link", Follow(two, {Link(2)}, rail), "walk 3, refuse");
+    Goes("follow, a rail across a join", Follow(two, {Join(2)}, rail), "walk 3, line, walk 6, there");
+    Goes("follow, a rail, then a gap", Follow(two, {Join(2), Join(5)}, rail), "walk 3, line, walk 4, fly");
 
     // Slowed: waits. Too far at any speed: no wait.
     Goes("slowed", Go(two, {Join(2)}, gaps, 3.5f), "walk 3, wait");

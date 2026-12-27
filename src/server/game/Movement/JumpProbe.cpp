@@ -19,11 +19,13 @@
 #include "Map.h"
 #include "MotionMaster.h"
 #include "PathGenerator.h"
+#include "ScriptMgr.h"
 #include "Unit.h"
 #include "World.h"
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <string_view>
 
 namespace Acore::JumpArc
 {
@@ -58,6 +60,11 @@ Connection ConnectionOf(Unit const& unit, Point const& from, Point const& to)
     connection.fromWater = IsWater(probe, from);
     connection.intoWater = IsWater(probe, to);
     return connection;
+}
+
+bool IsBotSideOnFoot(Unit const& unit)
+{
+    return PathGenerator::IsBotOrItsCreature(&unit) && !unit.IsFlying() && !unit.GetTransport() && !unit.GetVehicle();
 }
 }  // namespace
 
@@ -172,8 +179,7 @@ Trajectory FallFrom(Unit const& unit, Point const& from, Point const& velocity)
 
 bool CrossesByArc(Unit const& unit)
 {
-    return PathGenerator::IsBotOrItsCreature(&unit) && !unit.IsFlying() && !unit.GetTransport() && !unit.GetVehicle() &&
-           !unit.GetMotionMaster()->GetMotionSlot(MOTION_SLOT_CONTROLLED);
+    return IsBotSideOnFoot(unit) && !unit.GetMotionMaster()->GetMotionSlot(MOTION_SLOT_CONTROLLED);
 }
 
 bool IsWalkedOver(Unit const& unit, Point const& from, Point const& to)
@@ -195,5 +201,38 @@ CrossingChoice Cross(Unit const& unit, Point const& to, bool jumpLink)
     float const fullSpeed = unit.IsPlayer() ? playerBaseMoveSpeed[MOVE_RUN] : baseMoveSpeed[MOVE_RUN];
     return ChooseCrossing(connection, unit.GetSpeed(MOVE_RUN), fullSpeed, [&](Takeoff how, float speed)
                           { return Ask(unit, QuestionOf(unit, from, angle, speed, how, damageLimit)); });
+}
+
+bool TakeOff(Unit& unit, CrossingChoice const& choice)
+{
+    if (!unit.GetMotionMaster()->MoveArc(choice.answer.arc))
+        return false;
+
+    sScriptMgr->OnUnitArcTakeoff(&unit, choice.answer);
+    return true;
+}
+
+void NoteGlide(Unit& unit, Point const& to, CrossingChoice const& choice)
+{
+    if (std::string_view(choice.why) != "walk")
+        sScriptMgr->OnUnitGlide(&unit, {unit.GetPositionX(), unit.GetPositionY(), unit.GetPositionZ()}, to, choice.why);
+}
+
+void NoteGlides(Unit& unit, std::vector<G3D::Vector3> const& way, PathStretches::Stretches const& stretches,
+                std::size_t count, char const* why)
+{
+    if (stretches.empty() || !IsBotSideOnFoot(unit))
+        return;
+
+    for (PathStretches::Stretch const& stretch : stretches)
+    {
+        if (stretch.kind != PathStretches::StretchKind::Connection || stretch.to >= count)
+            continue;
+
+        Point const from{way[stretch.from].x, way[stretch.from].y, way[stretch.from].z};
+        Point const to{way[stretch.to].x, way[stretch.to].y, way[stretch.to].z};
+        if (!IsWalkedOver(unit, from, to))
+            sScriptMgr->OnUnitGlide(&unit, from, to, why);
+    }
 }
 }  // namespace Acore::JumpArc

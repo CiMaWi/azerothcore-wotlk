@@ -149,6 +149,17 @@ void ScriptMgr::OnUnitArcLanding(Unit* unit, Acore::JumpArc::FlightLanding const
     CALL_ENABLED_HOOKS(UnitScript, UNITHOOK_ON_ARC_LANDING, script->OnUnitArcLanding(unit, landing, damage));
 }
 
+void ScriptMgr::OnUnitArcTakeoff(Unit* unit, Acore::JumpArc::Answer const& answer)
+{
+    CALL_ENABLED_HOOKS(UnitScript, UNITHOOK_ON_ARC_TAKEOFF, script->OnUnitArcTakeoff(unit, answer));
+}
+
+void ScriptMgr::OnUnitGlide(Unit* unit, Acore::JumpArc::Point const& from, Acore::JumpArc::Point const& to,
+    char const* why)
+{
+    CALL_ENABLED_HOOKS(UnitScript, UNITHOOK_ON_GLIDE, script->OnUnitGlide(unit, from, to, why));
+}
+
 UnitScript::UnitScript(char const* name, bool addToScripts, std::vector<uint16> enabledHooks)
     : ScriptObject(name, UNITHOOK_END)
 {

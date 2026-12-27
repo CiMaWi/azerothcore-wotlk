@@ -47,6 +47,8 @@ enum UnitHook
     UNITHOOK_ON_UNIT_SET_SHAPESHIFT_FORM,
     UNITHOOK_ON_DAMAGE_TAKEN,
     UNITHOOK_ON_ARC_LANDING,
+    UNITHOOK_ON_ARC_TAKEOFF,
+    UNITHOOK_ON_GLIDE,
     UNITHOOK_END
 };
 
@@ -56,7 +58,9 @@ struct BuildValuesCachePosPointers;
 
 namespace Acore::JumpArc
 {
+struct Answer;
 struct FlightLanding;
+struct Point;
 }
 
 class UnitScript : public ScriptObject
@@ -140,6 +144,29 @@ public:
      * @param damage The health the landing took
      */
     virtual void OnUnitArcLanding(Unit* /*unit*/, Acore::JumpArc::FlightLanding const& /*landing*/, uint32 /*damage*/) { }
+
+    /**
+     * @brief This hook runs when a unit on its way leaves for the arc over an off-mesh connection. Not for an arc that
+     * something else orders with MotionMaster::MoveArc. It must not move the unit
+     *
+     * @param unit It still stands at the take-off
+     * @param answer The arc, its time in the air and the damage it foretells (JumpAsk.h)
+     */
+    virtual void OnUnitArcTakeoff(Unit* /*unit*/, Acore::JumpArc::Answer const& /*answer*/) { }
+
+    /**
+     * @brief This hook runs when a bot, or a creature of a bot, is ordered over an off-mesh connection in a straight
+     * line through the air, where an arc would belong. An order repeated before the connection tells it again. It must
+     * not move the unit
+     *
+     * @param unit It may still be on its way to the connection
+     * @param from The connection's start
+     * @param to Its far end
+     * @param why Why no arc is flown: no_arc, elsewhere or what blocks it (JumpCrossing.h), or the move that never
+     * flies one: own_search (MoveSplineInit::MoveTo), controlled, fear, charge
+     */
+    virtual void OnUnitGlide(Unit* /*unit*/, Acore::JumpArc::Point const& /*from*/,
+        Acore::JumpArc::Point const& /*to*/, char const* /*why*/) { }
 };
 
 #endif

@@ -34,6 +34,8 @@ constexpr float LANDING_HIGH = 1.07f;
 // Water takes a body that falls in short of the far end, and it floats below the surface that end lies on.
 constexpr float WATER_LANDING_ACROSS = 2.0f;
 constexpr float WATER_LANDING_DEPTH = 2.0f;
+// A unit slowed too much to jump waits this long at a take-off, in ms
+constexpr uint32 TAKEOFF_WAIT = 10000;
 
 struct Connection
 {
