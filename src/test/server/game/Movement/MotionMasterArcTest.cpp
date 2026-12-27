@@ -105,23 +105,28 @@ namespace
             unit->Relocate(place.x, place.y, place.z, place.orientation);
         }
 
-        // A creature 30 yards up, on its way down
-        TestCreature* FlyingCreature()
+        // The phases in which something can happen to a unit in the air, between two of its updates
+        enum class Phase { TakenOff, OnTheWay, SplineEnded };
+
+        static constexpr Phase PHASES[] = {Phase::TakenOff, Phase::OnTheWay, Phase::SplineEnded};
+
+        // A creature on an arc from 30 yards up, in the phase
+        TestCreature* FlyingCreature(Phase phase)
         {
-            TestCreature* creature = CreateTestCreature(1, 90001, TEST_FACTION_HOSTILE_TO_ALL);
+            TestCreature* creature = CreateTestCreature(1 + uint32(phase), 90001, TEST_FACTION_HOSTILE_TO_ALL);
             creature->SetAI(new NullCreatureAI(creature));
             creature->Relocate(0.0f, 0.0f, 30.0f, 1.0f);
             GiveBody(creature);
             creature->GetMotionMaster()->Initialize();
             EXPECT_TRUE(creature->GetMotionMaster()->MoveArc(Drop()));
-            Fly(creature, 882);
+            if (phase != Phase::TakenOff)
+                Fly(creature, 882);
+
+            if (phase == Phase::SplineEnded)
+                MoveOn(creature, 2000);
+
             return creature;
         }
-
-        // The phases in which something can happen to a unit in the air, between two of its updates
-        enum class Phase { TakenOff, OnTheWay, SplineEnded };
-
-        static constexpr Phase PHASES[] = {Phase::TakenOff, Phase::OnTheWay, Phase::SplineEnded};
 
         // An arc with an order waiting below it, in the phase
         void FlyTo(Phase phase)
@@ -428,30 +433,40 @@ namespace
 
     TEST_F(MotionMasterArcTest, ACreaturesTeleportEndsTheArc)
     {
-        TestCreature* creature = FlyingCreature();
-        MotionMaster& motion = *creature->GetMotionMaster();
-        creature->NearTeleportTo(1.0f, 1.0f, 5.0f, 2.0f);
-        EXPECT_FALSE(motion.IsArcInFlight());
-        motion.UpdateMotion(50);
-        EXPECT_EQ(motion.GetMotionSlotType(MOTION_SLOT_CONTROLLED), NULL_MOTION_TYPE);
+        for (Phase phase : PHASES)
+        {
+            TestCreature* creature = FlyingCreature(phase);
+            MotionMaster& motion = *creature->GetMotionMaster();
+            creature->NearTeleportTo(1.0f, 1.0f, 5.0f, 2.0f);
+            EXPECT_FALSE(motion.IsArcInFlight());
+
+            uint32 const spline = creature->movespline->GetId();
+            motion.UpdateMotion(50);
+            EXPECT_EQ(motion.GetMotionSlotType(MOTION_SLOT_CONTROLLED), NULL_MOTION_TYPE);
+            EXPECT_EQ(creature->movespline->GetId(), spline);
+        }
     }
 
     // Also the way of a teleport to another map (Map::RemovePlayerFromMap)
     TEST_F(MotionMasterArcTest, TheRemovalFromTheWorldEndsTheArc)
     {
-        for (Unit* unit : {static_cast<Unit*>(FlyingCreature()), static_cast<Unit*>(_player)})
+        for (Phase phase : PHASES)
         {
-            if (unit == _player)
-                FlyTo(Phase::OnTheWay);
+            FlyTo(phase);
+            for (Unit* unit : {static_cast<Unit*>(FlyingCreature(phase)), static_cast<Unit*>(_player)})
+            {
+                MotionMaster& motion = *unit->GetMotionMaster();
+                ASSERT_TRUE(motion.IsArcInFlight());
+                unit->Unit::RemoveFromWorld();
+                EXPECT_FALSE(motion.IsArcInFlight());
 
-            MotionMaster& motion = *unit->GetMotionMaster();
-            ASSERT_TRUE(motion.IsArcInFlight());
-            unit->Unit::RemoveFromWorld();
-            EXPECT_FALSE(motion.IsArcInFlight());
+                // Unit::CleanupBeforeRemoveFromMap
+                motion.Clear(false);
+                EXPECT_EQ(motion.GetMotionSlotType(MOTION_SLOT_CONTROLLED), NULL_MOTION_TYPE);
+            }
 
-            // Unit::CleanupBeforeRemoveFromMap
-            motion.Clear(false);
-            EXPECT_EQ(motion.GetMotionSlotType(MOTION_SLOT_CONTROLLED), NULL_MOTION_TYPE);
+            EXPECT_EQ(_player->GetHealth(), 1000u);
+            _player->AddToWorld();
         }
     }
 

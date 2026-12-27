@@ -35,7 +35,7 @@ namespace
 
         if (landing.outcome == Acore::JumpArc::Outcome::Void)
         {
-            // Nothing kills a pet there: Pet::Update sends it away as too far from its owner
+            // Nothing kills a pet there: Pet::Update sends it away, but only beyond the map's sight from its owner
             if (player)
                 player->HandleFallToVoid();
 
