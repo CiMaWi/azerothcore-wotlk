@@ -136,15 +136,24 @@ struct Answer
     uint32 searches = 0;  // beside the walk's
 };
 
-// The yards the unit would walk in the time of that flight
-inline float YardsOf(JumpArc::Trajectory const& arc, float speed)
+inline float SecondsOf(JumpArc::Trajectory const& arc)
 {
     uint32 ms = 0;
     for (JumpArc::Segment const& segment : arc.segments)
         ms += segment.durationMs;
 
-    return static_cast<float>(ms) / 1000.0f * speed;
+    return static_cast<float>(ms) / 1000.0f;
 }
+
+// The yards the unit would walk in the time of that flight
+inline float YardsOf(JumpArc::Trajectory const& arc, float speed) { return SecondsOf(arc) * speed; }
+
+// Where the body leaves the ground after so many yards of floor that way; floorZ: the mesh's height there, which lies
+// up to 0.7 yd off the true floor's.
+Point TakeoffAt(JumpArc::Question const& body, float angle, float walked, float floorZ,
+                JumpArc::CollisionProbe const& probe);
+// Whether an arc without a block lands on its polygon: beside its nearest point `on` and level with it
+bool LandsOn(JumpArc::Answer const& answer, Point const& on);
 
 struct Ahead
 {

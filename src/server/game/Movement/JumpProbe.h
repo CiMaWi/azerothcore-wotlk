@@ -40,6 +40,7 @@ namespace Acore::JumpArc
 // Who sent a unit onto an arc, for OnUnitArcTakeoff
 inline constexpr char const* ASKER_CONNECTION = "connection";
 inline constexpr char const* ASKER_NEAR = "near";
+inline constexpr char const* ASKER_STEER = "steer";  // the bots' steering layer (mod-playerbots)
 
 // Told what each choice of an arc took: "jump arc" (Cross) or "jump near" (NearMove::Ask of a unit), on the caller's
 // thread. Set once at the start; without it no clock is read.

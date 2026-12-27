@@ -180,7 +180,8 @@ bool JumpMovementGenerator::LaunchNext(Unit* unit)
     if (float const amplitude = Acore::JumpArc::AmplitudeOf(*segment))
         init.SetParabolic(amplitude, 0.0f);
 
-    init.SetOrientationFixed(true);
+    // On the walk clients turn it the way it goes, as on any walk
+    init.SetOrientationFixed(!Acore::JumpArc::IsWalk(*segment));
     init.SetVelocity(Acore::JumpArc::SegmentVelocity(*segment));
     _splineId = init.Launch() ? unit->movespline->GetId() : 0;
     return true;

@@ -120,10 +120,28 @@ constexpr char const* KindName(FlightKind kind)
     return "?";
 }
 
-// Of an arc a unit chose
+// Of an arc a unit chose; a walk before it tells nothing
 inline FlightKind ChosenKind(Trajectory const& arc)
 {
-    return !arc.segments.empty() && arc.segments.front().startVz > 0.0f ? FlightKind::Jump : FlightKind::RunOff;
+    auto const leaves =
+        std::find_if(arc.segments.begin(), arc.segments.end(), [](Segment const& segment) { return !IsWalk(segment); });
+    return leaves != arc.segments.end() && leaves->startVz > 0.0f ? FlightKind::Jump : FlightKind::RunOff;
+}
+
+// The arc with a straight walk over floor before it, from there to where it begins
+inline Trajectory AfterWalk(Point const& from, float speed, Trajectory arc)
+{
+    if (arc.segments.empty() || speed <= 0.0f)
+        return arc;
+
+    Point const to = arc.segments.front().start;
+    float const yards = std::hypot(to.x - from.x, to.y - from.y);
+    uint32 const ms = static_cast<uint32>(yards / speed * 1000.0f + 0.5f);
+    // One without a time would be a spell's move (IsCarried)
+    if (ms)
+        arc.segments.insert(arc.segments.begin(), {from, to, ms, 0.0f, SegmentKind::Linear});
+
+    return arc;
 }
 
 struct FlightLanding

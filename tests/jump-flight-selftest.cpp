@@ -398,6 +398,38 @@ void KindsAndTime()
     Check(landing && landing->kind == FlightKind::Fall, "what follows a lost arc is a fall");
 }
 
+// A walk over floor before the arc: a jump from farther along, or a run-off whose edge lies beyond the floor found
+void AfterAWalk()
+{
+    Trajectory const jump = ThreeSegments(Outcome::Landed);
+    Trajectory const longer = AfterWalk({-3.5f, 0.0f, 101.0f}, 7.0f, jump);
+    Check(longer.segments.size() == 4 && longer.segments[0].durationMs == 500 && IsWalk(longer.segments[0]),
+          "the walk takes its yards at the speed");
+    Check(Near(SegmentVelocity(longer.segments[0]), std::hypot(3.5f, 1.0f) / 0.5f), "and leads down to the take-off");
+    Check(ChosenKind(longer) == FlightKind::Jump, "a jump after a walk is a jump");
+    Check(Near(HighestPoint(longer), HighestPoint(jump)), "the walk's height is no part of the fall");
+
+    Flight flight(longer, FlightKind::Jump);
+    flight.Next();
+    flight.Pass(500);
+    flight.SetFlown(0.5f);
+    Check(flight.OnFoot(), "a stun on the walk ends it there");
+    flight.Next();
+    flight.Pass(300);
+    Check(!flight.OnFoot(), "in the air it does not");
+    std::optional<FlightLanding> const landing = LandingOf(flight);
+    Check(landing && landing->airMs == 300 && landing->kind == FlightKind::Jump, "the walk is no time in the air");
+
+    Trajectory edge = Fall({2.0f, 0.0f, 100.0f}, 50.0f);
+    edge.segments.insert(edge.segments.begin(), {{0.0f, 0.0f, 100.0f}, edge.takeoff, 286, 0.0f, SegmentKind::Linear});
+    Trajectory const off = AfterWalk({-1.4f, 0.0f, 100.0f}, 7.0f, edge);
+    Check(off.segments.size() == edge.segments.size() + 1 && ChosenKind(off) == FlightKind::RunOff,
+          "a run-off after a walk is a run-off");
+
+    Check(AfterWalk(jump.takeoff, 7.0f, jump).segments.size() == 3, "no walk where it takes off");
+    Check(AfterWalk({-3.5f, 0.0f, 100.0f}, 7.0f, Trajectory()).segments.empty(), "no walk to no arc");
+}
+
 void Refusals()
 {
     Check(Flight::CanFly(ThreeSegments(Outcome::Landed)), "an arc to floor flies");
@@ -422,6 +454,7 @@ int main()
     Carried();
     NoEndlessLosses();
     KindsAndTime();
+    AfterAWalk();
     Refusals();
     std::cout << "jump-flight: " << passed << " passed, " << failed << " failed\n";
     return failed ? 1 : 0;

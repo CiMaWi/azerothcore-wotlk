@@ -128,9 +128,10 @@ private:
         if (!line.stopped)
             return;
 
+        JumpArc::Question const& body = _question.body;
         // The walk to the edge goes on from the line's end, so farther back a run-off is the same.
         if (MayHelp(line.yards, line.end))
-            AskArc(TakeoffAt(angle, line.yards, line.end), angle, line.yards, JumpArc::Takeoff::RunOff);
+            AskArc(TakeoffAt(body, angle, line.yards, line.end.z, _probe), angle, line.yards, JumpArc::Takeoff::RunOff);
 
         // Back from the end up to the first jump that lands where the unit wants to go: from farther back it only lands
         // shorter.
@@ -164,22 +165,8 @@ private:
     {
         float const walked = std::max(0.0f, line.yards - back);
         Point const onMesh = back > 0.0f && walked > 0.0f ? _floor.LineFrom(angle, walked).end : line.end;
-        Point const from = TakeoffAt(angle, walked, onMesh);
+        Point const from = TakeoffAt(_question.body, angle, walked, onMesh.z, _probe);
         return MayHelp(walked, from) ? AskArc(from, angle, walked, JumpArc::Takeoff::Jump) : std::nullopt;
-    }
-
-    // The mesh lies up to 0.7 yd off the true floor.
-    Point TakeoffAt(float angle, float walked, Point const& onMesh) const
-    {
-        JumpArc::Question const& body = _question.body;
-        if (walked <= 0.0f)
-            return body.from;
-
-        Point from{body.from.x + std::cos(angle) * walked, body.from.y + std::sin(angle) * walked, onMesh.z};
-        float const half = body.collisionHeight * 0.5f;
-        float const ground = _probe.FloorZ(from.x, from.y, from.z + half, half + JumpArc::FLOOR_SEARCH_MARGIN);
-        from.z = (ground > JumpArc::NO_HEIGHT ? ground : from.z) + body.hoverHeight;
-        return from;
     }
 
     // Notes the arc when its landing counts, and answers how far beyond the goal that lies along the arc.
@@ -201,11 +188,7 @@ private:
 
         Point const landing = candidate.arc.arc.landing;
         Point const at = _floor.OnPolygon(candidate.arc.polygon, landing);
-        float const rise = landing.z - at.z;
-        bool const level = candidate.arc.arc.outcome == JumpArc::Outcome::Liquid
-                               ? rise <= JumpArc::LANDING_ACROSS && rise >= -JumpArc::WATER_LANDING_DEPTH
-                               : std::fabs(rise) <= JumpArc::LANDING_HIGH;
-        if (!level || Across(landing, at) > PLACE_ACROSS)
+        if (!LandsOn(candidate.arc, at))
             return {};
 
         candidate.yards = walked + YardsOf(candidate.arc.arc, candidate.takeoff.speed);
@@ -283,6 +266,29 @@ private:
     Answer _answer;
 };
 }  // namespace
+
+Point TakeoffAt(JumpArc::Question const& body, float angle, float walked, float floorZ,
+                JumpArc::CollisionProbe const& probe)
+{
+    if (walked <= 0.0f)
+        return body.from;
+
+    Point from{body.from.x + std::cos(angle) * walked, body.from.y + std::sin(angle) * walked, floorZ};
+    float const half = body.collisionHeight * 0.5f;
+    float const ground = probe.FloorZ(from.x, from.y, from.z + half, half + JumpArc::FLOOR_SEARCH_MARGIN);
+    from.z = (ground > JumpArc::NO_HEIGHT ? ground : from.z) + body.hoverHeight;
+    return from;
+}
+
+bool LandsOn(JumpArc::Answer const& answer, Point const& on)
+{
+    Point const& landing = answer.arc.landing;
+    float const rise = landing.z - on.z;
+    bool const level = answer.arc.outcome == JumpArc::Outcome::Liquid
+                           ? rise <= JumpArc::LANDING_ACROSS && rise >= -JumpArc::WATER_LANDING_DEPTH
+                           : std::fabs(rise) <= JumpArc::LANDING_HIGH;
+    return level && Across(landing, on) <= PLACE_ACROSS;
+}
 
 Answer Choose(Question const& question, Floor& floor, JumpArc::CollisionProbe const& probe,
               JumpArc::FloorPlaces const& places)
