@@ -7746,9 +7746,9 @@ int Run(Options const& options)
                 goal.ref = nav.getPolyRefBase(tile) | static_cast<dtPolyRef>(poly);
                 Answer const later = FindPath(nav, settings, from, goal, &pieces, &rims);
                 Check(tile->salt != salt && !rims.Of(tile) && !pieces.Apart(from.ref, goal.ref) &&
-                          !pieces.Same(from.ref, goal.ref) && later.status == Status::FOUND &&
-                          fresh.status == Status::FOUND && std::fabs(later.cost - fresh.cost) <= 1e-9 &&
-                          later.points.size() == fresh.points.size(),
+                          !pieces.Same(from.ref, goal.ref) && !pieces.Reaches(from.ref, goal.ref) &&
+                          later.status == Status::FOUND && fresh.status == Status::FOUND &&
+                          std::fabs(later.cost - fresh.cost) <= 1e-9 && later.points.size() == fresh.points.size(),
                       "stale tables: the reloaded tile is not held, and the way is the fresh one (cost " +
                           Num(later.cost) + ", fresh " + Num(fresh.cost) + ")");
             }
