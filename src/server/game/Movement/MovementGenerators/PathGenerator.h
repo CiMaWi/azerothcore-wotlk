@@ -93,6 +93,7 @@ struct PathRegion
     {
         G3D::Vector3 at;
         dtPolyRef ref = 0;
+        float price = 0.0f;  // yards this end costs more than its way (Region::Point::price); never below 0
     };
     std::vector<Point> points;
 };
@@ -357,8 +358,10 @@ class PathGenerator
         // (MMAP::CORNER_FLOOR_*) of the map's whole mesh, to at most `most` of `ends`, the nearest first by the
         // search's cost: the nearest at any cost, the others only within `reachYards` of `from`. The places are
         // CalculatePath's (a polygon of the floor within CORNER_PATH_PLACE_YARDS; with steepStart also the steep
-        // polygon under `from`); an end without one is left out. The search leaves `from`: of the walk from an end
-        // back to `from` it reads a one-way link the wrong way round, and that walk's own search judges it.
+        // polygon under `from`); an end without one is left out.
+        // backwards: the walks from the ends to `from` instead (a route's goal end): from which ends it is reached
+        // first, each one-way link and each entry into water read as that walk meets it (CornerPath.h, rule 12).
+        // `from` is then the place the walks end at and must be floor: steepStart is not asked.
         // known false: nothing is known (no map, no tables, no place for `from`, the node limit before any end).
         // known true without ends: none of them can be walked to. It asks no unit and finds the places with a query
         // of its own, so any thread may call it while the map lives (the mesh and its tables never change); neither
@@ -377,7 +380,7 @@ class PathGenerator
         };
         [[nodiscard]] static WalkEnds NearestByWalk(Map const* map, G3D::Vector3 const& from,
                                                     std::vector<G3D::Vector3> const& ends, std::size_t most,
-                                                    float reachYards, bool steepStart);
+                                                    float reachYards, bool steepStart, bool backwards = false);
 
         // A bot's region search from `from` (CalculateRegionPath's, pathing PA.40) with no unit: the bots' floor
         // (MMAP::CORNER_FLOOR_*), the places by CalculatePath's rule (with steepStart also the steep polygon under

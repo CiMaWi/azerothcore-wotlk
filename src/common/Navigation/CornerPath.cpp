@@ -118,7 +118,7 @@
 //     does not walk; a link without one joins two pieces the way it leads. So where no chain of links leads from one
 //     polygon to another, no way does.
 //   - A region (FindRegion) is a goal of many points. Opening a node, the search takes the cheapest point of the region
-//     its root sees in the polygon (RegionEnds) and puts it in the list as an end with its full cost, the height price
+//     its root sees in the polygon (RegionEnds) and puts it in the list as an end with its full cost, the end's price
 //     included; the estimate aims at the region's rim (the distance to the centre less the greatest radius), or, when
 //     occupants cut the region, at the region itself (RegionNear, RegionThrough: the exact least over its
 //     points, so it holds along a way as the rim's does). Every
@@ -1116,8 +1116,8 @@ bool NearestIn(std::vector<Vec> const& piece, Vec from, double least, double gre
 // the thread left as well.
 struct Memory
 {
-    // One end of Region::points that is a good place in the region: the position the search walks to, its height price,
-    // its index in the list.
+    // One end of Region::points that is a good place in the region: the position the search walks to, what it
+    // costs to end there (its height's price and its own), its index in the list.
     struct Listed
     {
         dtPolyRef ref = 0;
@@ -1264,8 +1264,9 @@ public:
         for (Region::Occupant const& occupant : region.occupants)
             good = good && finite(occupant.apart) && occupant.apart >= 0.0 && finite(occupant.pos[0]) &&
                    finite(occupant.pos[2]);
-        for (Place const& point : region.points)
-            good = good && finite(point.pos[0]) && finite(point.pos[1]) && finite(point.pos[2]);
+        for (Region::Point const& point : region.points)
+            good = good && finite(point.pos[0]) && finite(point.pos[1]) && finite(point.pos[2]) &&
+                   finite(point.price) && point.price >= 0.0;
         if (!good)
             return false;
         _region = &region;
@@ -1298,12 +1299,12 @@ public:
         {
             for (std::size_t i = 0; i < region.points.size(); ++i)
             {
-                Place const& point = region.points[i];
+                Region::Point const& point = region.points[i];
                 View view;
                 double price = 0.0;
                 if (Good(point, view, false) && ListedHolds(point.pos, price))
                     _listed.push_back(
-                        {point.ref, Into(view, MapOf(point.pos)), price, static_cast<std::uint32_t>(i)});
+                        {point.ref, Into(view, MapOf(point.pos)), price + point.price, static_cast<std::uint32_t>(i)});
             }
             std::sort(_listed.begin(), _listed.end(), [](Listed const& l, Listed const& r)
                       { return l.ref < r.ref || (l.ref == r.ref && l.index < r.index); });
@@ -2408,7 +2409,7 @@ private:
     }
 
     // The estimate of a region that occupants cut (_tight), from a point in the region's frame: the distance on the
-    // map to the nearest point of the annulus outside the occupants' discs. The band and the height price are not
+    // map to the nearest point of the annulus outside the occupants' discs. The band and the ends' prices are not
     // asked: the estimate stays below every end's cost.
     double RegionNear(Vec p) const
     {

@@ -1120,7 +1120,8 @@ static Acore::CornerPath::Region CornerRegionOf(PathRegion const& region, float 
     out.points.reserve(region.points.size());
     for (PathRegion::Point const& point : region.points)
     {
-        Acore::CornerPath::Place& added = out.points.emplace_back();
+        Acore::CornerPath::Region::Point& added = out.points.emplace_back();
+        added.price = point.price;
         added.ref = point.ref;
         added.pos[0] = point.at.y;
         added.pos[1] = point.at.z - rise;
@@ -1763,7 +1764,7 @@ PathGenerator::StraightLine PathGenerator::StraightStep(WorldObject const* unit,
 
 PathGenerator::WalkEnds PathGenerator::NearestByWalk(Map const* map, G3D::Vector3 const& from,
                                                      std::vector<G3D::Vector3> const& ends, std::size_t most,
-                                                     float reachYards, bool steepStart)
+                                                     float reachYards, bool steepStart, bool backwards)
 {
     namespace CP = Acore::CornerPath;
 
@@ -1797,7 +1798,7 @@ PathGenerator::WalkEnds PathGenerator::NearestByWalk(Map const* map, G3D::Vector
     bool steep = false;
     bool haveStart = start.ref != INVALID_POLYREF ||
                      CornerPlaceOf(query.get(), startPoint, floor, start.ref, start.pos);
-    if (!haveStart && steepStart)
+    if (!haveStart && steepStart && !backwards)
         haveStart = steep = CornerPlaceOf(query.get(), startPoint, steepFilter, start.ref, start.pos);
     if (!haveStart)
         return answer;
@@ -1827,6 +1828,7 @@ PathGenerator::WalkEnds PathGenerator::NearestByWalk(Map const* map, G3D::Vector
     settings.waterEntryPenalty = CORNER_PATH_WATER_ENTRY_YARDS;
     settings.waterRule = CP::WaterRule::FLAT;
     settings.maxNodes = CORNER_PATH_MAX_NODES;
+    settings.backwards = backwards;
     CP::NearestEnds const nearest = CP::FindNearestEnds(*mesh, settings, start, places, most, reachYards,
                                                         &tables->Floor(island.kinds), &tables->rims);
     answer.nodes = nearest.counters.nodesMade;
@@ -1846,8 +1848,9 @@ PathGenerator::WalkEnds PathGenerator::NearestByWalk(Map const* map, G3D::Vector
             endPlaces += Acore::StringFormat(" +{} more", places.size() - NAMED_ENDS);
         LOG_ERROR("movement",
                   "PathGenerator::NearestByWalk: corner search for {} ends cut at {} nodes on map {} from ({}, {}, {}) "
-                  "to {} (the caller's unit is not known here); {} cut searches untold before",
-                  places.size(), nearest.counters.nodesMade, map->GetId(), from.x, from.y, from.z, endPlaces, untold);
+                  "to {} (the caller's unit is not known here{}); {} cut searches untold before",
+                  places.size(), nearest.counters.nodesMade, map->GetId(), from.x, from.y, from.z, endPlaces,
+                  backwards ? "; asked backwards, the walks lead to the first place" : "", untold);
     }
     if (nearest.status != CP::Status::FOUND && nearest.status != CP::Status::NO_CONNECTION)
     {

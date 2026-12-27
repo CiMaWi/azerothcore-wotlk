@@ -322,7 +322,8 @@ struct Answer
     // mapLength + WaterCost(settings, waterEntries.size(), whether the end's polygon is water) (rule 7); under the
     // flat rule mapLength + waterEntryPenalty * waterEntries.size(). FindRegion adds endPrice.
     double cost = 0.0;
-    // FindRegion: what the end adds to the cost, its height's price (Region::heightPrice); 0 for every other answer.
+    // FindRegion: what the end adds to the cost, its height's price (Region::heightPrice) and a listed point's own
+    // (Region::Point::price); 0 for every other answer.
     double endPrice = 0.0;
     // Which end was reached: its index in the caller's list (0 for FindPath and FindRegion). -1 unless FOUND or SHORT.
     int end = -1;
@@ -590,6 +591,16 @@ struct Region
         double apart = 0.0;
     };
 
+    // A place that may end the way, and what it costs to end there.
+    struct Point : Place
+    {
+        Point() = default;
+        Point(Place const& place, double extra = 0.0) : Place(place), price(extra) {}
+
+        // Yards added to the cost of this end, never below 0; on the end only, as the height price.
+        double price = 0.0;
+    };
+
     float centre[3] = {0.0f, 0.0f, 0.0f};
     double least = 0.0;
     double greatest = 0.0;
@@ -605,12 +616,12 @@ struct Region
     // millionth of a yard; a point's height should be its polygon's ground there, as a grid's is. So an empty list
     // cannot say that no point serves: a list of which no point passes answers as a region no point of which is
     // reachable (SHORT), and a caller that has no point left decides that case itself.
-    std::vector<Place> points;
+    std::vector<Point> points;
 };
 
 // The way of the lowest cost from start to any floor point of the region (pathing PA.40). The cost is FindPath's
-// (rule 7) plus the end's height price (Answer::endPrice), and the way is a way by rules 1 to 8 to that
-// point:
+// (rule 7) plus what the end itself costs (Answer::endPrice: its height price and a listed point's own price), and the
+// way is a way by rules 1 to 8 to that point:
 //   - Any point, not a sampled set. In each polygon the search reaches, the end is the cheapest point of the region
 //     that the node's root sees there, worked out exactly: the polygon, cut to the root's wedge, to the band (on
 //     each triangle of its ground where the polygon is not wholly in it), meets the annulus
@@ -625,20 +636,21 @@ struct Region
 //     yards off it) wins over one on a floor within e yards of it only where its way is shorter by more than
 //     heightPrice * (d - e).
 //   - With Region::points set, the ends are those of the listed points that lie in the region (the annulus, the band
-//     on the point's height, the occupants), each priced at its own height: in each polygon the search reaches, the
-//     cheapest of its listed points that the node's root sees (a point search's end rule). The way is the cheapest
-//     to any of them, never to a point not listed; its cost is never below the region's without the list where no
-//     height is priced or the floor is level (else by up to the price times the part's rise, as above). The
-//     estimate, SHORT and the bounds below are the same, and the pieces' look-up takes the polygons of those points.
+//     on the point's height, the occupants), each priced at its own height and at its own Point::price: in each
+//     polygon the search reaches, the cheapest of its listed points that the node's root sees (a point search's end
+//     rule). The way is the cheapest to any of them, never to a point not listed; its cost is never below the
+//     region's without the list where no height is priced or the floor is level (else by up to the price times the
+//     part's rise, as above). The estimate, SHORT and the bounds below are the same, and the pieces' look-up takes
+//     the polygons of those points.
 //   - The estimate is the straight distance to the centre less `greatest` (never below 0); when occupants cut the
-//     region, the straight distance to its nearest point outside the occupants' discs (the band and the height price
-//     are not asked: both only take ends away or add to them, so the estimate stays below every end's cost), taken
+//     region, the straight distance to its nearest point outside the occupants' discs (the band and the ends' prices
+//     are not asked: they only take ends away or add to them, so the estimate stays below every end's cost), taken
 //     through the node's interval. So a crowd on the start's side does not open every place as near as the rim. The
-//     ends leave the list in the order of their cost, height prices included, and the first taken is the answer. A
-//     start inside the region answers the start, at no length, when no cheaper height lies nearer (with points set,
-//     only a start that is a listed point).
+//     ends leave the list in the order of their cost, their prices included, and the first taken is the answer. A
+//     start inside the region answers the start, at no length, when no other end's price is lower by more than the
+//     way to it (with points set, only a start that is a listed point).
 //   - A region no point of which is reachable answers Status::SHORT: the way to the reachable floor point nearest
-//     the centre on the map (whatever its height), with no height price. Without pieces the search finds it on its
+//     the centre on the map (whatever its height), at no price. Without pieces the search finds it on its
 //     way: it keeps the point of each polygon it opens that lies nearest the centre, and answers the nearest once it
 //     has run dry. With pieces, a region whose polygons that hold a point of it all lie apart from the start (or
 //     that holds none) is not searched: the polygon nearest the centre that the start reaches is looked up tile by
@@ -650,8 +662,8 @@ struct Region
 //     before the search); without pieces it is searched to the end of its piece like one that is not reachable.
 //     Settings::maxNodes and maxCost bound it as FindPath.
 //   - Limits as FindPath: LIMIT, TOO_LONG. BAD_INPUT for a bad start, a radius or band below 0, greatest below
-//     least, greatest above REGION_GREATEST_MOST, an occupant's apart or the height price below 0, or
-//     a value that is not finite (a listed point's position too).
+//     least, greatest above REGION_GREATEST_MOST, an occupant's apart or a price below 0, or
+//     a value that is not finite (a listed point's position and price too).
 // Spread (PA.40 item 3) needs no chance here: the caller draws a radius per walk and passes it as least == greatest
 // or as a narrow annulus, and the occupants keep the ends of several walks apart.
 Answer FindRegion(dtNavMesh const& mesh, Settings const& settings, Place const& start, Region const& region,

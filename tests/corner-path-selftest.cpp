@@ -36,7 +36,8 @@
 //      floors, connections and cut links every pair of polygons held against a walk over the links, with ways and
 //      regions asked with the pieces and without;
 //  12. the questions asked backwards (rule 12, jump-movement JM5a): cases by hand, and on the random meshes of 6, 8 and
-//      11 the backwards answer from a place held against FindPath from each of several others to it.
+//      11 the backwards answer from a place held against FindPath from each of several others to it, and a region's
+//      listed points with prices of their own (jump-movement JM5b) in both directions.
 // Run by the hub's tools/selftests.js (tests/selftests.json), which asks for 10,000 random meshes.
 //
 // Arguments: --seed N (the seed of the random meshes; it is printed), --meshes N (how many), --mesh K (only random
@@ -4362,6 +4363,8 @@ struct BackwardsTally
     int otherCost = 0;  // the way back costs another sum
     int entering = 0;   // the way makes entries into water
     int connected = 0;  // it walks a connection
+    int turned = 0;     // goals whose cheapest listed start is another one for the prices, asked backwards
+    int turnedOut = 0;  // the same asked forwards
     int regions = 0;    // regions round one of the starts: FOUND
     int regionShort = 0;
     int rules[4] = {0, 0, 0, 0};  // pairs with several entries, by water rule
@@ -4587,8 +4590,9 @@ void AskRandomWalls(Options const& options, std::string const& label, std::uint6
 
 // Rule 12 on one mesh: a goal and one to five starts drawn among the polygons, under a drawn water rule. The answers
 // backwards from the goal are held against FindPath from each start to it: each start alone (FindNearest), the nearest,
-// all in their order (FindNearestEnds), as a region's listed points with a height price or none, and a region round one
-// of the starts, whose own end is asked forwards. Empty: green.
+// all in their order (FindNearestEnds), as a region's listed points with a height price or none and prices of their
+// own, and a region round one of the starts, whose own end is asked forwards. The priced points are asked forwards from
+// the goal too, against FindPath from it to each. Empty: green.
 std::string AskBackwards(Rng& rng, BuiltMesh const& mesh, FilterKind kind, Pieces const& pieces,
                          std::vector<dtPolyRef> const& grounds, BackwardsTally& tally)
 {
@@ -4646,6 +4650,7 @@ std::string AskBackwards(Rng& rng, BuiltMesh const& mesh, FilterKind kind, Piece
     };
 
     std::vector<double> costs;
+    std::vector<double> costsOut;  // from the goal to each start
     double least = NONE_LEADS;
     std::size_t leading = 0;
     for (std::size_t i = 0; i < starts.size(); ++i)
@@ -4656,6 +4661,7 @@ std::string AskBackwards(Rng& rng, BuiltMesh const& mesh, FilterKind kind, Piece
         least = std::min(least, costs.back());
         leading += leads ? 1 : 0;
         Answer const returns = FindPath(nav, settings, goal, starts[i], &pieces);
+        costsOut.push_back(returns.status == Status::FOUND ? returns.cost : NONE_LEADS);
         ++tally.pairs;
         tally.apart += leads ? 0 : 1;
         tally.oneWay += leads && returns.status == Status::NO_CONNECTION ? 1 : 0;
@@ -4718,10 +4724,35 @@ std::string AskBackwards(Rng& rng, BuiltMesh const& mesh, FilterKind kind, Piece
     listed.greatest = REGION_GREATEST_MOST;
     listed.below = listed.above = 1000.0;
     listed.heightPrice = rng.Chance(50) ? 0.0 : 2.0;
-    listed.points = starts;
-    double cheapest = NONE_LEADS;
-    for (std::size_t i = 0; i < starts.size(); ++i)
-        cheapest = std::min(cheapest, costs[i] + HeightPrice(listed, starts[i].pos[1]));
+    Rng extra = rng;  // the prices are drawn aside: what is drawn after them stays what it was without them
+    for (Place const& start : starts)
+        listed.points.emplace_back(start, extra.Chance(25) ? 0.0 : 40.0 * extra.Unit());
+    auto const priced = [&](std::vector<double> const& ways, int& turned)
+    {
+        double cheapest = NONE_LEADS;
+        double unpriced = NONE_LEADS;
+        double ofUnpriced = NONE_LEADS;  // the whole cost of the start that is cheapest without the points' prices
+        for (std::size_t i = 0; i < starts.size(); ++i)
+        {
+            double const way = ways[i] + HeightPrice(listed, starts[i].pos[1]);
+            double const whole = way + listed.points[i].price;
+            cheapest = std::min(cheapest, whole);
+            if (way < unpriced)
+            {
+                unpriced = way;
+                ofUnpriced = whole;
+            }
+        }
+        turned += ofUnpriced > cheapest + SAME ? 1 : 0;
+        return cheapest;
+    };
+    double const cheapest = priced(costs, tally.turned);
+    double const cheapestOut = priced(costsOut, tally.turnedOut);
+    Answer const out = FindRegion(nav, settings, goal, listed, &pieces);
+    if (out.status != (std::isfinite(cheapestOut) ? Status::FOUND : Status::SHORT) ||
+        (out.status == Status::FOUND && std::fabs(out.cost - cheapestOut) > SAME))
+        return std::string("the listed starts from the goal: ") + Name(out.status) + " " + Num(out.cost) +
+               ", FindPath and the price " + Num(cheapestOut) + under;
     for (bool ring : {false, true})
     {
         Region region = listed;
@@ -6382,10 +6413,13 @@ void CheckBackwardsTally(std::string const& name, BackwardsTally const& tally)
               << " starts: " << tally.apart << " do not lead there, " << tally.oneWay << " lead there and not back, "
               << tally.otherCost << " cost another sum back, " << tally.entering
               << " enter water (several times, by rule: " << tally.rules[0] << ", " << tally.rules[1] << ", "
-              << tally.rules[2] << ", " << tally.rules[3] << "), " << tally.connected << " walk a connection; regions "
-              << tally.regions << " found, " << tally.regionShort << " short; " << tally.red << " red\n";
-    bool const every = tally.apart && tally.oneWay && tally.otherCost && tally.connected && tally.regions &&
-                       tally.regionShort && tally.rules[0] && tally.rules[1] && tally.rules[2] && tally.rules[3];
+              << tally.rules[2] << ", " << tally.rules[3] << "), " << tally.connected
+              << " walk a connection; prices turn the choice " << tally.turned << " times, forwards " << tally.turnedOut
+              << "; regions " << tally.regions << " found, " << tally.regionShort << " short; " << tally.red
+              << " red\n";
+    bool const every = tally.apart && tally.oneWay && tally.otherCost && tally.connected && tally.turned &&
+                       tally.turnedOut && tally.regions && tally.regionShort && tally.rules[0] && tally.rules[1] &&
+                       tally.rules[2] && tally.rules[3];
     Check(every, name + ": the questions backwards hold every kind");
 }
 
@@ -6423,6 +6457,19 @@ void CheckBackwardsCases()
     region.below = region.above = 2.0;
     wants("a region two floors above", FindRegion(*m.nav, back, low, region, &pieces), Status::FOUND, 38.0, 0);
     wants("a region without the pieces", FindRegion(*m.nav, back, low, region), Status::BAD_INPUT);
+    // the listed points' prices: the floor between is 20 yd nearer, and loses once it costs more than that
+    region.greatest = 100.0;
+    region.below = region.above = 20.0;
+    region.points = {{mid, 19.0}, {top, 0.0}};
+    wants("a price below the difference", FindRegion(*m.nav, back, low, region, &pieces), Status::FOUND, 39.0, 0);
+    region.points = {{mid, 21.0}, {top, 0.0}};
+    Answer const dear = FindRegion(*m.nav, back, low, region, &pieces);
+    wants("a price above the difference", dear, Status::FOUND, 40.0, 0);
+    Check(!dear.polys.empty() && dear.polys.back() == top.ref && dear.endPrice == 0.0,
+          "backwards/a price above the difference: the way leads from the upper floor");
+    region.points.clear();
+    region.greatest = 2.0;
+    region.below = region.above = 2.0;
     std::copy(low.pos, low.pos + 3, region.centre);
     // nothing on the lowest floor leads up: the nearest to it that leads to the middle one is that floor's own side
     wants("a region below", FindRegion(*m.nav, back, mid, region, &pieces), Status::SHORT, 5.0, 0);
@@ -8875,6 +8922,19 @@ int Run(Options const& options)
                           "regions/listed ends: the cheapest listed point of the region, (33, 5) for 28 yd" + with +
                               ": " + told(a) + " (the region's own " + told(exact) + ")" +
                               (why.empty() ? "" : ": " + why));
+                    // a price of its own on the nearest: (34, 7) for 29.07 yd is cheaper than 28 + 2; with one of
+                    // 1 yd the nearest stays, for 29 yd
+                    for (double price : {1.0, 2.0})
+                    {
+                        q.region.points[0].price = price;
+                        Answer const c = AskRegion(q);
+                        bool const stays = price < 1.05;
+                        Check(c.status == Status::FOUND && (stays ? endsAt(c, 33, 5) : endsAt(c, 34, 7)) &&
+                                  std::fabs(c.endPrice - (stays ? price : 0.0)) <= 1e-9 &&
+                                  std::fabs(c.cost - (stays ? 29.0 : 29.07)) <= 0.01 &&
+                                  std::fabs(c.cost - c.mapLength - c.endPrice) <= 1e-9,
+                              "regions/listed ends, the nearest " + Num(price) + " yd dearer" + with + ": " + told(c));
+                    }
                     q.region = outside;
                     Answer const b = AskRegion(q);
                     Check(b.status == Status::SHORT && endsAt(b, 35, 5) && JudgeListed(q, reference, b, exact).empty(),
@@ -8963,6 +9023,16 @@ int Run(Options const& options)
             Check(AskRegion(bad).status == Status::BAD_INPUT, "regions/a height price below 0: BAD_INPUT");
             bad.region.heightPrice = std::numeric_limits<double>::infinity();
             Check(AskRegion(bad).status == Status::BAD_INPUT, "regions/a height price not finite: BAD_INPUT");
+            bad.region.heightPrice = 0.0;
+            for (double price :
+                 {-1.0, std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()})
+            {
+                bad.region.points = {{bad.start, price}};
+                Check(AskRegion(bad).status == Status::BAD_INPUT,
+                      "regions/a listed point's price of " + Num(price) + ": BAD_INPUT");
+            }
+            bad.region.points = {{bad.start, 3.0}};
+            Check(AskRegion(bad).status != Status::BAD_INPUT, "regions/a listed point's price of 3 is no bad input");
         }
     }
 
