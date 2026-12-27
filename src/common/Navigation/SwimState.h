@@ -27,7 +27,7 @@ namespace Acore::SwimState
 {
 constexpr float IN_DEPTH = JumpArc::SWIM_DEPTH;  // shares of the collision height
 constexpr float OUT_DEPTH = 0.6f;                // shallower, so an uneven bed at the shore does not turn it on and off
-constexpr float SURFACE_MARGIN = 0.3f;           // a body this far over the surface still floats: a mesh lies that rough
+constexpr float SURFACE_MARGIN = 0.3f;           // a body this far over the surface still floats: a mesh is that rough
 
 struct Place
 {
