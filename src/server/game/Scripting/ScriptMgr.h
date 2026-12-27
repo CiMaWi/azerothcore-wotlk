@@ -91,6 +91,11 @@ struct OutdoorPvPData;
 struct TargetInfo;
 struct SpellModifier;
 
+namespace Acore::JumpArc
+{
+    struct FlightLanding;
+}
+
 namespace Acore::ChatCommands
 {
     struct ChatCommandBuilder;
@@ -591,6 +596,7 @@ public: /* UnitScript */
     void OnUnitExitCombat(Unit* unit);
     void OnUnitDeath(Unit* unit, Unit* killer);
     void OnUnitSetShapeshiftForm(Unit* unit, uint8 form);
+    void OnUnitArcLanding(Unit* unit, Acore::JumpArc::FlightLanding const& landing, uint32 damage);
 
 public: /* MovementHandlerScript */
     void OnPlayerMove(Player* player, MovementInfo movementInfo, uint32 opcode);

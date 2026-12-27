@@ -29,7 +29,8 @@
 class JumpMovementGenerator : public MovementGenerator
 {
 public:
-    explicit JumpMovementGenerator(Acore::JumpArc::Trajectory const& arc) : _flight(arc) { }
+    JumpMovementGenerator(Acore::JumpArc::Trajectory const& arc, Acore::JumpArc::FlightKind kind)
+        : _flight(arc, kind) { }
     // A spell's jump in the air: its own spline first, then the arc's other segments (CarryThenFall)
     JumpMovementGenerator(Acore::JumpArc::Trajectory const& arc, Movement::MoveSplineInit const& jump, uint32 id)
         : _flight(arc), _jump(jump), _id(id) { }

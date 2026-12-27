@@ -97,10 +97,41 @@ constexpr Step StepAt(Moment const& moment)
     return Step::FallOn;
 }
 
+enum class FlightKind : uint8
+{
+    Jump,
+    RunOff,
+    Fall  // nobody chose it: a knock, a pull, or the rest of a flight that lost its arc
+};
+
+// The names as logs write them
+constexpr char const* KindName(FlightKind kind)
+{
+    switch (kind)
+    {
+        case FlightKind::Jump:
+            return "jump";
+        case FlightKind::RunOff:
+            return "run_off";
+        case FlightKind::Fall:
+            return "fall";
+    }
+
+    return "?";
+}
+
+// Of an arc a unit chose
+inline FlightKind ChosenKind(Trajectory const& arc)
+{
+    return !arc.segments.empty() && arc.segments.front().startVz > 0.0f ? FlightKind::Jump : FlightKind::RunOff;
+}
+
 struct FlightLanding
 {
     Outcome outcome = Outcome::Landed;  // on floor the fall counts; water takes it; the void kills
     float highest = 0.0f;               // the height the fall counts from
+    FlightKind kind = FlightKind::Fall;
+    uint32 airMs = 0;                   // from the edge or the take-off, over every arc of the flight
 };
 
 class Flight
@@ -109,7 +140,7 @@ public:
     // Whatever takes the spline at every update would hold the unit in the air: after so many it is put at the end.
     static constexpr uint32 MAX_LOSSES = 5;
 
-    explicit Flight(Trajectory arc) : _arc(std::move(arc)) { }
+    explicit Flight(Trajectory arc, FlightKind kind = FlightKind::Fall) : _arc(std::move(arc)), _kind(kind) { }
 
     // Only an arc whose end is known leaves nobody in the air; one that lands where it starts is no flight.
     static bool CanFly(Trajectory const& arc) { return arc.Ends() && !arc.segments.empty(); }
@@ -126,6 +157,13 @@ public:
 
     // How far the segment given out last is flown, 0 to 1. A share, as Launch may have stretched its time.
     void SetFlown(float share) { _flown = share; }
+
+    // The time since the update before; the walk to an edge is none in the air.
+    void Pass(uint32 ms)
+    {
+        if (_next && !IsWalk(Current()))
+            _airMs += ms;
+    }
 
     // On the walk to an edge, with floor below; the walk's last step leads past the edge.
     bool OnFoot() const
@@ -161,6 +199,7 @@ public:
 
         _highest = std::max(_highest, HighestSoFar());
         _arc = std::move(rest);
+        _kind = FlightKind::Fall;
         _next = 0;
         _flown = 0.0f;
         return true;
@@ -180,7 +219,7 @@ public:
             return std::nullopt;
 
         _landed = true;
-        return FlightLanding{_arc.outcome, std::max(_highest, HighestPoint(_arc))};
+        return FlightLanding{_arc.outcome, std::max(_highest, HighestPoint(_arc)), _kind, _airMs};
     }
 
 private:
@@ -201,6 +240,8 @@ private:
     }
 
     Trajectory _arc;
+    FlightKind _kind;
+    uint32 _airMs = 0;
     std::size_t _next = 0;
     float _flown = 0.0f;
     float _highest = std::numeric_limits<float>::lowest();  // of the arcs lost before this one

@@ -88,6 +88,25 @@ char const* BlockName(Block block)
     return "unknown";
 }
 
+char const* OutcomeName(Outcome outcome)
+{
+    switch (outcome)
+    {
+        case Outcome::Landed:
+            return "floor";
+        case Outcome::Liquid:
+            return "water";
+        case Outcome::Void:
+            return "void";
+        case Outcome::DropCap:
+            return "cut";
+        case Outcome::StepCap:
+            return "airborne";
+    }
+
+    return "unknown";
+}
+
 Launch LaunchOf(Question const& question)
 {
     Launch launch;

@@ -79,6 +79,8 @@ enum class Block : uint8
 
 // The names as commands and logs write them: "none", "wall", "ceiling", "no_floor", "off_mesh", "too_deep", "void"
 char const* BlockName(Block block);
+// Where a flight ended: "floor", "water", "void"; and what is no end: "cut", "airborne"
+char const* OutcomeName(Outcome outcome);
 
 struct Answer
 {

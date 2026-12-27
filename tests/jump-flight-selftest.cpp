@@ -365,6 +365,39 @@ void NoEndlessLosses()
     Check(Near(held.SkipToEnd().z, 50.0f), "it is put at the end of the last sweep");
 }
 
+void KindsAndTime()
+{
+    Check(ChosenKind(ThreeSegments(Outcome::Landed)) == FlightKind::Jump, "what rises at the start is a jump");
+    Trajectory const drop = Fall({0.0f, 0.0f, 100.0f}, 50.0f);
+    Check(ChosenKind(drop) == FlightKind::RunOff, "what does not rise runs off");
+
+    Trajectory walked = drop;
+    walked.segments.insert(walked.segments.begin(), {{-2.0f, 0.0f, 100.0f}, walked.takeoff, 286, 0.0f,
+                                                     SegmentKind::Linear});
+    Check(ChosenKind(walked) == FlightKind::RunOff, "with a walk to the edge too");
+
+    Flight flight(walked, FlightKind::RunOff);
+    flight.Pass(1000);
+    flight.Next();
+    flight.Pass(300);
+    flight.Next();
+    flight.Pass(400);
+    flight.Pass(50);
+    std::optional<FlightLanding> landing = flight.Land();
+    Check(landing && landing->airMs == 450, "the walk to the edge is no time in the air");
+    Check(landing && landing->kind == FlightKind::RunOff, "the landing tells the kind");
+
+    Flight lost(ThreeSegments(Outcome::Landed), FlightKind::Jump);
+    lost.Next();
+    lost.Pass(200);
+    lost.FallOn(drop);
+    lost.Next();
+    lost.Pass(300);
+    landing = lost.Land();
+    Check(landing && landing->airMs == 500, "the time in the air goes on over a lost arc");
+    Check(landing && landing->kind == FlightKind::Fall, "what follows a lost arc is a fall");
+}
+
 void Refusals()
 {
     Check(Flight::CanFly(ThreeSegments(Outcome::Landed)), "an arc to floor flies");
@@ -388,6 +421,7 @@ int main()
     Walks();
     Carried();
     NoEndlessLosses();
+    KindsAndTime();
     Refusals();
     std::cout << "jump-flight: " << passed << " passed, " << failed << " failed\n";
     return failed ? 1 : 0;

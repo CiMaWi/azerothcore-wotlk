@@ -15,6 +15,10 @@
  * with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+// Before the fixture, whose testing names clash with the ones they use
+#include "ScriptMgr.h"
+#include "UnitScript.h"
+
 #include "AreaDefines.h"
 #include "CreatureAIRegistry.h"
 #include "DBCStores.h"
@@ -58,6 +62,35 @@ namespace
         return arc;
     }
 
+    struct ToldLanding
+    {
+        Unit* unit;
+        FlightLanding landing;
+        uint32 damage;
+    };
+
+    // What the landing hook told since the test began
+    std::vector<ToldLanding> toldLandings;
+
+    class LandingScript : public UnitScript
+    {
+    public:
+        LandingScript() : UnitScript("MotionMasterArcTestLandingScript", true, {UNITHOOK_ON_ARC_LANDING}) { }
+
+        void OnUnitArcLanding(Unit* unit, FlightLanding const& landing, uint32 damage) override
+        {
+            toldLandings.push_back({unit, landing, damage});
+        }
+    };
+
+    // The flags line of the unit's spline
+    std::string SplineFlags(Unit const* unit)
+    {
+        std::string const text = unit->movespline->ToString();
+        std::size_t const start = text.find("flags: ");
+        return text.substr(start, text.find('\n', start) - start);
+    }
+
     class MotionMasterArcTest : public IntegrationTestFixture
     {
     protected:
@@ -67,6 +100,9 @@ namespace
 
             static bool const registered = (AIRegistry::Initialize(), true);
             (void)registered;
+            static LandingScript* const script = new LandingScript();
+            (void)script;
+            toldLandings.clear();
 
             _player = CreateTestPlayer();
             _player->SetMaxHealth(1000);
@@ -280,6 +316,70 @@ namespace
         uint32 const health = _player->GetHealth();
         Motion().UpdateMotion(50);
         EXPECT_EQ(_player->GetHealth(), health);
+    }
+
+    // As clients see it: a spell's jump, but that it keeps its facing
+    TEST_F(MotionMasterArcTest, AnArcsSplineHasTheFlagsOfAJump)
+    {
+        GiveFloor();
+        ASSERT_TRUE(Motion().MoveArc(Drop()));
+        std::string arc = SplineFlags(_player);
+        std::string const fixed = " Knockback"; // the name table's word for OrientationFixed
+        std::size_t const at = arc.find(fixed);
+        ASSERT_NE(at, std::string::npos) << arc;
+        arc.erase(at, fixed.size());
+        EXPECT_NE(arc.find("Trajectory"), std::string::npos) << arc;
+
+        Motion().Initialize();
+        Motion().MoveJump(7.0f, 0.0f, 0.0f, 7.0f, 8.0f);
+        EXPECT_EQ(arc, SplineFlags(_player));
+    }
+
+    TEST_F(MotionMasterArcTest, TheLandingIsTold)
+    {
+        uint32 const paid = uint32(FallDamageShare(30.0f) * 1000.0f);
+        ASSERT_TRUE(Motion().MoveArc(RunOff()));
+        Fly(300); // the walk to the edge
+        Fly(1000);
+        EXPECT_TRUE(toldLandings.empty());
+        Fly(800);
+        ASSERT_EQ(toldLandings.size(), 1u);
+        EXPECT_EQ(toldLandings[0].unit, _player);
+        EXPECT_EQ(toldLandings[0].landing.outcome, Outcome::Landed);
+        EXPECT_EQ(toldLandings[0].landing.kind, FlightKind::RunOff);
+        EXPECT_EQ(toldLandings[0].landing.airMs, 1800u);
+        EXPECT_EQ(toldLandings[0].damage, paid);
+
+        // What a deadly landing took is the health there was
+        _player->SetHealth(10);
+        _player->Relocate(0.0f, 0.0f, 30.0f, 1.0f);
+        ASSERT_TRUE(Motion().MoveArc(Drop()));
+        Fly(2000);
+        ASSERT_EQ(toldLandings.size(), 2u);
+        EXPECT_FALSE(_player->IsAlive());
+        EXPECT_EQ(toldLandings[1].damage, 10u);
+    }
+
+    TEST_F(MotionMasterArcTest, AKnockInTheAirIsToldAsAFall)
+    {
+        GiveFloor();
+        ASSERT_TRUE(Motion().MoveArc(Drop()));
+        Fly(882);
+        Motion().MoveKnockbackFrom(-10.0f, 0.0f, 10.0f, 8.0f, true);
+        for (int update = 0; update < 100 && Motion().IsArcInFlight(); ++update)
+            Fly(100);
+
+        ASSERT_EQ(toldLandings.size(), 1u);
+        EXPECT_EQ(toldLandings[0].landing.kind, FlightKind::Fall);
+    }
+
+    TEST_F(MotionMasterArcTest, AnArcATeleportEndsTellsNoLanding)
+    {
+        ASSERT_TRUE(Motion().MoveArc(Drop()));
+        Fly(882);
+        Motion().EndArc();
+        Fly(2000);
+        EXPECT_TRUE(toldLandings.empty());
     }
 
     TEST_F(MotionMasterArcTest, WaterTakesTheFall)

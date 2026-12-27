@@ -684,7 +684,7 @@ void MotionMaster::MoveKnockbackFrom(float srcX, float srcY, float speedXY, floa
         Acore::JumpArc::Trajectory const knock =
             Acore::JumpArc::FallFrom(*_owner, {std::cos(angle) * speedXY, std::sin(angle) * speedXY, speedZ});
         if (Acore::JumpArc::Flight::CanFly(knock))
-            Mutate(new JumpMovementGenerator(knock), MOTION_SLOT_CONTROLLED, true);
+            Mutate(new JumpMovementGenerator(knock, Acore::JumpArc::FlightKind::Fall), MOTION_SLOT_CONTROLLED, true);
 
         return;
     }
@@ -776,7 +776,7 @@ bool MotionMaster::MoveArc(Acore::JumpArc::Trajectory const& arc)
     if (IsControlledSlotTaken())
         return false;
 
-    Mutate(new JumpMovementGenerator(arc), MOTION_SLOT_CONTROLLED, true);
+    Mutate(new JumpMovementGenerator(arc, Acore::JumpArc::ChosenKind(arc)), MOTION_SLOT_CONTROLLED, true);
     return true;
 }
 

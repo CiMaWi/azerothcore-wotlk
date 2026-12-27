@@ -46,12 +46,18 @@ enum UnitHook
     UNITHOOK_ON_UNIT_DEATH,
     UNITHOOK_ON_UNIT_SET_SHAPESHIFT_FORM,
     UNITHOOK_ON_DAMAGE_TAKEN,
+    UNITHOOK_ON_ARC_LANDING,
     UNITHOOK_END
 };
 
 enum ReputationRank : uint8;
 class ByteBuffer;
 struct BuildValuesCachePosPointers;
+
+namespace Acore::JumpArc
+{
+struct FlightLanding;
+}
 
 class UnitScript : public ScriptObject
 {
@@ -124,6 +130,16 @@ public:
      * @param damageType The hit's type
      */
     virtual void OnDamageTaken(Unit* /*attacker*/, Unit* /*victim*/, uint32 /*damage*/, uint32 /*absorbed*/, SpellSchoolMask /*schoolMask*/, DamageEffectType /*damageType*/) { }
+
+    /**
+     * @brief This hook runs when a unit's airborne move (MotionMaster::MoveArc) ends on floor, in water or in the void,
+     * after the fall was paid. Not when a teleport or another move takes its place
+     *
+     * @param unit It may be dead, and is where it landed
+     * @param landing Where it ended, the kind of flight and its time in the air (JumpFlight.h)
+     * @param damage The health the landing took
+     */
+    virtual void OnUnitArcLanding(Unit* /*unit*/, Acore::JumpArc::FlightLanding const& /*landing*/, uint32 /*damage*/) { }
 };
 
 #endif

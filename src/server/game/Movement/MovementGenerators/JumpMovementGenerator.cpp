@@ -23,6 +23,7 @@
 #include "Log.h"
 #include "MoveSpline.h"
 #include "Player.h"
+#include "ScriptMgr.h"
 
 namespace
 {
@@ -65,8 +66,9 @@ void JumpMovementGenerator::Initialize(Unit* unit)
     LaunchNext(unit);
 }
 
-bool JumpMovementGenerator::Update(Unit* unit, uint32 /*diff*/)
+bool JumpMovementGenerator::Update(Unit* unit, uint32 diff)
 {
+    _flight.Pass(diff);
     MotionMaster* motionMaster = unit->GetMotionMaster();
     switch (Acore::JumpArc::StepAt(Look(unit)))
     {
@@ -90,7 +92,12 @@ bool JumpMovementGenerator::Update(Unit* unit, uint32 /*diff*/)
     motionMaster->EndArc();
 
     if (std::optional<Acore::JumpArc::FlightLanding> const landing = _flight.Land())
+    {
+        uint32 const health = unit->GetHealth();
         Land(unit, *landing);
+        uint32 const left = unit->GetHealth();
+        sScriptMgr->OnUnitArcLanding(unit, *landing, health > left ? health - left : 0);
+    }
 
     // A death or an ended aura may have cleared the slot or given it a new order, which must not expire for this one.
     // This generator may be gone then: no member below.
