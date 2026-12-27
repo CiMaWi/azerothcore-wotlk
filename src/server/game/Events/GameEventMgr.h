@@ -133,7 +133,7 @@ public:
     [[nodiscard]] uint32 GetHolidayEventId(uint32 holidayId) const;
     [[nodiscard]] uint8 GetHolidayMainStage(uint32 holidayId) const;
 
-    // The holiday rotation (EventCalendar.h). It moves in StartSystem only, so what it says holds until the next start
+    // The event calendar (EventCalendar.h). It moves in StartSystem only, so what it says holds until the next start
     [[nodiscard]] Acore::EventCalendar::State const& GetCalendarState() const { return _calendar; }
     [[nodiscard]] Acore::EventCalendar::Phase const* GetCalendarPhase() const { return Acore::EventCalendar::Find(_calendar.PhaseId); }
     // Stores the phase the next start goes on with; the running one stays

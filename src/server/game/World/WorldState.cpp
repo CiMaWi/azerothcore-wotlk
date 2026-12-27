@@ -66,7 +66,7 @@ WorldState::~WorldState()
 {
 }
 
-void WorldState::Load()
+void WorldState::LoadData()
 {
     CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_SEL_WORLD_STATE);
     PreparedQueryResult result = CharacterDatabase.Query(stmt);
@@ -122,7 +122,7 @@ void WorldState::Load()
                         {
                             uint32 state;
                             loadStream >> state;
-                            m_siData.m_state = SIState(state);
+                            m_siData.m_state = m_siData.m_nextState = SIState(state);
                             for (TimePoint& m_timer : m_siData.m_timers)
                             {
                                 uint64 time;
@@ -138,11 +138,20 @@ void WorldState::Load()
                             LOG_ERROR("scripts", "WorldState::Load: Exception reading ScourgeInvasion data {}", e.what());
                             m_siData.Reset();
                         }
+
+                        // Switched off for this start (SetScourgeInvasionStateAtNextStart): the next invasion begins
+                        // anew, as after StopScourgeInvasion
+                        if (m_siData.m_state == STATE_0_DISABLED)
+                            m_siData.Reset();
                     }
                     break;
             }
         } while (result->NextRow());
     }
+}
+
+void WorldState::Load()
+{
     StartSunsReachPhase(true);
     StartSunwellGatePhase();
     HandleSunsReachSubPhaseTransition(m_sunsReachData.m_subphaseMask, true);
@@ -1296,8 +1305,16 @@ uint32 SunsReachReclamationData::GetSunwellGatePercentage(uint32 gate)
 void WorldState::SetScourgeInvasionState(SIState state)
 {
     SIState oldState = m_siData.m_state;
+    bool const nextDiffers = m_siData.m_nextState != state;
+    m_siData.m_nextState = state;
     if (oldState == state)
+    {
+        // A switch waiting for the next start is taken back
+        if (nextDiffers)
+            Save(SAVE_ID_SCOURGE_INVASION);
+
         return;
+    }
 
     m_siData.m_state = state;
     if (oldState == STATE_0_DISABLED)
@@ -1305,6 +1322,20 @@ void WorldState::SetScourgeInvasionState(SIState state)
     else if (state == STATE_0_DISABLED)
         StopScourgeInvasion();
     Save(SAVE_ID_SCOURGE_INVASION);
+}
+
+// Changes the saved state only: the running invasion goes on until the next Load applies it
+void WorldState::SetScourgeInvasionStateAtNextStart(SIState state)
+{
+    if (m_siData.m_nextState == state)
+        return;
+
+    m_siData.m_nextState = state;
+    Save(SAVE_ID_SCOURGE_INVASION);
+
+    // Load starts it without letters, so they go out now, unless the running invasion has sent them
+    if (state == STATE_1_ENABLED && m_siData.m_state == STATE_0_DISABLED)
+        SendScourgeInvasionMail();
 }
 
 void WorldState::SendScourgeInvasionMail()
@@ -1367,7 +1398,8 @@ void WorldState::StartScourgeInvasion(bool sendMail)
 }
 
 ScourgeInvasionData::ScourgeInvasionData()
-    : m_state(STATE_0_DISABLED), m_battlesWon(0), m_lastAttackZone(0), m_remaining{}, m_broadcastTimer(10000)
+    : m_state(STATE_0_DISABLED), m_nextState(STATE_0_DISABLED), m_battlesWon(0), m_lastAttackZone(0), m_remaining{},
+      m_broadcastTimer(10000)
 {
     m_activeInvasions.emplace(
         AREA_WINTERSPRING,
@@ -1468,7 +1500,7 @@ void ScourgeInvasionData::Reset()
 
 std::string ScourgeInvasionData::GetData()
 {
-    std::string output = std::to_string(m_state) + " ";
+    std::string output = std::to_string(m_nextState) + " ";
     for (TimePoint& timer : m_timers)
     {
         if (timer == TimePoint())

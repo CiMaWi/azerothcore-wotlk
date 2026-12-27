@@ -1011,6 +1011,9 @@ void World::SetInitialWorldSettings()
     LOG_INFO("server.loading", " ");
     sMapMgr->Initialize();
 
+    // the saved states first: the event system tells the mesh loader whether the invasion will run
+    sWorldState->LoadData();
+
     LOG_INFO("server.loading", "Starting Game Event system...");
     LOG_INFO("server.loading", " ");
     uint32 nextGameEvent = sGameEventMgr->StartSystem();
