@@ -234,6 +234,7 @@
         "src/common/Navigation/FloorGrid.cpp",
         "src/server/game/Movement/JumpAsk.cpp",
         "src/server/game/Movement/NearMove.cpp",
+        "src/server/game/Movement/NearMoveFloor.cpp",
         "deps/recastnavigation/Detour/Source/DetourAlloc.cpp",
         "deps/recastnavigation/Detour/Source/DetourAssert.cpp",
         "deps/recastnavigation/Detour/Source/DetourCommon.cpp",

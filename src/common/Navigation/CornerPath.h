@@ -371,6 +371,10 @@ public:
     // and that it has no link to.
     std::span<OneWayLink const> Arriving(dtPolyRef to) const;
 
+    // Whether a chain of links leads from the polygon to the map's main floor (MAIN_FLOOR_POLYGONS). False for a
+    // polygon this object does not hold.
+    bool ReachesMain(dtPolyRef from) const;
+
     // The floor polygons it holds.
     std::size_t PolygonCount() const { return _floor; }
 
@@ -382,7 +386,7 @@ public:
     std::size_t Bytes() const;
 
 private:
-    friend Pieces BuildPieces(dtNavMesh const& mesh, dtQueryFilter const& filter);
+    friend Pieces BuildPieces(dtNavMesh const& mesh, dtQueryFilter const& filter, std::size_t landPolygons);
 
     // Where a piece that one-way links touch stands in _reach: its row (none: no such link leads out of it) and its
     // column (none: none leads into it).
@@ -405,6 +409,9 @@ private:
     // and fills _crossings and _reach.
     void Direct();
 
+    // Then the pieces of the main floor.
+    void FindMain(std::size_t landPolygons);
+
     dtNavMesh const* _mesh = nullptr;
     unsigned short _include = 0;
     unsigned short _exclude = 0;
@@ -418,11 +425,19 @@ private:
     std::vector<Crossing> _crossings;
     std::vector<std::uint64_t> _reach;  // a row of _words words: a bit per column, set where the row's piece leads
     std::size_t _words = 0;
+    std::vector<std::uint32_t> _main;  // the main floor's pieces
     std::size_t _floor = 0;
 };
 
-// Floods the floor once through its links. Every link is held against those of the polygon it leads to.
-Pieces BuildPieces(dtNavMesh const& mesh, dtQueryFilter const& filter);
+// A map's main floor: its piece with the most polygons, and every other of at least so many, a land of its own (an
+// isle no way leads to). Counted by polygons, not by area: the bare ground round and under an arena or a battleground,
+// where nobody gets to, is many times wider than the field but has fewer polygons. On the maps of 2026-12 the lands
+// have 37,000 polygons or more, the other wide pieces up to 36,000 are sea beds no unit lands on.
+inline constexpr std::size_t MAIN_FLOOR_POLYGONS = 30000;
+
+// Floods the floor once through its links. Every link is held against those of the polygon it leads to. landPolygons:
+// for a selftest's small meshes.
+Pieces BuildPieces(dtNavMesh const& mesh, dtQueryFilter const& filter, std::size_t landPolygons = MAIN_FLOOR_POLYGONS);
 
 // The pieces of every floor of one mesh, each built when it is first asked for (pathing PA115d1). It rests on one
 // property of the mesh: a polygon carries at most one flag bit, and that bit is one of `mask`, the polygon's kind.

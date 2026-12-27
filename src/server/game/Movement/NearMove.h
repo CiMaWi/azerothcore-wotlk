@@ -50,7 +50,8 @@ constexpr float PLACE_ACROSS = 1.0f;
 // Costs are yards walked, and what an entry into water costs the unit's path search.
 struct Walk
 {
-    // False also for a unit that stands on no polygon of its floor (more than a step above it).
+    // False also for a unit more than a step above its floor. One beside its floor (against a wall) walks, though it
+    // stands on no polygon.
     bool found = false;
     float yards = 0.0f;
     float cost = 0.0f;

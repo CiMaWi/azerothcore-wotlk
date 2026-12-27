@@ -6131,15 +6131,65 @@ void CheckOneWayCases()
         if (why.empty())
             why = JudgePair(table, mesh->polys[ledges.front()], mesh->polys[ledges.back()], false, false);
         // per polygon one number, per one-way link its two polygons in either order, per piece a row and a
-        // column, and two rows
+        // column, two rows and the main floor's number
         std::size_t const links = LEDGES + 1;
         std::size_t const most = 3 * sizeof(std::uint32_t) + table.PolygonCount() * sizeof(std::uint32_t) +
                                  2 * links * sizeof(Pieces::OneWayLink) + (LEDGES + 2) * 2 * sizeof(std::uint32_t) +
-                                 2 * sizeof(std::uint64_t);
+                                 2 * sizeof(std::uint64_t) + sizeof(std::uint32_t);
         Check(why.empty() && table.OneWayLinks().size() == links && table.Bytes() <= most,
               "one way/a hundred ledges over one ground: " + why + ", " + std::to_string(table.OneWayLinks().size()) +
                   " links, " + std::to_string(table.Bytes()) + " bytes (at most " + std::to_string(most) + ")");
     }
+}
+
+// The main floor: the piece of the most polygons, however wide another is, and every piece as big as a land; a ledge
+// that only leads down onto it reaches it.
+void CheckMainFloor()
+{
+    MeshPlan plan("a main floor", 64, 0.0f, 0.0f, 0.0f);
+    auto const row = [&](int z, int polygons)
+    {
+        int first = 0;
+        for (int i = 0; i < polygons; ++i)
+        {
+            int const added = plan.Rect(4 * i, z, 4 * i + 4, z + 4);
+            first = i ? first : added;
+        }
+        return first;
+    };
+    int const main = row(0, 5);
+    int const isle = row(10, 3);
+    int const wide = plan.Rect(0, 30, 60, 60);
+    int const ledge = plan.Rect(40, 0, 44, 4);
+    int const isleLedge = plan.Rect(40, 10, 44, 14);
+    int const pit = plan.Rect(50, 0, 54, 4);
+    plan.Con({41, 2, 0}, {17, 2, 0}, false);
+    plan.Con({41, 12, 0}, {9, 12, 0}, false);
+    plan.Con({18, 1, 0}, {51, 1, 0}, false);
+    std::unique_ptr<BuiltMesh> const mesh = plan.Build();
+    dtQueryFilter filter;
+    filter.setIncludeFlags(0xffff);
+    filter.setExcludeFlags(0);
+    struct Case
+    {
+        char const* name;
+        std::size_t land;
+        std::vector<int> reach;
+        std::vector<int> others;
+    };
+    for (Case const& c : {Case{"the biggest alone", MAIN_FLOOR_POLYGONS, {main, ledge}, {isle, wide, isleLedge, pit}},
+                          Case{"with an isle of its own", 3, {main, ledge, isle, isleLedge}, {wide, pit}}})
+    {
+        Pieces const table = BuildPieces(*mesh->nav, filter, c.land);
+        for (int polygon : c.reach)
+            Check(table.ReachesMain(mesh->polys[polygon]),
+                  std::string("main floor/") + c.name + ": " + std::to_string(polygon) + " does not reach it");
+        for (int polygon : c.others)
+            Check(!table.ReachesMain(mesh->polys[polygon]),
+                  std::string("main floor/") + c.name + ": " + std::to_string(polygon) + " reaches it");
+        Check(!table.ReachesMain(0), std::string("main floor/") + c.name + ": no polygon reaches it");
+    }
+    Check(!Pieces().ReachesMain(mesh->polys[main]), "main floor/pieces that hold nothing");
 }
 
 // Two floors that only a jump link joins: a way for a bot and its pets, along the link's direction, and none for any
@@ -6523,6 +6573,7 @@ void CheckBackwardsCases()
 void CheckOneWay(Options const& options)
 {
     CheckOneWayCases();
+    CheckMainFloor();
     CheckJumpLinkFloors();
     CheckBackwardsCases();
     if (options.replay >= 0)

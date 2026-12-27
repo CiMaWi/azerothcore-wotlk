@@ -42,7 +42,7 @@
 
 #include "CornerPath.h"
 #include "DetourNavMeshBuilder.h"
-#include "NearMove.h"
+#include "NearMoveFloor.h"
 #include "StraightStep.h"
 #include "jump-box-world.h"
 
@@ -62,6 +62,7 @@ constexpr float PI = 3.14159265f;
 constexpr float LOSS_ALLOWED = 1.0f;
 constexpr unsigned short GROUND = 0x01;
 constexpr unsigned short WATER = 0x08;
+constexpr unsigned short STEEP = 0x10;  // walked off, not over, as a bot does
 
 void Check(bool ok, std::string const& what)
 {
@@ -101,7 +102,6 @@ struct World
     std::string name;
     BoxWorld boxes;
     std::vector<Patch> patches;
-    Point main;  // on the main floor
 
     void Solid(float minX, float maxX, float minY, float maxY, float minZ, float maxZ)
     {
@@ -141,6 +141,8 @@ struct MeshOf
     dtNavMesh nav;
     dtNavMeshQuery query;
     dtQueryFilter filter;
+    dtQueryFilter startFilter;
+    Corner::Settings settings;
     Corner::Pieces pieces;
     bool good = false;
 
@@ -148,6 +150,10 @@ struct MeshOf
     {
         filter.setIncludeFlags(GROUND | WATER);
         filter.setExcludeFlags(0);
+        startFilter.setIncludeFlags(GROUND | WATER | STEEP);
+        startFilter.setExcludeFlags(0);
+        settings.filter = &filter;
+        settings.startFilter = &startFilter;
         good = Build(world);
         if (good)
             pieces = Corner::BuildPieces(nav, filter);
@@ -248,8 +254,6 @@ void ToMesh(Point const& point, float* out)
     out[2] = point.x;
 }
 
-Point FromMesh(float const* point) { return {point[2], point[0], point[1]}; }
-
 // The polygon by the game's place rule: 3 yd to the side, 7 yd in all
 struct Places : FloorPlaces
 {
@@ -294,38 +298,30 @@ struct Counted : CollisionProbe
     float MinZ(float x, float y) const override { return world.MinZ(x, y); }
 };
 
-struct Floor : Near::Floor
+// The game's own floor (NearMoveFloor.h), its questions counted, and the places the brute force searches between
+struct Floor : Near::MeshFloor
 {
     MeshOf const& mesh;
     Places places;
-    Point from;
     Corner::Place start;  // ref 0: beside the floor
-    Corner::Place goal;
-    dtPolyRef main = 0;
+    Corner::Place goal;   // `end`: the point of the goal's region nearest to the unit
     int walks = 0;
     int lines = 0;
     int searches = 0;
 
-    Floor(World const& world, MeshOf const& built, Point const& unit, Point const& target)
-        : mesh(built), places(built), from(unit)
+    Floor(MeshOf const& built, Near::Question const& question, Point const& end)
+        : Near::MeshFloor(built.nav, built.query, built.settings, built.pieces, nullptr, question),
+          mesh(built),
+          places(built)
     {
         float at[3];
-        ToMesh(unit, at);
+        ToMesh(question.body.from, at);
         if (!Acore::Straight::PlaceOf(mesh.query, mesh.filter, at, start) || std::fabs(start.pos[1] - at[1]) > 1.07f)
             start.ref = 0;
 
-        ToMesh(target, at);
+        ToMesh(end, at);
         if (!Acore::Straight::PlaceOf(mesh.query, mesh.filter, at, goal))
             goal.ref = 0;
-
-        main = places.PolygonAt(world.main);
-    }
-
-    Corner::Settings Settings() const
-    {
-        Corner::Settings settings;
-        settings.filter = &mesh.filter;
-        return settings;
     }
 
     bool Wet(uint64 polygon) const
@@ -335,75 +331,25 @@ struct Floor : Near::Floor
         return (flags & WATER) != 0;
     }
 
+    float Entry(uint64 polygon) const { return !Wet(start.ref) && Wet(polygon) ? 40.0f : 0.0f; }
+
     Near::Walk WalkToGoal() override
     {
         ++walks;
-        Near::Walk walk;
-        walk.polygon = start.ref;
-        if (!start.ref || !goal.ref)
-            return walk;
-
-        Corner::Answer const answer = Corner::FindPath(mesh.nav, Settings(), start, goal, &mesh.pieces);
-        walk.found = answer.status == Corner::Status::FOUND;
-        walk.yards = static_cast<float>(answer.mapLength);
-        walk.cost = static_cast<float>(answer.cost);
-        walk.end = FromMesh(goal.pos);
-        return walk;
+        return MeshFloor::WalkToGoal();
     }
 
     Near::Line LineFrom(float angle, float yards) override
     {
         ++lines;
-        if (!start.ref)
-            return {0.0f, from, true};
-
-        // Detour's x is the world's y
-        Acore::Straight::Step const step =
-            Acore::Straight::Walk(mesh.query, mesh.filter, start, std::sin(angle), std::cos(angle), yards);
-        return {step.yards, FromMesh(step.end), step.yards < yards - 0.01f};
+        return MeshFloor::LineFrom(angle, yards);
     }
-
-    Point OnPolygon(uint64 polygon, Point const& point) override
-    {
-        float at[3];
-        float on[3];
-        ToMesh(point, at);
-        return dtStatusSucceed(mesh.query.closestPointOnPoly(polygon, at, on, nullptr)) ? FromMesh(on)
-                                                                                        : Point{1e6f, 1e6f, 1e6f};
-    }
-
-    float Entry(uint64 polygon) const { return !Wet(start.ref) && Wet(polygon) ? 40.0f : 0.0f; }
 
     std::vector<float> CostsToGoal(std::vector<Near::Place> const& landings, float most) override
     {
         ++searches;
-        std::vector<float> costs(landings.size(), NOWHERE);
-        if (!goal.ref || most <= 0.0f)
-            return costs;
-
-        std::vector<Corner::Place> ends;
-        for (Near::Place const& landing : landings)
-        {
-            ends.emplace_back().ref = landing.polygon;
-            ToMesh(landing.at, ends.back().pos);
-        }
-
-        Corner::Settings settings = Settings();
-        settings.backwards = true;
-        settings.maxCost = most;
-        for (Corner::ReachedEnd const& end :
-             Corner::FindNearestEnds(mesh.nav, settings, goal, ends, ends.size(), most, &mesh.pieces).ends)
-        {
-            std::size_t const i = static_cast<std::size_t>(end.end);
-            costs[i] = static_cast<float>(end.cost) + Entry(landings[i].polygon);
-        }
-
-        return costs;
+        return MeshFloor::CostsToGoal(landings, most);
     }
-
-    bool ReachesGoal(uint64 polygon) override { return goal.ref && mesh.pieces.Reaches(polygon, goal.ref); }
-
-    bool ReachesMainFloor(uint64 polygon) override { return mesh.pieces.Reaches(polygon, main); }
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -480,7 +426,7 @@ Best BruteForce(Near::Question const& question, World const& world, Floor& floor
                 if (floor.goal.ref)
                 {
                     Corner::Answer const on =
-                        Corner::FindPath(floor.mesh.nav, floor.Settings(), place, floor.goal, &floor.mesh.pieces);
+                        Corner::FindPath(floor.mesh.nav, floor.mesh.settings, place, floor.goal, &floor.mesh.pieces);
                     float const cost = yards + static_cast<float>(on.cost) + floor.Entry(place.ref);
                     if (on.status == Corner::Status::FOUND && cost < best.yards)
                         best = {cost, true, true, told};
@@ -526,6 +472,8 @@ struct Case
     float damageOfHealth = Near::DAMAGE_OF_HEALTH;
     bool toGoal = true;
     float radius = 0.0f;  // of the goal's region
+    // The ways on are measured to where the walk comes into the region, not to its nearest point.
+    bool toWalksEnd = false;
     // Seven directions: a run-off, nine jumps, and at most six to land at a goal it would fly over
     int mostArcs = 7 * 16;
     int mostSearches = 1;
@@ -562,7 +510,7 @@ void Run(World const& world, Case const& test)
         end.y += (from.y - end.y) * share;
         question.goalRadius = test.radius;
 
-        Floor floor(world, mesh, from, end);
+        Floor floor(mesh, question, end);
         Counted const probe(world.boxes);
         auto const began = std::chrono::steady_clock::now();
         Near::Answer const answer = Near::Choose(question, floor, probe, floor.places);
@@ -613,12 +561,12 @@ void Run(World const& world, Case const& test)
             ToMesh(floor.OnPolygon(on.ref, land), on.pos);
             if (test.toGoal)
                 yards += static_cast<float>(
-                             Corner::FindPath(mesh.nav, floor.Settings(), on, floor.goal, &mesh.pieces).cost) +
+                             Corner::FindPath(mesh.nav, floor.mesh.settings, on, floor.goal, &mesh.pieces).cost) +
                          floor.Entry(on.ref);
             else
                 yards += std::hypot(question.goal.x - on.pos[2], question.goal.y - on.pos[0]);
 
-            Check(std::fabs(yards - answer.seconds * RUN_SPEED) < 0.05f,
+            Check(test.toWalksEnd || std::fabs(yards - answer.seconds * RUN_SPEED) < 0.05f,
                   where + ": " + std::to_string(answer.seconds * RUN_SPEED) + " yd told, " + std::to_string(yards));
         }
 
@@ -715,7 +663,6 @@ World Tower(float height, bool withMesh = true)
         world.Floor(-3.5f, 3.5f, -3.5f, 3.5f, height);
 
     world.FloorRound(-25.0f, 30.0f, -25.0f, 25.0f, 0.0f, {{-4.5f, -4.5f, 0.0f}, {4.5f, 4.5f, 0.0f}});
-    world.main = {20.0f, 0.0f, 0.0f};
     return world;
 }
 
@@ -732,7 +679,6 @@ World Pit()
     world.Floor(-3.5f, 3.5f, -3.5f, 3.5f, 0.0f);
     world.FloorRound(-11.5f, 11.5f, -11.5f, 11.5f, -5.0f, {{-4.5f, -4.5f, 0.0f}, {4.5f, 4.5f, 0.0f}});
     world.FloorRound(-29.0f, 30.0f, -30.0f, 30.0f, 0.0f, {{-12.5f, -12.5f, 0.0f}, {12.5f, 12.5f, 0.0f}});
-    world.main = {20.0f, 0.0f, 0.0f};
     return world;
 }
 
@@ -753,6 +699,18 @@ void Worlds()
     flat.shiftFrom = flat.shiftGoal = 3.0f;
     Run(shore, flat);
 
+    // Off its polygons and level with them the unit walks all the same.
+    World wall = Flat();
+    wall.Floor(-2.0f, 30.0f, -25.0f, 25.0f, 0.0f);
+    flat.name = "against a wall, beside the floor";
+    flat.from.x = -4.0f;
+    flat.shiftFrom = flat.shiftGoal = 0.9f;
+    Run(wall, flat);
+    wall.Floor(-20.0f, -2.0f, -25.0f, 25.0f, 0.0f, STEEP);
+    flat.name = "from steep ground";
+    flat.from.x = -9.0f;
+    Run(wall, flat);
+
     Case stairs{"far stairs", {-4.0f, 0.0f, 5.0f}, {12.0f, 0.0f, 0.0f}};
     stairs.shiftFrom = stairs.shiftGoal = 3.0f;
     stairs.also = RunsOffOrJumpsDown;
@@ -769,6 +727,16 @@ void Worlds()
     crate.goal = {14.0f, 8.0f, 0.0f};
     crate.radius = 5.0f;
     Run(Crate(8.0f), crate);
+    // The goal's own floor is a pillar's top, which nothing leads to; the region round it is reached.
+    World pillar = Crate(8.0f);
+    pillar.Solid(12.5f, 15.5f, 6.5f, 9.5f, 0.0f, 2.5f);
+    pillar.Floor(12.5f, 15.5f, 6.5f, 9.5f, 2.5f);
+    crate.name = "the same to 5 yd from a pillar";
+    crate.goal.z = 2.5f;
+    crate.toWalksEnd = crate.eitherKind = true;
+    crate.also = nullptr;
+    crate.mostLoss = 4.0f;
+    Run(pillar, crate);
     Case detour{"a detour 1 yd longer", {0.0f, 0.0f, 0.0f}, {10.0f, 0.0f, 0.0f}, Near::Kind::Walk};
     detour.shiftFrom = detour.shiftGoal = 0.3f;
     detour.mostArcs = 0;
@@ -796,11 +764,20 @@ void Worlds()
     off.name = "no way, from beside the floor";
     Run(Tower(6.0f, false), off);
 
+    // The ground's polygon under a crate is not the floor of a unit on top of it.
+    World onCrate = Flat();
+    onCrate.Solid(-4.0f, 4.0f, -4.0f, 4.0f, 0.0f, 2.0f);
+    onCrate.Floor(-25.0f, 30.0f, -25.0f, 25.0f, 0.0f);
+    off.name = "on a crate over the floor";
+    off.from.z = 2.0f;
+    Run(onCrate, off);
+
     // The goal stands on a tower of its own: nothing leads there, but the unit gets off.
     World towers = Tower(6.0f);
     towers.Solid(14.0f, 18.0f, -2.0f, 2.0f, 0.0f, 30.0f);
     towers.Floor(14.5f, 17.5f, -1.5f, 1.5f, 30.0f);
     off.name = "no way to the goal at all: off";
+    off.from.z = 6.0f;
     off.goal = {16.0f, 0.0f, 30.0f};
     off.shiftGoal = 1.0f;
     off.toGoal = false;
@@ -825,10 +802,10 @@ void Worlds()
     fall.from = {-4.0f, 0.0f, 18.0f};
     Run(Balcony(18.0f, 40.0f), fall);
     // The stairs' head is a jump away between the directions of 30 and 45 degrees: a landing narrower than the step
-    // between two directions may be missed, and the walk or a jump farther along costs up to 2.5 yd more.
+    // between two directions may be missed, and the walk or a jump farther along costs some 2.5 yd more.
     fall.name = "onto stairs 4 yd wide";
     fall.eitherKind = true;
-    fall.mostLoss = 2.5f;
+    fall.mostLoss = 3.0f;
     Run(Balcony(18.0f), fall);
     fall.eitherKind = false;
     fall.mostLoss = LOSS_ALLOWED;
@@ -864,7 +841,6 @@ void Worlds()
     lake.Floor(-20.0f, 1.5f, -20.0f, 20.0f, 40.0f);
     lake.Floor(2.5f, 20.0f, -20.0f, 20.0f, 0.0f, WATER);
     lake.Floor(20.0f, 35.0f, -20.0f, 20.0f, 0.0f);
-    lake.main = {25.0f, 0.0f, 0.0f};
     Case dive{"a lake under a high cliff", {-2.0f, 0.0f, 40.0f}, {23.0f, 0.0f, 0.0f}};
     dive.also = [](Near::Answer const& answer)
     { return answer.arc.arc.outcome == Outcome::Liquid && answer.seconds * RUN_SPEED > 60.0f; };

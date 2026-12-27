@@ -30,6 +30,7 @@
 #include <G3D/Vector3.h>
 #include <chrono>
 #include <functional>
+#include <optional>
 #include <vector>
 
 class Map;
@@ -350,6 +351,10 @@ class PathGenerator
         // INVALID_POLYREF. Of the mesh alone: a moving floor's polygon lies where the floor rests. On the query's thread.
         [[nodiscard]] static dtPolyRef FloorPolygon(dtNavMeshQuery const& query, dtQueryFilter const& filter,
                                                     G3D::Vector3 const& at);
+        // Of these kinds of floor those a search from the point walks: less the map's moving floors that are away from
+        // their rest. Nothing for a point on a top that moved: its polygons lie where it rests. On the map's thread.
+        [[nodiscard]] static std::optional<uint16> KindsAround(Map const& map, dtNavMeshQuery const& query,
+                                                               uint16 kinds, G3D::Vector3 const& at);
         // A bot, or a walking creature that a bot owns or charms: the units that jump links and arcs are for
         [[nodiscard]] static bool IsBotOrItsCreature(Unit const* unit);
         // The kinds of floor the unit walks

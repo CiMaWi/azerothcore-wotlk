@@ -3940,6 +3940,13 @@ bool Pieces::Same(dtPolyRef from, dtPolyRef to) const
     return Hold(from, to, first, second) && first == second;
 }
 
+bool Pieces::ReachesMain(dtPolyRef from) const
+{
+    std::size_t const slot = Slot(from);
+    return slot != NO_SLOT && _piece[slot] != NO_PIECE &&
+           std::ranges::any_of(_main, [&](std::uint32_t main) { return Leads(_piece[slot], main); });
+}
+
 std::span<Pieces::OneWayLink const> Pieces::Arriving(dtPolyRef to) const
 {
     auto const found = std::ranges::equal_range(_arriving, to, {}, &OneWayLink::to);
@@ -3951,7 +3958,7 @@ bool Pieces::BuiltFor(dtQueryFilter const& filter) const
     return _mesh && filter.getIncludeFlags() == _include && filter.getExcludeFlags() == _exclude;
 }
 
-Pieces BuildPieces(dtNavMesh const& mesh, dtQueryFilter const& filter)
+Pieces BuildPieces(dtNavMesh const& mesh, dtQueryFilter const& filter, std::size_t landPolygons)
 {
     Pieces pieces;
     pieces._mesh = &mesh;
@@ -4017,6 +4024,7 @@ Pieces BuildPieces(dtNavMesh const& mesh, dtQueryFilter const& filter)
         if (head[at] != NO_PIECE)
             head[at] = headOf(at);
     pieces.Direct();
+    pieces.FindMain(landPolygons);
     return pieces;
 }
 
@@ -4113,9 +4121,29 @@ void Pieces::Direct()
             piece = _piece[piece];
 }
 
+void Pieces::FindMain(std::size_t landPolygons)
+{
+    // per piece its polygons: by the piece's number, those that one-way links touch behind the others
+    std::vector<std::uint32_t> polygons(_piece.size() + _crossings.size(), 0);
+    for (std::uint32_t const piece : _piece)
+        if (piece != NO_PIECE)
+            ++polygons[piece & ONE_WAY ? _piece.size() + (piece & ~ONE_WAY) : piece];
+
+    if (!_floor)
+        return;
+
+    std::size_t const biggest = static_cast<std::size_t>(std::ranges::max_element(polygons) - polygons.begin());
+    for (std::size_t i = 0; i < polygons.size(); ++i)
+        if (i == biggest || polygons[i] >= landPolygons)
+            _main.push_back(static_cast<std::uint32_t>(i < _piece.size() ? i : (i - _piece.size()) | ONE_WAY));
+
+    _main.shrink_to_fit();
+}
+
 std::size_t Pieces::Bytes() const
 {
-    return _salt.capacity() * sizeof(unsigned int) + (_first.capacity() + _piece.capacity()) * sizeof(std::uint32_t) +
+    return _salt.capacity() * sizeof(unsigned int) +
+           (_first.capacity() + _piece.capacity() + _main.capacity()) * sizeof(std::uint32_t) +
            (_oneWay.capacity() + _arriving.capacity()) * sizeof(OneWayLink) + _crossings.capacity() * sizeof(Crossing) +
            _reach.capacity() * sizeof(std::uint64_t);
 }
