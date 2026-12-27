@@ -979,6 +979,8 @@ void FollowMovementGenerator<T>::DoInitialize(T* owner)
     SetFollower(owner);
     i_path = nullptr;
     _lastTargetPosition.reset();
+    // else a place predicted before an arc could end the search from the landing
+    _lastPredictedPosition.reset();
     _crossing.Reset();
     owner->AddUnitState(UNIT_STATE_FOLLOW);
 }

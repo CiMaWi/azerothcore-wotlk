@@ -1137,6 +1137,13 @@ static Acore::CornerPath::Region CornerRegionOf(PathRegion const& region, float 
     return out;
 }
 
+// Whether a connection's far end is this point: between it and the point before there is no floor to end a way on
+static bool EndsConnection(Acore::PathStretches::Stretches const& stretches, uint32 point)
+{
+    return std::any_of(stretches.begin(), stretches.end(), [point](Acore::PathStretches::Stretch const& stretch)
+                       { return stretch.kind == Acore::PathStretches::StretchKind::Connection && stretch.to == point; });
+}
+
 // The place of a point in liquid that has none within the bound (BuildCornerPath): the liquid polygon of the floor
 // that the same boxes find under it, however deep the water
 static bool LiquidPlaceOf(dtNavMesh const* mesh, dtNavMeshQuery const* query, float const* point,
@@ -1644,8 +1651,15 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
     if (!cut && _forceDestination && !InRange(GetEndPosition(), GetActualEndPosition(), 1.0f, 1.0f))
     {
         SetActualEndPosition(GetEndPosition());
-        _pathPoints.back() = GetEndPosition();
-        Acore::PathStretches::CutEnd(_stretches, uint32(_pathPoints.size() - 1));
+        // the far end of a connection stays: from its start no line leads to the place
+        if (EndsConnection(_stretches, uint32(_pathPoints.size() - 1)))
+            _pathPoints.push_back(GetEndPosition());
+        else
+        {
+            _pathPoints.back() = GetEndPosition();
+            Acore::PathStretches::CutEnd(_stretches, uint32(_pathPoints.size() - 1));
+        }
+
         _type = PathType(PATHFIND_NORMAL | PATHFIND_NOT_USING_PATH);
     }
 }
@@ -2257,6 +2271,14 @@ void PathGenerator::ShortenPathUntilDist(G3D::Vector3 const& target, float dist)
             _stretches.clear();
             return;
         }
+    }
+
+    // over a connection there is no floor between the two: the way ends at its far end, a little nearer than asked
+    if (EndsConnection(_stretches, uint32(i)))
+    {
+        _pathPoints.resize(i + 1);
+        Acore::PathStretches::CutEnd(_stretches, uint32(i + 1));
+        return;
     }
 
     // ok, _pathPoints[i] is too close, _pathPoints[i-1] is not, so our target point is somewhere between the two...
