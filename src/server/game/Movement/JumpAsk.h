@@ -51,6 +51,9 @@ struct Question
     float walk = 2.0f;  // ends of a connection lie closer than this to the edge
     // A fall the unit did not choose: a wall or a ceiling blocks nothing, it slides down it.
     bool forced = false;
+    // Only whether it lands is wanted: a flight that a wall or a ceiling blocks is not followed to its floor, and the
+    // answer's landing is not told then.
+    bool stopAtContact = false;
 
     // The most a landing may cost, as a share of the maximum health; infinite: any.
     float damageLimit = std::numeric_limits<float>::infinity();

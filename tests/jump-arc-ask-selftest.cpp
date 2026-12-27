@@ -210,8 +210,11 @@ void Rails()
 
             BoxWorld world = Flat();
             world.Add(at, at + 0.1f, 0.0f, top);
-            Question const question = Jump(0.0f);
+            Question question = Jump(0.0f);
             Answer const answer = Ask(question, world, EVERYWHERE);
+            question.stopAtContact = true;
+            Answer const cut = Ask(question, world, EVERYWHERE);
+            Check(cut.block == answer.block && cut.polygon == answer.polygon, "the same, ended at the contact", cut);
             // One higher than the body can meet the head first.
             bool const blocked =
                 answer.block == Block::Wall || (answer.block == Block::Ceiling && top > question.collisionHeight);

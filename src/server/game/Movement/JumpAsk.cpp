@@ -119,6 +119,7 @@ Launch LaunchOf(Question const& question)
     launch.minZ = DeepestLanding(question);
     launch.stepHeight = question.stepHeight;
     launch.waterWalking = question.waterWalking;
+    launch.stopAtContact = question.stopAtContact && !question.forced;
     return launch;
 }
 

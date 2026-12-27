@@ -348,6 +348,9 @@ Trajectory Sweep(Launch const& launch, CollisionProbe const& probe)
                 return finish(chordEnd, chordTime, Outcome::Void);
         }
 
+        if (launch.stopAtContact && trajectory.contact != Contact::None)
+            return trajectory;
+
         position = chordEnd;
         segmentTime += chordTime;
         vz = capped ? -terminal : vz - GRAVITY * chordTime;

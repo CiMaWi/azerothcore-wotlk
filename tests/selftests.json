@@ -218,6 +218,34 @@
         "src/common/Navigation/JumpArc.cpp"
       ],
       "success": "jump-flight: \\d+ passed, 0 failed"
+    },
+    {
+      "file": "near-move-selftest.cpp",
+      "includes": [
+        "src/common",
+        "src/common/Navigation",
+        "src/server/game/Movement",
+        "src/server/game/Movement/MovementGenerators",
+        "deps/recastnavigation/Detour/Include"
+      ],
+      "sources": [
+        "src/common/Navigation/JumpArc.cpp",
+        "src/common/Navigation/CornerPath.cpp",
+        "src/common/Navigation/FloorGrid.cpp",
+        "src/server/game/Movement/JumpAsk.cpp",
+        "src/server/game/Movement/NearMove.cpp",
+        "deps/recastnavigation/Detour/Source/DetourAlloc.cpp",
+        "deps/recastnavigation/Detour/Source/DetourAssert.cpp",
+        "deps/recastnavigation/Detour/Source/DetourCommon.cpp",
+        "deps/recastnavigation/Detour/Source/DetourNavMesh.cpp",
+        "deps/recastnavigation/Detour/Source/DetourNavMeshBuilder.cpp",
+        "deps/recastnavigation/Detour/Source/DetourNavMeshQuery.cpp",
+        "deps/recastnavigation/Detour/Source/DetourNode.cpp"
+      ],
+      "flags": [
+        "/O2"
+      ],
+      "success": "near-move: \\d+ passed, 0 failed"
     }
   ]
 }

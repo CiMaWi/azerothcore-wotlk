@@ -86,7 +86,8 @@ struct Launch
     float landingOffset = 0.0f;  // hover height
     float minZ = NO_HEIGHT;      // refuse a trajectory that drops below this
     float stepHeight = DEFAULT_COLLISION_RADIUS * STEP_HEIGHT_PER_RADIUS;
-    bool waterWalking = false;  // liquid surfaces are floors, and landing on one deals fall damage
+    bool waterWalking = false;   // liquid surfaces are floors, and landing on one deals fall damage
+    bool stopAtContact = false;  // a wall or a ceiling ends the sweep, as StepCap with its contact
 };
 
 class CollisionProbe
