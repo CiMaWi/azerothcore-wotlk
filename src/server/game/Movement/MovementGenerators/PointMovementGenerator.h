@@ -19,8 +19,9 @@
 #define ACORE_POINTMOVEMENTGENERATOR_H
 
 #include "Creature.h"
-#include "MovementGenerator.h"
+#include "JumpArc.h"
 #include "MoveSplineInit.h"
+#include "MovementGenerator.h"
 #include "PathStretches.h"
 #include <optional>
 
@@ -107,15 +108,36 @@ private:
     // and stands at its start, else drops it, and the unit searches from where it stands
     bool _handedWay;
     [[nodiscard]] bool AtWayStart(T const* unit) const;
+
+    // How a way of the corner search gets over the connection it starts with, for a unit that flies arcs
+    // (Acore::JumpArc::CrossesByArc). A piece ends at the take-off; the generator stays under the arc and keeps the
+    // rest of the way, which it owes until it is None again.
+    enum class Crossing : uint8
+    {
+        None,
+        AtTakeoff,  // stands there and flies as soon as an arc leads over it
+        InAir,      // under its arc; updated again once that is over
+        InLine      // no arc: the next order leads over it in a line
+    };
+    Crossing _crossing = Crossing::None;
+    // The unit is on the connection the way starts with, and walks it: no take-off is left there
+    bool _onConnection{};
+    bool _endsShort{};  // gave up at a take-off: no arrival is told
+    uint32 _waited{};   // ms at the take-off
+    Acore::JumpArc::Point _landing;
+    bool CrossConnection(T* unit, uint32 diff);
+
     void TakeWay(PathGenerator const& path);
     void DropWay()
     {
         m_precomputedPath.clear();
         _stretches.clear();
+        _crossing = Crossing::None;
+        _onConnection = false;
     }
     void RebaseWay(T const* unit, std::size_t passed);
     [[nodiscard]] std::size_t NearestPoint(T const* unit) const;
-    void OrderPrecomputedPath(Movement::MoveSplineInit& init);
+    void OrderPrecomputedPath(T* unit, Movement::MoveSplineInit& init);
     void OrderToPoint(T* unit, Movement::MoveSplineInit& init);
 };
 

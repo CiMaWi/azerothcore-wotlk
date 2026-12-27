@@ -17,9 +17,12 @@
 
 #include "JumpProbe.h"
 #include "Map.h"
+#include "MotionMaster.h"
 #include "PathGenerator.h"
 #include "Unit.h"
 #include "World.h"
+#include <algorithm>
+#include <cmath>
 #include <limits>
 
 namespace Acore::JumpArc
@@ -32,6 +35,29 @@ constexpr float WALL_BACKOFF = 0.3f;  // a hit is told this far before the surfa
 float Normalized(float height)
 {
     return height > INVALID_HEIGHT ? height : NO_HEIGHT;
+}
+
+// Whether a connection's end is a place to swim in: the liquid over the bed below it. The end may lie a little under
+// the true floor.
+bool IsWater(MapProbe const& probe, Point const& at)
+{
+    float const from = at.z + FLOOR_SEARCH_MARGIN;
+    float const bed = probe.FloorZ(at.x, at.y, from, std::max(0.0f, from - probe.MinZ(at.x, at.y)));
+    return bed > NO_HEIGHT && probe.LiquidZ(at.x, at.y, bed) > NO_HEIGHT;
+}
+
+// Of a small step no water is asked
+Connection ConnectionOf(Unit const& unit, Point const& from, Point const& to)
+{
+    Connection connection{from, to};
+    if (HowToCross(std::hypot(to.x - from.x, to.y - from.y), to.z - from.z, unit.GetSpeed(MOVE_RUN)).how ==
+        Crossing::Walk)
+        return connection;
+
+    MapProbe const probe(*unit.GetMap(), unit.GetPhaseMask(), unit.GetCollisionHeight());
+    connection.fromWater = IsWater(probe, from);
+    connection.intoWater = IsWater(probe, to);
+    return connection;
 }
 }  // namespace
 
@@ -142,5 +168,32 @@ Trajectory FallFrom(Unit const& unit, Point const& from, Point const& velocity)
     Launch launch = LaunchOf(QuestionOf(unit, from, 0.0f, 0.0f, Takeoff::Jump, anyDamage));
     launch.velocity = velocity;
     return Sweep(launch, MapProbe(*unit.GetMap(), unit.GetPhaseMask(), launch.collisionHeight));
+}
+
+bool CrossesByArc(Unit const& unit)
+{
+    return PathGenerator::IsBotOrItsCreature(&unit) && !unit.IsFlying() && !unit.GetTransport() && !unit.GetVehicle() &&
+           !unit.GetMotionMaster()->GetMotionSlot(MOTION_SLOT_CONTROLLED);
+}
+
+bool IsWalkedOver(Unit const& unit, Point const& from, Point const& to)
+{
+    Connection const connection = ConnectionOf(unit, from, to);
+    return HowToCross(std::hypot(to.x - from.x, to.y - from.y), to.z - from.z, unit.GetSpeed(MOVE_RUN),
+                      connection.fromWater, connection.intoWater).how == Crossing::Walk;
+}
+
+CrossingChoice Cross(Unit const& unit, Point const& to, bool jumpLink)
+{
+    Point const from{unit.GetPositionX(), unit.GetPositionY(), unit.GetPositionZ()};
+    Connection connection = ConnectionOf(unit, from, to);
+    connection.jumpLink = jumpLink;
+    // The search weighed no fall damage, so only a landing that kills is none
+    float const spareHealth = unit.GetHealth() > 1 ? static_cast<float>(unit.GetHealth() - 1) : 0.0f;
+    float const damageLimit = spareHealth / static_cast<float>(unit.GetMaxHealth());
+    float const angle = unit.GetAngle(to.x, to.y);
+    float const fullSpeed = unit.IsPlayer() ? playerBaseMoveSpeed[MOVE_RUN] : baseMoveSpeed[MOVE_RUN];
+    return ChooseCrossing(connection, unit.GetSpeed(MOVE_RUN), fullSpeed, [&](Takeoff how, float speed)
+                          { return Ask(unit, QuestionOf(unit, from, angle, speed, how, damageLimit)); });
 }
 }  // namespace Acore::JumpArc

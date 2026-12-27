@@ -113,7 +113,14 @@
     {
       "file": "move-pieces-selftest.cpp",
       "includes": [
+        "src/common",
+        "src/common/Navigation",
+        "src/server/game/Movement",
         "src/server/game/Movement/Spline"
+      ],
+      "sources": [
+        "src/common/Navigation/JumpArc.cpp",
+        "src/server/game/Movement/JumpAsk.cpp"
       ],
       "flags": [
         "/O2"

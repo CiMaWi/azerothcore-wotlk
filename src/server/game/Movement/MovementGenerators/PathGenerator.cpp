@@ -1189,7 +1189,11 @@ static void AppendCornerPoints(dtNavMesh const& mesh, Acore::CornerPath::Answer 
         points.emplace_back(to.pos[2], to.pos[0], to.pos[1] + lift);
         uint32 const last = uint32(points.size() - 1);
         if (hop)
-            stretches.push_back({last - 1, last, StretchKind::Connection});
+        {
+            unsigned short flags = 0;
+            mesh.getPolyFlags(to.vertexPoly, &flags);
+            stretches.push_back({last - 1, last, StretchKind::Connection, (flags & NAV_JUMP) != 0});
+        }
         else if (to.kind == CP::PointKind::SHORE)
             stretches.assign(1, {0, last, StretchKind::Lake});  // all of the way so far
     }
@@ -2021,6 +2025,14 @@ static bool IsBot(Player const* player)
     return player && player->GetSession() && player->GetSession()->IsHeadless();
 }
 
+bool PathGenerator::IsBotOrItsCreature(Unit const* unit)
+{
+    if (Creature const* creature = unit->ToCreature())
+        return creature->CanWalk() && IsBot(creature->GetCharmerOrOwnerPlayerOrPlayerItself());
+
+    return IsBot(unit->ToPlayer());
+}
+
 void PathGenerator::CreateFilter()
 {
     uint16 includeFlags = 0;
@@ -2036,7 +2048,7 @@ void PathGenerator::CreateFilter()
 
             // a creature that a bot owns or charms follows it over the jump links; a generator keeps the answer of
             // its making when the charm ends
-            if (IsBot(creature->GetCharmerOrOwnerPlayerOrPlayerItself()))
+            if (IsBotOrItsCreature(creature))
                 includeFlags |= NAV_JUMP;
         }
 

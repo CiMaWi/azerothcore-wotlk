@@ -350,6 +350,8 @@ class PathGenerator
         // INVALID_POLYREF. Of the mesh alone: a moving floor's polygon lies where the floor rests. On the query's thread.
         [[nodiscard]] static dtPolyRef FloorPolygon(dtNavMeshQuery const& query, dtQueryFilter const& filter,
                                                     G3D::Vector3 const& at);
+        // A bot, or a walking creature that a bot owns or charms: the units that jump links and arcs are for
+        [[nodiscard]] static bool IsBotOrItsCreature(Unit const* unit);
         // The kinds of floor the unit walks
         [[nodiscard]] dtQueryFilter const& GetFilter() const { return _filter; }
 

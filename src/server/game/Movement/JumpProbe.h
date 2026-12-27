@@ -20,6 +20,7 @@
 
 #include "DetourNavMeshQuery.h"
 #include "JumpAsk.h"
+#include "JumpCrossing.h"
 
 class Map;
 class Unit;
@@ -83,6 +84,15 @@ Answer Ask(Unit const& unit, Question const& question);
 Trajectory FallFrom(Unit const& unit, Point const& velocity);
 // The same from another place, where something is about to take the unit
 Trajectory FallFrom(Unit const& unit, Point const& from, Point const& velocity);
+
+// Whether the unit's ways are cut at their connections and arcs lead over them: a bot, or a creature of a bot, that
+// goes on foot by an order below the controlled slot, which an arc takes. Every other move crosses in a line.
+bool CrossesByArc(Unit const& unit);
+// Whether a connection between the two points is walked: too small a step or gap for an arc, or a climb out of water.
+// On the unit's map thread.
+bool IsWalkedOver(Unit const& unit, Point const& from, Point const& to);
+// How the unit gets from where it stands over the connection to its far end. On the unit's map thread.
+CrossingChoice Cross(Unit const& unit, Point const& to, bool jumpLink);
 }  // namespace Acore::JumpArc
 
 #endif

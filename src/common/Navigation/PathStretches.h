@@ -41,6 +41,8 @@ struct Stretch
     std::uint32_t from;
     std::uint32_t to;
     StretchKind kind;
+    // Of a connection: only jumps and drops cross it (NAV_JUMP). Any other joins two floors both ways.
+    bool jumpLink = false;
 };
 
 // In the way's order; two of them share an end at most
@@ -99,6 +101,19 @@ inline void InsertPoints(Stretches& stretches, std::uint32_t at, std::uint32_t c
 {
     return std::any_of(stretches.begin(), stretches.end(), [point](Stretch const& stretch)
                        { return stretch.from <= point && point <= stretch.to; });
+}
+
+// Whether a connection starts before the point: a unit that goes on from there has it behind, or stands somewhere on it
+[[nodiscard]] inline bool ConnectionBefore(Stretches const& stretches, std::uint32_t point)
+{
+    return std::any_of(stretches.begin(), stretches.end(), [point](Stretch const& stretch)
+                       { return stretch.kind == StretchKind::Connection && stretch.from < point; });
+}
+
+// Whether the way starts with a connection, or with what is left of one (ReplaceFront)
+[[nodiscard]] inline bool StartsWithConnection(Stretches const& stretches)
+{
+    return !stretches.empty() && stretches.front().kind == StretchKind::Connection && !stretches.front().from;
 }
 
 // Whether the point lies inside a dive (not at one of its ends)

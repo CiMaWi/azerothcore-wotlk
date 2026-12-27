@@ -18,6 +18,8 @@
 #include "PointMovementGenerator.h"
 #include "Creature.h"
 #include "CreatureAI.h"
+#include "JumpProbe.h"
+#include "MovePieces.h"
 #include "MoveSpline.h"
 #include "MoveSplineInit.h"
 #include "ObjectAccessor.h"
@@ -27,6 +29,9 @@
 #include <cmath>
 #include <limits>
 #include <utility>
+
+// A unit slowed too much to jump waits this long at a take-off, in ms
+constexpr uint32 TAKEOFF_WAIT = 10 * IN_MILLISECONDS;
 
 // Whether an order without a path of its own is still searched on the ground. Not for a flying player: its point is in
 // the air, where the corner search finds no way, and a bot without a way gets no order at all and hovers in place.
@@ -43,6 +48,7 @@ void PointMovementGenerator<T>::DoInitialize(T* unit)
     _stalled = false;
     _hasBeenStalled = false;
     _pauseTime.reset();
+    _endsShort = false;
 
     // A handed way is walked now or never: a unit that starts later may stand elsewhere, and searches then
     bool const handed = std::exchange(_handedWay, false) && !m_precomputedPath.empty();
@@ -83,7 +89,7 @@ void PointMovementGenerator<T>::DoInitialize(T* unit)
     }
 
     if (handed && _cornerPath)
-        OrderPrecomputedPath(init);
+        OrderPrecomputedPath(unit, init);
     else if (m_precomputedPath.size() > 2 && !_cornerPath) // pussywizard: for charge
         init.MovebyPath(m_precomputedPath);
     else if (_generatePath || _cornerPath)
@@ -100,7 +106,7 @@ void PointMovementGenerator<T>::DoInitialize(T* unit)
             if (!(path.GetPathType() & PATHFIND_NOPATH))
             {
                 TakeWay(path);
-                OrderPrecomputedPath(init);
+                OrderPrecomputedPath(unit, init);
             }
         }
         else if (result && !(path.GetPathType() & PATHFIND_NOPATH) && path.GetPath().size() > 2)
@@ -132,6 +138,11 @@ void PointMovementGenerator<T>::DoInitialize(T* unit)
         // The caller states the place: without a way a creature goes there in a line (a player as before)
         init.MoveTo(i_x, i_y, i_z, SearchesGround(unit), !unit->IsPlayer());
     }
+
+    // The way starts at a take-off: the next update flies
+    if (_crossing == Crossing::AtTakeoff)
+        return;
+
     if (speed > 0.0f)
         init.SetVelocity(speed);
 
@@ -167,16 +178,12 @@ void PointMovementGenerator<T>::TakeWay(PathGenerator const& path)
     _stretches = path.GetStretches();
 }
 
-// The rest of a way (not empty) from where the unit stands: its place, which a spline must begin with, for the first
-// passed points. The way's last point always stays.
+// The rest of the way from where the unit stands (Movement::ReplaceFirstPoints)
 template<class T>
 void PointMovementGenerator<T>::RebaseWay(T const* unit, std::size_t passed)
 {
-    passed = std::min(passed, m_precomputedPath.size() - 1);
-    m_precomputedPath.erase(m_precomputedPath.begin(), m_precomputedPath.begin() + passed);
-    m_precomputedPath.insert(m_precomputedPath.begin(),
-        G3D::Vector3(unit->GetPositionX(), unit->GetPositionY(), unit->GetPositionZ()));
-    Acore::PathStretches::ReplaceFront(_stretches, passed);
+    Movement::ReplaceFirstPoints(m_precomputedPath, _stretches,
+        G3D::Vector3(unit->GetPositionX(), unit->GetPositionY(), unit->GetPositionZ()), passed);
 }
 
 // The way's point nearest to the unit, its first one aside
@@ -199,13 +206,33 @@ std::size_t PointMovementGenerator<T>::NearestPoint(T const* unit) const
     return nearest;
 }
 
-// m_precomputedPath to the spline: all of it, or for a unit of the corner search the piece one move packet carries
+// m_precomputedPath to the spline: all of it, or for a unit of the corner search the piece one move packet carries, and
+// at most up to the next connection an arc has to cross. Nothing when that one is next: the crossing begins.
 template<class T>
-void PointMovementGenerator<T>::OrderPrecomputedPath(Movement::MoveSplineInit& init)
+void PointMovementGenerator<T>::OrderPrecomputedPath(T* unit, Movement::MoveSplineInit& init)
 {
     _orderedPoints = 0;
-    std::size_t const reach =
-        _cornerPath ? Movement::MoveSplineInit::PacketReach(m_precomputedPath) : m_precomputedPath.size();
+    std::size_t reach = m_precomputedPath.size();
+    if (_cornerPath && !_stretches.empty() && Acore::JumpArc::CrossesByArc(*unit))
+        reach = Movement::PieceReachOf(m_precomputedPath, _stretches, [&](Acore::PathStretches::Stretch const& stretch)
+        {
+            if (!stretch.from && _onConnection)
+                return true;
+
+            G3D::Vector3 const& from = m_precomputedPath[stretch.from];
+            G3D::Vector3 const& to = m_precomputedPath[stretch.to];
+            return Acore::JumpArc::IsWalkedOver(*unit, {from.x, from.y, from.z}, {to.x, to.y, to.z});
+        });
+    else if (_cornerPath)
+        reach = Movement::MoveSplineInit::PacketReach(m_precomputedPath);
+
+    if (reach == 1)
+    {
+        _crossing = Crossing::AtTakeoff;
+        _waited = 0;
+        return;
+    }
+
     if (reach >= m_precomputedPath.size())
     {
         init.MovebyPath(m_precomputedPath);
@@ -250,8 +277,44 @@ void PointMovementGenerator<T>::OrderToPoint(T* unit, Movement::MoveSplineInit& 
     if (result && !(path.GetPathType() & PATHFIND_NOPATH))
     {
         TakeWay(path);
-        OrderPrecomputedPath(init);
+        OrderPrecomputedPath(unit, init);
     }
+}
+
+// At the take-off of the connection the way starts with: flies, waits, takes the line, or gives up. False: the move
+// ends here. The arc goes on top of this generator in the middle of its update, which must not end it then: the motion
+// master would take the arc away instead.
+template<class T>
+bool PointMovementGenerator<T>::CrossConnection(T* unit, uint32 diff)
+{
+    Acore::PathStretches::Stretch const& stretch = _stretches.front();
+    G3D::Vector3 const& to = m_precomputedPath[stretch.to];
+    Acore::JumpArc::CrossingChoice const choice =
+        Acore::JumpArc::Cross(*unit, {to.x, to.y, to.z}, stretch.jumpLink);
+    switch (choice.step)
+    {
+        case Acore::JumpArc::CrossingStep::AsToday:
+            _crossing = Crossing::InLine;
+            return true;
+        case Acore::JumpArc::CrossingStep::Refuse:
+            _endsShort = true;
+            return false;
+        case Acore::JumpArc::CrossingStep::Fly:
+            _landing = choice.answer.arc.landing;
+            if (unit->GetMotionMaster()->MoveArc(choice.answer.arc))
+            {
+                _crossing = Crossing::InAir;
+                return true;
+            }
+
+            break;
+        case Acore::JumpArc::CrossingStep::Wait:
+            break;
+    }
+
+    _waited += diff;
+    _endsShort = _waited >= TAKEOFF_WAIT;
+    return !_endsShort;
 }
 
 template<class T>
@@ -293,7 +356,48 @@ bool PointMovementGenerator<T>::DoUpdate(T* unit, uint32 diff)
     // A way longer than one move packet carries (OrderPrecomputedPath) goes on with its next piece where the last one
     // ended. A spline that ended elsewhere was stopped: that ends the generator below, as before.
     std::size_t pieceWalked = 0;
-    if (_orderedPoints > 1 && _orderedPoints < m_precomputedPath.size() && !_stalled && !_hasBeenStalled &&
+    if (_crossing != Crossing::None && !_stalled && !_hasBeenStalled)
+    {
+        if (_crossing == Crossing::InAir)
+        {
+            G3D::Vector3 const place(unit->GetPositionX(), unit->GetPositionY(), unit->GetPositionZ());
+            switch (Movement::AfterArcOf(m_precomputedPath, _stretches, place, _landing))
+            {
+                case Movement::AfterArc::Arrived:
+                    _crossing = Crossing::None;
+                    if (i_orientation > 0.0f)
+                    {
+                        unit->SetOrientation(i_orientation);
+                        unit->SendMovementFlagUpdate();
+                    }
+
+                    return false;
+                case Movement::AfterArc::GoOn:
+                    pieceWalked = _stretches.front().to + 1;
+                    _crossing = Crossing::None;
+                    break;
+                case Movement::AfterArc::Elsewhere:
+                    DropWay();
+                    break;
+            }
+        }
+        else if (!AtWayStart(unit)) // something moved it away while it waited
+            DropWay();
+        else if (_crossing == Crossing::AtTakeoff)
+        {
+            i_recalculateSpeed = false;
+            return CrossConnection(unit, diff);
+        }
+        else
+        {
+            pieceWalked = 1;
+            _crossing = Crossing::None;
+            _onConnection = true;
+        }
+
+        i_recalculateSpeed = true;
+    }
+    else if (_orderedPoints > 1 && _orderedPoints < m_precomputedPath.size() && !_stalled && !_hasBeenStalled &&
         unit->movespline->Finalized() &&
         (unit->movespline->FinalDestination() - m_precomputedPath[_orderedPoints - 1]).squaredLength() < 0.25f)
     {
@@ -314,13 +418,16 @@ bool PointMovementGenerator<T>::DoUpdate(T* unit, uint32 diff)
 
         if (m_precomputedPath.size())
         {
-            if (!unit->movespline->Finalized())
+            // A turn on the spot at a take-off or after a landing is a spline too, and none of the way
+            if (!pieceWalked && !unit->movespline->Finalized())
             {
                 RebaseWay(unit, unit->movespline->_currentSplineIdx());
+                // no piece leads over a take-off, so it walks what it is on
+                _onConnection = Acore::PathStretches::StartsWithConnection(_stretches);
 
                 // a kept way of the corner search is ordered down to its last two points: MoveTo would search again
                 if (m_precomputedPath.size() > 2 || (_cornerPath && m_precomputedPath.size() == 2))
-                    OrderPrecomputedPath(init);
+                    OrderPrecomputedPath(unit, init);
                 else if (m_precomputedPath.size() == 2)
                     init.MoveTo(m_precomputedPath[1].x, m_precomputedPath[1].y, m_precomputedPath[1].z, true);
             }
@@ -329,10 +436,20 @@ bool PointMovementGenerator<T>::DoUpdate(T* unit, uint32 diff)
                 // Unit was stopped (finalized) due to Pause/StopMoving; trim path from current position. A way's next
                 // piece starts where the unit stands, on the last piece's end, and not at the nearest point: that may
                 // lie behind a turn of the way.
-                RebaseWay(unit, pieceWalked ? pieceWalked : NearestPoint(unit));
+                std::size_t const passed = pieceWalked ? pieceWalked : NearestPoint(unit);
+                // Stopped short of a connection, on it or behind it: the nearest point does not tell which, and in a
+                // line from here to a point beyond it there may be no floor
+                bool const unsure = !pieceWalked && _cornerPath && Acore::JumpArc::CrossesByArc(*unit) &&
+                    Acore::PathStretches::ConnectionBefore(_stretches, passed);
+                // of a way that starts with a connection only the choice for the line begins behind its take-off
+                _onConnection = _onConnection && pieceWalked == 1;
+                if (unsure)
+                    DropWay();
+                else
+                    RebaseWay(unit, passed);
 
                 if (m_precomputedPath.size() > 2 || (_cornerPath && m_precomputedPath.size() == 2))
-                    OrderPrecomputedPath(init);
+                    OrderPrecomputedPath(unit, init);
                 else if (m_precomputedPath.size() == 2)
                     init.MoveTo(m_precomputedPath[1].x, m_precomputedPath[1].y, m_precomputedPath[1].z, true);
                 else
@@ -356,11 +473,19 @@ bool PointMovementGenerator<T>::DoUpdate(T* unit, uint32 diff)
         if (i_orientation > 0.0f)
             init.SetFacing(i_orientation);
 
-        // No way from here (a floor moved under the order): the way ordered before must not go on
-        if (_cornerPath && m_precomputedPath.empty())
+        // No way from here (a floor moved under the order), or one that starts at a take-off: the way ordered before
+        // must not go on
+        if (_cornerPath && (m_precomputedPath.empty() || _crossing == Crossing::AtTakeoff))
             unit->StopMoving();
         else
             init.Launch();
+
+        if (_crossing == Crossing::AtTakeoff)
+        {
+            // StopMoving above took it: an order still stands
+            unit->AddUnitState(UNIT_STATE_ROAMING_MOVE);
+            return CrossConnection(unit, diff);
+        }
     }
 
     // If finalized but we were stalled (paused) keep generator active so Finalize() won't be called
@@ -392,8 +517,8 @@ void PointMovementGenerator<T>::DoFinalize(T* unit)
         }
     }
 
-    // Only inform AI if this is a real arrival, not a finalize caused by a Pause/Stop
-    if (unit->movespline->Finalized() && !_hasBeenStalled)
+    // Only inform AI if this is a real arrival, not a finalize caused by a Pause/Stop, nor one at a take-off
+    if (unit->movespline->Finalized() && !_hasBeenStalled && _crossing == Crossing::None && !_endsShort)
         MovementInform(unit);
 }
 
