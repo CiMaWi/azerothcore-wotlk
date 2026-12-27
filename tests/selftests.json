@@ -169,6 +169,14 @@
       "success": "path-stretches: \\d+ passed, 0 failed"
     },
     {
+      "file": "swim-state-selftest.cpp",
+      "includes": [
+        "src/common",
+        "src/common/Navigation"
+      ],
+      "success": "swim-state: \\d+ passed, 0 failed"
+    },
+    {
       "file": "mesh-faces-selftest.cpp",
       "includes": [
         "src/tools/mmaps_generator",

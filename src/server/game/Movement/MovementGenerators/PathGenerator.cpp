@@ -2113,6 +2113,9 @@ void PathGenerator::CreateFilter()
     UpdateFilter();
 }
 
+// A swimming bot gets no floor here that a walking one lacks: the pieces of its floor are those of the bots' floor
+static_assert(MMAP::CORNER_FLOOR_INCLUDE & NAV_WATER, "the bots' floor must hold the water UpdateFilter adds");
+
 void PathGenerator::UpdateFilter()
 {
     // allow creatures to cheat and use different movement types if they are moved
