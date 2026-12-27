@@ -165,7 +165,7 @@ private:
     void InitTop();
 public:
     explicit MotionMaster(Unit* unit) : _expList(nullptr), _top(-1), _owner(unit), _cleanFlag(MMCF_NONE),
-        _lastOrderNumber(0), _arcOrderNumber(0)
+        _lastOrderNumber(0), _arcOrderNumber(0), _rootHeld(false)
     {
         for (uint8 i = 0; i < MAX_MOTION_SLOT; ++i)
         {
@@ -283,16 +283,21 @@ public:
     { MoveJump(pos.m_positionX, pos.m_positionY, pos.m_positionZ, speedXY, speedZ, id); };
     void MoveJump(float x, float y, float z, float speedXY, float speedZ, uint32 id = 0, Unit const* target = nullptr);
     // Flies a swept arc (JumpProbe.h) from the unit's place to its landing; for a unit no client moves. False, and
-    // nothing happens: rooted, stunned, another move holds the controlled slot, or the arc leads nowhere.
+    // nothing happens: rooted (its flag alone counts), stunned, another move holds the controlled slot, or the arc
+    // leads nowhere.
     bool MoveArc(Acore::JumpArc::Trajectory const& arc);
     // From MoveArc until the landing; whatever takes the slot from the arc ends it too (another order in it, a taxi,
     // Initialize, MovementExpiredOnSlot). Nothing else stops or steers a unit in the air: Clear, MovementExpired and
-    // Unit::StopMoving spare the arc, and an order for a lower slot waits for the landing.
+    // Unit::StopMoving spare the arc, MoveFall leaves it alone, and an order for a lower slot waits for the landing.
     [[nodiscard]] bool IsArcInFlight() const;
     // The arc is over: at its landing (its own generator), or without one for a unit that is elsewhere now (a teleport
     // that takes place, the removal from the world). The generator then leaves the slot at its next update, without
     // flying or landing any more.
     void EndArc() { _arcOrderNumber = 0; }
+    // For Unit::SendMoveRoot, before it sends anything; true: it sends nothing now. In the air a root is held back, as
+    // its flag beside a moving flag freezes clients and its stop would leave the unit there; an unroot takes it back.
+    // What is still held goes out in UpdateMotion once the arc is over, whatever ended it, and the unit moves no more.
+    bool HoldRoot(bool apply);
     void MoveCirclePath(float x, float y, float z, float radius, bool clockwise, uint8 stepCount,
         ForcedMovement forcedMovement = FORCED_MOVEMENT_NONE, float speed = 0.0f);
     void MoveFall(uint32 id = 0, bool addFlagForNPC = false);
@@ -348,5 +353,6 @@ private:
     uint32 _orderNumber[MAX_MOTION_SLOT]; // beside the generators, as all units share the idle one
     uint32 _lastOrderNumber;
     uint32 _arcOrderNumber; // of the last arc, 0 once it has landed
+    bool _rootHeld;
 };
 #endif

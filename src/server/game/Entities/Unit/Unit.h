@@ -1785,6 +1785,8 @@ public:
     void ResumeMovement(uint32 timer = 0, uint8 slot = 0);
 
     void SetControlled(bool apply, UnitState state, Unit* source = nullptr, bool isFear = false);
+    // The root as clients know it, the movement flag, its packet and the stop; no unit state. Waits in the air.
+    void SendMoveRoot(bool apply);
     void DisableRotate(bool apply);
     void DisableSpline();
 
@@ -2162,7 +2164,6 @@ protected:
     void SetConfused(bool apply);
     void SetStunned(bool apply);
     void SetRooted(bool apply, bool stun = false, bool logout = false);
-    void SendMoveRoot(bool state);
 
     //----------- Protected variables ----------//
     UnitAI* i_AI;

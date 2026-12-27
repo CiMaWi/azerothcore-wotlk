@@ -14429,6 +14429,10 @@ void Unit::SetRooted(bool apply, bool stun, bool logout)
 
 void Unit::SendMoveRoot(bool apply)
 {
+    // Nobody is rooted in the air
+    if (GetMotionMaster()->HoldRoot(apply))
+        return;
+
     Player const* client = GetClientControlling();
 
     // Apply flags in-place when unit currently is not controlled by a player

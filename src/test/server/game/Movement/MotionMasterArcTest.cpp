@@ -18,12 +18,16 @@
 #include "AreaDefines.h"
 #include "CreatureAIRegistry.h"
 #include "DBCStores.h"
+#include "GridTerrainData.h"
 #include "IntegrationTestFixture.h"
 #include "JumpArc.h"
+#include "JumpFlight.h"
 #include "MotionMaster.h"
 #include "MoveSpline.h"
 #include "MoveSplineInit.h"
 #include "PassiveAI.h"
+#include <filesystem>
+#include <fstream>
 #include <functional>
 
 namespace
@@ -84,6 +88,36 @@ namespace
             unit->SetNativeDisplayId(BODY);
         }
 
+        // Flat ground at height 0 round the origin, for the grids the test's map has not loaded yet
+        void GiveFloor()
+        {
+            static std::string const dataPath = WriteFloor();
+            ON_CALL(*GetWorldMock(), GetDataPath()).WillByDefault(ReturnRef(dataPath));
+        }
+
+        static std::string WriteFloor()
+        {
+            std::filesystem::path const data = std::filesystem::temp_directory_path() / "ac-unit-tests-floor";
+            std::filesystem::create_directories(data / "maps");
+
+            map_fileheader header{};
+            header.mapMagic = MapMagic.asUInt;
+            header.versionMagic = MapVersionMagic;
+            header.heightMapOffset = sizeof(header);
+            header.heightMapSize = sizeof(map_heightHeader);
+            map_heightHeader height{};
+            height.fourcc = MapHeightMagic.asUInt;
+            height.flags = MAP_HEIGHT_NO_HEIGHT;
+            for (char const* grid : {"3131", "3132", "3231", "3232"})
+            {
+                std::ofstream file(data / "maps" / (std::string("000") + grid + ".map"), std::ios::binary);
+                file.write(reinterpret_cast<char const*>(&header), sizeof(header));
+                file.write(reinterpret_cast<char const*>(&height), sizeof(height));
+            }
+
+            return data.string() + "/";
+        }
+
         MotionMaster& Motion() { return *_player->GetMotionMaster(); }
 
         // Unit::UpdateSplineMovement and UpdateMotion, without a map to move on
@@ -102,7 +136,24 @@ namespace
 
             unit->movespline->updateState(ms);
             Movement::Location const place = unit->movespline->ComputePosition();
+            if (unit->movespline->Finalized())
+                unit->DisableSpline();
+
             unit->Relocate(place.x, place.y, place.z, place.orientation);
+        }
+
+        // The arc goes on and clients see no root
+        void ExpectNoRootYet()
+        {
+            EXPECT_TRUE(Motion().IsArcInFlight());
+            EXPECT_FALSE(_player->IsRooted());
+        }
+
+        // Its flag beside a moving flag would freeze every client that sees the unit
+        static void ExpectRooted(Unit const* unit)
+        {
+            EXPECT_TRUE(unit->IsRooted());
+            EXPECT_FALSE(unit->isMoving());
         }
 
         // The phases in which something can happen to a unit in the air, between two of its updates
@@ -270,6 +321,11 @@ namespace
             EXPECT_FALSE(Motion().MoveArc(Drop()));
             _player->ClearUnitState(state);
         }
+
+        // Rooted without a state, as a dead player is
+        _player->SendMoveRoot(true);
+        EXPECT_FALSE(Motion().MoveArc(Drop()));
+        _player->SendMoveRoot(false);
 
         EXPECT_FALSE(Motion().MoveArc(Drop(Outcome::StepCap)));
         EXPECT_EQ(Motion().GetOrderNumber(MOTION_SLOT_CONTROLLED), 0u);
@@ -523,6 +579,235 @@ namespace
         EXPECT_FALSE(Motion().IsArcInFlight());
         EXPECT_LT(_player->GetPositionZ(), 0.0f);
         EXPECT_FALSE(_player->IsAlive());
+    }
+
+    TEST_F(MotionMasterArcTest, ARootInTheAirWaitsForTheLanding)
+    {
+        for (UnitState state : {UNIT_STATE_STUNNED, UNIT_STATE_ROOT})
+            for (Phase phase : PHASES)
+            {
+                FlyTo(phase);
+                uint32 const spline = _player->movespline->GetId();
+                _player->SetControlled(true, state);
+                EXPECT_TRUE(_player->HasUnitState(state));
+                ExpectNoRootYet();
+                if (phase != Phase::SplineEnded)
+                    Fly(100);
+
+                ExpectNoRootYet();
+                EXPECT_EQ(_player->movespline->GetId(), spline);
+
+                ExpectLands();
+                ExpectRooted(_player);
+                _player->SetControlled(false, state);
+                EXPECT_FALSE(_player->IsRooted());
+            }
+    }
+
+    TEST_F(MotionMasterArcTest, AnUnrootInTheAirTakesTheRootBack)
+    {
+        for (UnitState state : {UNIT_STATE_STUNNED, UNIT_STATE_ROOT})
+            for (Phase phase : PHASES)
+            {
+                FlyTo(phase);
+                _player->SetControlled(true, state);
+                _player->SetControlled(false, state);
+                ExpectNoRootYet();
+                ExpectLands();
+                EXPECT_FALSE(_player->IsRooted());
+            }
+
+        // Of two the other still holds
+        FlyTo(Phase::OnTheWay);
+        _player->SetControlled(true, UNIT_STATE_STUNNED);
+        _player->SetControlled(true, UNIT_STATE_ROOT);
+        _player->SetControlled(false, UNIT_STATE_STUNNED);
+        ExpectNoRootYet();
+        ExpectLands();
+        ExpectRooted(_player);
+    }
+
+    // A player its own client moves, as a bot is: the flag follows from the packet, which is the core's part
+    TEST_F(MotionMasterArcTest, AClientIsToldOfTheRootOnceAtTheLanding)
+    {
+        _player->SetUnitFlag(UNIT_FLAG_PLAYER_CONTROLLED);
+        ASSERT_EQ(_player->GetClientControlling(), _player);
+        for (Phase phase : PHASES)
+        {
+            FlyTo(phase);
+            uint32 const sent = _player->GetSession()->GetOrderCounter();
+            _player->SetControlled(true, UNIT_STATE_STUNNED);
+            EXPECT_EQ(_player->GetSession()->GetOrderCounter(), sent);
+
+            ExpectLands();
+            EXPECT_EQ(_player->GetSession()->GetOrderCounter(), sent + 1);
+            EXPECT_FALSE(_player->isMoving());
+            Motion().UpdateMotion(50);
+            EXPECT_EQ(_player->GetSession()->GetOrderCounter(), sent + 1);
+            _player->SetControlled(false, UNIT_STATE_STUNNED);
+        }
+    }
+
+    TEST_F(MotionMasterArcTest, ADeadBodyFallsOnAndLiesWhereItLands)
+    {
+        auto const die = [this]
+        {
+            _player->setDeathState(DeathState::JustDied);
+            _player->KillPlayer();
+        };
+        auto const raise = [this]
+        {
+            _player->setDeathState(DeathState::Alive);
+            _player->SendMoveRoot(false);
+            _player->SetHealth(1000);
+        };
+
+        for (Phase phase : PHASES)
+        {
+            FlyTo(phase);
+            uint32 const arc = Motion().GetOrderNumber(MOTION_SLOT_CONTROLLED);
+            die();
+            ExpectNoRootYet();
+            EXPECT_EQ(Motion().GetRunningOrderNumber(), arc);
+            if (phase != Phase::SplineEnded)
+                Fly(100);
+
+            ExpectNoRootYet();
+            Fly(2000);
+            EXPECT_FALSE(Motion().IsArcInFlight());
+            EXPECT_FALSE(_player->IsAlive());
+            EXPECT_NEAR(_player->GetPositionX(), 7.0f, 0.01f);
+            EXPECT_NEAR(_player->GetPositionZ(), 0.0f, 0.01f);
+            ExpectRooted(_player);
+            raise();
+        }
+
+        // Raised before it lands, it lands free
+        FlyTo(Phase::OnTheWay);
+        die();
+        raise();
+        ExpectNoRootYet();
+        ExpectLands();
+        EXPECT_FALSE(_player->IsRooted());
+    }
+
+    // Above a floor a creature's death orders a fall of its own
+    TEST_F(MotionMasterArcTest, ACreaturesBodyFallsOnAlongItsArc)
+    {
+        GiveFloor();
+        for (Phase phase : PHASES)
+        {
+            TestCreature* creature = FlyingCreature(phase);
+            creature->UpdatePositionData();
+            ASSERT_NEAR(creature->GetFloorZ(), 0.0f, 0.01f);
+            MotionMaster& motion = *creature->GetMotionMaster();
+            uint32 const arc = motion.GetOrderNumber(MOTION_SLOT_CONTROLLED);
+            creature->setDeathState(DeathState::JustDied);
+            EXPECT_FALSE(creature->IsAlive());
+            EXPECT_TRUE(motion.IsArcInFlight());
+            EXPECT_EQ(motion.GetRunningOrderNumber(), arc);
+
+            Fly(creature, 2000);
+            EXPECT_FALSE(motion.IsArcInFlight());
+            EXPECT_NEAR(creature->GetPositionX(), 7.0f, 0.01f);
+            EXPECT_NEAR(creature->GetPositionZ(), 0.0f, 0.01f);
+        }
+    }
+
+    TEST_F(MotionMasterArcTest, ARootOutlastsAnArcThatEndsWithoutALanding)
+    {
+        std::function<void()> const ends[] = {
+            [this]
+            {
+                ASSERT_TRUE(_player->TeleportTo(0, 20.0f, 20.0f, 5.0f, 2.0f));
+                _player->SetSemaphoreTeleportNear(0);
+            },
+            // To another map and in again there
+            [this]
+            {
+                _player->DisableSpline();
+                _player->Unit::RemoveFromWorld();
+                _player->AddToWorld();
+            }};
+
+        for (std::function<void()> const& end : ends)
+            for (Phase phase : PHASES)
+                for (bool unroot : {false, true})
+                {
+                    FlyTo(phase);
+                    _player->SetControlled(true, UNIT_STATE_STUNNED);
+                    end();
+                    EXPECT_FALSE(Motion().IsArcInFlight());
+                    if (unroot)
+                        _player->SetControlled(false, UNIT_STATE_STUNNED);
+
+                    Motion().UpdateMotion(50);
+                    EXPECT_EQ(_player->IsRooted(), !unroot);
+                    EXPECT_FALSE(_player->isMoving());
+                    _player->SetControlled(false, UNIT_STATE_STUNNED);
+                }
+
+        for (Phase phase : PHASES)
+        {
+            TestCreature* creature = FlyingCreature(phase);
+            creature->SetControlled(true, UNIT_STATE_STUNNED);
+            creature->NearTeleportTo(1.0f, 1.0f, 5.0f, 2.0f);
+            creature->GetMotionMaster()->UpdateMotion(50);
+            ExpectRooted(creature);
+        }
+    }
+
+    TEST_F(MotionMasterArcTest, ARootWaitsForTheEndOfWhatTookTheArcsPlace)
+    {
+        FlyTo(Phase::OnTheWay);
+        _player->SetControlled(true, UNIT_STATE_STUNNED);
+        Motion().MoveJump(5.0f, 0.0f, 30.0f, 10.0f, 5.0f);
+        ASSERT_FALSE(Motion().IsArcInFlight());
+        Fly(50);
+        EXPECT_FALSE(_player->movespline->Finalized());
+        EXPECT_FALSE(_player->IsRooted());
+
+        Fly(5000);
+        ExpectRooted(_player);
+    }
+
+    // The last of them puts the unit at the arc's end, which clients would not hear of a rooted one
+    TEST_F(MotionMasterArcTest, ARootWaitsOutLostSplines)
+    {
+        GiveFloor();
+        Trajectory arc = Drop();
+        arc.landing.x = arc.segments[0].end.x = 0.0f;
+        ASSERT_TRUE(Motion().MoveArc(arc));
+        _player->SetControlled(true, UNIT_STATE_STUNNED);
+        uint32 updates = 0;
+        for (; updates < 20 && Motion().IsArcInFlight(); ++updates)
+        {
+            ExpectNoRootYet();
+            _player->DisableSpline();
+            Motion().UpdateMotion(50);
+        }
+
+        EXPECT_EQ(updates, Flight::MAX_LOSSES + 1);
+        EXPECT_NEAR(_player->GetPositionZ(), 0.0f, 0.1f);
+        EXPECT_LT(_player->GetHealth(), 1000u);
+        EXPECT_TRUE(_player->IsAlive());
+        ExpectRooted(_player);
+    }
+
+    TEST_F(MotionMasterArcTest, WithoutAnArcARootStopsAtOnceAndAFallIsOrdered)
+    {
+        GiveFloor();
+        Motion().MoveJump(5.0f, 0.0f, 30.0f, 10.0f, 5.0f);
+        _player->SetControlled(true, UNIT_STATE_ROOT);
+        EXPECT_TRUE(_player->movespline->Finalized());
+        ExpectRooted(_player);
+        _player->SetControlled(false, UNIT_STATE_ROOT);
+        EXPECT_FALSE(_player->IsRooted());
+
+        Motion().Clear();
+        Motion().MoveFall();
+        EXPECT_NE(Motion().GetOrderNumber(MOTION_SLOT_CONTROLLED), 0u);
+        EXPECT_NEAR(_player->movespline->FinalDestination().z, 0.0f, 0.01f);
     }
 
     TEST_F(MotionMasterArcTest, WhatTakesTheSlotEndsTheArc)

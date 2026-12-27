@@ -143,6 +143,7 @@ void JumpMovementGenerator::FallOn(Unit* unit)
     Acore::JumpArc::Point const end = _flight.SkipToEnd();
     unit->DisableSpline();
     unit->UpdatePosition(end.x, end.y, end.z, unit->GetOrientation(), true);
+    // Sends nothing for a rooted unit, which nobody is in the air (MotionMaster::HoldRoot)
     unit->SendMovementFlagUpdate();
 }
 

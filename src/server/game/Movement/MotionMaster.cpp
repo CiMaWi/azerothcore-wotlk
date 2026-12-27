@@ -145,6 +145,10 @@ void MotionMaster::UpdateMotion(uint32 diff)
     }
 
     _cleanFlag &= ~MMCF_INUSE;
+
+    // Held back in the air (HoldRoot, which holds it again if the unit still is there)
+    if (_rootHeld && _owner->movespline->Finalized())
+        _owner->SendMoveRoot(true);
 }
 
 void MotionMaster::DirectClean(bool reset)
@@ -733,7 +737,7 @@ void MotionMaster::MoveJump(float x, float y, float z, float speedXY, float spee
 
 bool MotionMaster::MoveArc(Acore::JumpArc::Trajectory const& arc)
 {
-    if (!Acore::JumpArc::Flight::CanFly(arc) || _owner->HasUnitState(UNIT_STATE_ROOT | UNIT_STATE_STUNNED))
+    if (!Acore::JumpArc::Flight::CanFly(arc) || _owner->IsImmobilizedState() || _owner->IsRooted())
         return false;
 
     if (Impl[MOTION_SLOT_CONTROLLED] && Impl[MOTION_SLOT_CONTROLLED]->GetMovementGeneratorType() != DISTRACT_MOTION_TYPE)
@@ -746,6 +750,13 @@ bool MotionMaster::MoveArc(Acore::JumpArc::Trajectory const& arc)
 bool MotionMaster::IsArcInFlight() const
 {
     return _arcOrderNumber && _arcOrderNumber == GetOrderNumber(MOTION_SLOT_CONTROLLED);
+}
+
+bool MotionMaster::HoldRoot(bool apply)
+{
+    bool const inFlight = IsArcInFlight();
+    _rootHeld = inFlight && apply;
+    return inFlight;
 }
 
 /**
@@ -845,6 +856,10 @@ void MotionMaster::MoveCirclePath(float x, float y, float z, float radius, bool 
 void MotionMaster::MoveFall(uint32 id /*=0*/, bool addFlagForNPC)
 {
     if (_owner->HasUnitFlag(UNIT_FLAG_DISABLE_MOVE))
+        return;
+
+    // It falls already, and to a known end; a creature's death orders this for a body above the floor
+    if (IsArcInFlight())
         return;
 
     // use larger distance for vmap height search than in most other cases
