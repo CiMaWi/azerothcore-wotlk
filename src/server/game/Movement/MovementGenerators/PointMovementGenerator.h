@@ -19,8 +19,10 @@
 #define ACORE_POINTMOVEMENTGENERATOR_H
 
 #include "Creature.h"
-#include "MovementGenerator.h"
+#include "JumpAsk.h"
 #include "MoveSplineInit.h"
+#include "MovementGenerator.h"
+#include "PathStretches.h"
 #include <optional>
 
 namespace Movement
@@ -28,21 +30,31 @@ namespace Movement
     class MoveSplineInit;
 }
 
+class PathGenerator;
+
 template<class T>
 class PointMovementGenerator : public MovementGeneratorMedium< T, PointMovementGenerator<T> >
 {
 public:
-    // handedWay: _path is a way of the corner search from the unit's place to the point (MotionMaster::MoveCornerWay)
+    // handedStretches: given, _path is a way of the corner search from the unit's place to the point, and these are its
+    // stretches (MotionMaster::MoveCornerWay)
     PointMovementGenerator(uint32 _id, float _x, float _y, float _z, ForcedMovement forcedMovement, float _speed = 0.0f,
         float orientation = 0.0f, Movement::PointsArray const* _path = nullptr, bool generatePath = false, bool forceDestination = false,
         std::optional<AnimTier> animTier = std::nullopt, ObjectGuid chargeTargetGUID = ObjectGuid::Empty,
-        bool reverseOrientation = false, bool handedWay = false)
+        bool reverseOrientation = false, Acore::PathStretches::Stretches const* handedStretches = nullptr)
         : id(_id), i_x(_x), i_y(_y), i_z(_z), speed(_speed), i_orientation(orientation), _generatePath(generatePath), _forceDestination(forceDestination), _reverseOrientation(reverseOrientation),
-        _chargeTargetGUID(chargeTargetGUID), _forcedMovement(forcedMovement), _animTier(animTier), _handedWay(handedWay)
+        _chargeTargetGUID(chargeTargetGUID), _forcedMovement(forcedMovement), _animTier(animTier),
+        _handedWay(handedStretches != nullptr)
     {
         if (_path)
             m_precomputedPath = *_path;
+
+        if (handedStretches)
+            _stretches = *handedStretches;
     }
+
+    // The handed way ends with one connection, crossed by this take-off's arc (MotionMaster::MoveNear)
+    void SetTakeoff(Acore::JumpArc::Question const& takeoff) { _takeoff = takeoff; }
 
     void DoInitialize(T*);
     void DoFinalize(T*);
@@ -61,7 +73,7 @@ public:
     void FloorMoved() override
     {
         if (_cornerPath || _handedWay)
-            m_precomputedPath.clear();
+            DropWay();
 
         i_recalculateSpeed = true;
     }
@@ -76,6 +88,9 @@ private:
     float i_orientation;
     bool i_recalculateSpeed{};
     Movement::PointsArray m_precomputedPath;
+    // the pieces of m_precomputedPath that are not walked on floor (PathGenerator::GetStretches); both change together,
+    // in TakeWay, DropWay and RebaseWay
+    Acore::PathStretches::Stretches _stretches;
     bool _generatePath;
     bool _forceDestination;
     bool _reverseOrientation;
@@ -96,7 +111,38 @@ private:
     // and stands at its start, else drops it, and the unit searches from where it stands
     bool _handedWay;
     [[nodiscard]] bool AtWayStart(T const* unit) const;
-    void OrderPrecomputedPath(Movement::MoveSplineInit& init);
+
+    // How a way of the corner search gets over the connection it starts with, for a unit that flies arcs
+    // (Acore::JumpArc::CrossesByArc). A piece ends at the take-off; the generator stays under the arc and keeps the
+    // rest of the way, which it owes until it is None again.
+    enum class Crossing : uint8
+    {
+        None,
+        AtTakeoff,  // stands there and flies as soon as an arc leads over it
+        InAir,      // under its arc; updated again once that is over
+        InLine      // no arc: the next order leads over it in a line
+    };
+    Crossing _crossing = Crossing::None;
+    // The unit is on the connection the way starts with, and walks it: no take-off is left there
+    bool _onConnection{};
+    bool _endsShort{};  // gave up at a take-off: no arrival is told
+    uint32 _waited{};   // ms at the take-off
+    Acore::JumpArc::Point _landing;
+    std::optional<Acore::JumpArc::Question> _takeoff;  // of the way's connection (SetTakeoff); gone with the way
+    bool CrossConnection(T* unit, uint32 diff);
+
+    void TakeWay(PathGenerator const& path);
+    void DropWay()
+    {
+        m_precomputedPath.clear();
+        _stretches.clear();
+        _takeoff.reset();
+        _crossing = Crossing::None;
+        _onConnection = false;
+    }
+    void RebaseWay(T const* unit, std::size_t passed);
+    [[nodiscard]] std::size_t NearestPoint(T const* unit) const;
+    void OrderPrecomputedPath(T* unit, Movement::MoveSplineInit& init);
     void OrderToPoint(T* unit, Movement::MoveSplineInit& init);
 };
 

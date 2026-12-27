@@ -812,6 +812,8 @@ void Unit::UpdateSplinePosition()
         if (TransportBase* transport = GetDirectTransport())
             transport->CalculatePassengerPosition(loc.x, loc.y, loc.z, &loc.orientation);
     }
+    else if (GetMotionMaster()->IsArcInFlight()) // turns nobody, so a turn made in the air stays
+        loc.orientation = GetOrientation();
 
     // Xinef: if we had spline running update orientation along with position
     //if (HasUnitState(UNIT_STATE_CANNOT_TURN))
@@ -11397,6 +11399,7 @@ void Unit::setDeathState(DeathState s, bool despawn)
         ClearAllReactives();
         ClearDiminishings();
 
+        GetMotionMaster()->EndArcOnFoot();
         GetMotionMaster()->Clear(false);
         GetMotionMaster()->MoveIdle();
 
@@ -12454,6 +12457,8 @@ void Unit::RemoveFromWorld()
     if (IsInWorld())
     {
         m_duringRemoveFromWorld = true;
+        // Before anything clears its movement, which would spare the arc. A teleport to another map comes this way too
+        GetMotionMaster()->EndArc();
         if (IsAIEnabled)
             GetAI()->OnDespawn();
 
@@ -12947,6 +12952,10 @@ void Unit::StopMoving()
     if (movespline->Finalized())
         return;
 
+    // Nobody stops in the air
+    if (GetMotionMaster()->IsArcInFlight())
+        return;
+
     // Update position now since Stop does not start a new movement that can be updated later
     if (movespline->HasStarted())
         UpdateSplinePosition();
@@ -12981,6 +12990,10 @@ void Unit::StopMovingOnCurrentPos()
 
     // not need send any packets if not in world
     if (!IsInWorld())
+        return;
+
+    // Nobody stops in the air
+    if (GetMotionMaster()->IsArcInFlight())
         return;
 
     DisableSpline(); // pussywizard: required so Launch() won't recalculate position from previous spline
@@ -14419,6 +14432,10 @@ void Unit::SetRooted(bool apply, bool stun, bool logout)
 
 void Unit::SendMoveRoot(bool apply)
 {
+    // Nobody is rooted in the air
+    if (GetMotionMaster()->HoldRoot(apply))
+        return;
+
     Player const* client = GetClientControlling();
 
     // Apply flags in-place when unit currently is not controlled by a player
@@ -15983,6 +16000,7 @@ void Unit::NearTeleportTo(float x, float y, float z, float orientation, bool cas
         }
 
         Position pos = {x, y, z, orientation};
+        GetMotionMaster()->EndArc();
         SendTeleportPacket(pos);
         UpdatePosition(x, y, z, orientation, true);
         UpdateObjectVisibility();
@@ -16485,6 +16503,13 @@ void Unit::SetInFront(WorldObject const* target)
 
 void Unit::SetFacingTo(float ori)
 {
+    // A spline would take the arc's place
+    if (GetMotionMaster()->IsArcInFlight())
+    {
+        SetOrientation(ori);
+        return;
+    }
+
     Movement::MoveSplineInit init(this);
     init.MoveTo(GetPositionX(), GetPositionY(), GetPositionZ(), false);
     if (HasUnitMovementFlag(MOVEMENTFLAG_ONTRANSPORT) && GetTransGUID())
@@ -16495,15 +16520,21 @@ void Unit::SetFacingTo(float ori)
 
 void Unit::SetFacingToObject(WorldObject* object, Milliseconds timed /*= 0ms*/)
 {
-    // never face when already moving
-    if (!IsStopped())
-        return;
+    // As in SetFacingTo
+    if (GetMotionMaster()->IsArcInFlight())
+        SetOrientation(GetAngle(object));
+    else
+    {
+        // never face when already moving
+        if (!IsStopped())
+            return;
 
-    /// @todo figure out under what conditions creature will move towards object instead of facing it where it currently is.
-    Movement::MoveSplineInit init(this);
-    init.MoveTo(GetPositionX(), GetPositionY(), GetPositionZ());
-    init.SetFacing(GetAngle(object));   // when on transport, GetAngle will still return global coordinates (and angle) that needs transforming
-    init.Launch();
+        /// @todo figure out under what conditions creature will move towards object instead of facing it where it currently is.
+        Movement::MoveSplineInit init(this);
+        init.MoveTo(GetPositionX(), GetPositionY(), GetPositionZ());
+        init.SetFacing(GetAngle(object));   // when on transport, GetAngle will still return global coordinates (and angle) that needs transforming
+        init.Launch();
+    }
 
     if (timed > 0ms)
     {

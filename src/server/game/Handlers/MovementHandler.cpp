@@ -15,7 +15,6 @@
  * with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include "AreaDefines.h"
 #include "ArenaSpectator.h"
 #include "Battleground.h"
 #include "BattlegroundMgr.h"
@@ -564,27 +563,7 @@ void WorldSession::HandleMoverRelocation(MovementInfo& movementInfo, Unit* mover
             plrMover->SetStandState(UNIT_STAND_STATE_STAND);
 
         if (movementInfo.pos.GetPositionZ() < plrMover->GetMap()->GetMinHeight(movementInfo.pos.GetPositionX(), movementInfo.pos.GetPositionY()))
-        {
-            if (!plrMover->GetBattleground() || !plrMover->GetBattleground()->HandlePlayerUnderMap(plrMover))
-            {
-                if (plrMover->IsAlive())
-                {
-                    // The Oculus under map case is handled by areatrigger (5001) and should not kill the player
-                    if (plrMover->GetMapId() == MAP_THE_OCULUS)
-                        return;
-
-                    plrMover->SetPlayerFlag(PLAYER_FLAGS_IS_OUT_OF_BOUNDS);
-                    plrMover->EnvironmentalDamage(DAMAGE_FALL_TO_VOID, plrMover->GetMaxHealth());
-                    // player can be alive if GM
-                    if (plrMover->IsAlive())
-                        plrMover->KillPlayer();
-                }
-                // Rescue only released ghosts: teleporting an unreleased body would move the corpse
-                // out of instances (e.g. Eye of Eternity platform destruction, issue #25757).
-                else if (plrMover->HasPlayerFlag(PLAYER_FLAGS_GHOST) && !plrMover->HasPlayerFlag(PLAYER_FLAGS_IS_OUT_OF_BOUNDS))
-                    plrMover->RepopAtGraveyard();
-            }
-        }
+            plrMover->HandleFallToVoid();
     }
 }
 

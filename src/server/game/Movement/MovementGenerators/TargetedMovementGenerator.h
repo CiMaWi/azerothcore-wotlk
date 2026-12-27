@@ -24,6 +24,7 @@
 #include "PathGenerator.h"
 #include "Timer.h"
 #include "Unit.h"
+#include "WayCrossing.h"
 
 enum ChaseMovementMode
 {
@@ -65,6 +66,8 @@ public:
 private:
     bool Reaches(T* owner) const;
     bool MarkUnreached(T* owner);
+    void GiveUpWay(T* owner, bool refused);
+    void LaunchWay(T* owner, bool line);
 
     TimeTrackerSmall i_leashExtensionTimer;
     std::unique_ptr<PathGenerator> i_path;
@@ -79,6 +82,10 @@ private:
     bool _fallbackPositioning = false;
     bool _toldBound = false;  // the search bound's row was told for this target (PathGenerator::SetCaller)
     Acore::CornerPath::RangeRefusal _rangeRefusal;  // a creature's chase refused at the search bound's range
+
+    WayCrossing _crossing;
+    bool _walks = false;       // how the way at hand was ordered (DispatchSplineToPosition), for its next piece
+    bool _facesTarget = false;
 
     ChaseMovementMode m_currentMode;
 };
@@ -111,6 +118,12 @@ public:
     float GetFollowRange() const { return _range; }
 
 private:
+    void FetchFollower(T* owner);
+    bool JumpsAfter(T* owner);
+    void LaunchWay(T* owner, bool line);
+    void Launch(T* owner, Movement::MoveSplineInit& init, G3D::Vector3 const& end);
+
+    WayCrossing _crossing;
     std::unique_ptr<PathGenerator> i_path;
     TimeTrackerSmall i_recheckPredictedDistanceTimer;
     bool i_recheckPredictedDistance;
@@ -121,6 +134,7 @@ private:
     ChaseAngle _angle;
     bool _inheritWalkState;
     bool _inheritSpeed;
+    bool _jumpOwed = false;  // no way was found while the target was on the move: asked for a jump once it stands
 };
 
 #endif

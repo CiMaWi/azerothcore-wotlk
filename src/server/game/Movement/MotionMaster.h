@@ -30,6 +30,16 @@
 class MovementGenerator;
 class Unit;
 
+namespace Acore::JumpArc
+{
+    struct Trajectory;
+}
+
+namespace Acore::NearMove
+{
+    struct Answer;
+}
+
 // Creature Entry ID used for waypoints show, visible only for GMs
 #define VISUAL_WAYPOINT 1
 
@@ -160,7 +170,7 @@ private:
     void InitTop();
 public:
     explicit MotionMaster(Unit* unit) : _expList(nullptr), _top(-1), _owner(unit), _cleanFlag(MMCF_NONE),
-        _lastOrderNumber(0)
+        _lastOrderNumber(0), _arcOrderNumber(0), _controlHeld(nullptr), _rootHeld(false)
     {
         for (uint8 i = 0; i < MAX_MOTION_SLOT; ++i)
         {
@@ -195,6 +205,12 @@ public:
     void UpdateMotion(uint32 diff);
     void Clear(bool reset = true)
     {
+        if (IsArcInFlight())
+        {
+            CleanBelowArc();
+            return;
+        }
+
         if (_cleanFlag & MMCF_UPDATE)
         {
             if (reset)
@@ -208,6 +224,12 @@ public:
     }
     void MovementExpired(bool reset = true)
     {
+        if (IsArcInFlight())
+        {
+            ExpireBelowArc();
+            return;
+        }
+
         if (_cleanFlag & MMCF_UPDATE)
         {
             if (reset)
@@ -246,9 +268,16 @@ public:
     // MovePoint to the end of a way of the corner search the caller has just made for this unit (pathing-cost PC4;
     // mod-playerbots rounds its corners first): the way is walked as it is, without a second search. Its first point is
     // the unit's place, its last the order's end; a way of fewer than two points orders nothing. A unit that cannot move
-    // or is not at the way's start when the order begins searches as with MovePoint.
-    void MoveCornerWay(uint32 id, Movement::PointsArray const& way,
+    // or is not at the way's start when the order begins searches as with MovePoint. stretches: the way's pieces that
+    // are not walked on floor (PathGenerator::GetStretches), by the points of the way as it is handed.
+    void MoveCornerWay(uint32 id, Movement::PointsArray const& way, Acore::PathStretches::Stretches const& stretches,
         ForcedMovement forcedMovement = FORCED_MOVEMENT_NONE);
+    // Carries out a near move that is a jump (Acore::NearMove::Ask, asked for this unit where it stands): walks to its
+    // take-off, flies its arc and ends at the landing. The arc is asked again at the take-off: a slowed unit waits there
+    // a while, and one that no longer gets to the landing ends there. False, and nothing is ordered: no jump, no unit
+    // that flies arcs (CrossesByArc), it cannot move now, no way leads to the take-off, or it stands there and the arc
+    // does not get to the landing from its own height.
+    bool MoveNear(uint32 id, Acore::NearMove::Answer const& answer);
     void MoveSplinePath(Movement::PointsArray* path, ForcedMovement forcedMovement = FORCED_MOVEMENT_NONE);
     void MovePath(uint32 path_id, ForcedMovement forcedMovement = FORCED_MOVEMENT_NONE, PathSource pathSource = PathSource::WAYPOINT_MGR);
 
@@ -258,13 +287,36 @@ public:
     void MoveTakeoff(uint32 id, Position const& pos, float speed = 0.0f, bool skipAnimation = false);
     void MoveTakeoff(uint32 id, float x, float y, float z, float speed = 0.0f, bool skipAnimation = false); // pussywizard: added for easy calling by passing 3 floats x, y, z
 
+    // Both charges are refused, before anything launches, while another move holds the controlled slot.
     void MoveCharge(float x, float y, float z, float speed = SPEED_CHARGE, uint32 id = EVENT_CHARGE, Movement::PointsArray const* path = nullptr, bool generatePath = false, float orientation = 0.0f, ObjectGuid targetGUID = ObjectGuid::Empty);
     void MoveCharge(PathGenerator const& path, float speed = SPEED_CHARGE, ObjectGuid targetGUID = ObjectGuid::Empty);
+    // In the air (IsArcInFlight) the knock takes the arc's place and is an arc itself, down to where it lands.
     void MoveKnockbackFrom(float srcX, float srcY, float speedXY, float speedZ, bool allowClientControlled = false);
+    // So does a jump: to its point as ever, and down to floor from there. Its id is told once it has landed.
     void MoveJumpTo(float angle, float speedXY, float speedZ);
     void MoveJump(Position const& pos, float speedXY, float speedZ, uint32 id = 0)
     { MoveJump(pos.m_positionX, pos.m_positionY, pos.m_positionZ, speedXY, speedZ, id); };
     void MoveJump(float x, float y, float z, float speedXY, float speedZ, uint32 id = 0, Unit const* target = nullptr);
+    // Flies a swept arc (JumpProbe.h) from the unit's place to its landing; for a unit no client moves. False, and
+    // nothing happens: rooted (its flag alone counts), stunned, another move holds the controlled slot, or the arc
+    // leads nowhere.
+    bool MoveArc(Acore::JumpArc::Trajectory const& arc);
+    // From MoveArc until the landing. A knock or a jump that takes its place is an arc in flight in turn; whatever else
+    // takes the slot ends it (another order in it, a taxi, Initialize, MovementExpiredOnSlot). Nothing else stops or
+    // steers a unit in the air: Clear, MovementExpired and Unit::StopMoving spare the arc, MoveFall leaves it alone,
+    // and an order for a lower slot waits for the landing. So do MoveFleeing and MoveConfused, whose order is dropped
+    // if the fear or the confusion ends before.
+    [[nodiscard]] bool IsArcInFlight() const;
+    // The arc is over: at its landing (its own generator), or without one for a unit that is elsewhere now (a teleport
+    // that takes place, the removal from the world). The generator then leaves the slot at its next update, without
+    // flying or landing any more.
+    void EndArc() { _arcOrderNumber = 0; }
+    // For a stun, a root or a death: a unit that still walks to the edge it will run off stops there, as on any walk.
+    void EndArcOnFoot();
+    // For Unit::SendMoveRoot, before it sends anything; true: it sends nothing now. In the air a root is held back, as
+    // its flag beside a moving flag freezes clients and its stop would leave the unit there; an unroot takes it back.
+    // What is still held goes out in UpdateMotion once the arc is over, whatever ended it, and the unit moves no more.
+    bool HoldRoot(bool apply);
     void MoveCirclePath(float x, float y, float z, float radius, bool clockwise, uint8 stepCount,
         ForcedMovement forcedMovement = FORCED_MOVEMENT_NONE, float speed = 0.0f);
     void MoveFall(uint32 id = 0, bool addFlagForNPC = false);
@@ -297,7 +349,7 @@ public:
 
     void DistanceYourself(float range);
 private:
-    void Mutate(MovementGenerator* m, MovementSlot slot);                  // use Move* functions instead
+    void Mutate(MovementGenerator* m, MovementSlot slot, bool arc = false); // use Move* functions instead
 
     void DirectClean(bool reset);
     void DelayedClean();
@@ -305,6 +357,16 @@ private:
     void DirectExpire(bool reset);
     void DirectExpireSlot(MovementSlot slot, bool reset);
     void DelayedExpire();
+
+    // Clear and MovementExpired while an arc is in flight: the orders that wait below it
+    void CleanBelowArc();
+    void ExpireBelowArc();
+
+    // A fear's or a confusion's move: takes the controlled slot, at once or once the arc in flight is over
+    void MoveUncontrolled(MovementGenerator* m);
+    void StartHeldControl();
+    // By a move that is not to be replaced; a distraction gives way
+    [[nodiscard]] bool IsControlledSlotTaken() const;
 
     typedef std::vector<_Ty> ExpireList;
     ExpireList* _expList;
@@ -315,5 +377,8 @@ private:
     uint8 _cleanFlag;
     uint32 _orderNumber[MAX_MOTION_SLOT]; // beside the generators, as all units share the idle one
     uint32 _lastOrderNumber;
+    uint32 _arcOrderNumber; // of the last arc, 0 once it has landed
+    MovementGenerator* _controlHeld; // of MoveUncontrolled; not initialized yet
+    bool _rootHeld;
 };
 #endif
