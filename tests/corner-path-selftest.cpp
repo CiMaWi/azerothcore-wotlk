@@ -6445,6 +6445,17 @@ void CheckBackwardsCases()
     wants("from two floors above", FindNearest(*m.nav, back, low, {isle, top}, &pieces), Status::FOUND, 40.0, 1);
     wants("the floor between is nearer", FindNearest(*m.nav, back, low, {top, mid}, &pieces), Status::FOUND, 20.0, 1);
     wants("nothing leads up", FindNearest(*m.nav, back, top, {mid, low}, &pieces), Status::NO_CONNECTION);
+    // a goal under one-way drops (jump-movement JM6, a route's goal end): of the nodes above and beyond the one above
+    // leads to it; asked forwards it reaches neither
+    NearestEnds const leading = FindNearestEnds(*m.nav, back, low, {isle, top}, 5, 100.0, &pieces);
+    Check(leading.status == Status::FOUND && leading.ends.size() == 1 && leading.ends[0].end == 1 &&
+              std::fabs(leading.ends[0].cost - 40.0) <= 0.01,
+          "backwards/the ends that lead to a floor below: the upper floor alone");
+    Settings forward = back;
+    forward.backwards = false;
+    NearestEnds const outward = FindNearestEnds(*m.nav, forward, low, {isle, top}, 5, 100.0, &pieces);
+    Check(outward.status == Status::NO_CONNECTION && outward.ends.empty(),
+          "backwards/the ends that lead to a floor below: forwards none is reached");
     // the pieces list the connections that arrive: without them, or with another floor's, nothing is answered
     wants("without the pieces", FindNearest(*m.nav, back, low, {top}), Status::BAD_INPUT);
     Pieces const others = BuildPieces(*m.nav, FilterOf(FilterKind::ALL));
