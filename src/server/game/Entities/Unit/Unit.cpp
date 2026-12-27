@@ -17212,7 +17212,9 @@ float Unit::GetCollisionHeight() const
     else
         collisionHeight = scaleMod * modelData->CollisionHeight * modelData->Scale * displayInfo->scale;
 
-    return collisionHeight == 0.0f ? defaultHeight : collisionHeight;
+    // A pet is at most a person's height, as its reach and radius are, or its model draws enemies from far above
+    collisionHeight = collisionHeight == 0.0f ? defaultHeight : collisionHeight;
+    return IsPet() ? std::min(collisionHeight, defaultHeight) : collisionHeight;
 }
 
 void Unit::Talk(std::string_view text, ChatMsg msgType, Language language, float textRange, WorldObject const* target)

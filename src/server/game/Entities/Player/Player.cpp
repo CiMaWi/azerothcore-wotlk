@@ -11454,6 +11454,18 @@ void Player::LeaveBattleground(Battleground* bg)
     if (!bg)
         return;
 
+    // Leaving ends in the raid, the dungeon finder's stores and the list of groups, which are no map's own
+    if (!sBattlefieldMgr->IsWorldThread())
+    {
+        sGameEventMgr->RunAfterMaps([guid = GetGUID(), instanceId = bg->GetInstanceID()]
+        {
+            Player* player = ObjectAccessor::FindConnectedPlayer(guid);
+            if (player && player->GetBattlegroundId() == instanceId)
+                player->LeaveBattleground();
+        });
+        return;
+    }
+
     // Deserter tracker - leave BG
     if (bg->isBattleground() && (bg->GetStatus() == STATUS_IN_PROGRESS || bg->GetStatus() == STATUS_WAIT_JOIN))
     {
@@ -16494,13 +16506,15 @@ void Player::_LoadBrewOfTheMonth(PreparedQueryResult result)
         lastEventId = fields[0].Get<uint32>();
     }
 
-    // The event calendar names the brew (34 October, 35 November ... 45 September), not the real month
-    Acore::EventCalendar::Phase const* phase = sGameEventMgr->GetCalendarPhase();
-    if (!phase)
-        return;
+    uint16 month = static_cast<uint16>(Acore::Time::GetMonth());
+    uint16 eventId = month;
+    if (eventId < 9)
+        eventId += 3;
+    else
+        eventId -= 9;
 
-    uint16 const eventId = phase->Brew;
-    uint16 const month = (eventId - 34 + 9) % 12; // 0 January
+    // Brew of the Month October (first in list)
+    eventId += 34;
 
     if (lastEventId != eventId && IsEventActive(eventId) && HasAchieved(2796 /* Brew of the Month*/))
     {

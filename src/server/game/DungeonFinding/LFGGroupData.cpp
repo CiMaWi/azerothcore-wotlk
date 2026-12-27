@@ -93,6 +93,9 @@ namespace lfg
     void LfgGroupData::SetDungeon(uint32 dungeon)
     {
         m_Dungeon = dungeon;
+        // Without a dungeon it joins as a premade group: a proposal marks its Group again (MakeNewGroup)
+        if (!dungeon)
+            _isLFGGroup = false;
     }
 
     void LfgGroupData::DecreaseKicksLeft()

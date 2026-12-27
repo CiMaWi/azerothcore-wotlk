@@ -8,7 +8,6 @@
       ],
       "sources": [
         "src/common/Navigation/CornerPath.cpp",
-        "src/common/Navigation/EventFloor.cpp",
         "src/common/Navigation/FloorGrid.cpp",
         "deps/recastnavigation/Detour/Source/DetourAlloc.cpp",
         "deps/recastnavigation/Detour/Source/DetourAssert.cpp",
@@ -56,6 +55,20 @@
         "C:/Games/AzerothCore/Data/v22-2026-12-26-whe16-vessels/mmaps/001.mmap"
       ],
       "success": "floor-grid: \\d+ passed, 0 failed"
+    },
+    {
+      "file": "event-calendar-selftest.cpp",
+      "includes": [
+        "src/server/game/Events"
+      ],
+      "success": "event-calendar: \\d+ passed, 0 failed"
+    },
+    {
+      "file": "event-tile-sets-selftest.cpp",
+      "includes": [
+        "src/common/Collision/Management"
+      ],
+      "success": "event-tile-sets: \\d+ passed, 0 failed"
     },
     {
       "file": "search-bound-selftest.cpp",
