@@ -4093,6 +4093,20 @@ Pieces const* Floors::Built(unsigned short kinds) const
     return slot.built.load(std::memory_order_acquire) ? &slot.pieces : nullptr;
 }
 
+bool Floors::Holds(unsigned short kinds) const
+{
+    for (int t = 0; t < _mesh->getMaxTiles(); ++t)
+    {
+        dtMeshTile const* tile = _mesh->getTile(t);
+        if (!tile || !tile->header)
+            continue;
+        for (int p = 0; p < tile->header->polyCount; ++p)
+            if (tile->polys[p].flags & kinds)
+                return true;
+    }
+    return false;
+}
+
 std::size_t Floors::MixedPolygons() const
 {
     std::size_t mixed = 0;

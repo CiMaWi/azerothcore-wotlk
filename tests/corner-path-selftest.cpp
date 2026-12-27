@@ -130,6 +130,7 @@ constexpr unsigned char MAGMA = 0x02;
 constexpr unsigned char SLIME = 0x04;
 constexpr unsigned char WATER = 0x08;
 constexpr unsigned char STEEP = 0x10;
+constexpr unsigned short JUMP = 0x80;  // a connection's flag only: Detour's area ids end at 63
 
 struct P3
 {
@@ -204,9 +205,9 @@ public:
     void Nudge(int tileX, int tileZ, float dx, float dz) { _nudges[{tileX, tileZ}] = {dx, dz}; }
 
     // An off-mesh connection from one point to another; both must lie inside a polygon.
-    int Con(P3 from, P3 to, bool bothWays)
+    int Con(P3 from, P3 to, bool bothWays, unsigned short flag = GROUND)
     {
-        _cons.push_back({from, to, bothWays});
+        _cons.push_back({from, to, bothWays, flag});
         return static_cast<int>(_cons.size()) - 1;
     }
 
@@ -303,6 +304,7 @@ private:
         P3 from;
         P3 to;
         bool bothWays;
+        unsigned short flag;
     };
 
     int TileOf(double yards) const { return static_cast<int>(std::floor(yards / _tileYards)); }
@@ -401,7 +403,7 @@ private:
                 conVerts.push_back(_origin[2] + static_cast<float>(p.z));
             }
             conRadius.push_back(0.5f);
-            conFlags.push_back(GROUND);
+            conFlags.push_back(con.flag);
             conAreas.push_back(GROUND);
             conDirs.push_back(con.bothWays ? static_cast<unsigned char>(DT_OFFMESH_CON_BIDIR) : 0);
             conIds.push_back(static_cast<unsigned int>(number));
@@ -5870,6 +5872,66 @@ void CheckOneWayCases()
     }
 }
 
+// Two floors that only a jump link joins: a way for a bot and its pets, along the link's direction, and none for any
+// other creature or a real player. The floors are those of MMapMgr.h (PathGenerator.cpp asserts the numbers).
+void CheckJumpLinkFloors()
+{
+    constexpr unsigned short MOVING = 0x60;
+    constexpr unsigned short WALKER = GROUND | STEEP | MOVING;
+    constexpr unsigned short SWIMMER = WALKER | WATER | MAGMA;
+    constexpr unsigned short BOT = GROUND | WATER | MOVING | JUMP;
+    static_assert(BOT == 0xe9 && WALKER == 0x71 && SWIMMER == 0x7b && (WALKER | JUMP) == 0xf1 &&
+                  (SWIMMER | JUMP) == 0xfb);
+    struct Walker
+    {
+        char const* name;
+        unsigned short kinds;
+        bool jumps;
+    };
+    for (bool bothWays : {false, true})
+    {
+        MeshPlan plan("a jump link", 64, 0.0f, 0.0f, 0.0f);
+        int const topPoly = plan.Rect(0, 0, 10, 10, 12);
+        int const lowPoly = plan.Rect(20, 0, 30, 10);
+        plan.Con({9, 5, 12}, {21, 5, 0}, bothWays, JUMP);
+        std::unique_ptr<BuiltMesh> const mesh = plan.Build();
+        Place const top = At(*mesh, topPoly, 5, 5, 12);
+        Place const low = At(*mesh, lowPoly, 25, 5);
+        Floors const floors(*mesh->nav, 0xff);
+        std::string const link = bothWays ? "jump link/both ways, " : "jump link/down only, ";
+        Check(!floors.MixedPolygons() && floors.Holds(JUMP) && floors.Holds(GROUND | MOVING) && !floors.Holds(MOVING),
+              link + "the mesh's kinds");
+        for (Walker const& walker :
+             {Walker{"a bot", BOT, true}, Walker{"a bot's pet", WALKER | JUMP, true},
+              Walker{"a bot's pet that swims", SWIMMER | JUMP, true},
+              Walker{"a bot while the moving floors are away", BOT & ~MOVING, true},
+              Walker{"a creature", WALKER, false}, Walker{"a creature that swims, a real player", SWIMMER, false}})
+        {
+            dtQueryFilter filter;
+            floors.SetFlags(walker.kinds, filter);
+            Settings settings;
+            settings.filter = &filter;
+            Pieces const& pieces = floors.Of(walker.kinds);
+            for (bool down : {true, false})
+            {
+                Place const& from = down ? top : low;
+                Place const& to = down ? low : top;
+                bool const leads = walker.jumps && (down || bothWays);
+                std::string const told = link + walker.name + (down ? ", down" : ", up");
+                Check(pieces.Reaches(from.ref, to.ref) == leads && pieces.Apart(from.ref, to.ref) == !leads,
+                      told + ": the pieces");
+                for (Pieces const* handed : {static_cast<Pieces const*>(nullptr), &pieces})
+                {
+                    Answer const got = FindPath(*mesh->nav, settings, from, to, handed);
+                    Check(leads ? got.status == Status::FOUND && std::fabs(got.cost - 20.0) <= 0.01
+                                : got.status == Status::NO_CONNECTION,
+                          told + (handed ? ", with the pieces: " : ": ") + Name(got.status) + " " + Num(got.cost));
+                }
+            }
+        }
+    }
+}
+
 // Takes the link from one polygon to another out of the first's list. False when there is none.
 bool CutLink(BuiltMesh const& mesh, dtPolyRef from, dtPolyRef to)
 {
@@ -6060,6 +6122,7 @@ std::string AskOneWay(std::uint64_t seed, bool large, OneWayTally& tally)
 void CheckOneWay(Options const& options)
 {
     CheckOneWayCases();
+    CheckJumpLinkFloors();
     if (options.replay >= 0)
         return;
     constexpr int MESHES = 20000;  // small ones: seconds, whatever --meshes asks of the other sections

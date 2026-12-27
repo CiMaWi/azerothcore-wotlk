@@ -97,7 +97,10 @@ enum NavTerrain
     // floor round them, and are floor only while it rests there (Battleground::GetMovingFloorsAway). One bit per set
     // of things that move together.
     NAV_MOVING_FLOOR_1 = 0x20,
-    NAV_MOVING_FLOOR_2 = 0x40
+    NAV_MOVING_FLOOR_2 = 0x40,
+    // A jump link: an off-mesh connection that is crossed by a jump or a drop, walked by the bots and their pets alone
+    // (PathGenerator::CreateFilter). A polygon's flag only: Detour's area ids end at 63.
+    NAV_JUMP         = 0x80
                   // we only have 8 bits
 };
 

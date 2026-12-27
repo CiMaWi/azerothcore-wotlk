@@ -431,6 +431,9 @@ public:
     // The floor's pieces if they are built, else null: it never builds.
     Pieces const* Built(unsigned short kinds) const;
 
+    // True when a polygon of the mesh carries one of these kinds. Walks every polygon when none does.
+    bool Holds(unsigned short kinds) const;
+
     // The polygons that carry several bits of the mask or a bit outside it. Walks every polygon of the mesh.
     std::size_t MixedPolygons() const;
 

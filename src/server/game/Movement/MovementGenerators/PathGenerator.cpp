@@ -44,10 +44,12 @@
 void (*PathGenerator::CalculatePathTimeHook)(PathGenerator::PathCall const& call) = nullptr;
 void (*PathGenerator::CornerSearchHook)(PathGenerator::CornerSearch const& search) = nullptr;
 
-// The map's pieces table is built for the floor that CreateFilter gives a bot
-static_assert(MMAP::CORNER_FLOOR_INCLUDE == (NAV_GROUND | NAV_WATER | MMAP::NAV_MOVING_FLOORS) &&
-              MMAP::CORNER_FLOOR_EXCLUDE == (NAV_MAGMA | NAV_SLIME | NAV_GROUND_STEEP),
-              "MMAP::CORNER_FLOOR_* must be the headless player's filter of PathGenerator::CreateFilter");
+// The floors CreateFilter gives, as tests/corner-path-selftest.cpp writes them (CheckJumpLinkFloors): the jump links
+// are in those of a bot and its pets, and in no other
+static_assert(NAV_JUMP == 0x80 && MMAP::NAV_KINDS == 0xff && MMAP::CORNER_FLOOR_INCLUDE == 0xe9 &&
+              MMAP::CORNER_FLOOR_EXCLUDE == 0x16 && MMAP::BOT_PET_FLOOR == 0xf1 &&
+              MMAP::BOT_PET_SWIMMER_FLOOR == 0xfb && MMAP::WALKER_FLOOR == 0x71 && MMAP::WALKER_SWIMMER_FLOOR == 0x7b,
+              "the floors of MMapMgr.h and of the selftest's CheckJumpLinkFloors must be the same");
 
 // The polygons one ray records (BuildRayPath, BuildVesselPath): the last one gives the height where the ray stops
 static constexpr int RAY_MAX_POLYS = 256;
@@ -2011,6 +2013,11 @@ void PathGenerator::BuildShortcut()
     _type = PATHFIND_SHORTCUT;
 }
 
+static bool IsBot(Player const* player)
+{
+    return player && player->GetSession() && player->GetSession()->IsHeadless();
+}
+
 void PathGenerator::CreateFilter()
 {
     uint16 includeFlags = 0;
@@ -2021,7 +2028,14 @@ void PathGenerator::CreateFilter()
     {
         Creature* creature = (Creature*)_source;
         if (creature->CanWalk())
-            includeFlags |= (NAV_GROUND | NAV_GROUND_STEEP | MMAP::NAV_MOVING_FLOORS);
+        {
+            includeFlags |= MMAP::WALKER_FLOOR;
+
+            // a creature that a bot owns or charms follows it over the jump links; a generator keeps the answer of
+            // its making when the charm ends
+            if (IsBot(creature->GetCharmerOrOwnerPlayerOrPlayerItself()))
+                includeFlags |= NAV_JUMP;
+        }
 
         // creatures don't take environmental damage
         if (creature->CanEnterWater())
@@ -2031,13 +2045,12 @@ void PathGenerator::CreateFilter()
     {
         // Bots navigate with a stricter filter: include ground + water but exclude lava/slime and
         // NAV_GROUND_STEEP (the 50-60deg slopes the extractor tags via modAlmostUnwalkableTriangles), so
-        // they keep off steep mountainsides and follow gentle ground/roads. Real players are unchanged and
-        // may still path across steep terrain.
-        Player const* player = _source->ToPlayer();
-        if (player && player->GetSession() && player->GetSession()->IsHeadless())
+        // they keep off steep mountainsides and follow gentle ground/roads. They also take the jump links.
+        // Real players may path across steep terrain, and a charge or a fear never leads them over a jump link.
+        if (IsBot(_source->ToPlayer()))
         {
-            includeFlags |= (NAV_GROUND | NAV_WATER | MMAP::NAV_MOVING_FLOORS);
-            excludeFlags |= (NAV_MAGMA | NAV_SLIME | NAV_GROUND_STEEP);
+            includeFlags |= MMAP::CORNER_FLOOR_INCLUDE;
+            excludeFlags |= MMAP::CORNER_FLOOR_EXCLUDE;
             isHeadless = true;
         }
         else
