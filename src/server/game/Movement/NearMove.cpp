@@ -54,21 +54,10 @@ public:
 
     Answer Choose()
     {
-        JumpArc::Question const& body = _question.body;
-        _walk = _floor.WalkToGoal();
-        if (_walk.found)
-        {
-            _answer.kind = Kind::Walk;
-            _answer.seconds = _walk.cost / body.speed;
-            if (_walk.yards <= Across(body.from, _walk.end) + LINE_SLACK)
-                return _answer;
-        }
-
-        _most = (_walk.found ? _walk.cost : NO_WALK_REACH) - _question.price;
-        if (!MayHelp(0.0f, body.from))
+        if (!(_question.way ? WeighWay(*_question.way) : WeighWalk()))
             return _answer;
 
-        _cutOff = !_walk.found && !(_walk.polygon && _floor.ReachesMainFloor(_walk.polygon));
+        JumpArc::Question const& body = _question.body;
         float const ahead = Across(body.from, _question.goal) > LINE_SLACK
                                 ? std::atan2(_question.goal.y - body.from.y, _question.goal.x - body.from.x)
                                 : body.angle;
@@ -84,6 +73,49 @@ public:
     }
 
 private:
+    // False: the answer stands without an arc
+    bool WeighWalk()
+    {
+        JumpArc::Question const& body = _question.body;
+        _walk = _floor.WalkToGoal();
+        if (_walk.found)
+        {
+            _answer.kind = Kind::Walk;
+            _answer.seconds = _walk.cost / body.speed;
+            if (_walk.yards <= Across(body.from, _walk.end) + LINE_SLACK)
+                return false;
+        }
+
+        _most = (_walk.found ? _walk.cost : NO_WALK_REACH) - _question.price;
+        if (!MayHelp(0.0f, body.from))
+            return false;
+
+        _cutOff = !_walk.found && !(_walk.polygon && _floor.ReachesMainFloor(_walk.polygon));
+        return true;
+    }
+
+    // The same at a connection's take-off, by what the way over it costs
+    bool WeighWay(float way)
+    {
+        JumpArc::Question const& body = _question.body;
+        bool const crosses = way < NOWHERE;
+        if (crosses)
+        {
+            _answer.kind = Kind::Walk;
+            _answer.seconds = way / body.speed;
+        }
+
+        _most = (crosses ? way : NO_WALK_REACH) - _question.price;
+        if (!MayHelp(0.0f, body.from))
+            return false;
+
+        // The mesh leads every way over the connection, one that nothing crosses too. Whatever has such a way and lies
+        // on this side is no nearer to the goal than the take-off, so only a landing that is nearer counts.
+        _walk = _floor.WalkToGoal();
+        _restMost = _walk.cost - TAKEOFF_STEP;
+        return _walk.found && _restMost > 0.0f;
+    }
+
     // Whether a jump from there can be faster than the walk: in the air the unit is no faster than on the ground.
     bool MayHelp(float walked, Point const& from) const
     {
@@ -92,7 +124,7 @@ private:
 
     void Try(float angle)
     {
-        Line const line = _floor.LineFrom(angle, LINE_LENGTH);
+        Line const line = _question.way ? Line{0.0f, _question.body.from, true} : _floor.LineFrom(angle, LINE_LENGTH);
         if (!line.stopped)
             return;
 
@@ -105,7 +137,7 @@ private:
         for (float back = 0.0f; back <= TAKEOFFS_BEFORE; back += TAKEOFF_STEP)
         {
             std::optional<float> const beyond = JumpFrom(line, angle, back);
-            if (beyond && *beyond > TAKEOFF_STEP)
+            if (beyond && *beyond > TAKEOFF_STEP && back < line.yards)
                 JumpNearer(line, angle, back, *beyond);
 
             if (beyond || back >= line.yards)
@@ -176,11 +208,7 @@ private:
         if (!level || Across(landing, at) > PLACE_ACROSS)
             return {};
 
-        uint32 ms = 0;
-        for (JumpArc::Segment const& segment : candidate.arc.arc.segments)
-            ms += segment.durationMs;
-
-        candidate.yards = walked + static_cast<float>(ms) / 1000.0f * candidate.takeoff.speed;
+        candidate.yards = walked + YardsOf(candidate.arc.arc, candidate.takeoff.speed);
         _landings.push_back({candidate.arc.polygon, at});
         _candidates.push_back(std::move(candidate));
         return (landing.x - _question.goal.x) * std::cos(angle) + (landing.y - _question.goal.y) * std::sin(angle) -
@@ -204,7 +232,7 @@ private:
             nearest = std::min(nearest, candidate.yards);
 
         ++_answer.searches;
-        std::vector<float> const costs = _floor.CostsToGoal(_landings, std::max(0.0f, _most - nearest));
+        std::vector<float> const costs = _floor.CostsToGoal(_landings, std::clamp(_most - nearest, 0.0f, _restMost));
         if (Take(costs, _most))
         {
             _answer.reachesGoal = true;
@@ -247,8 +275,9 @@ private:
     JumpArc::CollisionProbe const& _probe;
     JumpArc::FloorPlaces const& _places;
     Walk _walk;
-    bool _cutOff = false;  // no walk leads to the goal nor to the main floor
-    float _most = 0.0f;    // a jump's way costs less than this, or it is not taken
+    bool _cutOff = false;       // no walk leads to the goal nor to the main floor
+    float _most = 0.0f;         // a jump's way costs less than this, or it is not taken
+    float _restMost = NOWHERE;  // and so much at most from its landing on
     std::vector<Candidate> _candidates;
     std::vector<Place> _landings;  // the candidates', in their order
     Answer _answer;

@@ -18,7 +18,11 @@
 #ifndef ACORE_NEARMOVEPROBE_H
 #define ACORE_NEARMOVEPROBE_H
 
+#include <optional>
+
 #include "DetourNavMeshQuery.h"
+#include "JumpCrossing.h"
+#include "MoveSplineInitArgs.h"
 #include "NearMove.h"
 
 class Map;
@@ -33,11 +37,26 @@ namespace Acore::NearMove
 // A unit that no arc is asked for gets Kind::Walk with 0 seconds and nothing searched, so its own order decides: in
 // liquid, flying, aboard a transport or vehicle, on a map without a mesh, on a moving floor away from its rest for a
 // goal on such a floor. MotionMaster::MoveNear carries a jump out.
-Answer Ask(Unit const& unit, Point const& goal, float goalRadius, float price, float damageOfHealth = DAMAGE_OF_HEALTH);
+// way: at a connection's take-off, as Question::way says.
+Answer Ask(Unit const& unit, Point const& goal, float goalRadius, float price, float damageOfHealth = DAMAGE_OF_HEALTH,
+           std::optional<float> way = std::nullopt);
 // The same with no unit: the question's body, in a phase, on the floor of the filter. On the query's thread; where that
 // is not the map's, as MapProbe says (JumpProbe.h).
 Answer Ask(Map& map, uint32 phaseMask, dtNavMeshQuery const& query, dtQueryFilter const& filter,
            Question const& question);
+
+struct WayCrossingChoice
+{
+    JumpArc::CrossingChoice crossing;
+    // The arc is the near move's: it leaves the way, which is searched again from the landing
+    bool leavesWay = false;
+};
+
+// How the unit gets on where it stands at the take-off of the connection its way starts with: over it (JumpArc::Cross),
+// or by a near move that is faster, or that lands where nothing crosses the connection now. The near move is asked when
+// the unit is new there, and when it would give up; not while it waits. On the unit's map thread.
+WayCrossingChoice CrossWay(Unit const& unit, Movement::PointsArray const& way,
+                           PathStretches::Stretches const& stretches, bool newThere);
 }  // namespace Acore::NearMove
 
 #endif

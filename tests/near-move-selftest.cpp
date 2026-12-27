@@ -863,6 +863,81 @@ void Worlds()
     Case round{"round a pond with a high bank", {-3.0f, 0.0f, 0.0f}, {22.0f, 0.0f, 1.3f}, Near::Kind::Walk};
     Run(pond, round);
 }
+// At a connection's take-off (Question::way). A bridge stands for the connection: the mesh leads over it, whatever the
+// way's price says.
+void AtConnections()
+{
+    struct Row
+    {
+        std::string name;
+        float gap;
+        Point from;
+        float way;
+        Near::Kind kind;
+        bool asked = true;
+    };
+
+    Row const rows[] = {
+        {"nothing crosses it, a jump does", 4.0f, {2.2f, 0.0f, 0.0f}, NOWHERE, Near::Kind::Jump},
+        {"nothing crosses it, nor does a jump", 7.0f, {2.2f, 0.0f, 0.0f}, NOWHERE, Near::Kind::None},
+        // Jumps back along the edge land on floor that leads to the goal, over the bridge alone
+        {"no hop on its own side", 7.0f, {2.2f, 16.2f, 0.0f}, NOWHERE, Near::Kind::None},
+        {"a long way over it", 4.0f, {2.2f, 0.0f, 0.0f}, 30.0f, Near::Kind::Jump},
+        {"its way is as good", 4.0f, {2.2f, 0.0f, 0.0f}, 11.5f, Near::Kind::Walk, false},
+        {"a long way over it, and no jump", 7.0f, {2.2f, 0.0f, 0.0f}, 30.0f, Near::Kind::Walk},
+    };
+    for (Row const& row : rows)
+    {
+        World const world = Gap(row.gap);
+        MeshOf const mesh(world);
+        Near::Question question;
+        question.body.from = row.from;
+        question.body.speed = RUN_SPEED;
+        question.goal = {12.0f, 0.0f, 0.0f};
+        question.price = Near::PRICE_FIGHT;
+        question.way = row.way;
+        Floor floor(mesh, question, question.goal);
+        Near::Answer const answer = Near::Choose(question, floor, Counted(world.boxes), floor.places);
+        std::string const where = "at a connection, " + row.name;
+        Check(answer.kind == row.kind, where + ": kind " + std::to_string(static_cast<int>(answer.kind)));
+        Check(floor.walks == (row.asked ? 1 : 0) && !floor.lines && (answer.arcs > 0) == row.asked && answer.arcs <= 14,
+              where + ": asked " + std::to_string(floor.walks) + " walks, " + std::to_string(answer.arcs) + " arcs");
+        if (answer.kind == Near::Kind::Walk)
+            Check(std::fabs(answer.seconds * RUN_SPEED - row.way) < 0.01f, where + ": its own way's time");
+
+        if (answer.kind == Near::Kind::Jump)
+        {
+            Point const& leaves = answer.takeoff.from;
+            Check(leaves.x == row.from.x && leaves.y == row.from.y && leaves.z == row.from.z && answer.reachesGoal,
+                  where + ": leaves from where it stands and reaches the goal");
+            Check(answer.arc.arc.landing.x > 3.0f + row.gap && answer.seconds * RUN_SPEED < 13.0f,
+                  where + ": lands behind it, " + std::to_string(answer.seconds * RUN_SPEED) + " yd");
+        }
+    }
+}
+
+void AheadOnTheWay()
+{
+    using Acore::PathStretches::Stretch;
+    using Acore::PathStretches::StretchKind;
+
+    auto const check = [](std::string const& name, std::vector<Point> const& way, std::vector<Stretch> const& stretches,
+                          Point const& goal, float yards)
+    {
+        Near::Ahead const ahead = Near::AheadOf(way, stretches);
+        Check(std::fabs(ahead.goal.x - goal.x) + std::fabs(ahead.goal.y - goal.y) + std::fabs(ahead.goal.z - goal.z) <
+                      0.01f &&
+                  std::fabs(ahead.yards - yards) < 0.01f,
+              "ahead on the way, " + name + ": " + Text(ahead.goal) + ", " + std::to_string(ahead.yards) + " yd");
+    };
+    std::vector<Point> const way = {{0.0f, 0.0f, 0.0f}, {5.0f, 0.0f, 2.0f}, {15.0f, 0.0f, 2.0f}, {15.0f, 40.0f, 6.0f}};
+    Stretch const link{0, 1, StretchKind::Connection, true};
+    check("30 yd", way, {link}, {15.0f, 20.0f, 4.0f}, 30.0f);
+    check("up to the next connection", way, {link, {2, 3, StretchKind::Connection, true}}, {15.0f, 0.0f, 2.0f}, 10.0f);
+    check("a connection right behind it", way, {link, {1, 2, StretchKind::Connection}}, {5.0f, 0.0f, 2.0f}, 0.0f);
+    check("the way's end", {way[0], way[1], way[2]}, {link}, {15.0f, 0.0f, 2.0f}, 10.0f);
+    check("nothing behind it", {way[0], way[1]}, {link}, {5.0f, 0.0f, 2.0f}, 0.0f);
+}
 }  // namespace
 
 int main(int argc, char** argv)
@@ -877,6 +952,8 @@ int main(int argc, char** argv)
     dice.seed(seed);
     std::cout << "seed " << seed << ", " << placesPerWorld << " places per world\n";
     Worlds();
+    AtConnections();
+    AheadOnTheWay();
     std::printf("all: loses %.2f yd at most (without the narrow landing), %.1f arcs and %.1f us per call\n", worstLoss,
                 static_cast<double>(allArcs) / allAsked, allMicros / allAsked);
     std::cout << "near-move: " << passed << " passed, " << failed << " failed\n";

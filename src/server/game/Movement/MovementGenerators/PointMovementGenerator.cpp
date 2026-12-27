@@ -22,6 +22,7 @@
 #include "MovePieces.h"
 #include "MoveSpline.h"
 #include "MoveSplineInit.h"
+#include "NearMoveProbe.h"
 #include "ObjectAccessor.h"
 #include "PathGenerator.h"
 #include "Player.h"
@@ -294,9 +295,9 @@ bool PointMovementGenerator<T>::CrossConnection(T* unit, uint32 diff)
 {
     Acore::PathStretches::Stretch const& stretch = _stretches.front();
     G3D::Vector3 const& to = m_precomputedPath[stretch.to];
-    Acore::JumpArc::CrossingChoice const choice =
-        _takeoff ? Acore::JumpArc::Cross(*unit, {to.x, to.y, to.z}, *_takeoff)
-                 : Acore::JumpArc::Cross(*unit, {to.x, to.y, to.z}, stretch.jumpLink);
+    auto const [choice, leavesWay] =
+        _takeoff ? Acore::NearMove::WayCrossingChoice{Acore::JumpArc::Cross(*unit, {to.x, to.y, to.z}, *_takeoff)}
+                 : Acore::NearMove::CrossWay(*unit, m_precomputedPath, _stretches, !_waited);
     switch (choice.step)
     {
         case Acore::JumpArc::CrossingStep::AsToday:
@@ -308,9 +309,14 @@ bool PointMovementGenerator<T>::CrossConnection(T* unit, uint32 diff)
             return false;
         case Acore::JumpArc::CrossingStep::Fly:
             _landing = choice.answer.arc.landing;
-            if (Acore::JumpArc::TakeOff(*unit, choice,
-                                        _takeoff ? Acore::JumpArc::ASKER_NEAR : Acore::JumpArc::ASKER_CONNECTION))
+            if (Acore::JumpArc::TakeOff(
+                    *unit, choice,
+                    _takeoff || leavesWay ? Acore::JumpArc::ASKER_NEAR : Acore::JumpArc::ASKER_CONNECTION))
             {
+                // Without its way it searches from the landing (AfterArc::Elsewhere)
+                if (leavesWay)
+                    DropWay();
+
                 _crossing = Crossing::InAir;
                 return true;
             }

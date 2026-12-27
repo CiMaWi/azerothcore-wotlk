@@ -17,7 +17,10 @@
 
 #include "NearMoveProbe.h"
 
-#include <optional>
+#include <cmath>
+#include <limits>
+#include <string_view>
+#include <utility>
 
 #include "JumpProbe.h"
 #include "Map.h"
@@ -39,7 +42,8 @@ Answer JustWalk()
 }
 }  // namespace
 
-Answer Ask(Unit const& unit, Point const& goal, float goalRadius, float price, float damageOfHealth)
+Answer Ask(Unit const& unit, Point const& goal, float goalRadius, float price, float damageOfHealth,
+           std::optional<float> way)
 {
     JumpArc::AskTimer const timer("jump near");
     Map& map = *unit.GetMap();
@@ -56,6 +60,7 @@ Answer Ask(Unit const& unit, Point const& goal, float goalRadius, float price, f
     question.price = price;
     question.health = unit.GetHealthPct() / 100.0f;
     question.damageOfHealth = damageOfHealth;
+    question.way = way;
     PathGenerator const path(&unit);
     return Ask(map, unit.GetPhaseMask(), *query, path.GetFilter(), question);
 }
@@ -92,5 +97,30 @@ Answer Ask(Map& map, uint32 phaseMask, dtNavMeshQuery const& query, dtQueryFilte
     settings.maxNodes = CORNER_PATH_MAX_NODES;
     MeshFloor floor(*query.getAttachedNavMesh(), query, settings, tables->Floor(*kinds), &tables->rims, question);
     return Choose(question, floor, probe, JumpArc::MeshPlaces(probe, &query, floorFilter));
+}
+
+WayCrossingChoice CrossWay(Unit const& unit, Movement::PointsArray const& way,
+                           PathStretches::Stretches const& stretches, bool newThere)
+{
+    using JumpArc::CrossingStep;
+
+    G3D::Vector3 const& end = way[stretches.front().to];
+    WayCrossingChoice choice{JumpArc::Cross(unit, {end.x, end.y, end.z}, stretches.front().jumpLink)};
+    CrossingStep const step = choice.crossing.step;
+    if (std::string_view(choice.crossing.why) == "walk" || (!newThere && step != CrossingStep::Refuse))
+        return choice;
+
+    Ahead const ahead = AheadOf(way, stretches);
+    float yards = std::numeric_limits<float>::infinity();
+    if (step == CrossingStep::Fly)
+        yards = YardsOf(choice.crossing.answer.arc, unit.GetSpeed(MOVE_RUN)) + ahead.yards;
+    else if (step == CrossingStep::AsToday)
+        yards = unit.GetExactDist2d(end.x, end.y) + ahead.yards;
+
+    Answer answer = Ask(unit, ahead.goal, 0.0f, unit.IsInCombat() ? PRICE_FIGHT : PRICE_CALM, DAMAGE_OF_HEALTH, yards);
+    if (answer.kind == Kind::Jump)
+        choice = {{CrossingStep::Fly, "none", std::move(answer.arc)}, true};
+
+    return choice;
 }
 }  // namespace Acore::NearMove

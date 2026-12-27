@@ -20,6 +20,7 @@
 #include "MovePieces.h"
 #include "MoveSpline.h"
 #include "MoveSplineInit.h"
+#include "NearMoveProbe.h"
 #include "PathGenerator.h"
 #include "Unit.h"
 #include <cmath>
@@ -105,7 +106,7 @@ WayCrossing::Step WayCrossing::Cross(Unit& unit, uint32 diff)
 
     G3D::Vector3 const& end = _way[_stretches.front().to];
     Acore::JumpArc::Point const to{end.x, end.y, end.z};
-    Acore::JumpArc::CrossingChoice const choice = Acore::JumpArc::Cross(unit, to, _stretches.front().jumpLink);
+    auto const [choice, leavesWay] = Acore::NearMove::CrossWay(unit, _way, _stretches, !_waited);
     switch (choice.step)
     {
         case Acore::JumpArc::CrossingStep::AsToday:
@@ -115,7 +116,8 @@ WayCrossing::Step WayCrossing::Cross(Unit& unit, uint32 diff)
             _atTakeoff = false;
             return Step::End;
         case Acore::JumpArc::CrossingStep::Fly:
-            if (Acore::JumpArc::TakeOff(unit, choice))
+            if (Acore::JumpArc::TakeOff(unit, choice,
+                                        leavesWay ? Acore::JumpArc::ASKER_NEAR : Acore::JumpArc::ASKER_CONNECTION))
             {
                 _atTakeoff = false;
                 _inAir = true;

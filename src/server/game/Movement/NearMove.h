@@ -18,9 +18,13 @@
 #ifndef ACORE_NEARMOVE_H
 #define ACORE_NEARMOVE_H
 
+#include <cmath>
+#include <cstddef>
+#include <optional>
 #include <vector>
 
 #include "JumpAsk.h"
+#include "PathStretches.h"
 
 // How a unit gets to a goal within some 30 yd: the walk, or one jump or run-off that is faster. The arcs start on the
 // line to the goal and on three directions to each side of it, where the floor ends or something stands in the way.
@@ -105,6 +109,10 @@ struct Question
     float price = PRICE_CALM;
     float health = 1.0f;                      // the current one, as a share of the maximum
     float damageOfHealth = DAMAGE_OF_HEALTH;  // the most a landing may cost, as a share of the current health
+    // The unit stands at the take-off of a connection on its way to the goal: what that way costs from here by the
+    // connection's own arc or line, in yards of walking; infinite: nothing crosses it now. It is weighed in the walk's
+    // place, and a jump leaves from where the unit stands. Kind::Walk then says: go that way.
+    std::optional<float> way;
 };
 
 enum class Kind : uint8
@@ -127,6 +135,51 @@ struct Answer
     uint32 arcs = 0;      // asked
     uint32 searches = 0;  // beside the walk's
 };
+
+// The yards the unit would walk in the time of that flight
+inline float YardsOf(JumpArc::Trajectory const& arc, float speed)
+{
+    uint32 ms = 0;
+    for (JumpArc::Segment const& segment : arc.segments)
+        ms += segment.durationMs;
+
+    return static_cast<float>(ms) / 1000.0f * speed;
+}
+
+struct Ahead
+{
+    Point goal;
+    float yards = 0.0f;  // walked to it from the connection's far end
+};
+
+// The goal for a unit at the connection its way starts with: the way's point LINE_LENGTH behind the far end, or its
+// end, or where the next stretch begins that is not walked on floor.
+template <class Points>
+Ahead AheadOf(Points const& way, PathStretches::Stretches const& stretches)
+{
+    std::size_t at = stretches.front().to;
+    std::size_t const end = stretches.size() > 1 ? stretches[1].from : way.size() - 1;
+    Ahead ahead{{way[at].x, way[at].y, way[at].z}};
+    for (++at; at <= end; ++at)
+    {
+        Point const next{way[at].x, way[at].y, way[at].z};
+        float const step = std::hypot(next.x - ahead.goal.x, next.y - ahead.goal.y);
+        if (ahead.yards + step > LINE_LENGTH)
+        {
+            float const share = (LINE_LENGTH - ahead.yards) / step;
+            ahead.goal.x += (next.x - ahead.goal.x) * share;
+            ahead.goal.y += (next.y - ahead.goal.y) * share;
+            ahead.goal.z += (next.z - ahead.goal.z) * share;
+            ahead.yards = LINE_LENGTH;
+            break;
+        }
+
+        ahead.goal = next;
+        ahead.yards += step;
+    }
+
+    return ahead;
+}
 
 Answer Choose(Question const& question, Floor& floor, JumpArc::CollisionProbe const& probe,
               JumpArc::FloorPlaces const& places);
