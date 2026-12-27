@@ -233,6 +233,26 @@ void MotionMaster::DirectExpireSlot(MovementSlot slot, bool reset)
         top()->Reset(_owner);
 }
 
+void MotionMaster::ExpireBelowArc()
+{
+    MovementGenerator* const curr = Impl[MOTION_SLOT_ACTIVE];
+    if (!curr)
+        return;
+
+    Impl[MOTION_SLOT_ACTIVE] = nullptr;
+    if (_cleanFlag & MMCF_UPDATE)
+        DelayedDelete(curr);
+    else
+        DirectDelete(curr);
+}
+
+void MotionMaster::CleanBelowArc()
+{
+    // A Finalize may give the slot a new order, which goes too, as in DirectClean
+    while (Impl[MOTION_SLOT_ACTIVE])
+        ExpireBelowArc();
+}
+
 void MotionMaster::MoveIdle()
 {
     //! Should be preceded by MovementExpired or Clear if there's an overlying movementgenerator active
@@ -719,8 +739,7 @@ bool MotionMaster::MoveArc(Acore::JumpArc::Trajectory const& arc)
     if (Impl[MOTION_SLOT_CONTROLLED] && Impl[MOTION_SLOT_CONTROLLED]->GetMovementGeneratorType() != DISTRACT_MOTION_TYPE)
         return false;
 
-    Mutate(new JumpMovementGenerator(arc), MOTION_SLOT_CONTROLLED);
-    _arcOrderNumber = _orderNumber[MOTION_SLOT_CONTROLLED];
+    Mutate(new JumpMovementGenerator(arc), MOTION_SLOT_CONTROLLED, true);
     return true;
 }
 
@@ -1025,7 +1044,7 @@ void MotionMaster::MoveDistract(uint32 timer)
     Mutate(mgen, MOTION_SLOT_CONTROLLED);
 }
 
-void MotionMaster::Mutate(MovementGenerator* m, MovementSlot slot)
+void MotionMaster::Mutate(MovementGenerator* m, MovementSlot slot, bool arc)
 {
     bool const delayed = (_cleanFlag & MMCF_UPDATE);
 
@@ -1052,6 +1071,10 @@ void MotionMaster::Mutate(MovementGenerator* m, MovementSlot slot)
         ++_lastOrderNumber;
 
     _orderNumber[slot] = _lastOrderNumber;
+
+    // Before its launch, which has to meet an arc in flight
+    if (arc)
+        _arcOrderNumber = _lastOrderNumber;
 
     if (_top > slot)
         _needInit[slot] = true;

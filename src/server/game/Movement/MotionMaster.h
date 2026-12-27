@@ -200,6 +200,12 @@ public:
     void UpdateMotion(uint32 diff);
     void Clear(bool reset = true)
     {
+        if (IsArcInFlight())
+        {
+            CleanBelowArc();
+            return;
+        }
+
         if (_cleanFlag & MMCF_UPDATE)
         {
             if (reset)
@@ -213,6 +219,12 @@ public:
     }
     void MovementExpired(bool reset = true)
     {
+        if (IsArcInFlight())
+        {
+            ExpireBelowArc();
+            return;
+        }
+
         if (_cleanFlag & MMCF_UPDATE)
         {
             if (reset)
@@ -273,9 +285,13 @@ public:
     // Flies a swept arc (JumpProbe.h) from the unit's place to its landing; for a unit no client moves. False, and
     // nothing happens: rooted, stunned, another move holds the controlled slot, or the arc leads nowhere.
     bool MoveArc(Acore::JumpArc::Trajectory const& arc);
-    // From MoveArc until the landing; whatever takes the slot from the arc ends it too.
+    // From MoveArc until the landing; whatever takes the slot from the arc ends it too (another order in it, a taxi,
+    // Initialize, MovementExpiredOnSlot). Nothing else stops or steers a unit in the air: Clear, MovementExpired and
+    // Unit::StopMoving spare the arc, and an order for a lower slot waits for the landing.
     [[nodiscard]] bool IsArcInFlight() const;
-    // The arc's own generator, at its landing
+    // The arc is over: at its landing (its own generator), or without one for a unit that is elsewhere now (a teleport
+    // that takes place, the removal from the world). The generator then leaves the slot at its next update, without
+    // flying or landing any more.
     void EndArc() { _arcOrderNumber = 0; }
     void MoveCirclePath(float x, float y, float z, float radius, bool clockwise, uint8 stepCount,
         ForcedMovement forcedMovement = FORCED_MOVEMENT_NONE, float speed = 0.0f);
@@ -309,7 +325,7 @@ public:
 
     void DistanceYourself(float range);
 private:
-    void Mutate(MovementGenerator* m, MovementSlot slot);                  // use Move* functions instead
+    void Mutate(MovementGenerator* m, MovementSlot slot, bool arc = false); // use Move* functions instead
 
     void DirectClean(bool reset);
     void DelayedClean();
@@ -317,6 +333,10 @@ private:
     void DirectExpire(bool reset);
     void DirectExpireSlot(MovementSlot slot, bool reset);
     void DelayedExpire();
+
+    // Clear and MovementExpired while an arc is in flight: the orders that wait below it
+    void CleanBelowArc();
+    void ExpireBelowArc();
 
     typedef std::vector<_Ty> ExpireList;
     ExpireList* _expList;

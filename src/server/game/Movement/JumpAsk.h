@@ -91,6 +91,8 @@ struct Answer
     float damage = 0.0f;   // of the landing, as a share of the maximum health; above 1 when it kills from full health
 };
 
+// The question's body where it leaves the ground, for the sweep; cut below any landing within the damage limit.
+Launch LaunchOf(Question const& question);
 Answer Ask(Question const& question, CollisionProbe const& probe, FloorPlaces const& places);
 }  // namespace Acore::JumpArc
 

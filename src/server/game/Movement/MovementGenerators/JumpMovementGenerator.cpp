@@ -19,20 +19,32 @@
 #include "Creature.h"
 #include "CreatureAI.h"
 #include "GameTime.h"
+#include "JumpProbe.h"
+#include "Log.h"
 #include "MoveSpline.h"
 #include "MoveSplineInit.h"
 #include "Player.h"
 
 namespace
 {
-    // What the server does at a client's MSG_MOVE_FALL_LAND or MSG_MOVE_START_SWIM
+    // What the server does at a client's MSG_MOVE_FALL_LAND or MSG_MOVE_START_SWIM, or at any move under the map
     void Land(Unit* unit, Acore::JumpArc::FlightLanding const& landing)
     {
         unit->RemoveUnitMovementFlag(MOVEMENTFLAG_FALLING | MOVEMENTFLAG_FALLING_FAR);
+        Player* player = unit->ToPlayer();
 
-        if (Player* player = unit->ToPlayer())
+        if (landing.outcome == Acore::JumpArc::Outcome::Void)
         {
-            if (landing.onFloor)
+            // Nothing kills a pet there: Pet::Update sends it away as too far from its owner
+            if (player)
+                player->HandleFallToVoid();
+
+            return;
+        }
+
+        if (player)
+        {
+            if (landing.outcome == Acore::JumpArc::Outcome::Landed)
             {
                 // Only now: whoever updates the player in the air may note another height
                 player->SetFallInformation(GameTime::GetGameTime().count(), landing.highest);
@@ -56,11 +68,25 @@ void JumpMovementGenerator::Initialize(Unit* unit)
 
 bool JumpMovementGenerator::Update(Unit* unit, uint32 /*diff*/)
 {
-    if (!unit->movespline->Finalized() || LaunchNext(unit))
+    MotionMaster* motionMaster = unit->GetMotionMaster();
+    switch (Acore::JumpArc::StepAt(Look(unit)))
+    {
+        case Acore::JumpArc::Step::Wait:
+            return true;
+        case Acore::JumpArc::Step::Leave:
+            motionMaster->EndArc();
+            return false;
+        case Acore::JumpArc::Step::FallOn:
+            FallOn(unit);
+            break;
+        case Acore::JumpArc::Step::Next:
+            break;
+    }
+
+    if (LaunchNext(unit))
         return true;
 
     // Landed: what the landing does to the unit already meets a unit on the ground
-    MotionMaster* motionMaster = unit->GetMotionMaster();
     uint32 const order = motionMaster->GetOrderNumber(MOTION_SLOT_CONTROLLED);
     motionMaster->EndArc();
 
@@ -79,6 +105,47 @@ void JumpMovementGenerator::Finalize(Unit* unit)
             creature->AI()->MovementInform(EFFECT_MOTION_TYPE, 0);
 }
 
+Acore::JumpArc::Moment JumpMovementGenerator::Look(Unit const* unit)
+{
+    Movement::MoveSpline const& spline = *unit->movespline;
+    Player const* player = unit->ToPlayer();
+
+    Acore::JumpArc::Moment moment;
+    moment.inFlight = unit->GetMotionMaster()->IsArcInFlight();
+    moment.ownSpline = _splineId && spline.GetId() == _splineId;
+    moment.splineEnded = spline.Finalized();
+    moment.teleportDue = player && player->HasDelayedTeleport();
+    moment.aboard = unit->GetVehicle() || unit->GetTransport();
+    if (moment.ownSpline)
+    {
+        moment.splineWhole = spline.timePassed() >= spline.Duration();
+        _flight.SetFlown(static_cast<float>(spline.timePassed()) / static_cast<float>(spline.Duration()));
+    }
+
+    return moment;
+}
+
+void JumpMovementGenerator::FallOn(Unit* unit)
+{
+    char const* reason = "another spline took its place";
+    if (!_splineId)
+        reason = "its spline was refused";
+    else if (unit->movespline->GetId() == _splineId)
+        reason = "its spline was stopped";
+
+    // A fault to look for: nothing should do this to a unit in the air (MotionMaster::IsArcInFlight)
+    LOG_ERROR("movement.motionmaster", "Unit ({}) lost its arc in the air on map {} at {}: {}",
+        unit->GetGUID().ToString(), unit->GetMapId(), unit->GetPosition().ToString(), reason);
+
+    if (_flight.FallOn(Acore::JumpArc::FallFrom(*unit, _flight.Velocity())))
+        return;
+
+    Acore::JumpArc::Point const end = _flight.SkipToEnd();
+    unit->DisableSpline();
+    unit->UpdatePosition(end.x, end.y, end.z, unit->GetOrientation(), true);
+    unit->SendMovementFlagUpdate();
+}
+
 bool JumpMovementGenerator::LaunchNext(Unit* unit)
 {
     Acore::JumpArc::Segment const* segment = _flight.Next();
@@ -94,6 +161,6 @@ bool JumpMovementGenerator::LaunchNext(Unit* unit)
 
     init.SetOrientationFixed(true);
     init.SetVelocity(Acore::JumpArc::SegmentVelocity(*segment));
-    init.Launch();
+    _splineId = init.Launch() ? unit->movespline->GetId() : 0;
     return true;
 }

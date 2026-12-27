@@ -12454,6 +12454,8 @@ void Unit::RemoveFromWorld()
     if (IsInWorld())
     {
         m_duringRemoveFromWorld = true;
+        // Before anything clears its movement, which would spare the arc. A teleport to another map comes this way too
+        GetMotionMaster()->EndArc();
         if (IsAIEnabled)
             GetAI()->OnDespawn();
 
@@ -12947,6 +12949,10 @@ void Unit::StopMoving()
     if (movespline->Finalized())
         return;
 
+    // Nobody stops in the air
+    if (GetMotionMaster()->IsArcInFlight())
+        return;
+
     // Update position now since Stop does not start a new movement that can be updated later
     if (movespline->HasStarted())
         UpdateSplinePosition();
@@ -12981,6 +12987,10 @@ void Unit::StopMovingOnCurrentPos()
 
     // not need send any packets if not in world
     if (!IsInWorld())
+        return;
+
+    // Nobody stops in the air
+    if (GetMotionMaster()->IsArcInFlight())
         return;
 
     DisableSpline(); // pussywizard: required so Launch() won't recalculate position from previous spline
@@ -15983,6 +15993,7 @@ void Unit::NearTeleportTo(float x, float y, float z, float orientation, bool cas
         }
 
         Position pos = {x, y, z, orientation};
+        GetMotionMaster()->EndArc();
         SendTeleportPacket(pos);
         UpdatePosition(x, y, z, orientation, true);
         UpdateObjectVisibility();

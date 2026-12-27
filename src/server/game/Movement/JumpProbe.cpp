@@ -20,6 +20,7 @@
 #include "PathGenerator.h"
 #include "Unit.h"
 #include "World.h"
+#include <limits>
 
 namespace Acore::JumpArc
 {
@@ -128,5 +129,14 @@ Answer Ask(Unit const& unit, Question const& question)
     MapProbe const probe(map, unit.GetPhaseMask(), question.collisionHeight);
     MeshPlaces const places(probe, map.GetMapCollisionData().GetMMapData().GetNavMeshQuery(), path.GetFilter());
     return Ask(question, probe, places);
+}
+
+Trajectory FallFrom(Unit const& unit, Point const& velocity)
+{
+    Point const from{unit.GetPositionX(), unit.GetPositionY(), unit.GetPositionZ()};
+    float const anyDamage = std::numeric_limits<float>::infinity();
+    Launch launch = LaunchOf(QuestionOf(unit, from, 0.0f, 0.0f, Takeoff::Jump, anyDamage));
+    launch.velocity = velocity;
+    return Sweep(launch, MapProbe(*unit.GetMap(), unit.GetPhaseMask(), launch.collisionHeight));
 }
 }  // namespace Acore::JumpArc

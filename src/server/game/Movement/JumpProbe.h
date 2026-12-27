@@ -78,6 +78,9 @@ Question QuestionOf(Unit const& unit, Point const& from, float angle, float spee
 // The question asked of the unit's map, in its phase and by its own path filter. On the unit's map thread. The world's
 // coordinates and the world's mesh: not for a unit aboard a transport.
 Answer Ask(Unit const& unit, Question const& question);
+// The fall of a unit that is in the air at this speed (z up positive): down walls to floor, water or the void, whatever
+// it costs. Asks no mesh; the unit's map thread and no transport, as above.
+Trajectory FallFrom(Unit const& unit, Point const& velocity);
 }  // namespace Acore::JumpArc
 
 #endif

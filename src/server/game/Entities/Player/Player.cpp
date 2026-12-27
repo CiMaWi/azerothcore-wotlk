@@ -1554,6 +1554,8 @@ bool Player::TeleportTo(uint32 mapid, float x, float y, float z, float orientati
         // this will be used instead of the current location in SaveToDB
         teleportStore_dest = WorldLocation(mapid, x, y, z, orientation);
         SetFallInformation(GameTime::GetGameTime().count(), z);
+        // Not before: a teleport refused or put off above leaves the unit in the air, where its arc falls on
+        GetMotionMaster()->EndArc();
 
         // code for finish transfer called in WorldSession::HandleMovementOpcodes()
         // at client packet MSG_MOVE_TELEPORT_ACK
@@ -14419,6 +14421,29 @@ void Player::HandleFall(MovementInfo const& movementInfo)
         if (IsAlive() && final_damage < original_health)
             UpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_FALL_WITHOUT_DYING, uint32(z_diff * 100));
     }
+}
+
+void Player::HandleFallToVoid()
+{
+    if (Battleground* bg = GetBattleground(); bg && bg->HandlePlayerUnderMap(this))
+        return;
+
+    if (IsAlive())
+    {
+        // The Oculus under map case is handled by areatrigger (5001) and should not kill the player
+        if (GetMapId() == MAP_THE_OCULUS)
+            return;
+
+        SetPlayerFlag(PLAYER_FLAGS_IS_OUT_OF_BOUNDS);
+        EnvironmentalDamage(DAMAGE_FALL_TO_VOID, GetMaxHealth());
+        // player can be alive if GM
+        if (IsAlive())
+            KillPlayer();
+    }
+    // Rescue only released ghosts: teleporting an unreleased body would move the corpse
+    // out of instances (e.g. Eye of Eternity platform destruction, issue #25757).
+    else if (HasPlayerFlag(PLAYER_FLAGS_GHOST) && !HasPlayerFlag(PLAYER_FLAGS_IS_OUT_OF_BOUNDS))
+        RepopAtGraveyard();
 }
 
 void Player::CheckAllAchievementCriteria()

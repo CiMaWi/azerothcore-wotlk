@@ -88,19 +88,25 @@ char const* BlockName(Block block)
     return "unknown";
 }
 
-Answer Ask(Question const& question, CollisionProbe const& probe, FloorPlaces const& places)
+Launch LaunchOf(Question const& question)
 {
-    bool const jumps = question.how == Takeoff::Jump;
     Launch launch;
     launch.position = question.from;
     launch.velocity = {std::cos(question.angle) * question.speed, std::sin(question.angle) * question.speed,
-                       jumps ? JUMP_VELOCITY : 0.0f};
+                       question.how == Takeoff::Jump ? JUMP_VELOCITY : 0.0f};
     launch.terminalVelocity = question.terminalVelocity;
     launch.collisionHeight = question.collisionHeight;
     launch.landingOffset = question.hoverHeight;
     launch.minZ = DeepestLanding(question);
     launch.stepHeight = question.stepHeight;
     launch.waterWalking = question.waterWalking;
+    return launch;
+}
+
+Answer Ask(Question const& question, CollisionProbe const& probe, FloorPlaces const& places)
+{
+    bool const jumps = question.how == Takeoff::Jump;
+    Launch const launch = LaunchOf(question);
 
     Answer answer;
     answer.arc = jumps ? Sweep(launch, probe) : WalkOff(launch, probe, question.walk);

@@ -15,8 +15,9 @@
  * with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
-// Offline selftest of how a unit flies an arc (src/server/game/Movement/JumpFlight.h; jump movement JM2a): each segment
-// once and in order, the landing told once and after them, and the height its fall counts from. Run by the hub's
+// Offline selftest of how a unit flies an arc (src/server/game/Movement/JumpFlight.h; jump movement JM2a and JM2b):
+// each segment once and in order, what an update does in every phase of the flight, the fall that follows a lost
+// spline, the landing told once and after all segments, and the height its fall counts from. Run by the hub's
 // tools/selftests.js (tests/selftests.json).
 
 #include "JumpFlight.h"
@@ -84,17 +85,19 @@ void Landings()
 
     Flight floor(ThreeSegments(Outcome::Landed));
     std::optional<FlightLanding> landing = LandingOf(floor);
-    Check(landing && landing->onFloor, "a floor takes no fall away");
+    Check(landing && landing->outcome == Outcome::Landed, "a floor takes no fall away");
     Check(landing && Near(landing->highest, apex), "the fall counts from the apex inside the segment");
     Check(!floor.Land(), "the fall costs once");
 
     Flight water(ThreeSegments(Outcome::Liquid));
     landing = LandingOf(water);
-    Check(landing && !landing->onFloor, "water takes the fall, and is a landing");
+    Check(landing && landing->outcome == Outcome::Liquid, "water takes the fall, and is a landing");
     Check(!water.Land(), "a landing in water is told once");
 
     Flight abyss(ThreeSegments(Outcome::Void));
-    Check(!LandingOf(abyss), "nobody lands in the void");
+    landing = LandingOf(abyss);
+    Check(landing && landing->outcome == Outcome::Void, "the void is an end, told as what it is");
+    Check(!abyss.Land(), "the void is told once");
 
     // A run off an edge, down a slope first: that way down is walked
     Trajectory runOff;
@@ -117,6 +120,168 @@ void Landings()
     Check(landing && Near(landing->highest, 0.7f), "under a ceiling the fall counts from the ceiling");
 }
 
+Moment When(bool own, bool ended, bool whole)
+{
+    Moment moment;
+    moment.ownSpline = own;
+    moment.splineEnded = ended;
+    moment.splineWhole = whole;
+    return moment;
+}
+
+// The phases of the flight at an update, with everything that may happen to the unit since the last one
+void Updates()
+{
+    Moment const flying = When(true, false, false);
+    Moment const between = When(true, true, true);
+    Moment const stopped = When(true, true, false);
+    Moment const taken = When(false, false, false);
+    Moment const takenOver = When(false, true, true);
+
+    Check(StepAt(flying) == Step::Wait, "in the air: the spline flies on");
+    Check(StepAt(between) == Step::Next, "a spline at its end: the next segment or the landing");
+    Check(StepAt(stopped) == Step::FallOn, "a spline that ends early: falls on");
+    Check(StepAt(taken) == Step::FallOn, "another spline that runs: falls on");
+    Check(StepAt(takenOver) == Step::FallOn, "another spline that got to its end is no end of the arc");
+
+    for (Moment moment : {flying, between, stopped, taken, takenOver})
+        for (bool due : {false, true})
+            for (bool aboard : {false, true})
+            {
+                moment.inFlight = false;
+                moment.teleportDue = due;
+                moment.aboard = aboard;
+                Check(StepAt(moment) == Step::Leave, "an arc ended from outside does nothing more, in any phase");
+            }
+
+    auto due = [](Moment moment)
+    {
+        moment.teleportDue = true;
+        return StepAt(moment);
+    };
+    Check(due(flying) == Step::Wait, "a teleport to come: the spline flies on");
+    Check(due(between) == Step::Next, "a teleport to come: what ended lands");
+    Check(due(stopped) == Step::Wait, "a teleport to come has stopped the spline: no new fall");
+    Check(due(taken) == Step::Wait && due(takenOver) == Step::Wait, "a teleport to come: no fall after another spline");
+
+    auto aboard = [](Moment moment)
+    {
+        moment.aboard = true;
+        return StepAt(moment);
+    };
+    Check(aboard(flying) == Step::Wait, "aboard with its own spline: flies on");
+    Check(aboard(between) == Step::Next, "aboard with its own spline: lands");
+    Check(aboard(taken) == Step::Wait, "boarding: the way to the seat is flown");
+    Check(aboard(takenOver) == Step::Leave && aboard(stopped) == Step::Leave, "aboard: the seat holds it");
+}
+
+// A sweep of a lost flight: a straight fall
+Trajectory Fall(Point const& from, float toZ, Outcome outcome = Outcome::Landed)
+{
+    Trajectory arc;
+    arc.outcome = outcome;
+    arc.takeoff = from;
+    arc.landing = {from.x, from.y, toZ};
+    arc.segments.push_back({from, arc.landing, 1000, -1.0f, SegmentKind::Parabolic});
+    return arc;
+}
+
+void Losses()
+{
+    float const apex = 100.0f + ApexHeight(JUMP_VELOCITY);
+
+    Flight speeds(ThreeSegments(Outcome::Landed));
+    Point const before = speeds.Velocity();
+    Check(before.x == 0.0f && before.z == 0.0f, "no speed before the first segment");
+    speeds.Next();
+    Point const atFirst = speeds.Velocity();
+    Check(Near(atFirst.x, 6.0f) && Near(atFirst.y, 0.0f) && Near(atFirst.z, JUMP_VELOCITY),
+          "the speed at the take-off");
+    speeds.SetFlown(0.5f);
+    Point const midway = speeds.Velocity();
+    Check(Near(midway.x, 6.0f) && Near(midway.z, JUMP_VELOCITY - GRAVITY * 0.25f), "the speed on the way");
+    speeds.Next();
+    // Down the wall from there: -1.6 yd/s, the terminal speed is far
+    Check(Near(speeds.Velocity().x, 0.0f) && speeds.Velocity().z > -2.0f, "a new segment is flown from its start");
+    speeds.Next();
+    speeds.SetFlown(0.7f);
+    Check(Near(speeds.Velocity().z, -TERMINAL_VELOCITY), "the terminal speed stays");
+
+    // Lost after the apex, which counts still; the new arc starts lower
+    Flight late(ThreeSegments(Outcome::Landed));
+    late.Next();
+    late.SetFlown(1.0f);
+    Trajectory const rest = Fall({3.0f, 0.0f, 90.0f}, 50.0f);
+    Check(late.FallOn(rest), "falls on");
+    Check(!late.Land(), "no landing before the new arc is flown");
+    Segment const* segment = late.Next();
+    Check(segment && segment->durationMs == 1000 && !late.Next(), "the new arc's segments, not the old one's");
+    std::optional<FlightLanding> landing = late.Land();
+    Check(landing && Near(landing->highest, apex), "the fall counts from the lost arc's apex");
+    Check(landing && landing->outcome == Outcome::Landed && !late.Land(), "it lands once");
+
+    // Lost on the way up: what was not reached does not count
+    Flight early(ThreeSegments(Outcome::Landed));
+    early.Next();
+    early.SetFlown(0.2f);
+    float const height = 100.0f + JUMP_VELOCITY * 0.1f - 0.5f * GRAVITY * 0.01f;
+    early.FallOn(Fall({0.6f, 0.0f, 100.5f}, 50.0f, Outcome::Liquid));
+    landing = LandingOf(early);
+    Check(landing && Near(landing->highest, height), "an apex never reached does not count");
+    Check(landing && landing->outcome == Outcome::Liquid, "the new arc's end is the end");
+
+    // Lost on the walk down to an edge: nothing has fallen yet
+    Trajectory runOff;
+    runOff.outcome = Outcome::Landed;
+    runOff.takeoff = {2.0f, 0.0f, 48.0f};
+    runOff.landing = {8.0f, 0.0f, 40.0f};
+    runOff.segments.push_back({{0.0f, 0.0f, 50.0f}, runOff.takeoff, 286, 0.0f, SegmentKind::Linear});
+    runOff.segments.push_back({runOff.takeoff, runOff.landing, 911, 0.0f, SegmentKind::Parabolic});
+    Flight walking(runOff);
+    walking.Next();
+    walking.SetFlown(0.5f);
+    Check(Near(walking.Velocity().z, 0.0f) && Near(walking.Velocity().x, 2.0f / 0.286f), "a walk does not fall");
+    walking.FallOn(Fall({1.0f, 0.0f, 47.0f}, 40.0f));
+    landing = LandingOf(walking);
+    Check(landing && Near(landing->highest, 47.0f), "a fall from the walk counts from there");
+
+    // It stands on floor where it lost the spline
+    Flight grounded(ThreeSegments(Outcome::Landed));
+    grounded.Next();
+    grounded.SetFlown(1.0f);
+    Trajectory here;
+    here.outcome = Outcome::Landed;
+    here.takeoff = here.landing = {3.0f, 0.0f, 90.0f};
+    Check(grounded.FallOn(here) && !grounded.Next(), "on floor already: nothing left to fly");
+    landing = grounded.Land();
+    Check(landing && Near(landing->highest, apex), "on floor already: the fall until there counts");
+}
+
+void NoEndlessLosses()
+{
+    // Without an end the unit would hang again
+    Flight cut(ThreeSegments(Outcome::Landed));
+    cut.Next();
+    Check(!cut.FallOn(Fall({0.0f, 0.0f, 100.0f}, 50.0f, Outcome::StepCap)), "a sweep that ends in the air is refused");
+    Point const end = cut.SkipToEnd();
+    Check(Near(end.x, 3.0f) && Near(end.z, -80.0f), "it is put at the end of the arc it had");
+    Check(!cut.Next(), "nothing is flown after that");
+    std::optional<FlightLanding> const landing = cut.Land();
+    Check(landing && Near(landing->highest, 100.0f + ApexHeight(JUMP_VELOCITY)), "that landing costs the arc's fall");
+
+    Flight held(ThreeSegments(Outcome::Landed));
+    held.Next();
+    uint32 losses = 0;
+    while (losses < 100 && held.FallOn(Fall({0.0f, 0.0f, 100.0f}, 50.0f)))
+    {
+        held.Next();
+        ++losses;
+    }
+
+    Check(losses == Flight::MAX_LOSSES, "a spline taken again and again does not hold it in the air");
+    Check(Near(held.SkipToEnd().z, 50.0f), "it is put at the end of the last sweep");
+}
+
 void Refusals()
 {
     Check(Flight::CanFly(ThreeSegments(Outcome::Landed)), "an arc to floor flies");
@@ -135,6 +300,9 @@ int main()
 {
     Segments();
     Landings();
+    Updates();
+    Losses();
+    NoEndlessLosses();
     Refusals();
     std::cout << "jump-flight: " << passed << " passed, " << failed << " failed\n";
     return failed ? 1 : 0;

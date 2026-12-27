@@ -22,7 +22,8 @@
 #include "MovementGenerator.h"
 
 // Flies a swept arc (JumpProbe.h), one spline per segment, and lands: the server's side of what a client reports of its
-// own jump. Ordered by MotionMaster::MoveArc.
+// own jump. Ordered by MotionMaster::MoveArc. It never leaves its unit in the air: a spline that something takes or
+// stops on the way is followed by a fall from there.
 class JumpMovementGenerator : public MovementGenerator
 {
 public:
@@ -35,10 +36,14 @@ public:
     MovementGeneratorType GetMovementGeneratorType() override { return EFFECT_MOTION_TYPE; }
 
 private:
+    // Notes how far the segment is flown
+    Acore::JumpArc::Moment Look(Unit const* unit);
     // False when every segment is flown
     bool LaunchNext(Unit* unit);
+    void FallOn(Unit* unit);
 
     Acore::JumpArc::Flight _flight;
+    uint32 _splineId = 0; // of the segment launched last; 0: it was refused
 };
 
 #endif
