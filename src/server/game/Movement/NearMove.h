@@ -62,8 +62,9 @@ struct Walk
 struct Line
 {
     float yards = 0.0f;
-    Point end;             // at the floor's height
-    bool stopped = false;  // the floor ends or something stands in the way before the length asked for
+    Point end;  // at the floor's height
+    // The floor ends, water begins or something stands in the way before the length asked for
+    bool stopped = false;
 };
 
 struct Place

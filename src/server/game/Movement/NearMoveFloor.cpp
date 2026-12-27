@@ -145,9 +145,14 @@ Line MeshFloor::LineFrom(float angle, float yards)
     if (!_start.ref)
         return {0.0f, _from, true};
 
+    // From dry floor the line ends at the shore: a way into water costs its entry, which a line does not count, and out
+    // of water a unit climbs.
+    dtQueryFilter floor = *_settings.filter;
+    if (!Wet(_start.ref))
+        floor.setExcludeFlags(floor.getExcludeFlags() | _settings.waterFlags);
+
     // The game's x is Detour's z
-    Straight::Step const step =
-        Straight::Walk(_query, *_settings.filter, _start, std::sin(angle), std::cos(angle), yards);
+    Straight::Step const step = Straight::Walk(_query, floor, _start, std::sin(angle), std::cos(angle), yards);
     // Over more polygons than one line lists nothing is known; such a line has no end to jump from.
     if (step.ground != Straight::Ground::FLOOR)
         return {0.0f, _from, false};

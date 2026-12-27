@@ -845,6 +845,23 @@ void Worlds()
     dive.also = [](Near::Answer const& answer)
     { return answer.arc.arc.outcome == Outcome::Liquid && answer.seconds * RUN_SPEED > 60.0f; };
     Run(lake, dive);
+
+    // A pond too wide to jump, its far bank 1.3 yd over the water: the way round it is shorter than an entry into
+    // water, and no jump starts in the water as if the way there were dry.
+    World pond;
+    pond.Solid(-30.0f, 40.0f, -40.0f, 40.0f, -20.0f, -10.0f);
+    pond.Solid(-30.0f, 2.0f, -40.0f, 40.0f, -10.0f, 0.0f);
+    pond.Solid(2.0f, 40.0f, 10.0f, 40.0f, -10.0f, 0.0f);
+    pond.Solid(16.0f, 40.0f, -40.0f, 10.0f, -10.0f, 1.3f);
+    pond.boxes.pools.push_back({{2.0f, -40.0f, -10.0f}, {16.0f, 10.0f, 0.0f}});
+    pond.Floor(-25.0f, 2.0f, -30.0f, 30.0f, 0.0f);
+    pond.Floor(2.0f, 16.0f, 10.0f, 30.0f, 0.0f);
+    pond.Floor(2.0f, 15.5f, -30.0f, 10.0f, 0.0f, WATER);
+    pond.Ramp(16.0f, 21.0f, 10.5f, 30.0f, 0.0f, 1.3f);
+    pond.Floor(21.0f, 35.0f, 10.5f, 30.0f, 1.3f);
+    pond.Floor(16.5f, 35.0f, -30.0f, 10.5f, 1.3f);
+    Case round{"round a pond with a high bank", {-3.0f, 0.0f, 0.0f}, {22.0f, 0.0f, 1.3f}, Near::Kind::Walk};
+    Run(pond, round);
 }
 }  // namespace
 
