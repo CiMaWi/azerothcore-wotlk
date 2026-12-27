@@ -26,6 +26,7 @@
 #include "HomeMovementGenerator.h"
 #include "IdleMovementGenerator.h"
 #include "JumpMovementGenerator.h"
+#include "JumpProbe.h"
 #include "Log.h"
 #include "MoveSpline.h"
 #include "MoveSplineInit.h"
@@ -36,6 +37,8 @@
 #include "WaypointMgr.h"
 #include "WaypointMovementGenerator.h"
 #include "SmartScriptMgr.h"
+#include <cmath>
+#include <utility>
 
 inline MovementGenerator* GetIdleMovementGenerator()
 {
@@ -103,6 +106,8 @@ MotionMaster::~MotionMaster()
         if (curr && !isStatic(curr))
             delete curr;    // Skip finalizing on delete, it might launch new movement
     }
+
+    delete _controlHeld;
 }
 
 void MotionMaster::UpdateMotion(uint32 diff)
@@ -149,6 +154,9 @@ void MotionMaster::UpdateMotion(uint32 diff)
     // Held back in the air (HoldRoot, which holds it again if the unit still is there)
     if (_rootHeld && _owner->movespline->Finalized())
         _owner->SendMoveRoot(true);
+
+    if (_controlHeld)
+        StartHeldControl();
 }
 
 void MotionMaster::DirectClean(bool reset)
@@ -326,12 +334,12 @@ void MotionMaster::MoveConfused()
     if (_owner->IsPlayer())
     {
         LOG_DEBUG("movement.motionmaster", "Player ({}) move confused", _owner->GetGUID().ToString());
-        Mutate(new ConfusedMovementGenerator<Player>(), MOTION_SLOT_CONTROLLED);
+        MoveUncontrolled(new ConfusedMovementGenerator<Player>());
     }
     else
     {
         LOG_DEBUG("movement.motionmaster", "Creature ({}) move confused", _owner->GetGUID().ToString());
-        Mutate(new ConfusedMovementGenerator<Creature>(), MOTION_SLOT_CONTROLLED);
+        MoveUncontrolled(new ConfusedMovementGenerator<Creature>());
     }
 }
 
@@ -669,6 +677,18 @@ void MotionMaster::MoveKnockbackFrom(float srcX, float srcY, float speedXY, floa
     if (speedXY <= 0.1f)
         return;
 
+    // Swept from the unit's place in the air, so that it ends on floor; one that leads nowhere leaves the arc as it is
+    if (IsArcInFlight())
+    {
+        float const angle = _owner->GetAngle(srcX, srcY) + float(M_PI);
+        Acore::JumpArc::Trajectory const knock =
+            Acore::JumpArc::FallFrom(*_owner, {std::cos(angle) * speedXY, std::sin(angle) * speedXY, speedZ});
+        if (Acore::JumpArc::Flight::CanFly(knock))
+            Mutate(new JumpMovementGenerator(knock), MOTION_SLOT_CONTROLLED, true);
+
+        return;
+    }
+
      Position dest = _owner->GetPosition();
     float moveTimeHalf = speedZ / Movement::gravity;
     float dist = 2 * moveTimeHalf * speedXY;
@@ -740,7 +760,7 @@ bool MotionMaster::MoveArc(Acore::JumpArc::Trajectory const& arc)
     if (!Acore::JumpArc::Flight::CanFly(arc) || _owner->IsImmobilizedState() || _owner->IsRooted())
         return false;
 
-    if (Impl[MOTION_SLOT_CONTROLLED] && Impl[MOTION_SLOT_CONTROLLED]->GetMovementGeneratorType() != DISTRACT_MOTION_TYPE)
+    if (IsControlledSlotTaken())
         return false;
 
     Mutate(new JumpMovementGenerator(arc), MOTION_SLOT_CONTROLLED, true);
@@ -752,8 +772,52 @@ bool MotionMaster::IsArcInFlight() const
     return _arcOrderNumber && _arcOrderNumber == GetOrderNumber(MOTION_SLOT_CONTROLLED);
 }
 
+void MotionMaster::EndArcOnFoot()
+{
+    if (!IsArcInFlight() || !static_cast<JumpMovementGenerator*>(Impl[MOTION_SLOT_CONTROLLED])->IsOnFoot(_owner))
+        return;
+
+    EndArc();
+    _owner->StopMoving();
+}
+
+bool MotionMaster::IsControlledSlotTaken() const
+{
+    MovementGenerator* const curr = Impl[MOTION_SLOT_CONTROLLED];
+    return curr && curr->GetMovementGeneratorType() != DISTRACT_MOTION_TYPE;
+}
+
+void MotionMaster::MoveUncontrolled(MovementGenerator* m)
+{
+    delete _controlHeld;
+    _controlHeld = nullptr;
+
+    if (IsArcInFlight())
+        _controlHeld = m;
+    else
+        Mutate(m, MOTION_SLOT_CONTROLLED);
+}
+
+void MotionMaster::StartHeldControl()
+{
+    // What took the arc's place moves the unit to its end first; a lower slot's order gives way at once
+    if (IsArcInFlight() || (Impl[MOTION_SLOT_CONTROLLED] && !_owner->movespline->Finalized()))
+        return;
+
+    MovementGenerator* const held = std::exchange(_controlHeld, nullptr);
+    uint32 const state =
+        held->GetMovementGeneratorType() == CONFUSED_MOTION_TYPE ? UNIT_STATE_CONFUSED : UNIT_STATE_FLEEING;
+    if (_owner->IsAlive() && _owner->HasUnitState(state))
+        Mutate(held, MOTION_SLOT_CONTROLLED);
+    else
+        delete held;
+}
+
 bool MotionMaster::HoldRoot(bool apply)
 {
+    if (apply)
+        EndArcOnFoot();
+
     bool const inFlight = IsArcInFlight();
     _rootHeld = inFlight && apply;
     return inFlight;
@@ -905,7 +969,7 @@ void MotionMaster::MoveCharge(float x, float y, float z, float speed, uint32 id,
     if (_owner->HasUnitFlag(UNIT_FLAG_DISABLE_MOVE))
         return;
 
-    if (Impl[MOTION_SLOT_CONTROLLED] && Impl[MOTION_SLOT_CONTROLLED]->GetMovementGeneratorType() != DISTRACT_MOTION_TYPE)
+    if (IsControlledSlotTaken())
         return;
 
     if (_owner->IsPlayer())
@@ -925,6 +989,10 @@ void MotionMaster::MoveCharge(float x, float y, float z, float speed, uint32 id,
  */
 void MotionMaster::MoveCharge(PathGenerator const& path, float speed /*= SPEED_CHARGE*/, ObjectGuid targetGUID /*= ObjectGuid::Empty*/)
 {
+    // Refused as a whole: the spline below would move the unit although the order is not taken
+    if (_owner->HasUnitFlag(UNIT_FLAG_DISABLE_MOVE) || IsControlledSlotTaken())
+        return;
+
     G3D::Vector3 dest = path.GetActualEndPosition();
 
     MoveCharge(dest.x, dest.y, dest.z, speed, EVENT_CHARGE_PREPATH, nullptr, false, 0.0f, targetGUID);
@@ -988,16 +1056,16 @@ void MotionMaster::MoveFleeing(Unit* enemy, uint32 time)
     {
         LOG_DEBUG("movement.motionmaster", "Player ({}) flee from {} ({})",
             _owner->GetGUID().ToString(), enemy->IsPlayer() ? "player" : "creature", enemy->GetGUID().ToString());
-        Mutate(new FleeingMovementGenerator<Player>(enemy->GetGUID()), MOTION_SLOT_CONTROLLED);
+        MoveUncontrolled(new FleeingMovementGenerator<Player>(enemy->GetGUID()));
     }
     else
     {
         LOG_DEBUG("movement.motionmaster", "Creature ({}) flee from {} ({}) {}",
             _owner->GetGUID().ToString(), enemy->IsPlayer() ? "player" : "creature", enemy->GetGUID().ToString(), time ? " for a limited time" : "");
         if (time)
-            Mutate(new TimedFleeingMovementGenerator(enemy->GetGUID(), time), MOTION_SLOT_CONTROLLED);
+            MoveUncontrolled(new TimedFleeingMovementGenerator(enemy->GetGUID(), time));
         else
-            Mutate(new FleeingMovementGenerator<Creature>(enemy->GetGUID()), MOTION_SLOT_CONTROLLED);
+            MoveUncontrolled(new FleeingMovementGenerator<Creature>(enemy->GetGUID()));
     }
 }
 

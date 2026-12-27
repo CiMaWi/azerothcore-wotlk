@@ -20,6 +20,7 @@
 
 #include "JumpArc.h"
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <limits>
 #include <optional>
@@ -34,6 +35,12 @@ namespace Acore::JumpArc
 inline float AmplitudeOf(Segment const& segment)
 {
     return segment.kind == SegmentKind::Parabolic ? ParabolicAmplitude(segment.durationMs) : 0.0f;
+}
+
+// The walk to an edge (WalkOff); any other straight line falls.
+inline bool IsWalk(Segment const& segment)
+{
+    return segment.kind == SegmentKind::Linear && segment.startVz >= 0.0f;
 }
 
 // What the flight meets at an update of its unit.
@@ -107,6 +114,18 @@ public:
     // How far the segment given out last is flown, 0 to 1. A share, as Launch may have stretched its time.
     void SetFlown(float share) { _flown = share; }
 
+    // On the walk to an edge, with floor below; the walk's last step leads past the edge.
+    bool OnFoot() const
+    {
+        if (!_next || !IsWalk(Current()))
+            return false;
+
+        Segment const& walk = Current();
+        float const length = std::hypot(walk.end.x - walk.start.x, walk.end.y - walk.start.y);
+        // The hair is for a walk of one step, at whose start the unit stands
+        return length * (1.0f - _flown) > WALK_STEP - 0.01f;
+    }
+
     // The speed the unit has there.
     Point Velocity() const
     {
@@ -158,7 +177,7 @@ private:
     float HighestSoFar() const
     {
         // On the walk to an edge it has not left the ground yet.
-        if (!_next || (Current().kind == SegmentKind::Linear && Current().startVz >= 0.0f))
+        if (!_next || IsWalk(Current()))
             return std::numeric_limits<float>::lowest();
 
         Trajectory flown = _arc;

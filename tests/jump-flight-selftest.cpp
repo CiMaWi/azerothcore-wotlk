@@ -15,7 +15,7 @@
  * with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
-// Offline selftest of how a unit flies an arc (src/server/game/Movement/JumpFlight.h; jump movement JM2a and JM2b):
+// Offline selftest of how a unit flies an arc (src/server/game/Movement/JumpFlight.h; jump movement JM2a to JM2c):
 // each segment once and in order, what an update does in every phase of the flight, the fall that follows a lost
 // spline, the landing told once and after all segments, and the height its fall counts from. Run by the hub's
 // tools/selftests.js (tests/selftests.json).
@@ -257,6 +257,45 @@ void Losses()
     Check(landing && Near(landing->highest, apex), "on floor already: the fall until there counts");
 }
 
+// Where a stun, a root or a death still finds the unit on floor
+void Walks()
+{
+    Trajectory runOff;
+    runOff.outcome = Outcome::Landed;
+    runOff.takeoff = {2.0f, 0.0f, 48.0f};
+    runOff.landing = {8.0f, 0.0f, 40.0f};
+    runOff.segments.push_back({{0.0f, 0.0f, 50.0f}, runOff.takeoff, 286, 0.0f, SegmentKind::Linear});
+    runOff.segments.push_back({runOff.takeoff, runOff.landing, 911, 0.0f, SegmentKind::Parabolic});
+    Flight walk(runOff);
+    Check(!walk.OnFoot(), "nothing given out yet: not on a walk");
+    walk.Next();
+    Check(walk.OnFoot(), "the walk's start is on foot");
+    walk.SetFlown(0.7f);
+    Check(walk.OnFoot(), "the walk is on foot up to its last step");
+    walk.SetFlown(0.8f);
+    Check(!walk.OnFoot(), "the last step leads past the edge");
+    walk.SetFlown(1.0f);
+    Check(!walk.OnFoot(), "the walk's end is past the edge");
+    walk.Next();
+    Check(!walk.OnFoot(), "the fall is not on foot");
+
+    runOff.takeoff.x = runOff.segments[0].end.x = WALK_STEP;
+    Flight step(runOff);
+    step.Next();
+    Check(step.OnFoot(), "before a walk of one step the unit stands");
+    step.SetFlown(0.5f);
+    Check(!step.OnFoot(), "a walk of one step leads past the edge");
+
+    Trajectory jump = ThreeSegments(Outcome::Landed);
+    jump.landing.x = jump.segments[2].end.x = 13.0f;
+    Flight arc(jump);
+    arc.Next();
+    Check(!arc.OnFoot(), "a jump's start is not on foot");
+    arc.Next();
+    arc.Next();
+    Check(!arc.OnFoot(), "a straight fall is not on foot");
+}
+
 void NoEndlessLosses()
 {
     // Without an end the unit would hang again
@@ -302,6 +341,7 @@ int main()
     Landings();
     Updates();
     Losses();
+    Walks();
     NoEndlessLosses();
     Refusals();
     std::cout << "jump-flight: " << passed << " passed, " << failed << " failed\n";

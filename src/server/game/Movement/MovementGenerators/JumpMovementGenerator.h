@@ -35,6 +35,9 @@ public:
     bool Update(Unit* unit, uint32 diff) override;
     MovementGeneratorType GetMovementGeneratorType() override { return EFFECT_MOTION_TYPE; }
 
+    // Still walks to the edge it will run off, and stands on floor where it is
+    bool IsOnFoot(Unit const* unit);
+
 private:
     // Notes how far the segment is flown
     Acore::JumpArc::Moment Look(Unit const* unit);

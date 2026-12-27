@@ -165,7 +165,7 @@ private:
     void InitTop();
 public:
     explicit MotionMaster(Unit* unit) : _expList(nullptr), _top(-1), _owner(unit), _cleanFlag(MMCF_NONE),
-        _lastOrderNumber(0), _arcOrderNumber(0), _rootHeld(false)
+        _lastOrderNumber(0), _arcOrderNumber(0), _controlHeld(nullptr), _rootHeld(false)
     {
         for (uint8 i = 0; i < MAX_MOTION_SLOT; ++i)
         {
@@ -275,8 +275,10 @@ public:
     void MoveTakeoff(uint32 id, Position const& pos, float speed = 0.0f, bool skipAnimation = false);
     void MoveTakeoff(uint32 id, float x, float y, float z, float speed = 0.0f, bool skipAnimation = false); // pussywizard: added for easy calling by passing 3 floats x, y, z
 
+    // Both charges are refused, before anything launches, while another move holds the controlled slot.
     void MoveCharge(float x, float y, float z, float speed = SPEED_CHARGE, uint32 id = EVENT_CHARGE, Movement::PointsArray const* path = nullptr, bool generatePath = false, float orientation = 0.0f, ObjectGuid targetGUID = ObjectGuid::Empty);
     void MoveCharge(PathGenerator const& path, float speed = SPEED_CHARGE, ObjectGuid targetGUID = ObjectGuid::Empty);
+    // In the air (IsArcInFlight) the knock takes the arc's place and is an arc itself, down to where it lands.
     void MoveKnockbackFrom(float srcX, float srcY, float speedXY, float speedZ, bool allowClientControlled = false);
     void MoveJumpTo(float angle, float speedXY, float speedZ);
     void MoveJump(Position const& pos, float speedXY, float speedZ, uint32 id = 0)
@@ -289,11 +291,14 @@ public:
     // From MoveArc until the landing; whatever takes the slot from the arc ends it too (another order in it, a taxi,
     // Initialize, MovementExpiredOnSlot). Nothing else stops or steers a unit in the air: Clear, MovementExpired and
     // Unit::StopMoving spare the arc, MoveFall leaves it alone, and an order for a lower slot waits for the landing.
+    // So do MoveFleeing and MoveConfused, whose order is dropped if the fear or the confusion ends before.
     [[nodiscard]] bool IsArcInFlight() const;
     // The arc is over: at its landing (its own generator), or without one for a unit that is elsewhere now (a teleport
     // that takes place, the removal from the world). The generator then leaves the slot at its next update, without
     // flying or landing any more.
     void EndArc() { _arcOrderNumber = 0; }
+    // For a stun, a root or a death: a unit that still walks to the edge it will run off stops there, as on any walk.
+    void EndArcOnFoot();
     // For Unit::SendMoveRoot, before it sends anything; true: it sends nothing now. In the air a root is held back, as
     // its flag beside a moving flag freezes clients and its stop would leave the unit there; an unroot takes it back.
     // What is still held goes out in UpdateMotion once the arc is over, whatever ended it, and the unit moves no more.
@@ -343,6 +348,12 @@ private:
     void CleanBelowArc();
     void ExpireBelowArc();
 
+    // A fear's or a confusion's move: takes the controlled slot, at once or once the arc in flight is over
+    void MoveUncontrolled(MovementGenerator* m);
+    void StartHeldControl();
+    // By a move that is not to be replaced; a distraction gives way
+    [[nodiscard]] bool IsControlledSlotTaken() const;
+
     typedef std::vector<_Ty> ExpireList;
     ExpireList* _expList;
     _Ty Impl[MAX_MOTION_SLOT];
@@ -353,6 +364,7 @@ private:
     uint32 _orderNumber[MAX_MOTION_SLOT]; // beside the generators, as all units share the idle one
     uint32 _lastOrderNumber;
     uint32 _arcOrderNumber; // of the last arc, 0 once it has landed
+    MovementGenerator* _controlHeld; // of MoveUncontrolled; not initialized yet
     bool _rootHeld;
 };
 #endif

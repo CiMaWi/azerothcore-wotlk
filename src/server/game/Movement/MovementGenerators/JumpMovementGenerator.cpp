@@ -105,6 +105,11 @@ void JumpMovementGenerator::Finalize(Unit* unit)
             creature->AI()->MovementInform(EFFECT_MOTION_TYPE, 0);
 }
 
+bool JumpMovementGenerator::IsOnFoot(Unit const* unit)
+{
+    return Acore::JumpArc::StepAt(Look(unit)) == Acore::JumpArc::Step::Wait && _flight.OnFoot();
+}
+
 Acore::JumpArc::Moment JumpMovementGenerator::Look(Unit const* unit)
 {
     Movement::MoveSpline const& spline = *unit->movespline;

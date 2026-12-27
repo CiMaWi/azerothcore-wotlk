@@ -812,6 +812,8 @@ void Unit::UpdateSplinePosition()
         if (TransportBase* transport = GetDirectTransport())
             transport->CalculatePassengerPosition(loc.x, loc.y, loc.z, &loc.orientation);
     }
+    else if (GetMotionMaster()->IsArcInFlight()) // turns nobody, so a turn made in the air stays
+        loc.orientation = GetOrientation();
 
     // Xinef: if we had spline running update orientation along with position
     //if (HasUnitState(UNIT_STATE_CANNOT_TURN))
@@ -11397,6 +11399,7 @@ void Unit::setDeathState(DeathState s, bool despawn)
         ClearAllReactives();
         ClearDiminishings();
 
+        GetMotionMaster()->EndArcOnFoot();
         GetMotionMaster()->Clear(false);
         GetMotionMaster()->MoveIdle();
 
@@ -16500,6 +16503,13 @@ void Unit::SetInFront(WorldObject const* target)
 
 void Unit::SetFacingTo(float ori)
 {
+    // A spline would take the arc's place
+    if (GetMotionMaster()->IsArcInFlight())
+    {
+        SetOrientation(ori);
+        return;
+    }
+
     Movement::MoveSplineInit init(this);
     init.MoveTo(GetPositionX(), GetPositionY(), GetPositionZ(), false);
     if (HasUnitMovementFlag(MOVEMENTFLAG_ONTRANSPORT) && GetTransGUID())
@@ -16510,15 +16520,21 @@ void Unit::SetFacingTo(float ori)
 
 void Unit::SetFacingToObject(WorldObject* object, Milliseconds timed /*= 0ms*/)
 {
-    // never face when already moving
-    if (!IsStopped())
-        return;
+    // As in SetFacingTo
+    if (GetMotionMaster()->IsArcInFlight())
+        SetOrientation(GetAngle(object));
+    else
+    {
+        // never face when already moving
+        if (!IsStopped())
+            return;
 
-    /// @todo figure out under what conditions creature will move towards object instead of facing it where it currently is.
-    Movement::MoveSplineInit init(this);
-    init.MoveTo(GetPositionX(), GetPositionY(), GetPositionZ());
-    init.SetFacing(GetAngle(object));   // when on transport, GetAngle will still return global coordinates (and angle) that needs transforming
-    init.Launch();
+        /// @todo figure out under what conditions creature will move towards object instead of facing it where it currently is.
+        Movement::MoveSplineInit init(this);
+        init.MoveTo(GetPositionX(), GetPositionY(), GetPositionZ());
+        init.SetFacing(GetAngle(object));   // when on transport, GetAngle will still return global coordinates (and angle) that needs transforming
+        init.Launch();
+    }
 
     if (timed > 0ms)
     {
