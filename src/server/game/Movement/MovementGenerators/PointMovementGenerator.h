@@ -21,6 +21,7 @@
 #include "Creature.h"
 #include "MovementGenerator.h"
 #include "MoveSplineInit.h"
+#include "PathStretches.h"
 #include <optional>
 
 namespace Movement
@@ -28,20 +29,27 @@ namespace Movement
     class MoveSplineInit;
 }
 
+class PathGenerator;
+
 template<class T>
 class PointMovementGenerator : public MovementGeneratorMedium< T, PointMovementGenerator<T> >
 {
 public:
-    // handedWay: _path is a way of the corner search from the unit's place to the point (MotionMaster::MoveCornerWay)
+    // handedStretches: given, _path is a way of the corner search from the unit's place to the point, and these are its
+    // stretches (MotionMaster::MoveCornerWay)
     PointMovementGenerator(uint32 _id, float _x, float _y, float _z, ForcedMovement forcedMovement, float _speed = 0.0f,
         float orientation = 0.0f, Movement::PointsArray const* _path = nullptr, bool generatePath = false, bool forceDestination = false,
         std::optional<AnimTier> animTier = std::nullopt, ObjectGuid chargeTargetGUID = ObjectGuid::Empty,
-        bool reverseOrientation = false, bool handedWay = false)
+        bool reverseOrientation = false, Acore::PathStretches::Stretches const* handedStretches = nullptr)
         : id(_id), i_x(_x), i_y(_y), i_z(_z), speed(_speed), i_orientation(orientation), _generatePath(generatePath), _forceDestination(forceDestination), _reverseOrientation(reverseOrientation),
-        _chargeTargetGUID(chargeTargetGUID), _forcedMovement(forcedMovement), _animTier(animTier), _handedWay(handedWay)
+        _chargeTargetGUID(chargeTargetGUID), _forcedMovement(forcedMovement), _animTier(animTier),
+        _handedWay(handedStretches != nullptr)
     {
         if (_path)
             m_precomputedPath = *_path;
+
+        if (handedStretches)
+            _stretches = *handedStretches;
     }
 
     void DoInitialize(T*);
@@ -61,7 +69,7 @@ public:
     void FloorMoved() override
     {
         if (_cornerPath || _handedWay)
-            m_precomputedPath.clear();
+            DropWay();
 
         i_recalculateSpeed = true;
     }
@@ -76,6 +84,9 @@ private:
     float i_orientation;
     bool i_recalculateSpeed{};
     Movement::PointsArray m_precomputedPath;
+    // the pieces of m_precomputedPath that are not walked on floor (PathGenerator::GetStretches); both change together,
+    // in TakeWay, DropWay and RebaseWay
+    Acore::PathStretches::Stretches _stretches;
     bool _generatePath;
     bool _forceDestination;
     bool _reverseOrientation;
@@ -96,6 +107,14 @@ private:
     // and stands at its start, else drops it, and the unit searches from where it stands
     bool _handedWay;
     [[nodiscard]] bool AtWayStart(T const* unit) const;
+    void TakeWay(PathGenerator const& path);
+    void DropWay()
+    {
+        m_precomputedPath.clear();
+        _stretches.clear();
+    }
+    void RebaseWay(T const* unit, std::size_t passed);
+    [[nodiscard]] std::size_t NearestPoint(T const* unit) const;
     void OrderPrecomputedPath(Movement::MoveSplineInit& init);
     void OrderToPoint(T* unit, Movement::MoveSplineInit& init);
 };

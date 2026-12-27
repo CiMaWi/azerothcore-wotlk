@@ -126,7 +126,7 @@ void RandomRow(std::mt19937& random, int w)
             }
             default:
             {
-                std::uint32_t const count = 1 + below(size);
+                std::uint32_t const count = below(size + 1);
                 name += " rebase " + std::to_string(count);
                 way.erase(way.begin(), way.begin() + count);
                 for (Named& named : expected)
@@ -169,6 +169,10 @@ int main(int argc, char** argv)
     for (std::uint32_t point = 0; point < 10; ++point)
         Check(PS::InsideDive(dive, point) == (point == 5 || point == 6),
               "point " + std::to_string(point) + " of a dive");
+    PS::Stretches const jump = {{3, 5, StretchKind::Connection}};
+    for (std::uint32_t point = 0; point < 10; ++point)
+        Check(PS::Touches(jump, point) == (point >= 3 && point <= 5),
+              "point " + std::to_string(point) + " at a connection");
 
     std::printf("path-stretches: %d passed, %d failed\n", passed, failed);
     return failed ? 1 : 0;

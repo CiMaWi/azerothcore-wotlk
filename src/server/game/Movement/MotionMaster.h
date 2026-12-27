@@ -263,8 +263,9 @@ public:
     // MovePoint to the end of a way of the corner search the caller has just made for this unit (pathing-cost PC4;
     // mod-playerbots rounds its corners first): the way is walked as it is, without a second search. Its first point is
     // the unit's place, its last the order's end; a way of fewer than two points orders nothing. A unit that cannot move
-    // or is not at the way's start when the order begins searches as with MovePoint.
-    void MoveCornerWay(uint32 id, Movement::PointsArray const& way,
+    // or is not at the way's start when the order begins searches as with MovePoint. stretches: the way's pieces that
+    // are not walked on floor (PathGenerator::GetStretches), by the points of the way as it is handed.
+    void MoveCornerWay(uint32 id, Movement::PointsArray const& way, Acore::PathStretches::Stretches const& stretches,
         ForcedMovement forcedMovement = FORCED_MOVEMENT_NONE);
     void MoveSplinePath(Movement::PointsArray* path, ForcedMovement forcedMovement = FORCED_MOVEMENT_NONE);
     void MovePath(uint32 path_id, ForcedMovement forcedMovement = FORCED_MOVEMENT_NONE, PathSource pathSource = PathSource::WAYPOINT_MGR);

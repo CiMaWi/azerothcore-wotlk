@@ -537,7 +537,8 @@ void MotionMaster::MovePoint(uint32 id, float x, float y, float z, ForcedMovemen
 /**
  * @brief The unit will walk a way of the corner search to its end. Doesn't work with UNIT_FLAG_DISABLE_MOVE
  */
-void MotionMaster::MoveCornerWay(uint32 id, Movement::PointsArray const& way, ForcedMovement forcedMovement)
+void MotionMaster::MoveCornerWay(uint32 id, Movement::PointsArray const& way,
+    Acore::PathStretches::Stretches const& stretches, ForcedMovement forcedMovement)
 {
     if (_owner->HasUnitFlag(UNIT_FLAG_DISABLE_MOVE) || way.size() < 2)
         return;
@@ -545,10 +546,10 @@ void MotionMaster::MoveCornerWay(uint32 id, Movement::PointsArray const& way, Fo
     G3D::Vector3 const& end = way.back();
     if (_owner->IsPlayer())
         Mutate(new PointMovementGenerator<Player>(id, end.x, end.y, end.z, forcedMovement, 0.0f, 0.0f, &way, true,
-            false, std::nullopt, ObjectGuid::Empty, false, true), MOTION_SLOT_ACTIVE);
+            false, std::nullopt, ObjectGuid::Empty, false, &stretches), MOTION_SLOT_ACTIVE);
     else
         Mutate(new PointMovementGenerator<Creature>(id, end.x, end.y, end.z, forcedMovement, 0.0f, 0.0f, &way, true,
-            false, std::nullopt, ObjectGuid::Empty, false, true), MOTION_SLOT_ACTIVE);
+            false, std::nullopt, ObjectGuid::Empty, false, &stretches), MOTION_SLOT_ACTIVE);
 }
 
 void MotionMaster::MoveSplinePath(Movement::PointsArray* path, ForcedMovement forcedMovement)

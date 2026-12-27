@@ -21,6 +21,7 @@
 #include "MoveSpline.h"
 #include "MoveSplineInit.h"
 #include "ObjectAccessor.h"
+#include "PathGenerator.h"
 #include "Player.h"
 #include "World.h"
 #include <cmath>
@@ -49,7 +50,7 @@ void PointMovementGenerator<T>::DoInitialize(T* unit)
     if (unit->HasUnitState(UNIT_STATE_NOT_MOVE) || unit->IsMovementPreventedByCasting())
     {
         if (handed)
-            m_precomputedPath.clear();
+            DropWay();
 
         // the next line is to ensure that a new spline is created in DoUpdate() once the unit is no longer rooted/stunned
         /// @todo: rename this flag to something more appropriate since it is set to true even without speed change now.
@@ -78,7 +79,7 @@ void PointMovementGenerator<T>::DoInitialize(T* unit)
         if (AtWayStart(unit))
             _cornerPath = true;
         else
-            m_precomputedPath.clear();
+            DropWay();
     }
 
     if (handed && _cornerPath)
@@ -95,16 +96,16 @@ void PointMovementGenerator<T>::DoInitialize(T* unit)
             // this search is the order's only one: its way is walked, and no way orders nothing
             _cornerPath = true;
             _orderedPoints = 0;
-            m_precomputedPath.clear();
+            DropWay();
             if (!(path.GetPathType() & PATHFIND_NOPATH))
             {
-                m_precomputedPath = path.GetPath();
+                TakeWay(path);
                 OrderPrecomputedPath(init);
             }
         }
         else if (result && !(path.GetPathType() & PATHFIND_NOPATH) && path.GetPath().size() > 2)
         {
-            m_precomputedPath = path.GetPath();
+            TakeWay(path);
             init.MovebyPath(m_precomputedPath);
         }
         else
@@ -159,6 +160,45 @@ bool PointMovementGenerator<T>::AtWayStart(T const* unit) const
     return unit->GetExactDist2dSq(start.x, start.y) < 0.01f && std::fabs(unit->GetPositionZ() - start.z) < 1.0f;
 }
 
+template<class T>
+void PointMovementGenerator<T>::TakeWay(PathGenerator const& path)
+{
+    m_precomputedPath = path.GetPath();
+    _stretches = path.GetStretches();
+}
+
+// The rest of a way (not empty) from where the unit stands: its place, which a spline must begin with, for the first
+// passed points. The way's last point always stays.
+template<class T>
+void PointMovementGenerator<T>::RebaseWay(T const* unit, std::size_t passed)
+{
+    passed = std::min(passed, m_precomputedPath.size() - 1);
+    m_precomputedPath.erase(m_precomputedPath.begin(), m_precomputedPath.begin() + passed);
+    m_precomputedPath.insert(m_precomputedPath.begin(),
+        G3D::Vector3(unit->GetPositionX(), unit->GetPositionY(), unit->GetPositionZ()));
+    Acore::PathStretches::ReplaceFront(_stretches, passed);
+}
+
+// The way's point nearest to the unit, its first one aside
+template<class T>
+std::size_t PointMovementGenerator<T>::NearestPoint(T const* unit) const
+{
+    G3D::Vector3 const place(unit->GetPositionX(), unit->GetPositionY(), unit->GetPositionZ());
+    std::size_t nearest = 0;
+    float nearestSq = std::numeric_limits<float>::max();
+    for (std::size_t index = 1; index < m_precomputedPath.size(); ++index)
+    {
+        float const sq = (place - m_precomputedPath[index]).squaredLength();
+        if (sq < nearestSq)
+        {
+            nearestSq = sq;
+            nearest = index;
+        }
+    }
+
+    return nearest;
+}
+
 // m_precomputedPath to the spline: all of it, or for a unit of the corner search the piece one move packet carries
 template<class T>
 void PointMovementGenerator<T>::OrderPrecomputedPath(Movement::MoveSplineInit& init)
@@ -206,10 +246,10 @@ void PointMovementGenerator<T>::OrderToPoint(T* unit, Movement::MoveSplineInit& 
 
     _cornerPath = true;
     _orderedPoints = 0;
-    m_precomputedPath.clear();
+    DropWay();
     if (result && !(path.GetPathType() & PATHFIND_NOPATH))
     {
-        m_precomputedPath = path.GetPath();
+        TakeWay(path);
         OrderPrecomputedPath(init);
     }
 }
@@ -252,14 +292,13 @@ bool PointMovementGenerator<T>::DoUpdate(T* unit, uint32 diff)
 
     // A way longer than one move packet carries (OrderPrecomputedPath) goes on with its next piece where the last one
     // ended. A spline that ended elsewhere was stopped: that ends the generator below, as before.
-    bool nextPiece = false;
+    std::size_t pieceWalked = 0;
     if (_orderedPoints > 1 && _orderedPoints < m_precomputedPath.size() && !_stalled && !_hasBeenStalled &&
         unit->movespline->Finalized() &&
         (unit->movespline->FinalDestination() - m_precomputedPath[_orderedPoints - 1]).squaredLength() < 0.25f)
     {
-        m_precomputedPath.erase(m_precomputedPath.begin(), m_precomputedPath.begin() + (_orderedPoints - 1));
+        pieceWalked = _orderedPoints;
         i_recalculateSpeed = true;
-        nextPiece = true;
     }
 
     // Relaunch path when speed changed or when resuming from a stall.
@@ -273,53 +312,11 @@ bool PointMovementGenerator<T>::DoUpdate(T* unit, uint32 diff)
         if (_reverseOrientation)
             init.SetOrientationInversed();
 
-        auto rebasePrecomputedPath = [this, unit](std::optional<uint32> offset = std::nullopt)
-        {
-            Movement::PointsArray rebasedPath;
-            G3D::Vector3 currentPos(unit->GetPositionX(), unit->GetPositionY(), unit->GetPositionZ());
-
-            if (m_precomputedPath.empty())
-                return rebasedPath;
-
-            if (offset.has_value())
-            {
-                if (offset.value() >= m_precomputedPath.size())
-                {
-                    rebasedPath.push_back(currentPos);
-                    rebasedPath.push_back(m_precomputedPath.back());
-                    return rebasedPath;
-                }
-
-                rebasedPath.insert(rebasedPath.end(), m_precomputedPath.begin() + offset.value(), m_precomputedPath.end());
-            }
-            else
-            {
-                uint32 closestPointIndex = 0;
-                float closestPointDist = std::numeric_limits<float>::max();
-                for (uint32 pointIndex = 1; pointIndex < m_precomputedPath.size(); ++pointIndex)
-                {
-                    float const sqDist = (currentPos - m_precomputedPath[pointIndex]).squaredLength();
-                    if (sqDist < closestPointDist)
-                    {
-                        closestPointDist = sqDist;
-                        closestPointIndex = pointIndex;
-                    }
-                }
-
-                rebasedPath.insert(rebasedPath.end(), m_precomputedPath.begin() + closestPointIndex, m_precomputedPath.end());
-            }
-
-            // MovebyPath requires the first point to be the mover's current position.
-            rebasedPath.insert(rebasedPath.begin(), currentPos);
-            return rebasedPath;
-        };
-
         if (m_precomputedPath.size())
         {
             if (!unit->movespline->Finalized())
             {
-                uint32 offset = std::min(uint32(unit->movespline->_currentSplineIdx()), uint32(m_precomputedPath.size()));
-                m_precomputedPath = rebasePrecomputedPath(offset);
+                RebaseWay(unit, unit->movespline->_currentSplineIdx());
 
                 // a kept way of the corner search is ordered down to its last two points: MoveTo would search again
                 if (m_precomputedPath.size() > 2 || (_cornerPath && m_precomputedPath.size() == 2))
@@ -330,9 +327,9 @@ bool PointMovementGenerator<T>::DoUpdate(T* unit, uint32 diff)
             else
             {
                 // Unit was stopped (finalized) due to Pause/StopMoving; trim path from current position. A way's next
-                // piece starts at the point the unit stands on, so the rest goes on from its second point: the nearest
-                // point of the rest may lie behind a turn of the way.
-                m_precomputedPath = nextPiece ? rebasePrecomputedPath(uint32(1)) : rebasePrecomputedPath();
+                // piece starts where the unit stands, on the last piece's end, and not at the nearest point: that may
+                // lie behind a turn of the way.
+                RebaseWay(unit, pieceWalked ? pieceWalked : NearestPoint(unit));
 
                 if (m_precomputedPath.size() > 2 || (_cornerPath && m_precomputedPath.size() == 2))
                     OrderPrecomputedPath(init);

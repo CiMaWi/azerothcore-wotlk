@@ -63,15 +63,15 @@ inline void CutFront(Stretches& stretches, std::uint32_t count)
     }
 }
 
-// The unit's place takes the place of the way's first count (at least 1) points. A stretch whose end is left starts at
-// the unit: it is still on it.
+// The unit's place takes the place of the way's first count points (0: it stands before them all). A stretch whose end
+// is left starts at the unit: it is still on it.
 inline void ReplaceFront(Stretches& stretches, std::uint32_t count)
 {
     std::erase_if(stretches, [count](Stretch const& stretch) { return stretch.to < count; });
     for (Stretch& stretch : stretches)
     {
-        stretch.from = std::max(stretch.from, count - 1) - (count - 1);
-        stretch.to -= count - 1;
+        stretch.from = std::max(stretch.from + 1, count) - count;
+        stretch.to = stretch.to + 1 - count;
     }
 }
 
@@ -92,6 +92,13 @@ inline void InsertPoints(Stretches& stretches, std::uint32_t at, std::uint32_t c
 [[nodiscard]] inline std::uint32_t LakeEnd(Stretches const& stretches)
 {
     return !stretches.empty() && stretches.front().kind == StretchKind::Lake ? stretches.front().to : 0;
+}
+
+// Whether the point is one of a stretch's, its two ends too
+[[nodiscard]] inline bool Touches(Stretches const& stretches, std::uint32_t point)
+{
+    return std::any_of(stretches.begin(), stretches.end(), [point](Stretch const& stretch)
+                       { return stretch.from <= point && point <= stretch.to; });
 }
 
 // Whether the point lies inside a dive (not at one of its ends)
