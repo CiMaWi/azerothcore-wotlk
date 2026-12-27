@@ -8,6 +8,9 @@
 #include "MapHeights.h"
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <numeric>
 #include <tuple>
 
 namespace
@@ -39,6 +42,55 @@ struct Candidate
     float x = 0.0f;
     float z = 0.0f;
 };
+
+// The candidates' places in `found` in the order of i, j, height and polygon. One counting pass for each axis brings
+// the cells into order: its counters are the lines between the first and the last found along that axis, not the
+// cells, so a wide ring with little floor stays cheap. The few floors of one cell are then set by insertion.
+std::vector<std::uint32_t> OrderOf(std::vector<Candidate> const& found)
+{
+    std::vector<std::uint32_t> order(found.size());
+    if (found.empty())
+        return order;
+
+    std::iota(order.begin(), order.end(), 0u);
+    std::vector<std::uint32_t> before(found.size());
+    std::vector<std::uint32_t> starts;
+    for (long long Candidate::* axis : {&Candidate::j, &Candidate::i})
+    {
+        long long least = found.front().*axis;
+        long long most = least;
+        for (Candidate const& one : found)
+        {
+            least = std::min(least, one.*axis);
+            most = std::max(most, one.*axis);
+        }
+        starts.assign(static_cast<std::size_t>(most - least) + 2, 0);
+        for (Candidate const& one : found)
+            ++starts[static_cast<std::size_t>(one.*axis - least) + 1];
+        for (std::size_t line = 1; line < starts.size(); ++line)
+            starts[line] += starts[line - 1];
+        before.swap(order);
+        for (std::uint32_t const k : before)
+            order[starts[static_cast<std::size_t>(found[k].*axis - least)]++] = k;
+    }
+
+    for (std::size_t at = 1; at < order.size(); ++at)
+    {
+        std::uint32_t const k = order[at];
+        Candidate const& one = found[k];
+        std::size_t to = at;
+        for (; to > 0; --to)
+        {
+            Candidate const& lower = found[order[to - 1]];
+            if (lower.i != one.i || lower.j != one.j || std::tie(lower.h, lower.ref) <= std::tie(one.h, one.ref))
+                break;
+
+            order[to] = order[to - 1];
+        }
+        order[to] = k;
+    }
+    return order;
+}
 }  // namespace
 
 bool Acore::FloorGrid::Points(dtNavMeshQuery const& query, dtQueryFilter const& filter, Grid const& grid,
@@ -145,12 +197,11 @@ bool Acore::FloorGrid::Points(dtNavMeshQuery const& query, dtQueryFilter const& 
             }
     }
 
-    std::sort(found.begin(), found.end(),
-              [](Candidate const& l, Candidate const& r)
-              { return std::tie(l.i, l.j, l.h, l.ref) < std::tie(r.i, r.j, r.h, r.ref); });
+    out.reserve(found.size());
     Candidate const* kept = nullptr;
-    for (Candidate const& one : found)
+    for (std::uint32_t const k : OrderOf(found))
     {
+        Candidate const& one = found[k];
         if (kept && kept->i == one.i && kept->j == one.j &&
             static_cast<double>(one.h) - static_cast<double>(kept->h) < STOREY_APART)
             continue;
