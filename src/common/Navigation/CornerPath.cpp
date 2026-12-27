@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -113,8 +114,9 @@
 //     that are not below 0: the tables that keep the fewest entries per root stay as they are.
 //   - GOAL_FREE is such a list too: the first entry costs nothing and each later one the penalty; a way that has
 //     made an entry pays the penalty at a dry end. The outward form may hold ends of both kinds.
-//   - The pieces are flooded over every link between two floor polygons, both ways, also over a link the search does
-//     not walk. So two polygons of different pieces are joined by no way, whichever way the links lead.
+//   - The pieces are flooded over every link between two floor polygons that has a link back, also over one the search
+//     does not walk; a link without one joins two pieces the way it leads. So where no chain of links leads from one
+//     polygon to another, no way does.
 //   - A region (FindRegion) is a goal of many points. Opening a node, the search takes the cheapest point of the region
 //     its root sees in the polygon (RegionEnds) and puts it in the list as an end with its full cost, the height price
 //     included; the estimate aims at the region's rim (the distance to the centre less the greatest radius), or, when
@@ -1302,7 +1304,7 @@ public:
     // liquid and the floor.
     void Seek(dtQueryFilter const& floor) { _shore = &floor; }
 
-    // After Aim: whether the pieces join this floor polygon to a point of the region.
+    // After Aim: whether by the pieces a way may lead from this floor polygon to a point of the region.
     bool Serves(Pieces const& pieces, dtPolyRef ref)
     {
         bool wet = false;
@@ -1310,7 +1312,7 @@ public:
     }
 
     // After a region search with pieces that did not search, because the region's floor lies apart from the start:
-    // true, and the floor point of the start's piece nearest the centre (ref 0 when there is none).
+    // true, and the floor point nearest the centre that the start reaches (ref 0 when there is none).
     bool Apart(Place& nearest) const
     {
         nearest = _apartEnd;
@@ -1511,14 +1513,14 @@ public:
                     if (_settings.filter->passFilter(ref, tile, poly))
                         starts.push_back(ref);
                 }
-            // A region whose floor all lies apart is not searched: the caller goes to the nearest point of the piece
+            // A region whose floor all lies apart is not searched: the caller goes to the nearest point reached
             if (_region)
             {
                 bool wet = false;
                 if (RegionApart(*pieces, starts, wet))
                 {
                     _apart = true;
-                    _apartEnd = NearestOfPiece(*pieces, starts, from);
+                    _apartEnd = NearestReached(*pieces, starts, from);
                     answer.status = Status::NO_CONNECTION;
                     return answer;
                 }
@@ -3576,8 +3578,8 @@ private:
 
     // Whether every floor polygon that holds a point of the region (RegionSpotOf, the search's own end test) lies apart
     // from every polygon the way starts in. A polygon whose every point in the annulus an occupant's disc takes holds
-    // none: a region the occupants fill is not searched either. `wet`: not apart, and every such polygon on a piece
-    // the way starts in lies in water.
+    // none: a region the occupants fill is not searched either. `wet`: not apart, and every such polygon that is not
+    // apart lies in water.
     bool RegionApart(Pieces const& pieces, std::vector<dtPolyRef> const& starts, bool& wet)
     {
         bool apart = true;
@@ -3637,9 +3639,9 @@ private:
         return apart;
     }
 
-    // The floor point nearest the region's centre on the map of the polygons the pieces hold on one piece with a
-    // polygon the way starts in: tile by tile in rings round the centre's tile, until no nearer one can come.
-    Place NearestOfPiece(Pieces const& pieces, std::vector<dtPolyRef> const& starts, Vec start)
+    // The floor point nearest the region's centre on the map of the polygons that by the pieces a polygon the way
+    // starts in reaches: tile by tile in rings round the centre's tile, until no nearer one can come.
+    Place NearestReached(Pieces const& pieces, std::vector<dtPolyRef> const& starts, Vec start)
     {
         Place place;
         double best = 0.0;
@@ -3651,11 +3653,12 @@ private:
         double const size = std::min(params->tileWidth, params->tileHeight);
         auto const look = [&](dtPolyRef ref, dtMeshTile const* tile, dtPoly const* poly)
         {
-            bool same = false;
+            bool reached = false;
             for (dtPolyRef const from : starts)
-                same = same || pieces.Same(from, ref);
-            if (!same)
+                reached = reached || pieces.Reaches(from, ref);
+            if (!reached)
                 return;
+
             View view;
             Fill(view, ref, tile, poly);
             _part.clear();
@@ -3674,7 +3677,7 @@ private:
         };
         if (!(size > 0.0))
             return place;
-        // the start's own polygon lies on its piece: no ring beyond it is needed
+        // the start reaches its own polygon: no ring beyond it is needed
         double const last = Dist(start, _centre) / size + 2.0;
         for (int ring = 0; ring <= last; ++ring)
         {
@@ -3744,6 +3747,10 @@ namespace
 {
 constexpr std::size_t NO_SLOT = ~static_cast<std::size_t>(0);
 constexpr std::uint32_t NO_PIECE = NONE;
+// Marks the number of a piece that one-way links touch (Pieces::_piece). No mesh has that many polygons, so the bit is
+// free in the numbers of the others.
+constexpr std::uint32_t ONE_WAY = 0x80000000;
+constexpr std::uint32_t WORD_BITS = 64;
 
 // Per tile slot of the mesh: the salt of the tile it holds, and where the slot's items (so many per tile) start in one
 // table; first holds one more, the table's size.
@@ -3761,6 +3768,75 @@ void SlotTable(dtNavMesh const& mesh, Count count, std::vector<unsigned int>& sa
         first[t + 1] = first[t] + (loaded ? static_cast<std::uint32_t>(count(tile)) : 0);
     }
 }
+
+bool LinksTo(dtMeshTile const* tile, dtPoly const* poly, dtPolyRef to)
+{
+    for (unsigned int l = poly->firstLink; l != DT_NULL_LINK; l = tile->links[l].next)
+        if (tile->links[l].ref == to)
+            return true;
+
+    return false;
+}
+
+// The nodes of a graph (by node: where its edges lead) in groups whose nodes all reach each other: per node its group.
+// Every edge leads into its own group or one of a lower number. Tarjan's walk, without recursion: a chain of one-way
+// links may be long.
+std::vector<std::uint32_t> Circles(std::vector<std::vector<std::uint32_t>> const& next, std::uint32_t& groups)
+{
+    struct Step
+    {
+        std::uint32_t node;
+        std::size_t edge;  // the next to follow
+    };
+    std::vector<std::uint32_t> group(next.size(), NONE);
+    std::vector<std::uint32_t> met(next.size(), NONE);       // when the walk came to the node
+    std::vector<std::uint32_t> earliest(next.size(), NONE);  // the earliest met of the nodes without a group it reaches
+    std::vector<std::uint32_t> open;                         // met, without a group
+    std::vector<Step> walk;
+    std::uint32_t count = 0;
+    groups = 0;
+    auto const enter = [&](std::uint32_t node)
+    {
+        met[node] = earliest[node] = count++;
+        open.push_back(node);
+        walk.push_back({node, 0});
+    };
+    for (std::uint32_t start = 0; start < next.size(); ++start)
+    {
+        if (met[start] != NONE)
+            continue;
+
+        enter(start);
+        while (!walk.empty())
+        {
+            std::uint32_t const node = walk.back().node;
+            if (walk.back().edge < next[node].size())
+            {
+                std::uint32_t const to = next[node][walk.back().edge++];
+                if (met[to] == NONE)
+                    enter(to);
+                else if (group[to] == NONE)
+                    earliest[node] = std::min(earliest[node], met[to]);
+                continue;
+            }
+
+            walk.pop_back();
+            if (!walk.empty())
+                earliest[walk.back().node] = std::min(earliest[walk.back().node], earliest[node]);
+            if (earliest[node] != met[node])
+                continue;
+
+            // the first met of its group: those met since that have none are the rest of it
+            while (group[node] == NONE)
+            {
+                group[open.back()] = groups;
+                open.pop_back();
+            }
+            ++groups;
+        }
+    }
+    return group;
+}
 }  // namespace
 
 std::size_t Pieces::Slot(dtPolyRef ref) const
@@ -3776,24 +3852,51 @@ std::size_t Pieces::Slot(dtPolyRef ref) const
     return _first[slot] + index;
 }
 
+bool Pieces::Hold(dtPolyRef from, dtPolyRef to, std::uint32_t& first, std::uint32_t& second) const
+{
+    std::size_t const one = Slot(from);
+    std::size_t const other = Slot(to);
+    if (one == NO_SLOT || other == NO_SLOT)
+        return false;
+
+    first = _piece[one];
+    second = _piece[other];
+    return first != NO_PIECE && second != NO_PIECE;
+}
+
+bool Pieces::Leads(std::uint32_t from, std::uint32_t to) const
+{
+    if (from == to)
+        return true;
+
+    if (!(from & to & ONE_WAY))
+        return false;
+
+    std::uint32_t const row = _crossings[from & ~ONE_WAY].row;
+    std::uint32_t const column = _crossings[to & ~ONE_WAY].column;
+    return row != NONE && column != NONE &&
+           (_reach[row * _words + column / WORD_BITS] >> (column % WORD_BITS) & 1) != 0;
+}
+
 bool Pieces::Apart(dtPolyRef from, dtPolyRef to) const
 {
-    std::size_t const first = Slot(from);
-    std::size_t const second = Slot(to);
-    if (first == NO_SLOT || second == NO_SLOT)
-        return false;
-    std::uint32_t const one = _piece[first];
-    std::uint32_t const other = _piece[second];
-    return one != NO_PIECE && other != NO_PIECE && one != other;
+    std::uint32_t first = 0;
+    std::uint32_t second = 0;
+    return Hold(from, to, first, second) && !Leads(first, second);
+}
+
+bool Pieces::Reaches(dtPolyRef from, dtPolyRef to) const
+{
+    std::uint32_t first = 0;
+    std::uint32_t second = 0;
+    return Hold(from, to, first, second) && Leads(first, second);
 }
 
 bool Pieces::Same(dtPolyRef from, dtPolyRef to) const
 {
-    std::size_t const first = Slot(from);
-    std::size_t const second = Slot(to);
-    if (first == NO_SLOT || second == NO_SLOT)
-        return false;
-    return _piece[first] != NO_PIECE && _piece[first] == _piece[second];
+    std::uint32_t first = 0;
+    std::uint32_t second = 0;
+    return Hold(from, to, first, second) && first == second;
 }
 
 bool Pieces::BuiltFor(dtQueryFilter const& filter) const
@@ -3809,7 +3912,8 @@ Pieces BuildPieces(dtNavMesh const& mesh, dtQueryFilter const& filter)
     pieces._exclude = filter.getExcludeFlags();
     SlotTable(mesh, [](dtMeshTile const* tile) { return tile->header->polyCount; }, pieces._salt, pieces._first);
 
-    // every floor polygon starts as a piece of its own; a link between two of them makes their pieces one
+    // every floor polygon starts as a piece of its own; a link between two of them that has a link back makes their
+    // pieces one, and the others are kept
     std::vector<std::uint32_t>& head = pieces._piece;
     head.assign(pieces._first.back(), NO_PIECE);
     for (std::size_t t = 0; t + 1 < pieces._first.size(); ++t)
@@ -3838,28 +3942,124 @@ Pieces BuildPieces(dtNavMesh const& mesh, dtQueryFilter const& filter)
     for (std::size_t t = 0; t + 1 < pieces._first.size(); ++t)
     {
         dtMeshTile const* tile = mesh.getTile(static_cast<int>(t));
+        dtPolyRef const base = mesh.getPolyRefBase(tile);
         for (std::uint32_t at = pieces._first[t]; at < pieces._first[t + 1]; ++at)
         {
             if (head[at] == NO_PIECE)
                 continue;
             dtPoly const& poly = tile->polys[at - pieces._first[t]];
+            dtPolyRef const ref = base | static_cast<dtPolyRef>(at - pieces._first[t]);
             for (unsigned int l = poly.firstLink; l != DT_NULL_LINK; l = tile->links[l].next)
             {
-                std::size_t const other = pieces.Slot(tile->links[l].ref);
-                if (other != NO_SLOT && head[other] != NO_PIECE)
+                dtPolyRef const to = tile->links[l].ref;
+                std::size_t const other = pieces.Slot(to);
+                if (other == NO_SLOT || head[other] == NO_PIECE)
+                    continue;
+
+                dtMeshTile const* otherTile = nullptr;
+                dtPoly const* otherPoly = nullptr;
+                mesh.getTileAndPolyByRefUnsafe(to, &otherTile, &otherPoly);
+                if (LinksTo(otherTile, otherPoly, ref))
                     head[headOf(at)] = headOf(static_cast<std::uint32_t>(other));
+                else
+                    pieces._oneWay.push_back({ref, to});
             }
         }
     }
     for (std::uint32_t at = 0; at < head.size(); ++at)
         if (head[at] != NO_PIECE)
             head[at] = headOf(at);
+    pieces.Direct();
     return pieces;
+}
+
+void Pieces::Direct()
+{
+    auto const order = [](OneWayLink const& l, OneWayLink const& r)
+    { return l.from < r.from || (l.from == r.from && l.to < r.to); };
+    auto const equal = [](OneWayLink const& l, OneWayLink const& r) { return l.from == r.from && l.to == r.to; };
+    std::sort(_oneWay.begin(), _oneWay.end(), order);
+    _oneWay.erase(std::unique(_oneWay.begin(), _oneWay.end(), equal), _oneWay.end());
+    _oneWay.shrink_to_fit();
+
+    // the pieces that such links join, and where they lead
+    std::vector<std::array<std::uint32_t, 2>> joins;
+    std::vector<std::uint32_t> touched;
+    for (OneWayLink const& link : _oneWay)
+    {
+        std::uint32_t const from = _piece[Slot(link.from)];
+        std::uint32_t const to = _piece[Slot(link.to)];
+        if (from == to)
+            continue;
+
+        joins.push_back({from, to});
+        touched.push_back(from);
+        touched.push_back(to);
+    }
+    if (joins.empty())
+        return;
+
+    std::sort(touched.begin(), touched.end());
+    touched.erase(std::unique(touched.begin(), touched.end()), touched.end());
+    auto const nodeOf = [&touched](std::uint32_t piece)
+    { return static_cast<std::uint32_t>(std::lower_bound(touched.begin(), touched.end(), piece) - touched.begin()); };
+    std::vector<std::vector<std::uint32_t>> next(touched.size());
+    for (auto const& [from, to] : joins)
+        next[nodeOf(from)].push_back(nodeOf(to));
+
+    // pieces that reach each other in a circle become one
+    std::uint32_t count = 0;
+    std::vector<std::uint32_t> const group = Circles(next, count);
+    std::vector<std::vector<std::uint32_t>> leads(count);
+    _crossings.assign(count, {NONE, NONE});
+    std::uint32_t columns = 0;
+    for (std::uint32_t node = 0; node < next.size(); ++node)
+        for (std::uint32_t const to : next[node])
+            if (group[to] != group[node])
+            {
+                leads[group[node]].push_back(group[to]);
+                std::uint32_t& column = _crossings[group[to]].column;
+                if (column == NONE)
+                    column = columns++;
+            }
+
+    // A piece leads where its links lead and on from there: those pieces have lower numbers, so their rows are done.
+    // Pieces that lead to the same ones share a row: the many ledges over one ground cost one
+    _words = (columns + WORD_BITS - 1) / WORD_BITS;
+    std::map<std::vector<std::uint64_t>, std::uint32_t> rows;
+    for (std::uint32_t piece = 0; piece < count; ++piece)
+    {
+        if (leads[piece].empty())
+            continue;
+
+        std::vector<std::uint64_t> row(_words, 0);
+        for (std::uint32_t const to : leads[piece])
+        {
+            Crossing const& there = _crossings[to];
+            row[there.column / WORD_BITS] |= std::uint64_t(1) << (there.column % WORD_BITS);
+            for (std::size_t word = 0; there.row != NONE && word < _words; ++word)
+                row[word] |= _reach[there.row * _words + word];
+        }
+        auto const [known, fresh] = rows.try_emplace(row, static_cast<std::uint32_t>(rows.size()));
+        if (fresh)
+            _reach.insert(_reach.end(), row.begin(), row.end());
+        _crossings[piece].row = known->second;
+    }
+    _reach.shrink_to_fit();
+
+    // the pieces' numbers: first at the polygons they are named by, then at all others
+    for (std::uint32_t node = 0; node < touched.size(); ++node)
+        _piece[touched[node]] = ONE_WAY | group[node];
+    for (std::uint32_t& piece : _piece)
+        if (!(piece & ONE_WAY) && (_piece[piece] & ONE_WAY))
+            piece = _piece[piece];
 }
 
 std::size_t Pieces::Bytes() const
 {
-    return _salt.capacity() * sizeof(unsigned int) + (_first.capacity() + _piece.capacity()) * sizeof(std::uint32_t);
+    return _salt.capacity() * sizeof(unsigned int) + (_first.capacity() + _piece.capacity()) * sizeof(std::uint32_t) +
+           _oneWay.capacity() * sizeof(OneWayLink) + _crossings.capacity() * sizeof(Crossing) +
+           _reach.capacity() * sizeof(std::uint64_t);
 }
 
 Floors::Floors(dtNavMesh const& mesh, unsigned short mask)
@@ -4102,7 +4302,7 @@ Answer FindRegion(dtNavMesh const& mesh, Settings const& settings, Place const& 
     Place nearest;
     if (!search.Apart(nearest) || !nearest.ref)
         return answer;
-    // the region's floor lies apart from the start: the way to the nearest point of the start's piece
+    // the region's floor lies apart from the start: the way to the nearest point that the start reaches
     Search to(mesh, settings, rims);
     Answer way = to.Run(start, &nearest, 1, true, pieces);
     if (way.status == Status::FOUND)
@@ -4183,9 +4383,9 @@ Answer FindRegion(dtNavMesh const& mesh, Settings const& settings, Walls const& 
                          [&](Settings const& asked, Pieces const* askedPieces, bool walled)
                          {
                              Answer answer = FindRegion(mesh, asked, start, region, askedPieces, rims);
-                             // A region apart from the start is answered with the way to the nearest point of the
-                             // start's piece. The pieces know no walls, so that point may lie behind one: the search
-                             // without them finds the nearest it reaches.
+                             // A region apart from the start is answered with the way to the nearest point that the
+                             // start reaches by the pieces. They know no walls, so that point may lie behind one: the
+                             // search without them finds the nearest it reaches round the walls.
                              if (walled && askedPieces && answer.status == Status::NO_CONNECTION)
                                  answer = FindRegion(mesh, asked, start, region, nullptr, rims);
 

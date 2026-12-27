@@ -22,9 +22,12 @@
 // by the search and by the reference answer of its selftest alike (tests/corner-path-selftest.cpp), and each has a
 // case there.
 //
-// The pair includes Detour and the standard library only, and keeps nothing between calls: any thread may call it for
-// a mesh that nobody changes during the call. What a caller may build once per mesh and hand to every call (Pieces,
-// Rims) is only read by a call, so any number of threads may share one.
+// The pair includes Detour and the standard library only. Any thread may call it for a mesh that nobody changes during
+// the call. Between calls it keeps only each thread's working memory, up to about 50 MB, freed after a search of more
+// than 120,000 nodes: no answer depends on it (Counters::bytes tells of it). What a caller may build once per mesh and
+// hand to every call (Pieces, Rims) is only read by a call, so any number of threads may share one.
+//
+// This header is in the game's precompiled headers: a change here builds about 2,250 files again.
 //
 // Axes and lengths. Positions are Detour's: (x, y, z) = world (y, height, x). "On the map" means Detour (x, z). Every
 // length here is measured on the map, in yards; heights never count. Lengths are doubles: world coordinates reach
@@ -104,7 +107,8 @@
 //     edge and goes back, in a point both doorways hold. The answer lists it as PointKind::FOLD.
 //
 //  9. No connection. Status::NO_CONNECTION means that no way (rule 2) exists. It is answered from the pieces, before
-//     any search, when the caller hands them in and they hold both ends apart; else after the search has run dry.
+//     any search, when the caller hands them in and they hold the end apart from the start (Pieces::Apart, by the
+//     direction the links lead); else after the search has run dry.
 //     For a start that is no floor (rule 1) the floor polygons its links name stand for it in the pieces.
 //     There is no limit that answers "no connection": a search that gives up answers Status::LIMIT.
 //
@@ -149,6 +153,10 @@
 //
 // The game's tiles break each of the two in about one floor polygon of 100,000. Those are faults of the mesh and are
 // repaired there; the search does not look for them.
+//
+// Two floors that share an edge are linked both ways, as Detour links them; only a connection leads one way. The search
+// takes floor all round a vertex for open ground, so round an edge that is linked one way only it may miss a way. The
+// pieces lean on none of this: they take each link the way it leads.
 //
 // Two doorways on one edge of a polygon may share more than a point. Detour makes that at a tile border: it links an
 // edge to every polygon of the next tile that is near it in height at either end, so an edge may get a floor at its
@@ -266,13 +274,15 @@ struct WaterEntry
     dtPolyRef into = 0;
 };
 
+// All 0 when no search ran: no connection by the pieces (rule 9), or a way that is a straight line (FindPath).
 struct Counters
 {
-    // Search nodes made (each an interval on an edge with its root). 0 when no search ran.
+    // Search nodes made (each an interval on an edge with its root).
     std::uint64_t nodesMade = 0;
-    // Polygons whose edges the search looked at, counted each time. 0 when no search ran.
+    // Polygons whose edges the search looked at, counted each time.
     std::uint64_t polysTouched = 0;
-    // Bytes the search held in its own tables when it ended. 0 when no search ran.
+    // Bytes of the thread's working memory when the search ended. What the thread searched before is in it, so the same
+    // question may answer another number.
     std::uint64_t bytes = 0;
 };
 
@@ -302,22 +312,39 @@ struct Answer
     Counters counters;
 };
 
-// Which polygons no way can join: the pieces of the floor under one filter, for the tiles the mesh held when they were
-// built. An explicit object of the caller, built once per mesh and filter (one table per polygon slot of the loaded
+// Which polygons no way can lead to from which others: the pieces of the floor under one filter, for the tiles the mesh
+// held when they were built. The polygons of a piece all reach each other. Nearly every link leads both ways; the few
+// that lead one way (down a ledge) join their pieces that way only, and a small table over the pieces such links touch
+// holds which of them leads to which. So every question is a look-up, and a polygon has one number whatever the links.
+// An explicit object of the caller, built once per mesh and filter (one table per polygon slot of the loaded
 // tiles, a few bytes each); nothing here is global. It stays true for the tiles it was built with: a tile loaded
 // since is not seen (its polygons are "not known apart"), but it may join two pieces that the table holds apart, so
 // the caller rebuilds the table when the mesh gains or loses a tile. It refers to the mesh and must not outlive it.
 class Pieces
 {
 public:
-    // True only when no way leads from one polygon to the other, in either direction: a link that leads one way only
-    // joins its two polygons. False means "not known to be apart", also for a polygon this object has not seen.
-    // Two floor polygons that no chain of links joins are apart.
+    // A link between two floor polygons without a link back.
+    struct OneWayLink
+    {
+        dtPolyRef from = 0;
+        dtPolyRef to = 0;
+    };
+
+    // True only when no way leads from the first polygon to the second; one may lead back. False means "not known to
+    // be apart", also for a polygon this object has not seen. Two floor polygons are apart when no chain of links
+    // leads from the first to the second.
     bool Apart(dtPolyRef from, dtPolyRef to) const;
 
-    // True only when both are floor polygons this object holds and a chain of links joins them, whatever way the
-    // links lead: they lie on one piece. Where this and Apart are both false, nothing is known of the two.
+    // True only when both are floor polygons this object holds and a chain of links leads from the first to the
+    // second; none need lead back. Where this and Apart are both false, nothing is known of the two.
+    bool Reaches(dtPolyRef from, dtPolyRef to) const;
+
+    // True only when each of the two reaches the other: they lie on one piece.
     bool Same(dtPolyRef from, dtPolyRef to) const;
+
+    // Every link that leads one way only, by its first polygon and then its second, each pair once; also those whose
+    // two polygons another way joins back.
+    std::vector<OneWayLink> const& OneWayLinks() const { return _oneWay; }
 
     // The floor polygons it holds.
     std::size_t PolygonCount() const { return _floor; }
@@ -332,19 +359,43 @@ public:
 private:
     friend Pieces BuildPieces(dtNavMesh const& mesh, dtQueryFilter const& filter);
 
+    // Where a piece that one-way links touch stands in _reach: its row (none: no such link leads out of it) and its
+    // column (none: none leads into it).
+    struct Crossing
+    {
+        std::uint32_t row;
+        std::uint32_t column;
+    };
+
     // The polygon's place in _piece; NO_SLOT for one of a tile that was not loaded, or not this one, at the build.
     std::size_t Slot(dtPolyRef ref) const;
+
+    // Both are floor polygons this object holds; then the pieces they lie on.
+    bool Hold(dtPolyRef from, dtPolyRef to, std::uint32_t& first, std::uint32_t& second) const;
+
+    // Whether the links lead from one piece to another, or the two are one.
+    bool Leads(std::uint32_t from, std::uint32_t to) const;
+
+    // After the links that lead both ways have made the pieces: numbers those that one-way links touch and fills
+    // _crossings and _reach.
+    void Direct();
 
     dtNavMesh const* _mesh = nullptr;
     unsigned short _include = 0;
     unsigned short _exclude = 0;
     std::vector<unsigned int> _salt;    // per tile slot of the mesh: the salt of the tile it held at the build
     std::vector<std::uint32_t> _first;  // per tile slot, and one more: where the slot's polygons start in _piece
-    std::vector<std::uint32_t> _piece;  // per polygon: its piece, or NO_PIECE when it is no floor
+    // per polygon: its piece, or NO_PIECE when it is no floor. A piece is the number of one of its polygons, or, when
+    // one-way links touch it, ONE_WAY and its index in _crossings
+    std::vector<std::uint32_t> _piece;
+    std::vector<OneWayLink> _oneWay;
+    std::vector<Crossing> _crossings;
+    std::vector<std::uint64_t> _reach;  // a row of _words words: a bit per column, set where the row's piece leads
+    std::size_t _words = 0;
     std::size_t _floor = 0;
 };
 
-// Floods the floor once through its links.
+// Floods the floor once through its links. Every link is held against those of the polygon it leads to.
 Pieces BuildPieces(dtNavMesh const& mesh, dtQueryFilter const& filter);
 
 // The pieces of every floor of one mesh, each built when it is first asked for (pathing PA115d1). It rests on one
@@ -424,7 +475,8 @@ private:
 Rims BuildRims(dtNavMesh const& mesh);
 
 // The way of the lowest cost from start to goal. The estimate is the straight distance on the map; when the goal lies
-// in water, a place in a dry polygon adds what the next entry would cost it (every way on from there makes one).
+// in water, a place in a dry polygon adds what the next entry would cost it (every way on from there makes one). A way
+// that is one straight line is mostly answered without a search, with every counter at 0.
 // pieces: optional; they must have been built for this mesh, and are used when settings.filter has their flags.
 // rims: optional; built for this mesh. Without them the search reads each tile it walks on itself.
 Answer FindPath(dtNavMesh const& mesh, Settings const& settings, Place const& start, Place const& goal,
@@ -560,10 +612,10 @@ struct Region
 //     the centre on the map (whatever its height), with no height price. Without pieces the search finds it on its
 //     way: it keeps the point of each polygon it opens that lies nearest the centre, and answers the nearest once it
 //     has run dry. With pieces, a region whose polygons that hold a point of it all lie apart from the start (or
-//     that holds none) is not searched: the polygon of the start's piece nearest the centre is looked up tile by tile,
-//     and the answer is FindPath's way to its nearest point. Which polygons hold a point is the search's own end test
-//     (the band's part of the triangles, the annulus, the occupants: one rule, so a region the search cannot end in
-//     is never flooded, pathing PA115e). When every such polygon on the start's piece lies in water, the estimate
+//     that holds none) is not searched: the polygon nearest the centre that the start reaches is looked up tile by
+//     tile, and the answer is FindPath's way to its nearest point. Which polygons hold a point is the search's own end
+//     test (the band's part of the triangles, the annulus, the occupants: one rule, so a region the search cannot end
+//     in is never flooded, pathing PA115e). When every such polygon the start reaches lies in water, the estimate
 //     counts the entry as FindPath's does for a wet end. A region whose every point an occupant takes is
 //     not searched either with pieces (the occupants' discs are held against each floor polygon of the region
 //     before the search); without pieces it is searched to the end of its piece like one that is not reachable.

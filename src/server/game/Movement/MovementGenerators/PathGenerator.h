@@ -314,11 +314,12 @@ class PathGenerator
         // once at load, before the map threads run). Unset, no clock is read.
         static void (*CornerSearchHook)(CornerSearch const& search);
 
-        // Whether two points on the unit's map lie on one piece of its floor, by the search's own places (the
-        // polygon within CORNER_PATH_PLACE_YARDS, the unit's filter) and the map's pieces table: SAME, a chain of
-        // links joins them; APART, no way joins them; UNKNOWN for a unit that is not of the corner search, a point
-        // without a place on the floor (also one on a steep polygon) or a filter the table was not built for. Only on
-        // the unit's map thread: the places are found with the map's query, which is not shared across threads.
+        // Whether the floor leads from the first of two points on the unit's map to the second, by the search's own
+        // places (the polygon within CORNER_PATH_PLACE_YARDS, the unit's filter) and the map's pieces table: SAME, a
+        // chain of links leads there; APART, no way does. Neither tells of the way back, which a drop has not. UNKNOWN
+        // for a unit that is not of the corner search, a point without a place on the floor (also one on a steep
+        // polygon) or a filter the table was not built for. Only on the unit's map thread: the places are found with
+        // the map's query, which is not shared across threads.
         enum class Piece : uint8
         {
             UNKNOWN,

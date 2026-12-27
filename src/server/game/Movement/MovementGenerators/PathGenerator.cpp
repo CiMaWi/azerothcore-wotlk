@@ -1713,7 +1713,7 @@ PathGenerator::Piece PathGenerator::SamePiece(WorldObject const* unit, G3D::Vect
     if (pieces.Apart(one.ref, other.ref))
         return Piece::APART;
 
-    return pieces.Same(one.ref, other.ref) ? Piece::SAME : Piece::UNKNOWN;
+    return pieces.Reaches(one.ref, other.ref) ? Piece::SAME : Piece::UNKNOWN;
 }
 
 PathGenerator::StraightLine PathGenerator::StraightStep(WorldObject const* unit, G3D::Vector3 const& from, float angle,

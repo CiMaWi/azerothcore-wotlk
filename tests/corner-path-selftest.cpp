@@ -31,7 +31,10 @@
 //      a thread keeps between its searches changes no answer;
 //  10. a lake that hurts (rule 11, pathing-2 PB57c), as cases by hand and on random meshes whose ponds are made lava:
 //      the way leaves by the nearest shore that is joined to the goal, held against FindNearest to every doorway into
-//      such floor, sampled, and goes on as the plain answer from there; a start on floor gets the plain answer.
+//      such floor, sampled, and goes on as the plain answer from there; a start on floor gets the plain answer;
+//  11. links that lead one way (Pieces, jump-movement JM4a): cases by hand, and on 20,000 small random meshes of
+//      floors, connections and cut links every pair of polygons held against a walk over the links, with ways and
+//      regions asked with the pieces and without.
 // Run by the hub's tools/selftests.js (tests/selftests.json), which asks for 10,000 random meshes.
 //
 // Arguments: --seed N (the seed of the random meshes; it is printed), --meshes N (how many), --mesh K (only random
@@ -618,51 +621,93 @@ int WoundBack(BuiltMesh const& mesh)
     return count;
 }
 
-// The pieces of the floor by Detour's links, taken both ways: for every floor polygon, the polygon that stands for
-// its piece. It is what Pieces must agree with.
-std::map<dtPolyRef, dtPolyRef> PiecesByLinks(BuiltMesh const& mesh, FilterKind kind)
+// The floor by Detour's links, each followed the way it leads: where a walk from one polygon comes to is what Pieces
+// must agree with.
+struct LinkGraph
 {
-    dtNavMesh const& nav = *mesh.nav;
-    std::map<dtPolyRef, dtPolyRef> parent;
-    for (int t = 0; t < nav.getMaxTiles(); ++t)
+    LinkGraph(BuiltMesh const& mesh, FilterKind kind)
     {
-        dtMeshTile const* tile = nav.getTile(t);
-        if (!tile || !tile->header)
-            continue;
-        dtPolyRef const base = nav.getPolyRefBase(tile);
-        for (int p = 0; p < tile->header->polyCount; ++p)
+        dtNavMesh const& nav = *mesh.nav;
+        for (int t = 0; t < nav.getMaxTiles(); ++t)
         {
-            dtPolyRef const ref = base | static_cast<dtPolyRef>(p);
-            if (Passes(mesh, kind, ref))
-                parent[ref] = ref;
+            dtMeshTile const* tile = nav.getTile(t);
+            if (!tile || !tile->header)
+                continue;
+            dtPolyRef const base = nav.getPolyRefBase(tile);
+            for (int p = 0; p < tile->header->polyCount; ++p)
+            {
+                dtPolyRef const ref = base | static_cast<dtPolyRef>(p);
+                if (!Passes(mesh, kind, ref))
+                    continue;
+                index[ref] = Size(polys);
+                polys.push_back(ref);
+            }
+        }
+        for (dtPolyRef ref : polys)
+        {
+            std::vector<int>& leads = next.emplace_back();
+            dtMeshTile const* tile = nullptr;
+            dtPoly const* poly = PolyOf(nav, ref, &tile);
+            for (unsigned int link = poly->firstLink; link != DT_NULL_LINK; link = tile->links[link].next)
+            {
+                auto const to = index.find(tile->links[link].ref);
+                if (to != index.end())
+                    leads.push_back(to->second);
+            }
         }
     }
-    auto const root = [&parent](dtPolyRef ref)
-    {
-        while (parent[ref] != ref)
-            ref = parent[ref];
-        return ref;
-    };
-    for (auto const& entry : parent)
-    {
-        dtMeshTile const* tile = nullptr;
-        dtPoly const* poly = PolyOf(nav, entry.first, &tile);
-        for (unsigned int link = poly->firstLink; link != DT_NULL_LINK; link = tile->links[link].next)
-            if (parent.count(tile->links[link].ref))
-                parent[root(entry.first)] = root(tile->links[link].ref);
-    }
-    std::map<dtPolyRef, dtPolyRef> piece;
-    for (auto const& entry : parent)
-        piece[entry.first] = root(entry.first);
-    return piece;
-}
 
+    // By polygon: whether a chain of links leads to it from this one. Empty for a polygon that is no floor.
+    std::vector<char> From(dtPolyRef ref) const
+    {
+        auto const start = index.find(ref);
+        if (start == index.end())
+            return {};
+        std::vector<char> reached(polys.size(), 0);
+        std::vector<int> open = {start->second};
+        reached[start->second] = 1;
+        while (!open.empty())
+        {
+            int const at = open.back();
+            open.pop_back();
+            for (int to : next[at])
+                if (!reached[to])
+                {
+                    reached[to] = 1;
+                    open.push_back(to);
+                }
+        }
+        return reached;
+    }
+
+    // Whether a chain of links leads from the one floor polygon to the other.
+    bool Leads(dtPolyRef from, dtPolyRef to) const
+    {
+        std::vector<char> const reached = From(from);
+        auto const end = index.find(to);
+        return !reached.empty() && end != index.end() && reached[end->second];
+    }
+
+    std::vector<dtPolyRef> polys;  // the floor's, connections among them
+    std::map<dtPolyRef, int> index;
+    std::vector<std::vector<int>> next;
+};
+
+// How many pieces the floor has: polygons that all reach each other are one.
 int PieceCount(BuiltMesh const& mesh, FilterKind kind)
 {
+    LinkGraph const graph(mesh, kind);
+    std::vector<std::vector<char>> reached;
+    for (dtPolyRef ref : graph.polys)
+        reached.push_back(graph.From(ref));
     int pieces = 0;
-    for (auto const& entry : PiecesByLinks(mesh, kind))
-        if (entry.first == entry.second)
-            ++pieces;
+    for (std::size_t i = 0; i < reached.size(); ++i)
+    {
+        bool first = true;
+        for (std::size_t j = 0; j < i; ++j)
+            first = first && !(reached[i][j] && reached[j][i]);
+        pieces += first ? 1 : 0;
+    }
     return pieces;
 }
 
@@ -1160,18 +1205,18 @@ Answer Ask(Case const& c, bool withRims = true)
     return AskWay(c.name, *c.mesh->nav, settings, c.start, c.ends.front(), handed, rimsHanded);
 }
 
-// Whether the links, taken both ways, join the case's start to none of its ends: then the pieces hold them apart,
-// and rule 9 wants the answer from the pieces.
+// Whether the links lead from the case's start to none of its ends: then the pieces hold them apart, and rule 9 wants
+// the answer from the pieces.
 bool HeldApart(Case const& c)
 {
-    std::map<dtPolyRef, dtPolyRef> const piece = PiecesByLinks(*c.mesh, c.filter);
-    auto const from = piece.find(c.start.ref);
-    if (from == piece.end())
+    LinkGraph const graph(*c.mesh, c.filter);
+    std::vector<char> const reached = graph.From(c.start.ref);
+    if (reached.empty())
         return false;
     for (Place const& end : c.ends)
     {
-        auto const to = piece.find(end.ref);
-        if (to != piece.end() && to->second == from->second)
+        auto const to = graph.index.find(end.ref);
+        if (to != graph.index.end() && reached[to->second])
             return false;
     }
     return true;
@@ -1187,7 +1232,7 @@ std::string Judge(Case const& c, Answer const& a)
         return std::string("status ") + Name(a.status) + ", wanted " + Name(c.wantStatus);
     if (c.wantStatus != Status::FOUND)
     {
-        // "no connection" behind links that lead one way only is found by a search, also with the pieces at hand
+        // "no connection" over links the search does not walk is found by a search, also with the pieces at hand
         if (c.pieces && (a.counters.nodesMade || a.counters.polysTouched) &&
             (c.wantStatus != Status::NO_CONNECTION || HeldApart(c)))
             return "answered by a search, not from the pieces";
@@ -1364,7 +1409,7 @@ Answer HandAnswer(Case const& c, std::vector<HandPoint> const& between, std::vec
     return a;
 }
 
-// What Pieces must say of pairs of polygons: apart (both ways), or not apart.
+// What Pieces must say of pairs of polygons: apart both ways, on one piece, or a way from the first to the second only.
 struct PiecesCase
 {
     std::string name;
@@ -1372,27 +1417,43 @@ struct PiecesCase
     FilterKind filter;
     std::vector<std::array<int, 2>> apart;
     std::vector<std::array<int, 2>> joined;
+    std::vector<std::array<int, 2>> oneWay = {};
 };
+
+// What the pieces say of two floor polygons they hold, against whether a way leads there (`there`) and back (`back`).
+// Empty: they say so in every form.
+std::string JudgePair(Pieces const& pieces, dtPolyRef from, dtPolyRef to, bool there, bool back)
+{
+    if (pieces.Apart(from, to) == there || pieces.Apart(to, from) == back)
+        return there != back ? "are held apart both ways or neither, and a way leads one way only"
+               : there       ? "are held apart, and links join them"
+                             : "are not held apart, and no way joins them";
+    if (pieces.Reaches(from, to) != there || pieces.Reaches(to, from) != back)
+        return "are apart where they reach each other, or the other way round";
+    if (pieces.Same(from, to) != (there && back) || pieces.Same(to, from) != (there && back))
+        return there && back ? "are not held on one piece, and each reaches the other"
+                             : "are held on one piece, and not each reaches the other";
+    return "";
+}
 
 std::string JudgePieces(PiecesCase const& c)
 {
     BuiltMesh const& mesh = *c.mesh;
     Pieces const pieces = BuildPieces(*mesh.nav, FilterOf(c.filter));
-    auto const ref = [&mesh](int poly) { return mesh.polys[static_cast<std::size_t>(poly)]; };
-    for (auto const& pair : c.joined)
-        if (pieces.Apart(ref(pair[0]), ref(pair[1])) || pieces.Apart(ref(pair[1]), ref(pair[0])))
-            return "polygons " + std::to_string(pair[0]) + " and " + std::to_string(pair[1]) +
-                   " are held apart, and a way joins them";
-        else if (!pieces.Same(ref(pair[0]), ref(pair[1])) || !pieces.Same(ref(pair[1]), ref(pair[0])))
-            return "polygons " + std::to_string(pair[0]) + " and " + std::to_string(pair[1]) +
-                   " are not held on one piece, and a way joins them";
-    for (auto const& pair : c.apart)
-        if (!pieces.Apart(ref(pair[0]), ref(pair[1])) || !pieces.Apart(ref(pair[1]), ref(pair[0])))
-            return "polygons " + std::to_string(pair[0]) + " and " + std::to_string(pair[1]) +
-                   " are not held apart, and no link joins them";
-        else if (pieces.Same(ref(pair[0]), ref(pair[1])) || pieces.Same(ref(pair[1]), ref(pair[0])))
-            return "polygons " + std::to_string(pair[0]) + " and " + std::to_string(pair[1]) +
-                   " are held on one piece, and no link joins them";
+    struct Kind
+    {
+        std::vector<std::array<int, 2>> const& pairs;
+        bool there;
+        bool back;
+    };
+    for (Kind const& kind : {Kind{c.joined, true, true}, Kind{c.apart, false, false}, Kind{c.oneWay, true, false}})
+        for (auto const& pair : kind.pairs)
+        {
+            std::string const why = JudgePair(pieces, mesh.polys[static_cast<std::size_t>(pair[0])],
+                                              mesh.polys[static_cast<std::size_t>(pair[1])], kind.there, kind.back);
+            if (!why.empty())
+                return "polygons " + std::to_string(pair[0]) + " and " + std::to_string(pair[1]) + " " + why;
+        }
     return "";
 }
 
@@ -2909,6 +2970,52 @@ LedgeMesh MakeLedge()
     return m;
 }
 
+// Three floors 6 yd over each other, a drop from each to the next, and an island. No link leads up:
+//     top (0..10, h 12) --(9,5)->(21,5)--> mid (20..30, h 6) --(29,5)->(41,5)--> low (40..50, h 0)     isle (60..70)
+struct DropsMesh
+{
+    std::unique_ptr<BuiltMesh> mesh;
+    int top, mid, low, isle;
+};
+
+DropsMesh MakeDrops()
+{
+    MeshPlan plan("drops", 128, -512.0f, 100.0f, 256.0f);
+    DropsMesh m;
+    m.top = plan.Rect(0, 0, 10, 10, 12);
+    m.mid = plan.Rect(20, 0, 30, 10, 6);
+    m.low = plan.Rect(40, 0, 50, 10);
+    m.isle = plan.Rect(60, 0, 70, 10);
+    plan.Con({9, 5, 12}, {21, 5, 6}, false);
+    plan.Con({29, 5, 6}, {41, 5, 0}, false);
+    m.mesh = plan.Build();
+    return m;
+}
+
+// Two floors a and b (x 20..30 and 40..50, h 6) that two opposite one-way links join in a circle, one along z = 2 and
+// one along z = 8; a third (over, x 0..10, h 12) leads into the circle, and the circle to a fourth (under, x 60..70).
+struct CircleMesh
+{
+    std::unique_ptr<BuiltMesh> mesh;
+    int over, a, b, under;
+};
+
+CircleMesh MakeCircle()
+{
+    MeshPlan plan("circle", 128, -512.0f, 100.0f, 256.0f);
+    CircleMesh m;
+    m.over = plan.Rect(0, 0, 10, 10, 12);
+    m.a = plan.Rect(20, 0, 30, 10, 6);
+    m.b = plan.Rect(40, 0, 50, 10, 6);
+    m.under = plan.Rect(60, 0, 70, 10);
+    plan.Con({9, 5, 12}, {21, 5, 6}, false);
+    plan.Con({29, 2, 6}, {41, 2, 6}, false);
+    plan.Con({41, 8, 6}, {29, 8, 6}, false);
+    plan.Con({49, 5, 6}, {61, 5, 0}, false);
+    m.mesh = plan.Build();
+    return m;
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // A second, coarse answer, to hold the reference against
 // ---------------------------------------------------------------------------------------------------------------
@@ -2941,13 +3048,9 @@ Sampled SampledAnswer(BuiltMesh const& mesh, FilterKind kind, Place const& start
         int to;
         double cost;
     };
-    std::vector<dtPolyRef> refs;
-    std::map<dtPolyRef, int> index;
-    for (auto const& entry : PiecesByLinks(mesh, kind))
-    {
-        index[entry.first] = Size(refs);
-        refs.push_back(entry.first);
-    }
+    LinkGraph const graph(mesh, kind);
+    std::vector<dtPolyRef> const& refs = graph.polys;
+    std::map<dtPolyRef, int> const& index = graph.index;
     std::vector<std::vector<int>> in(refs.size());
     std::vector<Node> nodes;
     std::vector<std::vector<Step>> steps;
@@ -3607,22 +3710,17 @@ std::string JudgeAgainstReference(Case c, Answer const& reference, Answer const&
 }
 
 // Pieces against the links, for the start and the ends of a question.
-std::string JudgePiecesOf(Case const& c, std::map<dtPolyRef, dtPolyRef> const& piece)
+std::string JudgePiecesOf(Case const& c, LinkGraph const& graph)
 {
     Pieces const pieces = BuildPieces(*c.mesh->nav, FilterOf(c.filter));
-    auto const from = piece.find(c.start.ref);
     for (Place const& end : c.ends)
     {
-        auto const to = piece.find(end.ref);
-        if (from == piece.end() || to == piece.end())
+        if (!graph.index.count(c.start.ref) || !graph.index.count(end.ref))
             continue;
-        bool const apart = from->second != to->second;
-        if (pieces.Apart(c.start.ref, end.ref) != apart || pieces.Apart(end.ref, c.start.ref) != apart)
-            return apart ? "the pieces do not hold the start and an end apart, and no link joins them"
-                         : "the pieces hold the start and an end apart, and links join them";
-        if (pieces.Same(c.start.ref, end.ref) == apart || pieces.Same(end.ref, c.start.ref) == apart)
-            return apart ? "the pieces hold the start and an end on one piece, and no link joins them"
-                         : "the pieces do not hold the start and an end on one piece, and links join them";
+        std::string const why = JudgePair(pieces, c.start.ref, end.ref, graph.Leads(c.start.ref, end.ref),
+                                          graph.Leads(end.ref, c.start.ref));
+        if (!why.empty())
+            return "the start and an end " + why;
     }
     return "";
 }
@@ -3898,7 +3996,9 @@ std::string JudgeRegion(RegionQuestion const& q, Reference& reference, Answer co
     std::string const told = std::string(Name(got.status)) + ", cost " + Num(got.cost) + ", the samples' best " +
                              Num(sampled) + " of " + std::to_string(samples.size());
     if (got.status != Status::FOUND && got.status != Status::SHORT)
-        return std::isfinite(sampled) ? "no end, but the reference reaches the region: " + told : "";
+        return (std::isfinite(sampled) ? "no end, but the reference reaches the region: "
+                                       : "no end, where the nearest point the start reaches is the answer: ") +
+               told;
     if (got.points.size() < 2 || got.polys.empty())
         return "an answer without points: " + told;
     PathPoint const& last = got.points.back();
@@ -4149,7 +4249,9 @@ std::string JudgeListed(RegionQuestion const& q, Reference& reference, Answer co
                              std::to_string(q.region.points.size()) + " listed; the region's own " +
                              Name(exact.status) + ", cost " + Num(exact.cost);
     if (got.status != Status::FOUND && got.status != Status::SHORT)
-        return std::isfinite(best) ? "no end, but the reference reaches a listed point: " + told : "";
+        return (std::isfinite(best) ? "no end, but the reference reaches a listed point: "
+                                    : "no end, where the nearest point the start reaches is the answer: ") +
+               told;
     if (got.points.size() < 2 || got.polys.empty())
         return "an answer without points: " + told;
     PathPoint const& last = got.points.back();
@@ -4427,7 +4529,9 @@ void AskRandomWalls(Options const& options, std::string const& label, std::uint6
         for (std::size_t i = 0; i < walled.size(); ++i)
             mesh.nav->setPolyFlags(walled[i], flags[i]);
 
-        std::string const why = JudgeWalls(got, painted, plain, walled, &region);
+        std::string why = JudgeWalls(got, painted, plain, walled, &region);
+        if (why.empty() && toRegion && got.status == Status::NO_CONNECTION)
+            why = "no end, where the nearest point the start reaches is the answer";
         tally.wallDearer += got.status == Status::FOUND && !got.ignoredWalls && got.cost > plain.cost + 0.01 ? 1 : 0;
         tally.wallIgnored += got.ignoredWalls ? 1 : 0;
         tally.wallShort += got.status == Status::SHORT && !got.ignoredWalls ? 1 : 0;
@@ -4472,12 +4576,11 @@ void AskRandom(Options const& options, int index, RandomTally& tally)
     double const penalty = PENALTIES[rng.Below(5)];
     FilterKind const kinds[2] = {FilterKind::BOTS, FilterKind::ALL};
     std::unique_ptr<Reference> references[2];
-    std::map<dtPolyRef, dtPolyRef> pieces[2];
+    LinkGraph const graphs[2] = {{mesh, kinds[0]}, {mesh, kinds[1]}};
     std::vector<dtPolyRef> floorPolys[2];
     for (int k = 0; k < 2; ++k)
     {
         references[k] = std::make_unique<Reference>(mesh, kinds[k]);
-        pieces[k] = PiecesByLinks(mesh, kinds[k]);
         for (dtPolyRef ref : mesh.polys)
             if (Passes(mesh, kinds[k], ref))
                 floorPolys[k].push_back(ref);
@@ -4555,7 +4658,7 @@ void AskRandom(Options const& options, int index, RandomTally& tally)
         Answer const got = Ask(c);
         std::string why = JudgeAgainstReference(c, reference, got);
         if (why.empty() && c.pieces)
-            why = JudgePiecesOf(c, pieces[k]);
+            why = JudgePiecesOf(c, graphs[k]);
         if (tell)
             Tell(c, reference, got, why);
         if (why.empty())
@@ -5496,6 +5599,7 @@ void AskLake(std::uint64_t seed, int index, LakeTally& tally)
     Settings const settings = LakeSettings(true);
     Settings const plain = LakeSettings(false);
     Pieces const pieces = BuildPieces(*mesh.nav, FilterOf(FilterKind::BOTS));
+    LinkGraph const graph(mesh, FilterKind::BOTS);
     Rims const rims = BuildRims(*mesh.nav);
     dtQueryFilter const both = MakeFilter(GROUND | WATER | MAGMA | SLIME, STEEP);
     Settings wide = plain;
@@ -5556,15 +5660,17 @@ void AskLake(std::uint64_t seed, int index, LakeTally& tally)
         {
             Place const start = placeIn(lake[static_cast<std::size_t>(rng.Below(Size(lake)))]);
             ++tally.starts;
-            // without the pieces any floor is a shore, with them the goal's own
+            // without the pieces any floor is a shore, with them floor that links lead from to the goal
             Pieces const* const handed = k ? &pieces : nullptr;
+            std::vector<char> leads;
+            for (dtPolyRef ref : graph.polys)
+                leads.push_back(graph.Leads(ref, goal.ref) ? 1 : 0);
             // (a connection is never a shore itself: the floor it leads to is judged, and one out of the lava may lie
             // on no piece of floor)
             auto const serves = [&](dtPolyRef ref)
             {
-                return !handed || !Passes(mesh, FilterKind::BOTS, ref) ||
-                       PolyOf(*mesh.nav, ref)->getType() == DT_POLYTYPE_OFFMESH_CONNECTION ||
-                       !handed->Apart(ref, goal.ref);
+                auto const known = graph.index.find(ref);
+                return !handed || known == graph.index.end() || IsConnection(mesh, ref) || leads[known->second];
             };
             Answer const shore = FindShore(*mesh.nav, settings, start, &rims, serves);
             ServingFilter const serving(both, serves);
@@ -5597,6 +5703,8 @@ void AskLake(std::uint64_t seed, int index, LakeTally& tally)
                 std::copy(shore.points.back().pos, shore.points.back().pos + 3, at.pos);
                 if (why.empty())
                     why = JudgeLake(mesh, got, shore, FindPath(*mesh.nav, plain, at, goal, &pieces, &rims));
+                if (why.empty() && handed && got.status != Status::FOUND)
+                    why = std::string("a shore leads to the goal: ") + Name(got.status);
                 tally.found += got.status == Status::FOUND ? 1 : 0;
             }
         }
@@ -5627,9 +5735,360 @@ void CheckLake(Options const& options)
           "lake: the random questions meet no way, no turn, no floor apart or no lake without a shore");
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Links that lead one way only (Pieces)
+// ---------------------------------------------------------------------------------------------------------------
+
+// A region whose floor the start does not reach is answered with the way to the nearest point it does reach, and a lake
+// is left by a shore that leads to the goal.
+void CheckOneWayCases()
+{
+    DropsMesh const drops = MakeDrops();
+    BuiltMesh const& m = *drops.mesh;
+    Settings settings;
+    settings.filter = &FilterOf(FilterKind::BOTS);
+    Pieces const pieces = BuildPieces(*m.nav, *settings.filter);
+    struct RegionCase
+    {
+        char const* name;
+        Place start;
+        float x;  // the region's centre on the plan, z = 5
+        float h;
+        Status status;
+        double cost;
+        double endX;
+    };
+    Place const top = At(m, drops.top, 5, 5, 12);
+    Place const mid = At(m, drops.mid, 25, 5, 6);
+    Place const low = At(m, drops.low, 45, 5);
+    for (RegionCase const& c :
+         {RegionCase{"on the floor above", mid, 5.0f, 12.0f, Status::SHORT, 5.0, 20.0},
+          RegionCase{"two floors above", low, 5.0f, 12.0f, Status::SHORT, 5.0, 40.0},
+          RegionCase{"two floors below", top, 45.0f, 0.0f, Status::FOUND, 38.0, 43.0},
+          RegionCase{"on the island, nearest from below", top, 65.0f, 0.0f, Status::SHORT, 45.0, 50.0}})
+        for (Pieces const* handed : {static_cast<Pieces const*>(nullptr), &pieces})
+        {
+            Region region;
+            region.centre[0] = m.origin[0] + c.x;
+            region.centre[1] = m.origin[1] + c.h;
+            region.centre[2] = m.origin[2] + 5.0f;
+            region.greatest = 2.0;
+            region.below = region.above = 2.0;
+            Answer const got = FindRegion(*m.nav, settings, c.start, region, handed);
+            XZ const end = got.points.empty() ? XZ{0.0, 0.0} : m.MapOf(got.points.back().pos);
+            Check(got.status == c.status && std::fabs(got.cost - c.cost) <= 0.01 && Dist(end, {c.endX, 5.0}) <= 0.01,
+                  std::string("one way/a region ") + c.name + (handed ? ", with the pieces" : "") + ": " +
+                      Name(got.status) + " " + Num(got.cost) + ", end (" + Num(end.x) + ", " + Num(end.z) + ")");
+        }
+
+    // a lake (x 10..30) between two shores; a link leads from the far one to the near one and none back. A goal on the
+    // far shore: the near one, 8 yd from the start, does not lead there, so the way goes out 12 yd to the far one
+    for (bool mirrored : {false, true})
+    {
+        MeshPlan plan("lake, one way", 64, 0.0f, 0.0f, 0.0f);
+        auto const x = [mirrored](int at) { return mirrored ? 40 - at : at; };
+        auto const rect = [&](int x0, int x1, unsigned char area)
+        { return plan.Rect(std::min(x(x0), x(x1)), 0, std::max(x(x0), x(x1)), 10, 0, area); };
+        int const near = rect(0, 10, GROUND);
+        int const lava = rect(10, 30, MAGMA);
+        int const far = rect(30, 40, GROUND);
+        plan.Con({x(31), 5, 0}, {x(9), 5, 0}, false);
+        std::unique_ptr<BuiltMesh> const lake = plan.Build();
+        Pieces const its = BuildPieces(*lake->nav, *settings.filter);
+        Place const start = At(*lake, lava, static_cast<float>(x(18)), 5);
+        Place const goal = At(*lake, far, static_cast<float>(x(38)), 5);
+        Place const nearGoal = At(*lake, near, static_cast<float>(x(2)), 5);
+        Region region;
+        std::copy(goal.pos, goal.pos + 3, region.centre);
+        region.greatest = 2.0;
+        region.below = region.above = 2.0;
+        auto const yards = [&](std::string const& name, Answer const& got, double cost)
+        {
+            Check(got.status == Status::FOUND && std::fabs(got.cost - cost) <= 0.01,
+                  "one way/a lake, " + name + (mirrored ? ", mirrored: " : ": ") + Name(got.status) + " " +
+                      Num(got.cost) + ", wants " + Num(cost));
+        };
+        yards("a goal on the far shore", FindPath(*lake->nav, LakeSettings(true), start, goal, &its), 20.0);
+        yards("a region on the far shore", FindRegion(*lake->nav, LakeSettings(true), start, region, &its), 18.0);
+        yards("a goal on the near shore", FindPath(*lake->nav, LakeSettings(true), start, nearGoal, &its), 16.0);
+    }
+
+    // two hundred floors, a drop from each to the next: more pieces led to than a word of the table has bits
+    {
+        constexpr int FLOORS = 200;
+        MeshPlan plan("a chain of drops", 1024, 0.0f, 0.0f, 0.0f);
+        std::vector<int> floors;
+        for (int i = 0; i < FLOORS; ++i)
+        {
+            floors.push_back(plan.Rect(5 * i, 0, 5 * i + 4, 4));
+            if (i)
+                plan.Con({5 * i - 2, 2, 0}, {5 * i + 1, 2, 0}, false);
+        }
+        std::unique_ptr<BuiltMesh> const mesh = plan.Build();
+        Pieces const table = BuildPieces(*mesh->nav, *settings.filter);
+        std::string why;
+        for (int i = 0; i < FLOORS; ++i)
+            for (int j = i + 1; j < FLOORS && why.empty(); ++j)
+            {
+                why = JudgePair(table, mesh->polys[floors[i]], mesh->polys[floors[j]], true, false);
+                if (!why.empty())
+                    why = "floors " + std::to_string(i) + " and " + std::to_string(j) + " " + why;
+            }
+        Check(why.empty(), "one way/a chain of drops: " + why);
+    }
+
+    // a hundred ledges over one ground, and a pit in it: the table stays as small as what the ledges lead to
+    {
+        constexpr int LEDGES = 100;
+        MeshPlan plan("ledges", 512, 0.0f, 0.0f, 0.0f);
+        int const ground = plan.Rect(0, 0, 400, 10);
+        int const pit = plan.Rect(410, 0, 420, 10);
+        plan.Con({399, 5, 0}, {411, 5, 0}, false);
+        std::vector<int> ledges;
+        for (int i = 0; i < LEDGES; ++i)
+        {
+            ledges.push_back(plan.Rect(4 * i, 12, 4 * i + 3, 15, 6));
+            plan.Con({4 * i + 1, 13, 6}, {4 * i + 1, 8, 0}, false);
+        }
+        std::unique_ptr<BuiltMesh> const mesh = plan.Build();
+        Pieces const table = BuildPieces(*mesh->nav, *settings.filter);
+        std::string why;
+        for (int ledge : ledges)
+            for (int end : {ground, pit})
+                if (why.empty())
+                    why = JudgePair(table, mesh->polys[ledge], mesh->polys[end], true, false);
+        if (why.empty())
+            why = JudgePair(table, mesh->polys[ledges.front()], mesh->polys[ledges.back()], false, false);
+        // per polygon one number, per one-way link its two polygons, per piece a row and a column, and two rows
+        std::size_t const links = LEDGES + 1;
+        std::size_t const most = 3 * sizeof(std::uint32_t) + table.PolygonCount() * sizeof(std::uint32_t) +
+                                 links * sizeof(Pieces::OneWayLink) + (LEDGES + 2) * 2 * sizeof(std::uint32_t) +
+                                 2 * sizeof(std::uint64_t);
+        Check(why.empty() && table.OneWayLinks().size() == links && table.Bytes() <= most,
+              "one way/a hundred ledges over one ground: " + why + ", " + std::to_string(table.OneWayLinks().size()) +
+                  " links, " + std::to_string(table.Bytes()) + " bytes (at most " + std::to_string(most) + ")");
+    }
+}
+
+// Takes the link from one polygon to another out of the first's list. False when there is none.
+bool CutLink(BuiltMesh const& mesh, dtPolyRef from, dtPolyRef to)
+{
+    dtMeshTile const* tile = nullptr;
+    dtPoly const* poly = PolyOf(*mesh.nav, from, &tile);
+    unsigned int* next = &tile->polys[poly - tile->polys].firstLink;
+    for (; *next != DT_NULL_LINK; next = &tile->links[*next].next)
+        if (tile->links[*next].ref == to)
+        {
+            *next = tile->links[*next].next;
+            return true;
+        }
+    return false;
+}
+
+struct OneWayTally
+{
+    int cut = 0;  // links cut in one direction
+    std::uint64_t pairs = 0;
+    std::uint64_t oneWay = 0;   // pairs with a way in one direction only
+    std::uint64_t circled = 0;  // pairs on one piece that no links which lead both ways join
+    std::size_t links = 0;
+    std::size_t most = 0;  // floor polygons of the largest mesh
+    int ways = 0;
+    int apart = 0;
+    int found = 0;
+    int cutShort = 0;
+};
+
+// One random mesh of floors of 8 yd, some a kind the bots leave out, which touch or stand alone, with connections
+// between them, most of them one way, and at times with links of any kind cut in one direction. Every pair of its floor
+// polygons is held against the walk over the links. Then, where no link was cut, ways and regions: the same answer with
+// the pieces and without, a way exactly where the links lead, and no node where the pieces hold the two apart. Empty:
+// green.
+std::string AskOneWay(std::uint64_t seed, bool large, OneWayTally& tally)
+{
+    constexpr int CELL_YARDS = 8;
+    Rng rng(seed);
+    MeshPlan plan("one way", 2 * CELL_YARDS, 0.0f, 0.0f, 0.0f);
+    int const columns = large ? 14 : 1 + rng.Below(5);
+    int const rows = large ? 12 : 1 + rng.Below(4);
+    int const touching = rng.Below(101);  // in a hundred: floors as wide as their cell
+    std::vector<std::array<int, 2>> cells;
+    for (int c = 0; c < columns; ++c)
+        for (int r = 0; r < rows; ++r)
+        {
+            if (rng.Chance(15))
+                continue;
+            int const yards = rng.Chance(touching) ? CELL_YARDS : CELL_YARDS - 2;
+            int const x = c * CELL_YARDS;
+            int const z = r * CELL_YARDS;
+            plan.Rect(x, z, x + yards, z + yards, 0, rng.Chance(85) ? GROUND : rng.Chance(50) ? WATER : MAGMA);
+            cells.push_back({x, z});
+        }
+    if (cells.empty())
+        return "";
+    int const connections = rng.Below(2 * Size(cells) + 1);
+    int const bothWays = rng.Chance(50) ? 0 : 30;
+    for (int i = 0; i < connections; ++i)
+    {
+        auto const inside = [&]()
+        {
+            std::array<int, 2> const& cell = cells[rng.Below(Size(cells))];
+            return P3{cell[0] + 1 + rng.Below(CELL_YARDS - 3), cell[1] + 1 + rng.Below(CELL_YARDS - 3), 0};
+        };
+        P3 const from = inside();
+        P3 const to = inside();
+        plan.Con(from, to, rng.Chance(bothWays));
+    }
+    std::unique_ptr<BuiltMesh> const made = plan.Build();
+    if (!made)
+        return "it could not be built";
+    BuiltMesh const& mesh = *made;
+    FilterKind const kind = rng.Chance(70) ? FilterKind::BOTS : FilterKind::ALL;
+    int cut = 0;
+    if (rng.Chance(30))
+    {
+        LinkGraph const whole(mesh, FilterKind::ALL);
+        for (int cuts = 1 + rng.Below(Size(cells)); cuts > 0; --cuts)
+        {
+            int const from = rng.Below(Size(whole.polys));
+            std::vector<int> const& leads = whole.next[from];
+            if (!leads.empty() && CutLink(mesh, whole.polys[from], whole.polys[leads[rng.Below(Size(leads))]]))
+                ++cut;
+        }
+    }
+    tally.cut += cut;
+
+    LinkGraph const graph(mesh, kind);
+    LinkGraph both = graph;  // the links alone that lead both ways
+    std::vector<std::array<dtPolyRef, 2>> oneWay;
+    for (int i = 0; i < Size(graph.polys); ++i)
+    {
+        both.next[i].clear();
+        for (int to : graph.next[i])
+            if (std::count(graph.next[to].begin(), graph.next[to].end(), i))
+                both.next[i].push_back(to);
+            else
+                oneWay.push_back({graph.polys[i], graph.polys[to]});
+    }
+    std::sort(oneWay.begin(), oneWay.end());
+    oneWay.erase(std::unique(oneWay.begin(), oneWay.end()), oneWay.end());
+
+    Settings settings;
+    settings.filter = &FilterOf(kind);
+    settings.waterFlags = WATER;
+    Pieces const pieces = BuildPieces(*mesh.nav, *settings.filter);
+    tally.links += oneWay.size();
+    tally.most = std::max(tally.most, graph.polys.size());
+    std::string const told = plan.Describe();
+    if (pieces.PolygonCount() != graph.polys.size())
+        return "the pieces hold " + std::to_string(pieces.PolygonCount()) + " polygons of " +
+               std::to_string(graph.polys.size()) + "\n" + told;
+    if (!std::equal(oneWay.begin(), oneWay.end(), pieces.OneWayLinks().begin(), pieces.OneWayLinks().end(),
+                    [](std::array<dtPolyRef, 2> const& want, Pieces::OneWayLink const& got)
+                    { return want[0] == got.from && want[1] == got.to; }))
+        return std::to_string(pieces.OneWayLinks().size()) + " one-way links, not the mesh's " +
+               std::to_string(oneWay.size()) + "\n" + told;
+
+    std::vector<std::vector<char>> reached;
+    for (dtPolyRef ref : graph.polys)
+        reached.push_back(graph.From(ref));
+    for (int i = 0; i < Size(graph.polys); ++i)
+    {
+        std::vector<char> const joined = both.From(graph.polys[i]);
+        for (int j = 0; j <= i; ++j)
+        {
+            bool const there = reached[i][j] != 0;
+            bool const back = reached[j][i] != 0;
+            std::string const why = JudgePair(pieces, graph.polys[i], graph.polys[j], there, back);
+            if (!why.empty())
+                return "floor polygons " + std::to_string(i) + " and " + std::to_string(j) + " " + why + "\n" + told;
+            ++tally.pairs;
+            tally.oneWay += there != back ? 1 : 0;
+            tally.circled += there && back && !joined[j] ? 1 : 0;
+        }
+    }
+
+    // A cut link proves the table alone: the search leans on floors that touch being linked both ways (the header), and
+    // may miss a way round an edge that is not
+    std::vector<dtPolyRef> grounds;
+    for (dtPolyRef ref : graph.polys)
+        if (!IsConnection(mesh, ref))
+            grounds.push_back(ref);
+    if (cut || grounds.empty())
+        return "";
+    auto const place = [&]() { return RandomPlace(rng, mesh, grounds[rng.Below(Size(grounds))]); };
+    for (int q = 0; q < 3; ++q)
+    {
+        Place const from = place();
+        Place const to = place();
+        bool const leads = graph.Leads(from.ref, to.ref);
+        Answer const plain = FindPath(*mesh.nav, settings, from, to);
+        Answer const got = FindPath(*mesh.nav, settings, from, to, &pieces);
+        ++tally.ways;
+        tally.apart += leads ? 0 : 1;
+        if (got.status != (leads ? Status::FOUND : Status::NO_CONNECTION) || plain.status != got.status ||
+            std::fabs(plain.cost - got.cost) > 1e-9 || (!leads && got.counters.nodesMade))
+            return std::string("a way: ") + Name(got.status) + " " + Num(got.cost) + " in " +
+                   std::to_string(got.counters.nodesMade) + " nodes with the pieces, " + Name(plain.status) + " " +
+                   Num(plain.cost) + " without, and the links " + (leads ? "lead" : "do not lead") + " there\n" + told;
+    }
+    Place const from = place();
+    std::array<float, 3> const centre = CentreOf(mesh, mesh.polys[rng.Below(Size(mesh.polys))]);
+    Region region;
+    std::copy(centre.begin(), centre.end(), region.centre);
+    region.greatest = 1.0 + 4.0 * rng.Unit();
+    region.below = region.above = 2.0;
+    Answer const plain = FindRegion(*mesh.nav, settings, from, region);
+    Answer const got = FindRegion(*mesh.nav, settings, from, region, &pieces);
+    // several points may lie equally near the centre: the distance is the same
+    auto const off = [&region](Answer const& a)
+    {
+        return a.points.empty()
+                   ? 0.0
+                   : std::hypot(a.points.back().pos[0] - region.centre[0], a.points.back().pos[2] - region.centre[2]);
+    };
+    tally.found += got.status == Status::FOUND ? 1 : 0;
+    tally.cutShort += got.status == Status::SHORT ? 1 : 0;
+    if (plain.status != got.status || (got.status != Status::FOUND && got.status != Status::SHORT) ||
+        (got.status == Status::FOUND ? std::fabs(got.cost - plain.cost) : std::fabs(off(got) - off(plain))) > 0.01)
+        return std::string("a region: ") + Name(got.status) + " " + Num(got.cost) + ", " + Num(off(got)) +
+               " yd off with the pieces, " + Name(plain.status) + " " + Num(plain.cost) + ", " + Num(off(plain)) +
+               " yd without\n" + told;
+    return "";
+}
+
+void CheckOneWay(Options const& options)
+{
+    CheckOneWayCases();
+    if (options.replay >= 0)
+        return;
+    constexpr int MESHES = 20000;  // small ones: seconds, whatever --meshes asks of the other sections
+    constexpr int LARGE_EVERY = 50;
+    OneWayTally tally;
+    int red = 0;
+    for (int i = 0; i < MESHES; ++i)
+    {
+        std::uint64_t const seed =
+            (options.seed * 0x9e3779b97f4a7c15ull + static_cast<std::uint64_t>(i)) ^ 0x14057b7ef767814full;
+        std::string const why = AskOneWay(seed, i % LARGE_EVERY == 0, tally);
+        if (!why.empty() && ++red <= options.reds)
+            std::cout << "red: one way: mesh " << i << ": " << why << "\n";
+    }
+    std::cout << "corner-path: one way: " << MESHES << " random meshes of up to " << tally.most << " floor polygons, "
+              << tally.links << " links that lead one way (" << tally.cut << " links cut), " << tally.pairs
+              << " pairs of polygons: " << tally.oneWay << " with a way in one direction only, " << tally.circled
+              << " joined by a circle; " << tally.ways << " ways, " << tally.apart << " of them held apart; regions "
+              << tally.found << " found, " << tally.cutShort << " short\n";
+    Check(red == 0, "one way: " + std::to_string(red) + " random meshes are red");
+    bool const every =
+        tally.cut && tally.oneWay && tally.circled && tally.apart && tally.found && tally.cutShort && tally.most > 128;
+    Check(every, "one way: the random meshes hold every kind of question");
+}
+
 int Run(Options const& options)
 {
     CheckLake(options);
+    CheckOneWay(options);
     WallMesh const wall = MakeWall();
     PondMesh const pond = MakePond();
     RiverMesh const river = MakeRiver();
@@ -5641,6 +6100,8 @@ int Run(Options const& options)
     RiserMesh const riser = MakeRiser();
     FlightMesh const flight = MakeFlight();
     LedgeMesh const ledge = MakeLedge();
+    DropsMesh const drops = MakeDrops();
+    CircleMesh const circle = MakeCircle();
     MarshMesh const strips = MakeStrips();
     MarshMesh const horseshoe = MakeHorseshoe();
     TipMesh const tip = MakeTip(false);
@@ -5676,9 +6137,9 @@ int Run(Options const& options)
                                       : steps < 0 ? "bent side, corner inside the doorway's line"
                                                   : "straight side",
                                       steps));
-    std::vector<BuiltMesh const*> meshes = {wall.mesh.get(),  pond.mesh.get(),     river.mesh.get(),
-                                            marsh.mesh.get(), floors.mesh.get(),   tiles.mesh.get(),
-                                            magma.mesh.get(), contacts.mesh.get(), ledge.mesh.get()};
+    std::vector<BuiltMesh const*> meshes = {wall.mesh.get(),   pond.mesh.get(),  river.mesh.get(), marsh.mesh.get(),
+                                            floors.mesh.get(), tiles.mesh.get(), magma.mesh.get(), contacts.mesh.get(),
+                                            ledge.mesh.get(),  drops.mesh.get(), circle.mesh.get()};
     for (TwinsMesh const& twins : twinsMeshes)
         meshes.push_back(twins.mesh.get());
     for (RingMesh const& ring : ringMeshes)
@@ -5861,8 +6322,8 @@ int Run(Options const& options)
               "ledge: the drop leads from low into the pit and not back");
         Check(VertexAt(m, jump, {19.0, 5.0}) == 0 && VertexAt(m, jump, {31.0, 5.0}) == 1,
               "ledge: the jump's vertices lie where the plan put them");
-        Check(PieceCount(m, FilterKind::BOTS) == 2,
-              "ledge: all but the island is one piece when links count both ways");
+        Check(PieceCount(m, FilterKind::BOTS) == 3,
+              "ledge: the island, the pit that nothing leads out of, and all the rest are three pieces");
     }
 
     // ----- the cases
@@ -6401,10 +6862,49 @@ int Run(Options const& options)
                 .Turns({{49, 5}, {61, 5}}));
         add(Way("ledge/no way out of the pit", m, At(m, ledge.pit, 65, 5), At(m, ledge.low, 40, 5))
                 .Wants(Status::NO_CONNECTION));
+        add(Way("ledge/no way out of the pit, from the pieces", m, At(m, ledge.pit, 65, 5), At(m, ledge.low, 40, 5))
+                .Wants(Status::NO_CONNECTION)
+                .WithPieces());
         Place onTheJump = At(m, ledge.up, 19, 5, 6);
         onTheJump.ref = m.cons[static_cast<std::size_t>(ledge.jump)];
         add(Way("ledge/a connection is no place to start", m, onTheJump, At(m, ledge.low, 40, 5))
                 .Wants(Status::BAD_INPUT));
+    }
+
+    // drops and circle: links that lead one way only. Down them there is a way; up them the pieces answer (Judge wants
+    // no node there)
+    {
+        BuiltMesh const& m = *drops.mesh;
+        Place const top = At(m, drops.top, 5, 5, 12);
+        Place const mid = At(m, drops.mid, 25, 5, 6);
+        Place const low = At(m, drops.low, 45, 5);
+        add(Way("drops/down one", m, top, mid).WithPieces().Costs(20.0).Turns({{9, 5}, {21, 5}}));
+        add(Way("drops/down both", m, top, low).WithPieces().Costs(40.0).Turns({{9, 5}, {21, 5}, {29, 5}, {41, 5}}));
+        add(Way("drops/up the first", m, mid, top).WithPieces().Wants(Status::NO_CONNECTION));
+        add(Way("drops/up the second", m, low, mid).WithPieces().Wants(Status::NO_CONNECTION));
+        add(Way("drops/up both", m, low, top).WithPieces().Wants(Status::NO_CONNECTION));
+        add(Outward("drops/outward: the end below, not the one above", m, mid, {top, low})
+                .WithPieces()
+                .Nearest(1)
+                .Costs(20.0)
+                .Turns({{29, 5}, {41, 5}}));
+
+        BuiltMesh const& c = *circle.mesh;
+        add(Way("circle/there by the one link", c, At(c, circle.a, 25, 2, 6), At(c, circle.b, 45, 2, 6))
+                .WithPieces()
+                .Costs(20.0)
+                .Turns({{29, 2}, {41, 2}}));
+        add(Way("circle/back by the other", c, At(c, circle.b, 45, 8, 6), At(c, circle.a, 25, 8, 6))
+                .WithPieces()
+                .Costs(20.0)
+                .Turns({{41, 8}, {29, 8}}));
+        add(Way("circle/through it", c, At(c, circle.over, 5, 5, 12), At(c, circle.under, 65, 5))
+                .WithPieces()
+                .Costs(44.0 + 2.0 * std::sqrt(73.0))
+                .Turns({{9, 5}, {21, 5}, {29, 2}, {41, 2}, {49, 5}, {61, 5}}));
+        add(Way("circle/no way back into it", c, At(c, circle.under, 65, 5), At(c, circle.b, 45, 5, 6))
+                .WithPieces()
+                .Wants(Status::NO_CONNECTION));
     }
 
     // outward: the end that is cheapest to reach, not the one that is nearest on the map
@@ -7479,6 +7979,19 @@ int Run(Options const& options)
                 At(m, large.islandB, 702.5f, 102.5f),
                 std::hypot(0.5, 0.5) + std::hypot(193.0, 98.0) + std::hypot(0.5, 0.5), {{509.0, 200.0}, {702.0, 102.0}},
                 175);
+
+            // what the pieces' table costs where a map is loaded: the best of several builds
+            double best = std::numeric_limits<double>::infinity();
+            Pieces pieces;
+            for (int i = 0; i < 30; ++i)
+            {
+                auto const from = std::chrono::steady_clock::now();
+                pieces = BuildPieces(*m.nav, *settings.filter);
+                std::chrono::duration<double, std::milli> const took = std::chrono::steady_clock::now() - from;
+                best = std::min(best, took.count());
+            }
+            std::cout << "corner-path: large indices: the pieces of " << pieces.PolygonCount() << " floor polygons in "
+                      << Num(best) << " ms, " << pieces.Bytes() << " bytes\n";
         }
     }
 
@@ -8162,12 +8675,29 @@ int Run(Options const& options)
          FilterKind::BOTS,
          {{contacts.x, contacts.y}, {contacts.p, contacts.sa}},
          {{contacts.p, contacts.q}, {contacts.sa, contacts.sb}}},
-        // a way leads from up to low and into the pit, one way only: neither pair may be held apart
+        // the jump from up to low leads one way and the ramp leads back; nothing leads out of the pit
         {"pieces/ledge, links that lead one way",
          ledge.mesh.get(),
          FilterKind::BOTS,
-         {{ledge.up, ledge.isle}},
-         {{ledge.up, ledge.low}, {ledge.low, ledge.pit}, {ledge.up, ledge.pit}}},
+         {{ledge.up, ledge.isle}, {ledge.pit, ledge.isle}},
+         {{ledge.up, ledge.low}},
+         {{ledge.low, ledge.pit}, {ledge.up, ledge.pit}}},
+        {"pieces/drops, one after the other",
+         drops.mesh.get(),
+         FilterKind::BOTS,
+         {{drops.top, drops.isle}, {drops.low, drops.isle}},
+         {},
+         {{drops.top, drops.mid}, {drops.mid, drops.low}, {drops.top, drops.low}}},
+        {"pieces/a circle of one-way links",
+         circle.mesh.get(),
+         FilterKind::BOTS,
+         {},
+         {{circle.a, circle.b}},
+         {{circle.over, circle.a},
+          {circle.over, circle.b},
+          {circle.over, circle.under},
+          {circle.a, circle.under},
+          {circle.b, circle.under}}},
     };
     for (PiecesCase const& c : piecesCases)
     {
