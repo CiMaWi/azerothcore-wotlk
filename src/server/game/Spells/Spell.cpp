@@ -7540,10 +7540,11 @@ SpellCastResult Spell::CheckRange(bool strict)
 
     if (GameObject* goTarget = m_targets.GetGOTarget())
     {
-        if (!goTarget->IsAtInteractDistance(m_caster->ToPlayer(), m_spellInfo))
-        {
+        // a pet's or vehicle's cast can name a gameobject too
+        Player* playerCaster = m_caster->ToPlayer();
+        if (playerCaster ? !goTarget->IsAtInteractDistance(playerCaster, m_spellInfo)
+                         : !goTarget->IsAtInteractDistance(*m_caster, max_range))
             return SPELL_FAILED_OUT_OF_RANGE;
-        }
     }
 
     if (m_targets.HasDst() && !m_targets.HasTraj())
@@ -8230,6 +8231,7 @@ SpellCastResult Spell::CheckSpellFocus()
             return SPELL_FAILED_REQUIRES_SPELL_FOCUS;
 
         focusObject = ok;                                   // game object found in range
+        m_focusObjectGUID = ok->GetGUID();
     }
     return SPELL_CAST_OK;
 }
@@ -8382,6 +8384,10 @@ bool Spell::UpdatePointers()
     }
     else
         m_CastItem = nullptr;
+
+    // the focus object may have despawned while the spell was cast or on its way
+    if (m_focusObjectGUID)
+        focusObject = ObjectAccessor::GetGameObject(*m_caster, m_focusObjectGUID);
 
     m_targets.Update(m_caster);
 

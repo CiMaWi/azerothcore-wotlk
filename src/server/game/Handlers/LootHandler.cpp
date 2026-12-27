@@ -206,6 +206,14 @@ void WorldSession::HandleLootMoneyOpcode(WorldPacket& /*recvData*/)
             return;
         }
 
+        // While the instance lock question is open nobody is at reward distance of the looter, not even itself, and
+        // the share below would divide by zero. The money stays for later.
+        if (shareMoney && player->GetGroup() && !player->IsAtLootRewardDistance(player))
+        {
+            player->SendLootError(guid, LOOT_ERROR_DIDNT_KILL);
+            return;
+        }
+
         sScriptMgr->OnPlayerBeforeLootMoney(player, loot);
         loot->NotifyMoneyRemoved();
         if (shareMoney && player->GetGroup())      //item, pickpocket and players can be looted only single player

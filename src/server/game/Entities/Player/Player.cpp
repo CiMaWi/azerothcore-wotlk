@@ -1273,7 +1273,7 @@ bool Player::BuildEnumData(PreparedQueryResult result, WorldPacket* data)
     uint32 petFamily = 0;
 
     // show pet at selection character in character list only for non-ghost character
-    if (result && !(playerFlags & PLAYER_FLAGS_GHOST) && (plrClass == CLASS_WARLOCK || plrClass == CLASS_HUNTER || (plrClass == CLASS_DEATH_KNIGHT && (fields[21].Get<uint32>()&PLAYER_EXTRA_SHOW_DK_PET))))
+    if (result && !(playerFlags & PLAYER_FLAGS_GHOST) && (plrClass == CLASS_WARLOCK || plrClass == CLASS_HUNTER || (plrClass == CLASS_DEATH_KNIGHT && (fields[24].Get<uint32>() & PLAYER_EXTRA_SHOW_DK_PET))))
     {
         uint32 entry = fields[19].Get<uint32>();
         CreatureTemplate const* creatureInfo = sObjectMgr->GetCreatureTemplate(entry);
@@ -1649,6 +1649,9 @@ bool Player::TeleportTo(uint32 mapid, float x, float y, float z, float orientati
 
                 SendDirectMessage(&data);
             }
+
+            // the two traders would be updated by different map threads
+            TradeCancel(true);
 
             // remove from old map now
             if (oldmap)
@@ -11451,6 +11454,18 @@ void Player::LeaveBattleground(Battleground* bg)
     if (!bg)
         return;
 
+    // Leaving ends in the raid, the dungeon finder's stores and the list of groups, which are no map's own
+    if (!sBattlefieldMgr->IsWorldThread())
+    {
+        sGameEventMgr->RunAfterMaps([guid = GetGUID(), instanceId = bg->GetInstanceID()]
+        {
+            Player* player = ObjectAccessor::FindConnectedPlayer(guid);
+            if (player && player->GetBattlegroundId() == instanceId)
+                player->LeaveBattleground();
+        });
+        return;
+    }
+
     // Deserter tracker - leave BG
     if (bg->isBattleground() && (bg->GetStatus() == STATUS_IN_PROGRESS || bg->GetStatus() == STATUS_WAIT_JOIN))
     {
@@ -16359,8 +16374,13 @@ void Player::RefundItem(Item* item)
         if (count && itemid)
         {
             ItemPosCountVec dest;
-            InventoryResult msg = CanStoreNewItem(NULL_BAG, NULL_SLOT, dest, itemid, count);
-            ASSERT(msg == EQUIP_ERR_OK); /// Already checked before
+            // The check above looked at each cost alone, the costs before this one may have taken the last free slots
+            if (CanStoreNewItem(NULL_BAG, NULL_SLOT, dest, itemid, count) != EQUIP_ERR_OK)
+            {
+                SendItemRetrievalMail(itemid, count);
+                continue;
+            }
+
             Item* it = StoreNewItem(dest, itemid, true, true);
             SendNewItem(it, count, true, false, true);
         }
@@ -16486,13 +16506,15 @@ void Player::_LoadBrewOfTheMonth(PreparedQueryResult result)
         lastEventId = fields[0].Get<uint32>();
     }
 
-    // The event calendar names the brew (34 October, 35 November ... 45 September), not the real month
-    Acore::EventCalendar::Phase const* phase = sGameEventMgr->GetCalendarPhase();
-    if (!phase)
-        return;
+    uint16 month = static_cast<uint16>(Acore::Time::GetMonth());
+    uint16 eventId = month;
+    if (eventId < 9)
+        eventId += 3;
+    else
+        eventId -= 9;
 
-    uint16 const eventId = phase->Brew;
-    uint16 const month = (eventId - 34 + 9) % 12; // 0 January
+    // Brew of the Month October (first in list)
+    eventId += 34;
 
     if (lastEventId != eventId && IsEventActive(eventId) && HasAchieved(2796 /* Brew of the Month*/))
     {

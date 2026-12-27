@@ -22,6 +22,31 @@ namespace Acore::Chase
     {
         return ownerFlies || std::fabs(pointZ - victimZ) < maxTarget;
     }
+
+    // Whether the chaser reaches its victim from where it stands: yards between the two, and the chase's reach (melee
+    // range or its own range, both reaches included). Such a victim is never marked "cannot reach" (pathing-3 PD10a)
+    inline bool InReach(float yards, float reach, bool sees)
+    {
+        return sees && yards < reach;
+    }
+
+    struct AskFacts
+    {
+        bool NeverAsked = false;    // no way was asked since the start, a pause or a way that ended short
+        bool Moved = false;         // the victim is not where it was at the last question
+        bool MutualChanged = false; // the two began or ceased to chase each other
+        bool RecheckDue = false;    // this update makes the chase's periodic check
+        bool Stands = false;        // the chaser is on no way of its chase
+        bool Sees = true;
+    };
+
+    // Whether the chase asks for its way again. A victim out of sight is no news in itself: a walker is on its way to
+    // it, and a stander without a way asks once per recheck, not at every update
+    inline bool AsksAgain(AskFacts const& facts)
+    {
+        return facts.NeverAsked || facts.Moved || facts.MutualChanged ||
+            (facts.RecheckDue && facts.Stands && !facts.Sees);
+    }
 }
 
 #endif

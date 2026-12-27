@@ -15,7 +15,9 @@
  * with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "GameEventMgr.h"
 #include "Group.h"
+#include "GroupMgr.h"
 #include "IntegrationTestFixture.h"
 #include "ItemTemplate.h"
 #include "LootMgr.h"
@@ -170,6 +172,9 @@ public:
     // The test is one thread: Group itself hands out no roll pointers
     Rolls const& GetRolls() const { return RollId; }
 
+    // What a disband does with the open rolls (ForcedDisband itself deletes the group and writes to the database)
+    void SettleOpenRollsForTest() { SettleOpenRolls(); }
+
     void ClearRollsForTest()
     {
         for (Roll* roll : RollId)
@@ -224,6 +229,7 @@ protected:
         ObjectAccessor::AddObject(static_cast<Player*>(_playerB));
 
         _group = std::make_unique<LootRollTestGroup>(_playerA, std::vector<Player*>{ _playerA, _playerB });
+        sGroupMgr->AddGroup(_group.get());
 
         _loot.items.clear();
         LootStoreItem storeItem(TEST_ROLL_ITEM_ID, 0, 100.0f, false, LOOT_MODE_DEFAULT, 0, 1, 1);
@@ -237,6 +243,8 @@ protected:
     void TearDown() override
     {
         LootRollPacketCapture::Stop();
+        sGroupMgr->RemoveGroup(_group.get());
+        SettleFinishedRolls();
         _group.reset();
 
         if (_playerA)
@@ -257,6 +265,12 @@ protected:
             templates->resize(_oldTemplateSize);
 
         IntegrationTestFixture::TearDown();
+    }
+
+    // The last vote ends the roll; it is settled on the world thread once every map has updated
+    static void SettleFinishedRolls()
+    {
+        sGameEventMgr->RunHandedOver();
     }
 
     uint32 CountCapturedOpcode(uint16 opcode) const
@@ -310,6 +324,7 @@ TEST_F(LootRollValidationTest, DuplicateVoteDoesNotRecountOrEndRollEarly)
     WorldPacket bPass = BuildLootRollPacket(rollGuid, 0, ROLL_PASS);
     _playerB->GetSession()->HandleLootRoll(bPass);
 
+    SettleFinishedRolls();
     EXPECT_TRUE(_group->GetRolls().empty());
     EXPECT_EQ(CountCapturedOpcode(SMSG_LOOT_ROLL_WON), 1u);
 }
@@ -439,6 +454,7 @@ TEST_F(LootRollValidationTest, PerPlayerNeedRestrictionRefusesNeedAndPreservesPe
 
     WorldPacket bNeed = BuildLootRollPacket(rollGuid, 0, ROLL_NEED);
     _playerB->GetSession()->HandleLootRoll(bNeed);
+    SettleFinishedRolls();
     EXPECT_TRUE(_group->GetRolls().empty());
     EXPECT_EQ(CountCapturedOpcode(SMSG_LOOT_ROLL_WON), 1u);
 }
@@ -489,4 +505,53 @@ TEST_F(LootRollValidationTest, RemovePlayerFromRollsCleansUpInvalidatedRoll)
     _group->RemovePlayerFromRolls(_playerB->GetGUID());
 
     EXPECT_TRUE(_group->GetRolls().empty());
+}
+
+TEST_F(LootRollValidationTest, FinishedRollOfADisbandedGroupIsStillSettled)
+{
+    ObjectGuid const rollGuid = ObjectGuid::Create<HighGuid::Item>(905010);
+    _group->AddRollForTest(rollGuid, &_loot, 0, ROLL_ALL_TYPE_NO_DISENCHANT,
+                           { { _playerA->GetGUID(), NOT_EMITED_YET },
+                             { _playerB->GetGUID(), NOT_EMITED_YET } });
+
+    LootRollPacketCapture::Reset(_playerA->GetSession());
+
+    WorldPacket aNeed = BuildLootRollPacket(rollGuid, 0, ROLL_NEED);
+    _playerA->GetSession()->HandleLootRoll(aNeed);
+    WorldPacket bPass = BuildLootRollPacket(rollGuid, 0, ROLL_PASS);
+    _playerB->GetSession()->HandleLootRoll(bPass);
+
+    // The group disbands before the queue runs
+    _group->SettleOpenRollsForTest();
+    sGroupMgr->RemoveGroup(_group.get());
+    SettleFinishedRolls();
+
+    // Won and handed out; a looted item keeps its blocked flag
+    EXPECT_TRUE(_loot.items[0].is_looted);
+    EXPECT_EQ(CountCapturedOpcode(SMSG_LOOT_ROLL_WON), 1u);
+}
+
+TEST_F(LootRollValidationTest, FinishedRollWhoseWinnerLeavesIsFreeForAll)
+{
+    ObjectGuid const rollGuid = ObjectGuid::Create<HighGuid::Item>(905011);
+    _group->AddRollForTest(rollGuid, &_loot, 0, ROLL_ALL_TYPE_NO_DISENCHANT,
+                           { { _playerA->GetGUID(), NOT_EMITED_YET },
+                             { _playerB->GetGUID(), NOT_EMITED_YET } });
+
+    // The one who stays is watched: a roll without the leaver sends nothing to the leaver
+    LootRollPacketCapture::Reset(_playerB->GetSession());
+
+    WorldPacket aNeed = BuildLootRollPacket(rollGuid, 0, ROLL_NEED);
+    _playerA->GetSession()->HandleLootRoll(aNeed);
+    WorldPacket bPass = BuildLootRollPacket(rollGuid, 0, ROLL_PASS);
+    _playerB->GetSession()->HandleLootRoll(bPass);
+
+    // The needing member leaves before the queue runs
+    _group->RemovePlayerFromRolls(_playerA->GetGUID());
+    SettleFinishedRolls();
+
+    EXPECT_FALSE(_loot.items[0].is_blocked);
+    EXPECT_FALSE(_loot.items[0].is_looted);
+    EXPECT_EQ(CountCapturedOpcode(SMSG_LOOT_ROLL_WON), 0u);
+    EXPECT_EQ(CountCapturedOpcode(SMSG_LOOT_ALL_PASSED), 1u);
 }

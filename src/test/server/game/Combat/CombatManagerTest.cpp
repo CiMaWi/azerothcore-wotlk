@@ -470,6 +470,20 @@ TEST_F(CombatManagerIntegrationTest, EvadeTimer_Overshoot_StillExpires)
     EXPECT_FALSE(cm.IsInEvadeMode());
 }
 
+TEST_F(CombatManagerIntegrationTest, EvadeTimer_Expire_EndsAtTheNextUpdate)
+{
+    auto& cm = _creatureA->TestGetCombatMgr();
+
+    cm.StartEvadeTimer();
+    cm.ExpireEvadeTimer();
+
+    // The caller still runs: nothing ends before the owner's next update
+    EXPECT_TRUE(cm.IsInEvadeMode());
+
+    cm.Update(1);
+    EXPECT_FALSE(cm.IsInEvadeMode());
+}
+
 TEST_F(CombatManagerIntegrationTest, EvadeTimer_IncrementalCountdown_Expires)
 {
     auto& cm = _creatureA->TestGetCombatMgr();

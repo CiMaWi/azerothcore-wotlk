@@ -49,12 +49,16 @@ MapCollisionData::MapCollisionData(Map const& map, Map const* parentMap) :
             _staticVMapData._staticTree = newTree;
 
         _mmapData._navMesh = MMAP::MMapMgr::LoadNavMesh(map.GetId());
-
-        // The whole mesh at once (pathing PA115a): a mesh that grows grid by grid changes under the map threads that
-        // read it, and a search on it answers "no way" for a way over a tile no grid has loaded yet.
-        if (_mmapData._navMesh && DisableMgr::IsPathfindingEnabled(&map))
-            _mmapData._meshTables = MMAP::MMapMgr::LoadWholeMesh(_mmapData._navMesh.get(), map.GetId());
+        LoadMesh();
     }
+}
+
+void MapCollisionData::LoadMesh()
+{
+    // The whole mesh at once (pathing PA115a): a mesh that grows grid by grid changes under the map threads that
+    // read it, and a search on it answers "no way" for a way over a tile no grid has loaded yet.
+    if (_mmapData._navMesh && !_mmapData._meshTables && DisableMgr::IsPathfindingEnabled(&_map))
+        _mmapData._meshTables = MMAP::MMapMgr::LoadWholeMesh(_mmapData._navMesh.get(), _map.GetId());
 }
 
 int MapCollisionData::LoadVMapTile(uint32 tileX, uint32 tileY)

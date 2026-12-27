@@ -540,14 +540,16 @@ public:
         {
             if (owlkin->GetEntry() == NPC_NESTLEWOOD_OWLKIN_ENTRY)
             {
-                Player* caster = GetCaster()->ToPlayer();
+                Unit* caster = GetCaster();
+                Player* player = caster ? caster->ToPlayer() : nullptr;
                 if (owlkin->UpdateEntry(NPC_INOCULATED_OWLKIN_ENTRY))
                 {
                     owlkin->AI()->Talk(TALK_OWLKIN);
                     owlkin->GetMotionMaster()->MoveRandom(15.0f);
                     owlkin->SetUnitFlag(UnitFlags(UNIT_FLAG_IMMUNE_TO_PC));
                     owlkin->DespawnOrUnsummon(15s, 0s);
-                    caster->RewardPlayerAndGroupAtEvent(NPC_INOCULATED_OWLKIN_ENTRY, caster);
+                    if (player)
+                        player->RewardPlayerAndGroupAtEvent(NPC_INOCULATED_OWLKIN_ENTRY, player);
                 }
             }
         }

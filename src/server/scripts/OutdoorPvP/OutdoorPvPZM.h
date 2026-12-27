@@ -193,7 +193,13 @@ public:
     uint32 GetGraveyardState() const;
 
 private:
+    // World thread: gives the graveyard to the side that planted last
+    void CarryOutPlant();
+
     uint32 m_GraveyardState;
+
+    // Whose banner, graveyard link and buff stand: behind m_GraveyardState until the next update
+    TeamId _shownOwner{TEAM_NEUTRAL};
 
 protected:
     TeamId m_BothControllingFactionId;

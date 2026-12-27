@@ -212,6 +212,7 @@ void OPvPCapturePointNA::FactionTakeOver(TeamId teamId)
     m_ControllingFaction = teamId;
     if (m_ControllingFaction != TEAM_NEUTRAL)
         sGraveyard->AddGraveyardLink(NA_HALAA_GRAVEYARD, NA_HALAA_GRAVEYARD_ZONE, m_ControllingFaction, false);
+    _roostClicks.clear();
     DespawnGOs();
     SpawnGOsForTeam(teamId);
     SpawnNPCsForTeam(GetControllingFaction() == TEAM_HORDE ? halaaNPCHorde : halaaNPCAlly);
@@ -473,138 +474,98 @@ bool OPvPCapturePointNA::HandleCustomSpell(Player* player, uint32 spellId, GameO
     return false;
 }
 
+// Only notes what the click changes among the objects: other maps' threads read ObjectMgr's store of them without a
+// lock. OPvPCapturePointNA::Update does the rest within a second
 int32 OPvPCapturePointNA::HandleOpenGo(Player* player, GameObject* go)
 {
-    int32 retval = OPvPCapturePoint::HandleOpenGo(player, go);
-    if (retval >= 0)
+    int32 const type = OPvPCapturePoint::HandleOpenGo(player, go);
+    if (type < 0 || m_ControllingFaction == TEAM_NEUTRAL)
+        return -1;
+
+    uint32 roost;
+    uint32* state;
+    switch (type)
     {
-        go_type const* gos = nullptr;
-        if (m_ControllingFaction == TEAM_ALLIANCE)
-            gos = AllianceControlGOs;
-        else if (m_ControllingFaction == TEAM_HORDE)
-            gos = HordeControlGOs;
-        else
+        case NA_DESTROYED_ROOST_S:
+        case NA_BOMB_WAGON_S:
+            roost = NA_ROOST_S;
+            state = &m_WyvernStateSouth;
+            break;
+        case NA_DESTROYED_ROOST_W:
+        case NA_BOMB_WAGON_W:
+            roost = NA_ROOST_W;
+            state = &m_WyvernStateWest;
+            break;
+        case NA_DESTROYED_ROOST_N:
+        case NA_BOMB_WAGON_N:
+            roost = NA_ROOST_N;
+            state = &m_WyvernStateNorth;
+            break;
+        case NA_DESTROYED_ROOST_E:
+        case NA_BOMB_WAGON_E:
+            roost = NA_ROOST_E;
+            state = &m_WyvernStateEast;
+            break;
+        default:
             return -1;
-
-        int32 del = -1;
-        int32 del2 = -1;
-        int32 add = -1;
-        int32 add2 = -1;
-
-        switch (retval)
-        {
-            case NA_DESTROYED_ROOST_S:
-                del = NA_DESTROYED_ROOST_S;
-                add = NA_ROOST_S;
-                add2 = NA_BOMB_WAGON_S;
-                if (m_ControllingFaction == TEAM_HORDE)
-                    m_WyvernStateSouth = WYVERN_ALLIANCE;
-                else
-                    m_WyvernStateSouth = WYVERN_HORDE;
-                UpdateWyvernRoostWorldState(NA_ROOST_S);
-                FlagPlayerPvP(player);
-                break;
-            case NA_DESTROYED_ROOST_N:
-                del = NA_DESTROYED_ROOST_N;
-                add = NA_ROOST_N;
-                add2 = NA_BOMB_WAGON_N;
-                if (m_ControllingFaction == TEAM_HORDE)
-                    m_WyvernStateNorth = WYVERN_ALLIANCE;
-                else
-                    m_WyvernStateNorth = WYVERN_HORDE;
-                UpdateWyvernRoostWorldState(NA_ROOST_N);
-                FlagPlayerPvP(player);
-                break;
-            case NA_DESTROYED_ROOST_W:
-                del = NA_DESTROYED_ROOST_W;
-                add = NA_ROOST_W;
-                add2 = NA_BOMB_WAGON_W;
-                if (m_ControllingFaction == TEAM_HORDE)
-                    m_WyvernStateWest = WYVERN_ALLIANCE;
-                else
-                    m_WyvernStateWest = WYVERN_HORDE;
-                UpdateWyvernRoostWorldState(NA_ROOST_W);
-                FlagPlayerPvP(player);
-                break;
-            case NA_DESTROYED_ROOST_E:
-                del = NA_DESTROYED_ROOST_E;
-                add = NA_ROOST_E;
-                add2 = NA_BOMB_WAGON_E;
-                if (m_ControllingFaction == TEAM_HORDE)
-                    m_WyvernStateEast = WYVERN_ALLIANCE;
-                else
-                    m_WyvernStateEast = WYVERN_HORDE;
-                UpdateWyvernRoostWorldState(NA_ROOST_E);
-                FlagPlayerPvP(player);
-                break;
-            case NA_BOMB_WAGON_S:
-                del = NA_BOMB_WAGON_S;
-                del2 = NA_ROOST_S;
-                add = NA_DESTROYED_ROOST_S;
-                if (m_ControllingFaction == TEAM_HORDE)
-                    m_WyvernStateSouth = WYVERN_NEU_ALLIANCE;
-                else
-                    m_WyvernStateSouth = WYVERN_NEU_HORDE;
-                UpdateWyvernRoostWorldState(NA_ROOST_S);
-                FlagPlayerPvP(player);
-                break;
-            case NA_BOMB_WAGON_N:
-                del = NA_BOMB_WAGON_N;
-                del2 = NA_ROOST_N;
-                add = NA_DESTROYED_ROOST_N;
-                if (m_ControllingFaction == TEAM_HORDE)
-                    m_WyvernStateNorth = WYVERN_NEU_ALLIANCE;
-                else
-                    m_WyvernStateNorth = WYVERN_NEU_HORDE;
-                UpdateWyvernRoostWorldState(NA_ROOST_N);
-                FlagPlayerPvP(player);
-                break;
-            case NA_BOMB_WAGON_W:
-                del = NA_BOMB_WAGON_W;
-                del2 = NA_ROOST_W;
-                add = NA_DESTROYED_ROOST_W;
-                if (m_ControllingFaction == TEAM_HORDE)
-                    m_WyvernStateWest = WYVERN_NEU_ALLIANCE;
-                else
-                    m_WyvernStateWest = WYVERN_NEU_HORDE;
-                UpdateWyvernRoostWorldState(NA_ROOST_W);
-                FlagPlayerPvP(player);
-                break;
-            case NA_BOMB_WAGON_E:
-                del = NA_BOMB_WAGON_E;
-                del2 = NA_ROOST_E;
-                add = NA_DESTROYED_ROOST_E;
-                if (m_ControllingFaction == TEAM_HORDE)
-                    m_WyvernStateEast = WYVERN_NEU_ALLIANCE;
-                else
-                    m_WyvernStateEast = WYVERN_NEU_HORDE;
-                UpdateWyvernRoostWorldState(NA_ROOST_E);
-                FlagPlayerPvP(player);
-                break;
-            default:
-                return -1;
-                break;
-        }
-
-        if (del > -1)
-            DelObject(del);
-
-        if (del2 > -1)
-            DelObject(del2);
-
-        if (add > -1)
-            AddObject(add, gos[add].entry, gos[add].map, gos[add].x, gos[add].y, gos[add].z, gos[add].o, gos[add].rot0, gos[add].rot1, gos[add].rot2, gos[add].rot3);
-
-        if (add2 > -1)
-            AddObject(add2, gos[add2].entry, gos[add2].map, gos[add2].x, gos[add2].y, gos[add2].z, gos[add2].o, gos[add2].rot0, gos[add2].rot1, gos[add2].rot2, gos[add2].rot3);
-
-        return retval;
     }
-    return -1;
+
+    // The attackers build a ruined roost, the town's holders burn a standing one at its wagon
+    bool const built = type >= NA_DESTROYED_ROOST_S;
+    uint32 newState;
+    if (m_ControllingFaction == TEAM_HORDE)
+        newState = built ? WYVERN_ALLIANCE : WYVERN_NEU_ALLIANCE;
+    else
+        newState = built ? WYVERN_HORDE : WYVERN_NEU_HORDE;
+
+    // An earlier click did it, and this object goes with the next update
+    if (*state == newState)
+        return type;
+
+    *state = newState;
+    _roostClicks.push_back({ roost, built });
+    UpdateWyvernRoostWorldState(roost);
+    FlagPlayerPvP(player);
+    return type;
+}
+
+void OPvPCapturePointNA::WorkOffRoostClicks()
+{
+    std::vector<RoostClick> clicks;
+    clicks.swap(_roostClicks);
+
+    // The list is of the present holder's time: FactionTakeOver clears it
+    go_type const* gos = m_ControllingFaction == TEAM_ALLIANCE ? AllianceControlGOs : HordeControlGOs;
+    auto const add = [this, gos](uint32 type)
+    {
+        go_type const& go = gos[type];
+        AddObject(type, go.entry, go.map, go.x, go.y, go.z, go.o, go.rot0, go.rot1, go.rot2, go.rot3);
+    };
+
+    for (RoostClick const& click : clicks)
+    {
+        uint32 const wagon = NA_BOMB_WAGON_S + click.Roost;
+        uint32 const ruin = NA_DESTROYED_ROOST_S + click.Roost;
+        if (click.Built)
+        {
+            DelObject(ruin);
+            add(click.Roost);
+            add(wagon);
+        }
+        else
+        {
+            DelObject(wagon);
+            DelObject(click.Roost);
+            add(ruin);
+        }
+    }
 }
 
 bool OPvPCapturePointNA::Update(uint32 diff)
 {
+    // Before the bar is looked at: a change of the town's holder replaces every object
+    WorkOffRoostClicks();
+
     if (!_capturePoint)
         return false;
 

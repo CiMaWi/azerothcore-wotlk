@@ -267,7 +267,7 @@ struct npc_general_andorov : public npc_escortAI
     {
         _summons.DespawnAll();
 
-        if (killer->GetEntry() == NPC_RAJAXX)
+        if (killer && killer->GetEntry() == NPC_RAJAXX)
         {
             if (Creature* rajaxx = instance->GetCreature(DATA_RAJAXX))
             {

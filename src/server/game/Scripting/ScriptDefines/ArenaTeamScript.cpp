@@ -44,6 +44,11 @@ void ScriptMgr::OnSetArenaMaxPlayersPerTeam(const uint8 arenaType, uint32& maxPl
     CALL_ENABLED_HOOKS(ArenaTeamScript, ARENATEAMHOOK_ON_SET_ARENA_MAX_PLAYERS_PER_TEAM, script->OnSetArenaMaxPlayersPerTeam(arenaType, maxPlayerPerTeam));
 }
 
+bool ScriptMgr::CanInviteArenaTeamMember(Player* inviter, Player* target, uint32 targetTeamId)
+{
+    CALL_ENABLED_BOOLEAN_HOOKS_WITH_DEFAULT_FALSE(ArenaTeamScript, ARENATEAMHOOK_CAN_INVITE_TEAM_MEMBER, script->CanInviteTeamMember(inviter, target, targetTeamId));
+}
+
 ArenaTeamScript::ArenaTeamScript(char const* name, std::vector<uint16> enabledHooks)
     : ScriptObject(name, ARENATEAMHOOK_END)
 {

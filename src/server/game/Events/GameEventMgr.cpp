@@ -24,6 +24,7 @@
 #include "HolidayDateCalculator.h"
 #include "Language.h"
 #include "Log.h"
+#include "MMapMgr.h"
 #include "MapMgr.h"
 #include "ObjectMgr.h"
 #include "Player.h"
@@ -36,6 +37,29 @@
 #include "WorldState.h"
 #include "WorldStatePackets.h"
 #include <chrono>
+
+namespace
+{
+    // Tells the mesh loader which events run from this start on (MMapMgr::SetRunningEvents)
+    void SetMeshEvents(GameEventMgr const& mgr)
+    {
+        std::vector<uint32> running;
+        for (uint32 entry = 1; entry < mgr.GetEventMap().size(); ++entry)
+            if (mgr.CheckOneGameEvent(uint16(entry)))
+                running.push_back(entry);
+
+        // the invasion is not on any calendar: WorldState::Load starts it from its saved state
+        if (sWorldState->GetScourgeInvasionNextState() == STATE_1_ENABLED)
+            running.push_back(GAME_EVENT_SCOURGE_INVASION);
+
+        MMAP::MMapMgr::SetRunningEvents(running);
+
+        // a loading step may have created a map already (a guild member without a saved zone): its mesh waited
+        for (MapEntry const* entry : sMapStore)
+            if (Map* map = sMapMgr->FindBaseMap(entry->MapID))
+                map->GetMapCollisionData().LoadMesh();
+    }
+}
 
 GameEventMgr* GameEventMgr::instance()
 {
@@ -164,7 +188,7 @@ bool GameEventMgr::StartEvent(uint16 eventId, bool overwrite)
         {
             _gameEvent[eventId].Start = GameTime::GetGameTime().count();
             if (data.End <= data.Start)
-                data.End = data.Start + data.Length;
+                data.End = data.Start + data.Length * MINUTE;
         }
 
         if (IsActiveEvent(eventId))
@@ -225,7 +249,7 @@ void GameEventMgr::StopEvent(uint16 eventId, bool overwrite)
     {
         data.Start = GameTime::GetGameTime().count() - data.Length * MINUTE;
         if (data.End <= data.Start)
-            data.End = data.Start + data.Length;
+            data.End = data.Start + data.Length * MINUTE;
     }
     else if (serverwide_evt)
     {
@@ -1269,6 +1293,8 @@ uint32 GameEventMgr::StartSystem()                           // return the next 
 {
     _activeEvents.clear();
     AdvanceCalendar();
+    // before Update and WorldState::Load: their spawns move on the mesh, and no mesh is read before this
+    SetMeshEvents(*this);
     uint32 delay = Update();
     _isSystemInit = true;
     return delay;
@@ -1827,7 +1853,32 @@ GameEventMgr::GameEventMgr() : _isSystemInit(false)
 {
 }
 
+void GameEventMgr::RunAfterMaps(std::function<void()> change)
+{
+    std::lock_guard<std::mutex> guard(_handedOverLock);
+    _handedOver.push_back(std::move(change));
+}
+
+void GameEventMgr::RunHandedOver()
+{
+    std::vector<std::function<void()>> changes;
+    {
+        std::lock_guard<std::mutex> guard(_handedOverLock);
+        changes.swap(_handedOver);
+    }
+
+    for (std::function<void()> const& change : changes)
+        change();
+}
+
 void GameEventMgr::HandleQuestComplete(uint32 quest_id)
+{
+    // The table is written at the load only. A met condition updates the events, so the count is the world thread's
+    if (_questToEventConditions.contains(quest_id))
+        RunAfterMaps([this, quest_id] { CountQuestComplete(quest_id); });
+}
+
+void GameEventMgr::CountQuestComplete(uint32 quest_id)
 {
     // translate the quest to event and condition
     QuestIdToEventConditionMap::iterator itr = _questToEventConditions.find(quest_id);

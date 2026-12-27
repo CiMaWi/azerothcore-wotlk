@@ -21,6 +21,8 @@
 #include "DBCEnums.h"
 #include "InstanceSaveMgr.h"
 #include "Map.h"
+#include <shared_mutex>
+#include <unordered_map>
 
 class MapInstanced : public Map
 {
@@ -41,6 +43,7 @@ public:
     Map* CreateInstanceForPlayer(const uint32 mapId, Player* player);
     Map* FindInstanceMap(uint32 instanceId) const
     {
+        std::shared_lock<std::shared_mutex> guard(_instancedMapsLock);
         InstancedMaps::const_iterator i = m_InstancedMaps.find(instanceId);
         return(i == m_InstancedMaps.end() ? nullptr : i->second);
     }
@@ -54,5 +57,7 @@ private:
     BattlegroundMap* CreateBattleground(uint32 InstanceId, Battleground* bg);
 
     InstancedMaps m_InstancedMaps;
+    // An instance ends in this map's update, while the other maps' threads look instances up
+    mutable std::shared_mutex _instancedMapsLock;
 };
 #endif

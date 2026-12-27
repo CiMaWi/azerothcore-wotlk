@@ -16,6 +16,7 @@
  */
 
 #include "CreatureScript.h"
+#include "GameEventMgr.h"
 #include "WorldState.h"
 
 class npc_suns_reach_reclamation : public CreatureScript
@@ -25,7 +26,8 @@ public:
 
     bool OnQuestReward(Player* /*player*/, Creature* /*creature*/, Quest const* quest, uint32 /*slot*/) override
     {
-        sWorldState->AddSunsReachProgress(quest->GetQuestId());
+        // A full counter starts and stops game events, which write every map
+        sGameEventMgr->RunAfterMaps([questId = quest->GetQuestId()] { sWorldState->AddSunsReachProgress(questId); });
         return true;
     }
 };
@@ -37,7 +39,7 @@ public:
 
     bool OnQuestReward(Player* /*player*/, Creature* /*creature*/, Quest const* quest, uint32 /*slot*/) override
     {
-        sWorldState->AddSunwellGateProgress(quest->GetQuestId());
+        sGameEventMgr->RunAfterMaps([questId = quest->GetQuestId()] { sWorldState->AddSunwellGateProgress(questId); });
         return true;
     }
 };

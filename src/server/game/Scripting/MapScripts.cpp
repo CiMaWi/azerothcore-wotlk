@@ -316,7 +316,7 @@ void Map::ScriptsProcess()
                     source = GetPet(step.sourceGUID);
                     break;
                 case HighGuid::Player:
-                    source = HashMapHolder<Player>::Find(step.sourceGUID);
+                    source = ObjectAccessor::GetPlayer(this, step.sourceGUID);
                     break;
                 case HighGuid::Transport:
                 case HighGuid::GameObject:
@@ -348,7 +348,7 @@ void Map::ScriptsProcess()
                     target = GetPet(step.targetGUID);
                     break;
                 case HighGuid::Player:                       // empty GUID case also
-                    target = HashMapHolder<Player>::Find(step.targetGUID);
+                    target = ObjectAccessor::GetPlayer(this, step.targetGUID);
                     break;
                 case HighGuid::Transport:
                 case HighGuid::GameObject:
@@ -891,7 +891,7 @@ void Map::ScriptsProcess()
                 if (Creature* cSource = _GetScriptCreature(source, true, step.script))
                 {
                     if (!cSource->IsAlive())
-                        return;
+                        break;
 
                     cSource->GetMotionMaster()->MoveIdle();
 

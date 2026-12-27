@@ -63,6 +63,9 @@ public:
     void DistanceYourself(T* owner, float distance);
     bool DispatchSplineToPosition(T* owner, float x, float y, float z, bool walk, bool cutPath, float maxTarget, bool forceDest, bool target = false);
 private:
+    bool Reaches(T* owner) const;
+    bool MarkUnreached(T* owner);
+
     TimeTrackerSmall i_leashExtensionTimer;
     std::unique_ptr<PathGenerator> i_path;
     TimeTrackerSmall i_recheckDistance;
@@ -75,6 +78,7 @@ private:
     bool _mutualChase = true;
     bool _fallbackPositioning = false;
     bool _toldBound = false;  // the search bound's row was told for this target (PathGenerator::SetCaller)
+    Acore::CornerPath::RangeRefusal _rangeRefusal;  // a creature's chase refused at the search bound's range
 
     ChaseMovementMode m_currentMode;
 };

@@ -18,6 +18,7 @@
 #include "LFGQueue.h"
 #include "Containers.h"
 #include "DBCStores.h"
+#include "GameEventMgr.h"
 #include "GameTime.h"
 #include "Group.h"
 #include "InstanceScript.h"
@@ -503,9 +504,9 @@ namespace lfg
             {
                 if (currTime - itQueue->second.joinTime > 2 * HOUR)
                 {
-                    ObjectGuid guid = itQueue->first;
-                    QueueDataStore.erase(itQueue++);
-                    sLFGMgr->LeaveAllLfgQueues(guid, true);
+                    // Leaving also takes the group's entry out of this store, and this pass runs beside the maps
+                    sGameEventMgr->RunAfterMaps([guid = itQueue->first] { sLFGMgr->LeaveAllLfgQueues(guid, true); });
+                    ++itQueue;
                     continue;
                 }
                 if (itQueue->second.bestCompatible.empty())

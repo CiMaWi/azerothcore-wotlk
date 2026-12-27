@@ -317,8 +317,11 @@ class spell_electrial_storm : public AuraScript
 
     void OnRemove(AuraEffect const* /*aurEff*/, AuraEffectHandleModes /*mode*/)
     {
-        if (GetTargetApplication()->GetRemoveMode() == AURA_REMOVE_BY_EXPIRE)
-            GetCaster()->ToCreature()->AI()->DoAction(ACTION_STORM_EXPIRE);
+        if (GetTargetApplication()->GetRemoveMode() != AURA_REMOVE_BY_EXPIRE)
+            return;
+
+        if (Unit* caster = GetCaster())
+            caster->ToCreature()->AI()->DoAction(ACTION_STORM_EXPIRE);
     }
 
     void Register() override

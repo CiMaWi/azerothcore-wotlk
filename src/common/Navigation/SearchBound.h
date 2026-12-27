@@ -131,6 +131,53 @@ constexpr BoundRule RuleFor(Caller caller, float straightYards, bool ownLimit)
 
     return {false, ownLimit ? 0.0f : FIGHT_COST_BOUND_YARDS};
 }
+
+// A creature's chase refused at the range (pathing-2 PB47a). Its first refusal is the chase's answer: outside an
+// instance the engine's evade follows at the creature's next update, in an instance after the engine's own
+// unreachable timer. Only a refusal after that is a fault, told and counted. A refused chase asks again after a pause
+// and not each tick.
+class RangeRefusal
+{
+public:
+    static constexpr std::uint32_t PAUSE_MS = 400;             // the chase's own recheck interval
+    static constexpr std::uint32_t INSTANCE_ANSWER_MS = 10000;  // CombatManager::EVADE_TIMER_DURATION
+
+    constexpr void Update(std::uint32_t diffMs)
+    {
+        if (!_refused)
+            return;
+
+        _sinceFirstMs = Add(_sinceFirstMs, diffMs);
+        _sinceLastMs = Add(_sinceLastMs, diffMs);
+    }
+
+    // False while the pause after a refusal lasts
+    [[nodiscard]] constexpr bool MayAsk() const { return !_refused || _sinceLastMs >= PAUSE_MS; }
+
+    // Whether a refusal now would be the chase's answer, not a fault
+    [[nodiscard]] constexpr bool IsAnswer(bool instance) const
+    {
+        return !_refused || (instance && _sinceFirstMs < INSTANCE_ANSWER_MS);
+    }
+
+    constexpr void Refuse()
+    {
+        _refused = true;
+        _sinceLastMs = 0;
+    }
+
+    constexpr void Clear() { *this = RangeRefusal(); }
+
+private:
+    static constexpr std::uint32_t Add(std::uint32_t ms, std::uint32_t diffMs)
+    {
+        return ms >= INSTANCE_ANSWER_MS ? ms : ms + diffMs;
+    }
+
+    bool _refused = false;
+    std::uint32_t _sinceFirstMs = 0;
+    std::uint32_t _sinceLastMs = 0;
+};
 }  // namespace Acore::CornerPath
 
 #endif

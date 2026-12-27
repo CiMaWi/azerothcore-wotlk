@@ -221,7 +221,7 @@ struct npc_buru_egg : public ScriptedAI
     void JustDied(Unit* killer) override
     {
         DoCastSelf(SPELL_SUMMON_HATCHLING, true);
-        if (killer->GetEntry() != NPC_BURU)
+        if (!killer || killer->GetEntry() != NPC_BURU)
         {
             if (Creature* buru = _instance->GetCreature(DATA_BURU))
             {

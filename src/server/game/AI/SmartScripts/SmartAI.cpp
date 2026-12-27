@@ -1291,7 +1291,7 @@ void SmartAI::SetMainSpell(uint32 spellId)
     _currentRangeMode = true;
 }
 
-void SmartAI::DistanceYourself(float range)
+void SmartAI::DistanceYourself(float range, bool combatMove)
 {
     Unit* victim = me->GetVictim();
     if (!victim || !victim->IsWithinMeleeRange(me))
@@ -1299,6 +1299,12 @@ void SmartAI::DistanceYourself(float range)
 
     float combatReach = me->GetMeleeRange(victim);
     float distance = DISTANCING_CONSTANT + std::max(combatReach * 1.5f, combatReach + range);
+    // A caster whose casts switch combat movement (SMARTCAST_COMBAT_MOVE) keeps it off between them, and the chase
+    // would stop the step at once; its next cast that succeeds switches it off again. Nothing would for another
+    // creature, whose script may hold it in place
+    if (combatMove)
+        SetCombatMovement(true, false);
+
     me->GetMotionMaster()->DistanceYourself(distance);
     _pendingDistancing = distance;
 }

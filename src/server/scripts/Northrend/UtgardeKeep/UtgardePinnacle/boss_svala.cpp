@@ -454,7 +454,9 @@ class spell_svala_ritual_strike_aura : public AuraScript
     void CalculateAmount(AuraEffect const* /*aurEff*/, int32& amount, bool& /*canBeRecalculated*/)
     {
         // Set amount based on difficulty
-        amount = (GetCaster()->GetMap()->IsHeroic() ? 2000 : 1000);
+        // The aura is saved: at a login its caster may be gone, and the saved amount stays
+        if (Unit* caster = GetCaster())
+            amount = (caster->GetMap()->IsHeroic() ? 2000 : 1000);
     }
 
     void Register() override

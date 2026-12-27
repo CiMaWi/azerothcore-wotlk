@@ -5897,8 +5897,9 @@ class spell_gen_whisper_to_controller : public SpellScript
     {
         if (Unit* caster = GetCaster())
             if (TempSummon* casterSummon = caster->ToTempSummon())
-                if (Player* target = casterSummon->GetSummonerUnit()->ToPlayer())
-                    casterSummon->Unit::Whisper(uint32(GetEffectValue()), target, false);
+                if (Unit* summoner = casterSummon->GetSummonerUnit()) // none once it has left the map
+                    if (Player* target = summoner->ToPlayer())
+                        casterSummon->Unit::Whisper(uint32(GetEffectValue()), target, false);
     }
 
     void Register() override

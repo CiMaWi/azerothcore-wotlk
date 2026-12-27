@@ -17,6 +17,7 @@
 
 #include "OutdoorPvP.h"
 #include "CellImpl.h"
+#include "ChunkPass.h"
 #include "GridNotifiers.h"
 #include "Group.h"
 #include "Map.h"
@@ -649,19 +650,32 @@ bool OutdoorPvP::HasPlayer(Player const* player) const
 
 void OutdoorPvP::TeamCastSpell(TeamId team, int32 spellId, Player* sameMapPlr)
 {
-    if (spellId > 0)
+    auto const apply = [spellId](Player& player)
     {
-        for (auto itr : _players[team])
-            if (Player* const player = ObjectAccessor::FindPlayer(itr))
-                if (!sameMapPlr || sameMapPlr->FindMap() == player->FindMap())
-                    player->CastSpell(player, (uint32)spellId, true);
-    }
-    else
+        if (spellId > 0)
+            player.CastSpell(&player, (uint32)spellId, true);
+        else
+            player.RemoveAura((uint32) - spellId); // by stack?
+    };
+
+    for (ObjectGuid const& guid : _players[team])
     {
-        for (auto itr : _players[team])
-            if (Player* const player = ObjectAccessor::FindPlayer(itr))
-                if (!sameMapPlr || sameMapPlr->FindMap() == player->FindMap())
-                    player->RemoveAura((uint32) - spellId); // by stack?
+        Player* const player = ObjectAccessor::FindPlayer(guid);
+        if (!player || (sameMapPlr && sameMapPlr->FindMap() != player->FindMap()))
+            continue;
+
+        // Another chunk's task may be updating this player: it is written in the map's serial step, if it is still in
+        // the zone then
+        if (ChunkPass::PlayerOutOfTask(*_map, *player))
+            ChunkPass::WritePlayerSerial(*_map, guid,
+                [this, apply](Player& distant)
+                {
+                    std::lock_guard<std::recursive_mutex> const guard(sOutdoorPvPMgr->_lock);
+                    if (HasPlayer(&distant))
+                        apply(distant);
+                });
+        else
+            apply(*player);
     }
 }
 

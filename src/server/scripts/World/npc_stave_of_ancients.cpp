@@ -335,6 +335,10 @@ public:
             {
                 // This should prevent hunters from staying in combat when feign death is used and there is a bystander with 0 threat
                 EvadeOnFeignDeath();
+                if (!me->GetVictim())
+                {
+                    return;
+                }
             }
             else
             {
@@ -497,6 +501,10 @@ public:
             {
                 // This should prevent hunters from staying in combat when feign death is used and there is a bystander with 0 threat
                 EvadeOnFeignDeath();
+                if (!me->GetVictim())
+                {
+                    return;
+                }
             }
             else
             {
@@ -735,6 +743,10 @@ public:
             {
                 // This should prevent hunters from staying in combat when feign death is used and there is a bystander with 0 threat
                 EvadeOnFeignDeath();
+                if (!me->GetVictim())
+                {
+                    return;
+                }
             }
             else
             {
@@ -960,6 +972,10 @@ public:
             {
                 // This should prevent hunters from staying in combat when feign death is used and there is a bystander with 0 threat
                 EvadeOnFeignDeath();
+                if (!me->GetVictim())
+                {
+                    return;
+                }
             }
             else
             {
@@ -1137,6 +1153,10 @@ public:
             {
                 // This should prevent hunters from staying in combat when feign death is used and there is a bystander with 0 threat
                 EvadeOnFeignDeath();
+                if (!me->GetVictim())
+                {
+                    return;
+                }
             }
             else
             {

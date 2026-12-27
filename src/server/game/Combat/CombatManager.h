@@ -139,6 +139,8 @@ public:
     bool IsInEvadeMode() const { return _evadeTimer > 0 || _evadeState != EVADE_STATE_NONE; }
     bool IsEvadeRegen() const { return (_evadeTimer > 0 && _evadeTimer <= EVADE_REGEN_DELAY) || _evadeState != EVADE_STATE_NONE; }
     void StartEvadeTimer() { _evadeTimer = EVADE_TIMER_DURATION; }
+    // The timer ends at the owner's next update, with all its branches (UnitAI::EvadeTimerExpired)
+    void ExpireEvadeTimer() { _evadeTimer = 1; }
     void ContinueEvadeRegen() { _evadeTimer = EVADE_REGEN_DELAY; }
     void StopEvade();
 

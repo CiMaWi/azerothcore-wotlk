@@ -932,20 +932,9 @@ public:
 
         void JustDied(Unit* killer) override
         {
-            switch (killer->GetTypeId())
-            {
-                case TYPEID_UNIT:
-                    if (Unit* owner = killer->GetOwner())
-                        if (Player* player = owner->ToPlayer())
-                            player->GroupEventHappens(QUEST_BATTLE_OF_THE_CRIMSON_WATCH, me);
-                    break;
-                case TYPEID_PLAYER:
-                    if (Player* player = killer->ToPlayer())
-                        player->GroupEventHappens(QUEST_BATTLE_OF_THE_CRIMSON_WATCH, me);
-                    break;
-                default:
-                    break;
-            }
+            // No killer: a periodic spell whose caster has left the map
+            if (Player* player = killer ? killer->GetCharmerOrOwnerPlayerOrPlayerItself() : nullptr)
+                player->GroupEventHappens(QUEST_BATTLE_OF_THE_CRIMSON_WATCH, me);
 
             if (Creature* LordIllidan = (ObjectAccessor::GetCreature(*me, LordIllidanGUID)))
                 LordIllidan->AI()->EnterEvadeMode();

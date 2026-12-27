@@ -226,8 +226,9 @@ public:
     static void NoteFarHolder(Map const& map, Unit const* holder);
     // The lookup cuts and the far holders found by name counted since the start, on every map, in this order
     static std::array<uint32, 2> LookupTotals();
-    // MC23, a game event a SmartScript starts or stops inside a task of the map: Map::RunSerial runs the start in the
-    // serial step; counted per pass (count_chunk_event_serial) and since the start on every map (EventSerialTotal)
+    // MC23, a game event a SmartScript starts or stops inside a task of the map (it changes on the world thread once
+    // every map has updated, GameEventMgr::RunAfterMaps): counted per pass (count_chunk_event_serial) and since the
+    // start on every map (EventSerialTotal)
     static void NoteEventSerial(Map const& map);
     static uint32 EventSerialTotal();
     // MC20, a write to a player (a resurrect or summon offer, a failed escort, an area's kill credit) from code that

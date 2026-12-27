@@ -23,6 +23,7 @@
 #include "BattlegroundMgr.h"
 #include "Config.h"
 #include "DatabaseEnv.h"
+#include "GameEventMgr.h"
 #include "GameTime.h"
 #include "GroupMgr.h"
 #include "InstanceSaveMgr.h"
@@ -339,6 +340,26 @@ void Group::ConvertToLFG(bool restricted /*= true*/)
         m_groupType  = GroupType(m_groupType | GROUPTYPE_LFG_RESTRICTED);
         m_lootMethod = NEED_BEFORE_GREED;
     }
+
+    if (!isBGGroup() && !isBFGroup())
+    {
+        CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_UPD_GROUP_TYPE);
+
+        stmt->SetData(0, uint8(m_groupType));
+        stmt->SetData(1, GetGUID().GetCounter());
+
+        CharacterDatabase.Execute(stmt);
+    }
+
+    SendUpdate();
+}
+
+void Group::ConvertFromLFG()
+{
+    if (!isLFGGroup())
+        return;
+
+    m_groupType = GroupType(m_groupType & ~(GROUPTYPE_LFG | GROUPTYPE_LFG_RESTRICTED));
 
     if (!isBGGroup() && !isBFGroup())
     {
@@ -880,12 +901,10 @@ void Group::ChangeLeader(ObjectGuid newLeaderGuid)
     sScriptMgr->OnGroupChangeLeader(this, newLeaderGuid, oldLeaderGuid); // This hook should be executed at the end
 }
 
-void Group::ForcedDisband(bool hideDestroy /* = false */)
+// Only CountTheRoll unblocks a rolled item, and the looted object's roll timer can't once the group is gone, so the
+// item would stay locked
+void Group::SettleOpenRolls()
 {
-    sScriptMgr->OnGroupDisband(this);
-
-    // Settle open rolls: only CountTheRoll unblocks a rolled item, and the looted object's roll timer
-    // can't once the group is gone, so the item would stay locked
     std::vector<Roll*> open;
     {
         std::lock_guard<std::mutex> const lock(_rollLock);
@@ -895,6 +914,13 @@ void Group::ForcedDisband(bool hideDestroy /* = false */)
 
     for (Roll* roll : open)
         CountTheRoll(roll);
+}
+
+void Group::ForcedDisband(bool hideDestroy /* = false */)
+{
+    sScriptMgr->OnGroupDisband(this);
+
+    SettleOpenRolls();
 
     Player* player;
     uint32 instanceId = 0;
@@ -1249,10 +1275,10 @@ void Group::GroupLoot(Loot* loot, WorldObject* pLootedObject)
 
                     RollVote vote = member->GetPassOnGroupLoot() ? PASS : NOT_EMITED_YET;
                     if (!CanRollOnItem(*i, member, loot))
-                    {
                         vote = PASS;
-                        ++r->totalPass;
-                    }
+
+                    if (vote == PASS)
+                        ++r->totalPass; // Can't broadcast the pass now. need to wait until all rolling players are known
 
                     r->playerVote[member->GetGUID()] = vote;
                 }
@@ -1282,7 +1308,7 @@ void Group::GroupLoot(Loot* loot, WorldObject* pLootedObject)
                 }
 
                 if (r->totalPass == r->totalPlayersRolling)
-                    delete r;
+                    CountTheRoll(r); // unblocks the item
                 else
                 {
                     SendLootStartRoll(60000, pLootedObject->GetMapId(), *r);
@@ -1413,10 +1439,10 @@ void Group::NeedBeforeGreed(Loot* loot, WorldObject* lootedObject)
 
                     RollVote vote = playerToRoll->GetPassOnGroupLoot() ? PASS : NOT_EMITED_YET;
                     if (!CanRollOnItem(*i, playerToRoll, loot))
-                    {
                         vote = PASS;
-                        r->totalPass++; // Can't broadcast the pass now. need to wait until all rolling players are known
-                    }
+
+                    if (vote == PASS)
+                        ++r->totalPass; // Can't broadcast the pass now. need to wait until all rolling players are known
                     else if (vote == NOT_EMITED_YET &&
                              playerToRoll->CanRollForItemInLFG(item, lootedObject) != EQUIP_ERR_OK)
                         r->DisallowNeed(playerToRoll->GetGUID());
@@ -1494,10 +1520,10 @@ void Group::NeedBeforeGreed(Loot* loot, WorldObject* lootedObject)
 
                 RollVote vote = playerToRoll->GetPassOnGroupLoot() ? PASS : NOT_EMITED_YET;
                 if (!CanRollOnItem(*i, playerToRoll, loot))
-                {
                     vote = PASS;
-                    r->totalPass++; // Can't broadcast the pass now. need to wait until all rolling players are known
-                }
+
+                if (vote == PASS)
+                    ++r->totalPass; // Can't broadcast the pass now. need to wait until all rolling players are known
                 else if (vote == NOT_EMITED_YET &&
                          playerToRoll->CanRollForItemInLFG(item, lootedObject) != EQUIP_ERR_OK)
                     r->DisallowNeed(playerToRoll->GetGUID());
@@ -1613,7 +1639,7 @@ bool Group::CountRollVote(ObjectGuid playerGUID, ObjectGuid Guid, uint8 Choice)
 {
     // MC33: the vote is counted under _rollLock; its packets go and a finished roll is settled after the release
     RollPackets out;
-    Roll* finished = nullptr;
+    bool complete = false;
     {
         std::lock_guard<std::mutex> const lock(_rollLock);
         Rolls::iterator rollI = GetRoll(Guid);
@@ -1657,15 +1683,47 @@ bool Group::CountRollVote(ObjectGuid playerGUID, ObjectGuid Guid, uint8 Choice)
                 break;
         }
 
-        if (RollIsComplete(*roll))
-            finished = DetachRoll(rollI);
+        complete = RollIsComplete(*roll);
     }
 
     SendRollPackets(out);
-    if (finished)
-        CountTheRoll(finished);
+    if (!complete)
+        return true;
+
+    // A bot votes on its map's thread, while the winner and the loot may be on other maps by now. The roll stays in
+    // RollId until then: a disband or a leaving member still finds it and settles it
+    if (isBGGroup() || isBFGroup())
+        SettleRoll(Guid);
+    else
+        sGameEventMgr->RunAfterMaps([groupGuid = GetGUID().GetCounter(), Guid]
+        {
+            if (Group* group = sGroupMgr->GetGroupByGUID(groupGuid))
+                group->SettleRoll(Guid);
+        });
 
     return true;
+}
+
+void Group::SettleRoll(ObjectGuid Guid)
+{
+    Roll* finished = nullptr;
+    {
+        std::lock_guard<std::mutex> const lock(_rollLock);
+        // Not GetRoll: a roll whose loot is gone has to end too
+        for (Rolls::iterator itr = RollId.begin(); itr != RollId.end(); ++itr)
+        {
+            if ((*itr)->itemGUID != Guid)
+                continue;
+
+            if (RollIsComplete(**itr))
+                finished = DetachRoll(itr);
+
+            break;
+        }
+    }
+
+    if (finished)
+        CountTheRoll(finished);
 }
 
 //called when roll timer expires

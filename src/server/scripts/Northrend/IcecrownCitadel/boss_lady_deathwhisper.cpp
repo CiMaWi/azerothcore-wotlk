@@ -524,7 +524,7 @@ public:
                     darnavan->SetReactState(REACT_PASSIVE);
                     darnavan->m_Events.AddEventAtOffset(new DaranavanMoveEvent(*darnavan), 10s);
                     darnavan->AI()->Talk(SAY_DARNAVAN_RESCUED);
-                    if (Player* owner = killer->GetCharmerOrOwnerPlayerOrPlayerItself())
+                    if (Player* owner = killer ? killer->GetCharmerOrOwnerPlayerOrPlayerItself() : nullptr)
                     {
                         if (Group* group = owner->GetGroup())
                         {

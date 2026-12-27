@@ -8,9 +8,11 @@
 #include "MapHeights.h"
 
 #include <algorithm>
+#include <array>
 #include <cfloat>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -25,7 +27,9 @@
 //     ends there. A way of the lowest cost bends at a vertex only round something: so a way may turn at a vertex only
 //     where its fan spans more than a half turn, or goes all round it and holds water and dry floor that do not
 //     part along one straight line. No turn is made at a vertex on a straight wall, in a room's corner, on a
-//     straight shore or on a tile's border with floor all round (Fan).
+//     straight shore or on a tile's border with floor all round (Fan). A doorway's end that lies
+//     outside the wedge and is taken as on its side (ON_LINE; Cut::besideA) is a place to turn always: the line to
+//     it passes something on the wrong side, and the way may bend at the end round that.
 //   - A root is a place where the way has turned: the start, a vertex, the far end of a connection. It is known by
 //     its place on the map and by its run: the polygons of one kind (water or dry) that follow each other in the
 //     vertex's fan, so two floors, and the wet and the dry side of a shore vertex, are roots of their own, and a
@@ -60,7 +64,13 @@
 //     layer and at no higher cost, lies on no way that is cheaper than every other: it is dropped, and the way may
 //     still turn at the doorway's ends. So the roots that see one stretch of floor do not each cross it. Where
 //     polygons without area go round a vertex (a riser's pieces) every polygon is a run of its own and the vertex a
-//     root in each; the search once crossed a flight of stairs from every one of them.
+//     root in each; the search once crossed a flight of stairs from every one of them. The rule leans on the turn at
+//     every end taken by ON_LINE: the window that holds such an end covers a window from which the end is seen
+//     exactly, and what only the second would see behind the doorway is seen from that turn (pathing-2 PB48a: a wall
+//     that bent by 0.0003 yd in a yard hid its own end, and the way went round by twice the length).
+//   - The two halves into which a corner cuts a root's sight are one window again where they come to one doorway side
+//     by side (Join). A joined window keeps its parts, and the answer's line passes one of them (Before): so the row
+//     names the polygons the line crosses and no others.
 //   - The open list's order never goes back (_floor, Floored). A node stands in the list no lower than the node it was
 //     made from, and a root costs no less than that order allows. On a mesh that lies flat on the map this changes
 //     nothing: along a way the cost and its estimate only grow. Where floor lies over itself on the map (a polygon
@@ -140,18 +150,19 @@ constexpr double ON_EDGE = 1e-6;
 // (PA149's rounded random meshes). And a root that near a doorway's line, beside its ends, sees the doorway edge-on:
 // entered at the nearer end, a ray along the line, or from the side the doorway faces the thin wedge between its
 // ends (Clip); as a thin wedge entered at the root it would hold every place in front of the root, also those of
-// another floor before the doorway. One rule so: a place within ON_LINE of a line (an edge's, a
-// wedge side's, a doorway's) is on it, unless it lies within ON_LINE of the point the line is drawn from (the root,
-// a doorway's end); and the way so drawn may pass a wall by ON_LINE at most. What stays exact (AT) is identity, not
-// lines: a place within ON_LINE of the root beside a side (Beside), a root at a vertex, at a doorway's end or in a
-// doorway (a root just off it sees the doorway as a near half turn, the same answer), a cut down to a point, the
-// entry along a ray, the side in front of the root. A vertex comes from the mesh as it is, so one place is one
-// double, and two corners a float apart are two corners (a hairpin round two doorway ends 0.004 yd apart on two
-// floors: PA149). WELD takes a border vertex on its line from further off. Four tests near lines keep their
-// tolerances from before PA149, not proven at ON_LINE: a spoke is plain only if no other edge of its polygon passes
-// within AT of its vertex (Look); a root within AT of an interval's line sees it flat (RegionThrough); a window came
-// in by an edge whose line holds both its ends within ON_EDGE (the entry in Expand), and two windows lie on one
-// doorway line when both ends of one lie within ON_EDGE of the other's (Leave).
+// another floor before the doorway. One rule so: a place within ON_LINE of a line (an edge's, a wedge side's, a
+// doorway's) is on it, unless it lies within ON_LINE of the point the line is drawn from (the root, a doorway's end);
+// and the way so drawn may pass a wall by about ON_LINE (each vertex a wedge's side is taken to turns the side by that
+// much at most, and the way may turn there). What stays exact (AT) is identity, not lines: a place within ON_LINE of
+// the root beside a side (Beside), a root at a vertex, at a doorway's end or in a doorway (a root just off it sees the
+// doorway as a near half turn, the same answer), a cut down to a point, the entry along a ray, the side in front of the
+// root. A vertex comes from the mesh as it is, so one place is one double, and two corners a float apart are two
+// corners (a hairpin round two doorway ends 0.004 yd apart on two floors: PA149). WELD takes a border vertex on its
+// line from further off. Four tests near lines keep their tolerances from before PA149, not proven at ON_LINE: a spoke
+// is plain only if no other edge of its polygon passes within AT of its vertex (Look); a root within AT of an
+// interval's line sees it flat (RegionThrough); a window came in by an edge whose line holds both its ends within
+// ON_EDGE (the entry in Expand), and two windows lie on one doorway line when both ends of one lie within ON_EDGE of
+// the other's (Leave).
 constexpr double ON_LINE = 0.004;
 constexpr double FULL_TURN = 6.283185307179586;
 constexpr double HALF_TURN = 3.141592653589793;
@@ -176,6 +187,7 @@ constexpr std::uint64_t KEY_RING = 6ull << 56;
 constexpr std::uint64_t KEY_MIRROR = 7ull << 56;
 constexpr std::uint64_t KEY_CROSSED = 8ull << 56;
 constexpr std::uint64_t KEY_DOOR = 9ull << 56;
+constexpr std::uint64_t KEY_WAITS = 10ull << 56;
 
 struct Vec
 {
@@ -359,7 +371,10 @@ bool Holds(Wedge const& wedge, Vec root, Vec p)
     return Dot(wedge.left, wedge.right) <= 0.0 || Dot(d, wedge.right) >= wedge.from - AT;
 }
 
-// A doorway cut to a wedge: what is left of it, the wedge behind it, and whether each end is the doorway's own.
+// A doorway cut to a wedge: what is left of it, the wedge behind it, and whether each end is the doorway's own. An
+// own end may lie outside the wedge and be taken as on its side (ON_LINE); the line from the root to it then passes
+// what bounds the wedge there on the wrong side. It is `beside` where it is out on its own hand (a to the left, b to
+// the right), and `across` where it is out on the other.
 struct Cut
 {
     Vec a;
@@ -367,6 +382,10 @@ struct Cut
     Wedge wedge;
     bool ownA = false;
     bool ownB = false;
+    bool besideA = false;
+    bool besideB = false;
+    bool acrossA = false;
+    bool acrossB = false;
 };
 
 // pa is the doorway's end on the left as the root sees it, pb the one on the right. False when the wedge misses it,
@@ -377,6 +396,10 @@ bool Clip(Vec pa, Vec pb, Vec root, Wedge const& wedge, Cut& cut)
     double t1 = 1.0;
     int by0 = 0;
     int by1 = 0;
+    bool besideA = false;
+    bool besideB = false;
+    bool acrossA = false;
+    bool acrossB = false;
     Vec const da = pa - root;
     Vec const db = pb - root;
     if (!wedge.full)
@@ -388,6 +411,10 @@ bool Clip(Vec pa, Vec pb, Vec root, Wedge const& wedge, Cut& cut)
         // entry, is exact
         double const slack[3][2] = {
             {Beside(da, wedge), Beside(db, wedge)}, {Beside(da, wedge), Beside(db, wedge)}, {AT, AT}};
+        besideA = sides[0][0] < -AT;
+        besideB = sides[1][1] < -AT;
+        acrossA = sides[1][0] < -AT;
+        acrossB = sides[0][1] < -AT;
         int const rules = wedge.ray || Dot(wedge.left, wedge.right) > 0.0 ? 3 : 2;
         for (int i = 0; i < rules; ++i)
         {
@@ -423,6 +450,10 @@ bool Clip(Vec pa, Vec pb, Vec root, Wedge const& wedge, Cut& cut)
     }
     cut.ownA = by0 == 0;
     cut.ownB = by1 == 0;
+    cut.besideA = cut.ownA && besideA;
+    cut.besideB = cut.ownB && besideB;
+    cut.acrossA = cut.ownA && acrossA;
+    cut.acrossB = cut.ownB && acrossB;
     cut.a = t0 <= 0.0 ? pa : t0 >= 1.0 ? pb : Along(pa, pb, t0);
     cut.b = t1 >= 1.0 ? pb : t1 <= 0.0 ? pa : Along(pa, pb, t1);
     bool const point = Dist(cut.a, cut.b) <= AT;
@@ -753,6 +784,18 @@ struct Node
     bool atRoot = false;
     bool entry = false;     // the step was an entry into water
     bool entryOff = false;  // a hop: stepping off the connection was one
+    bool opened = false;
+    std::uint32_t waits = NONE;  // the window before it that came through the same doorway from the same root (Join)
+    std::uint32_t parts = NONE;  // the windows it was joined of; NONE: it is one, and `parent` is its parent
+};
+
+// One of the windows a joined window is made of (Search::Join): its stretch of the doorway and where it came from.
+struct Part
+{
+    Vec a;
+    Vec b;
+    std::uint32_t parent = NONE;
+    std::uint32_t next = NONE;
 };
 
 struct Open
@@ -1091,6 +1134,7 @@ struct Memory
         _roots.clear();
         _states.clear();
         _nodes.clear();
+        _parts.clear();
         _open.clear();
         _seen.clear();
         _doors.clear();
@@ -1126,6 +1170,7 @@ struct Memory
     std::vector<Root> _roots;
     std::vector<State> _states;
     std::vector<Node> _nodes;
+    std::vector<Part> _parts;
     std::vector<Open> _open;
     std::vector<Seen> _seen;
     std::vector<Door> _doors;
@@ -1251,6 +1296,17 @@ public:
                       { return l.ref < r.ref || (l.ref == r.ref && l.index < r.index); });
         }
         return true;
+    }
+
+    // Makes the next Run a search for the nearest polygon of this floor (FindShore); the settings' filter passes the
+    // liquid and the floor.
+    void Seek(dtQueryFilter const& floor) { _shore = &floor; }
+
+    // After Aim: whether the pieces join this floor polygon to a point of the region.
+    bool Serves(Pieces const& pieces, dtPolyRef ref)
+    {
+        bool wet = false;
+        return !RegionApart(pieces, {ref}, wet);
     }
 
     // After a region search with pieces that did not search, because the region's floor lies apart from the start:
@@ -1424,7 +1480,7 @@ public:
                 _ends.push_back(
                     {ends[i].ref, Into(there, MapOf(ends[i].pos)), static_cast<std::uint32_t>(i), there.wet});
         }
-        if (_ends.empty() && !_region)
+        if (_ends.empty() && !_region && !_shore)
         {
             answer.status = Status::BAD_INPUT;
             return answer;
@@ -1530,7 +1586,7 @@ public:
             {
                 if (!several)
                 {
-                    Trace(index, start, _region ? _regionEnds.data() : ends, answer);
+                    Trace(index, start, _region || _shore ? _regionEnds.data() : ends, answer);
                     break;
                 }
                 // An end leaves the list first by its cheapest way: what comes later for the same end is not read
@@ -1551,6 +1607,9 @@ public:
                     break;
                 continue;
             }
+            if (_nodes[index].opened)
+                continue;  // a joined window stands in the list once for each of its parts
+            _nodes[index].opened = true;
             Root const& root = _roots[_nodes[index].root];
             if (root.cost > _states[root.state].best + SAME_COST)
                 continue;  // its root has been reached cheaper since
@@ -1579,10 +1638,10 @@ public:
         if (answer.status == Status::NOT_ANSWERED)
             answer.status = Status::NO_CONNECTION;
         answer.counters.nodesMade = _nodes.size();
-        answer.counters.bytes = _nodes.capacity() * sizeof(Node) + _open.capacity() * sizeof(Open) +
-                                _roots.capacity() * sizeof(Root) + _states.capacity() * sizeof(State) +
-                                _sectors.capacity() * sizeof(Sector) + _seats.capacity() * sizeof(Seat) +
-                                _seen.capacity() * sizeof(Seen) + _table.Bytes();
+        answer.counters.bytes = _nodes.capacity() * sizeof(Node) + _parts.capacity() * sizeof(Part) +
+                                _open.capacity() * sizeof(Open) + _roots.capacity() * sizeof(Root) +
+                                _states.capacity() * sizeof(State) + _sectors.capacity() * sizeof(Sector) +
+                                _seats.capacity() * sizeof(Seat) + _seen.capacity() * sizeof(Seen) + _table.Bytes();
         answer.counters.polysTouched = _touched;
         return answer;
     }
@@ -2423,18 +2482,61 @@ private:
         return std::max(cost, _floor - Ahead(at, wet, layer));
     }
 
-    // Whether the straight piece from the root, up to the node `from`, has been in the polygon (a piece crosses a
-    // polygon once). The table answers at once for a polygon the root has never stepped into.
-    bool Crossed(std::uint32_t from, std::uint32_t root, dtPolyRef poly)
+    // The node before this one on the way that goes on from it straight to `to`. A joined window came from several: it
+    // is the part the line passes. `to` becomes the place the piece before that node is aimed at.
+    std::uint32_t Before(Node const& node, Vec& to) const
+    {
+        Root const& root = _roots[node.root];
+        std::uint32_t before = node.parent;
+        if (node.parts != NONE)
+        {
+            Vec const at = Meet(root.at, to, node.a, node.b);
+            double nearest = std::numeric_limits<double>::max();
+            for (std::uint32_t i = node.parts; i != NONE; i = _parts[i].next)
+            {
+                double const off = DistToSegment(at, _parts[i].a, _parts[i].b);
+                if (off < nearest)
+                {
+                    nearest = off;
+                    before = _parts[i].parent;
+                }
+            }
+        }
+        if (node.step == Step::TURN)
+            to = root.at;
+        else if (node.step == Step::HOP)
+            to = _roots[root.on].at;
+        else if (node.step == Step::FOLD)
+            to = Meet(root.at, to, node.a, node.b);
+        return before;
+    }
+
+    // A window's two outer lines, a hair inside it: at the end itself a line may run along the seam of two parts.
+    static std::array<Vec, 2> Outer(Vec a, Vec b)
+    {
+        double const length = Dist(a, b);
+        double const in = length > 2.0 * LINE_MARGIN ? LINE_MARGIN / length : 0.5;
+        return {Along(a, b, in), Along(b, a, in)};
+    }
+
+    // Whether the straight piece from the root, up to the node `from` and on through the stretch a .. b, has been in
+    // the polygon (a piece crosses a polygon once): both outer lines of it, since the parts of a joined window came
+    // different ways. The table answers at once for a polygon the root has never stepped into.
+    bool Crossed(std::uint32_t from, std::uint32_t root, dtPolyRef poly, Vec a, Vec b)
     {
         bool fresh = false;
         _table.At(Key{{KEY_CROSSED | root, poly, 0, 0}}, 0, fresh);
         if (fresh)
             return false;
-        for (std::uint32_t at = from; at != NONE && _nodes[at].root == root; at = _nodes[at].parent)
-            if (_nodes[at].poly == poly)
-                return true;
-        return false;
+        for (Vec to : Outer(a, b))
+        {
+            std::uint32_t at = from;
+            while (at != NONE && _nodes[at].root == root && _nodes[at].poly != poly)
+                at = Before(_nodes[at], to);
+            if (at == NONE || _nodes[at].root != root)
+                return false;
+        }
+        return true;
     }
 
     // The list's order never goes back: a node stands in it no lower than the node it was made from (_floor), and a
@@ -2496,9 +2598,12 @@ private:
     // fan round that vertex spans more than a full turn on the map (floors over each other: a ramp that comes down
     // past the floor it ends on), the row round the vertex may bend the way by more than a half turn, so such a
     // root sees all round. `through` is the window that came to the doorway, NONE when it was not opened: `step` is
-    // then put down as a link of this way's chain.
+    // then put down as a link of this way's chain. `beside` and `across` (Cut): the bend at the end stands for one
+    // round what the line to it has passed on the wrong side. So a ring's bound (Reach) does not hold. Where that lies
+    // on the other hand (`across`), the way goes on round the end on this hand and bends to the other: the root sees
+    // all round.
     void Turn(std::uint32_t& through, Node const& step, View const& view, Door const& door, End const& end, bool left,
-              Root const& from, double cost, std::uint32_t had)
+              Root const& from, double cost, std::uint32_t had, bool beside, bool across)
     {
         Vec const d = end.at - from.at;
         double const length = Length(d);
@@ -2515,10 +2620,10 @@ private:
         // go on to either hand
         bool const stepped = Dist(end.at, at.at) > AT;
         std::uint32_t const sector = SectorOf(door, at);
-        bool const all = stepped || (sector != NONE && _sectors[sector].spiral);
+        bool const all = stepped || across || (sector != NONE && _sectors[sector].spiral);
         // round a ring only as far as the turn saves entries
         dtPolyRef last = 0;
-        if (!all && !from.mirror && end.poly == view.ref && !Reach(view, end, door, left, last))
+        if (!all && !beside && !from.mirror && end.poly == view.ref && !Reach(view, end, door, left, last))
             return;
         double const price = Floored(cost + reach, at.at, door.wet, had);
         std::uint32_t const made = MakeRoot(sector == NONE ? door.to : _sectors[sector].first, at.at, price,
@@ -2630,6 +2735,11 @@ private:
         Root const root = _roots[node.root];
         View view;
         Fill(view, node.poly);
+        if (_shore && _shore->passFilter(view.ref, view.tile, view.poly))
+        {
+            ShoreEnd(index, node, root, view);
+            return;  // the way ends on the first floor it comes to
+        }
         // the edge a window has come in by
         int entered = -1;
         for (int i = 0; i < view.count && !node.atRoot && entered < 0; ++i)
@@ -2747,13 +2857,62 @@ private:
         }
     }
 
+    // Puts the window in the list, or joins it to one that waits there: a window of the same root through the same
+    // doorway (from the polygon `from`, over its edge `edge`) that shares an end with it and has not been opened. A
+    // corner on the way cuts a root's sight in two, and where nothing but floor lies behind the corner the two halves
+    // are one window again. Without this each corner doubles what every doorway behind it costs. The joined window
+    // sees what its parts saw: they pay the same up to here and share the line through their common end. Each part
+    // keeps where it came from, and the answer's line says which one it passed (Before). An edge's image (Fold) sees
+    // its windows apart: the row's rule against going round there reads one way for each.
+    std::uint32_t Join(Node const& next, dtPolyRef from, int edge, double key)
+    {
+        if (next.wedge.ray || _roots[next.root].mirror)
+            return Push(next, key);
+        bool fresh = false;
+        std::uint32_t& last =
+            _table.At(Key{{KEY_WAITS | next.root, from, next.poly, static_cast<std::uint64_t>(edge)}}, NONE, fresh);
+        for (std::uint32_t i = last; i != NONE; i = _nodes[i].waits)
+        {
+            Node& other = _nodes[i];
+            if (other.opened || other.pens != next.pens)
+                continue;
+            bool const left = Dist(other.a, next.b) <= AT;
+            if (!left && Dist(other.b, next.a) > AT)
+                continue;
+            if (other.parts == NONE)
+            {
+                other.parts = static_cast<std::uint32_t>(_parts.size());
+                _parts.push_back({other.a, other.b, other.parent, NONE});
+            }
+            _parts.push_back({next.a, next.b, next.parent, other.parts});
+            other.parts = static_cast<std::uint32_t>(_parts.size() - 1);
+            if (left)
+            {
+                other.a = next.a;
+                other.wedge.left = next.wedge.left;
+            }
+            else
+            {
+                other.b = next.b;
+                other.wedge.right = next.wedge.right;
+            }
+            other.wedge.from = std::min(other.wedge.from, next.wedge.from);
+            _open.push_back({std::max(key, _floor), i});
+            std::push_heap(_open.begin(), _open.end(), Later);
+            return i;
+        }
+        std::uint32_t const made = Push(next, key);
+        _nodes[made].waits = last;
+        last = made;
+        return made;
+    }
+
     // Cuts the doorway to the wedge and steps through what is left of it; the way may turn at the doorway's own ends.
     void Leave(Node next, View const& view, Door const& door, Root const& root, Wedge const& wedge, double cost)
     {
-        if (Crossed(next.parent, next.root, next.poly))
-            return;
         Cut cut;
-        if (!Clip(door.a.at, door.b.at, root.at, wedge, cut))
+        if (!Clip(door.a.at, door.b.at, root.at, wedge, cut) ||
+            Crossed(next.parent, next.root, next.poly, cut.a, cut.b))
             return;
         if (cut.wedge.ray)
         {
@@ -2774,14 +2933,16 @@ private:
                             Toll(door.wet, Layer(root.had, next.pens))
                       : DistToSegment(root.at, cut.a, cut.b);
         // A window that brings nothing new to its doorway is not opened. A way may still turn at its ends: whether
-        // such a turn is worth a root is the root's own question (MakeRoot).
+        // such a turn is worth a root is the root's own question (MakeRoot). At an end taken by ON_LINE only it
+        // may turn whatever the fan says: Reached leans on it.
         std::uint32_t made = NONE;
         if (!Reached(view.ref, next, door.a.at, door.b.at))
-            made = Push(next, cost + ahead);
-        if (cut.ownA && Turns(view, door.a))
-            Turn(made, next, view, door, door.a, true, root, cost, Layer(root.had, next.pens));
-        if (cut.ownB && Turns(view, door.b))
-            Turn(made, next, view, door, door.b, false, root, cost, Layer(root.had, next.pens));
+            made = Join(next, view.ref, door.edge, cost + ahead);
+        std::uint32_t const had = Layer(root.had, next.pens);
+        if (cut.ownA && (cut.besideA || cut.acrossA || Turns(view, door.a)))
+            Turn(made, next, view, door, door.a, true, root, cost, had, cut.besideA, cut.acrossA);
+        if (cut.ownB && (cut.besideB || cut.acrossB || Turns(view, door.b)))
+            Turn(made, next, view, door, door.b, false, root, cost, had, cut.besideB, cut.acrossB);
     }
 
     Spent SpentOf(Node const& node) const
@@ -2803,6 +2964,11 @@ private:
     // doorway's own end, where the other window has turned (Leave). Where it does not bend, it is the other
     // window's own straight piece. The windows through a doorway in the other direction are held against it too:
     // a point of the doorway lies in both polygons.
+    //
+    // That holds for lines that are exact. A window also holds a doorway's end that lies up to ON_LINE outside its
+    // wedge, and the stretch before it: the line to p may then pass a wall's corner on the wrong side, and the bend in
+    // p goes round that corner and cannot be cut short. So the other window has turned at such an end whatever the
+    // end's fan is (Leave, Turn): what lies behind p round that corner is seen from the turn.
     //
     // The same holds for a whole stretch that several windows cover between them. Only stretches that reach one of
     // the window's ends are taken off it, so what is left is one stretch.
@@ -2908,13 +3074,20 @@ private:
         // line, seen from the root's images, and the polygon is convex: from where the line was in it to where it
         // would come back, the straight piece inside the polygon is no longer and makes no entry. Without this the
         // row would go round at one touch of an edge, and to and fro for ever between two borders that both fold.
-        for (std::uint32_t at = node.parent; at != NONE; at = _nodes[at].parent)
+        auto const been = [&](Vec to)
         {
-            if (_nodes[at].poly == door.to)
-                return;
-            if (_nodes[at].step != Step::DOOR && _nodes[at].step != Step::FOLD)
-                break;
-        }
+            for (std::uint32_t at = Before(node, to); at != NONE; at = Before(_nodes[at], to))
+            {
+                if (_nodes[at].poly == door.to)
+                    return true;
+                if (_nodes[at].step != Step::DOOR && _nodes[at].step != Step::FOLD)
+                    break;
+            }
+            return false;
+        };
+        std::array<Vec, 2> const outer = Outer(node.a, node.b);
+        if (been(outer[0]) && been(outer[1]))
+            return;
         Vec const va = view.v[door.edge];
         Vec const vb = view.v[(door.edge + 1) % view.count];
         bool fresh = false;
@@ -2952,7 +3125,8 @@ private:
         Place const& goal = ends[_nodes[last].pens];
         std::vector<std::uint32_t>& chain = _chain;
         chain.clear();
-        for (std::uint32_t i = _nodes[last].parent; i != NONE; i = _nodes[i].parent)
+        Vec to = MapOf(goal.pos);
+        for (std::uint32_t i = _nodes[last].parent; i != NONE; i = Before(_nodes[i], to))
             chain.push_back(i);
         std::reverse(chain.begin(), chain.end());
 
@@ -3080,12 +3254,34 @@ private:
         answer.cost = answer.mapLength + WaterCost(_settings, soaks.size(), Wet(endPoly));
         answer.end = static_cast<int>(_nodes[last].pens);
         answer.status = Status::FOUND;
+        if (_shore)
+            answer.end = 0;
         if (_region)
         {
             answer.endPrice = _endPrice[_nodes[last].pens];
             answer.cost += answer.endPrice;
             answer.end = 0;
         }
+    }
+
+    // The point of the doorway into a floor polygon that lies nearest the node's root, put in the list as an end
+    // (FindShore)
+    void ShoreEnd(std::uint32_t index, Node const& node, Root const& root, View const& view)
+    {
+        Vec const at = OnSegment(root.at, node.a, node.b);
+        Place end;
+        end.ref = view.ref;
+        end.pos[0] = static_cast<float>(at.x);
+        end.pos[1] = static_cast<float>(NavHeights::GroundHeight(view.tile, view.poly, at.x, at.z, 0.0, 0.0));
+        end.pos[2] = static_cast<float>(at.z);
+        _regionEnds.push_back(end);
+        Node last;
+        last.poly = view.ref;
+        last.parent = index;
+        last.root = node.root;
+        last.pens = static_cast<std::uint32_t>(_regionEnds.size() - 1);
+        last.step = Step::END;
+        Push(last, root.cost + Dist(root.at, at));
     }
 
     // The cheapest point of the region that the node's root sees in its polygon (with listed ends, ListedEnd's), put in
@@ -3517,6 +3713,7 @@ private:
     double _nearCost = 0.0;
     std::uint32_t _nearNode = NONE;
     Place _nearPlace;
+    dtQueryFilter const* _shore = nullptr;  // the search for the nearest floor (FindShore): what is floor
     bool _apart = false;  // with pieces: the region's floor lies apart from the start, and was not searched
     Place _apartEnd;
     std::vector<std::unique_ptr<Rim>> _rims;  // the tiles that _known does not hold, read by this search
@@ -3742,9 +3939,123 @@ Rims BuildRims(dtNavMesh const& mesh)
     return rims;
 }
 
+namespace
+{
+// What the way out of a lake may walk: the liquid, and the floor it ends on
+class LakeFilter : public dtQueryFilter
+{
+public:
+    LakeFilter(dtQueryFilter const& lake, dtQueryFilter const& floor, std::function<bool(dtPolyRef)> const& serves)
+        : _lake(lake), _floor(floor), _serves(serves)
+    {
+    }
+
+    bool passFilter(dtPolyRef const ref, dtMeshTile const* tile, dtPoly const* poly) const override
+    {
+        return _lake.passFilter(ref, tile, poly) ||
+               (_floor.passFilter(ref, tile, poly) &&
+                (!_serves || poly->getType() == DT_POLYTYPE_OFFMESH_CONNECTION || _serves(ref)));
+    }
+
+private:
+    dtQueryFilter const& _lake;
+    dtQueryFilter const& _floor;
+    std::function<bool(dtPolyRef)> const& _serves;
+};
+
+// Whether a way from this start leaves a lake first (rule 11).
+bool InLake(dtNavMesh const& mesh, Settings const& settings, Place const& start)
+{
+    dtMeshTile const* tile = nullptr;
+    dtPoly const* poly = nullptr;
+    return settings.lakeFilter && settings.filter && start.ref &&
+           dtStatusSucceed(mesh.getTileAndPolyByRef(start.ref, &tile, &poly)) &&
+           settings.lakeFilter->passFilter(start.ref, tile, poly) &&
+           !settings.filter->passFilter(start.ref, tile, poly) &&
+           !(settings.startFilter && settings.startFilter->passFilter(start.ref, tile, poly));
+}
+
+// Rule 11's two parts as one answer: way is FindShore's, ask(place) answers the question from the place on the shore.
+template <class Ask>
+Answer AskFromShore(Answer way, Ask const& ask)
+{
+    if (way.status != Status::FOUND)
+        return way;
+
+    Place shore;
+    shore.ref = way.polys.back();
+    std::copy(way.points.back().pos, way.points.back().pos + 3, shore.pos);
+    Answer rest = ask(shore);
+    rest.counters.nodesMade += way.counters.nodesMade;
+    rest.counters.polysTouched += way.counters.polysTouched;
+    rest.counters.bytes += way.counters.bytes;
+    if (rest.points.empty())
+        return rest;
+
+    std::uint32_t const points = static_cast<std::uint32_t>(way.points.size() - 1);
+    std::uint32_t const polys = static_cast<std::uint32_t>(way.polys.size() - 1);
+    way.points.back().kind = PointKind::SHORE;
+    // a way that ends on the shore's place ends there once
+    bool const here = rest.points.size() == 1 || (rest.points.size() == 2 && rest.mapLength <= 0.0);
+    if (here)
+    {
+        way.points.back().kind = PointKind::END;
+        way.points.back().firstPoly = polys + rest.points.back().firstPoly;
+    }
+    else
+        for (std::size_t i = 1; i < rest.points.size(); ++i)
+        {
+            PathPoint& added = way.points.emplace_back(rest.points[i]);
+            added.firstPoly += polys;
+        }
+
+    way.polys.insert(way.polys.end(), rest.polys.begin() + 1, rest.polys.end());
+    way.waterEntries = std::move(rest.waterEntries);
+    for (WaterEntry& entry : way.waterEntries)
+        entry.segment = here ? points - 1 : entry.segment + points;
+
+    way.status = rest.status;
+    way.cost = way.mapLength + rest.cost;
+    way.mapLength += rest.mapLength;
+    way.endPrice = rest.endPrice;
+    way.end = rest.end;
+    way.counters = rest.counters;
+    return way;
+}
+}  // namespace
+
+Answer FindShore(dtNavMesh const& mesh, Settings const& settings, Place const& start, Rims const* rims,
+                 std::function<bool(dtPolyRef)> const& serves)
+{
+    if (!InLake(mesh, settings, start))
+    {
+        Answer bad;
+        bad.status = Status::BAD_INPUT;
+        return bad;
+    }
+    LakeFilter const lake(*settings.lakeFilter, *settings.filter, serves);
+    Settings out;
+    out.filter = &lake;
+    out.waterFlags = 0;
+    out.waterEntryPenalty = 0.0;
+    out.maxNodes = settings.maxNodes;
+    Search search(mesh, out, rims);
+    search.Seek(*settings.filter);
+    return search.Run(start, nullptr, 0, false, nullptr);
+}
+
 Answer FindPath(dtNavMesh const& mesh, Settings const& settings, Place const& start, Place const& goal,
                 Pieces const* pieces, Rims const* rims)
 {
+    if (InLake(mesh, settings, start))
+    {
+        std::function<bool(dtPolyRef)> joined;
+        if (pieces && pieces->BuiltFor(*settings.filter))
+            joined = [pieces, &goal](dtPolyRef ref) { return !pieces->Apart(ref, goal.ref); };
+        return AskFromShore(FindShore(mesh, settings, start, rims, joined), [&](Place const& shore)
+                            { return FindPath(mesh, settings, shore, goal, pieces, rims); });
+    }
+
     Search search(mesh, settings, rims);
     // Most ways of the game are straight. The counters of such an answer stay 0: no search ran
     Answer line;
@@ -3757,6 +4068,29 @@ Answer FindPath(dtNavMesh const& mesh, Settings const& settings, Place const& st
 Answer FindRegion(dtNavMesh const& mesh, Settings const& settings, Place const& start, Region const& region,
                   Pieces const* pieces, Rims const* rims)
 {
+    if (InLake(mesh, settings, start))
+    {
+        auto const ask = [&](Place const& shore) { return FindRegion(mesh, settings, shore, region, pieces, rims); };
+        Search ends(mesh, settings, rims);
+        Answer way;
+        if (pieces && pieces->BuiltFor(*settings.filter) && ends.Aim(region))
+        {
+            // each piece of floor round the lake is held against the region once
+            std::vector<std::pair<dtPolyRef, bool>> judged;
+            way = FindShore(mesh, settings, start, rims, [&](dtPolyRef ref)
+                            {
+                                for (auto const& [known, serves] : judged)
+                                    if (pieces->Same(known, ref))
+                                        return serves;
+                                judged.emplace_back(ref, ends.Serves(*pieces, ref));
+                                return judged.back().second;
+                            });
+        }
+        if (way.status != Status::FOUND && way.status != Status::LIMIT)
+            way = FindShore(mesh, settings, start, rims);
+        return AskFromShore(std::move(way), ask);
+    }
+
     Search search(mesh, settings, rims);
     if (!search.Aim(region))
     {
@@ -3816,35 +4150,20 @@ Answer AskRoundWalls(Settings const& settings, Walls const& walls, Pieces const*
     walled.startFilter = settings.startFilter ? &startFloor : nullptr;
     Answer answer = ask(walled, pieces, true);
 
-    auto const again = [&answer, &ask](Settings const& asked, Pieces const* askedPieces)
-    {
-        Counters const before = answer.counters;
-        Answer next = ask(asked, askedPieces, false);
-        next.ignoredWalls = next.status == Status::FOUND || next.status == Status::SHORT;
-        if (answer.status != Status::SHORT || next.status == Status::FOUND)
-            answer = std::move(next);
-        else
-            answer.counters = next.counters;
+    if (answer.status == Status::FOUND || answer.status == Status::LIMIT)
+        return answer;
 
-        answer.counters.nodesMade += before.nodesMade;
-        answer.counters.polysTouched += before.polysTouched;
-        answer.counters.bytes += before.bytes;
-    };
-    auto const done = [&answer] { return answer.status == Status::FOUND || answer.status == Status::LIMIT; };
+    Counters const before = answer.counters;
+    Answer next = ask(settings, pieces, false);
+    next.ignoredWalls = next.status == Status::FOUND || next.status == Status::SHORT;
+    if (answer.status != Status::SHORT || next.status == Status::FOUND)
+        answer = std::move(next);
+    else
+        answer.counters = next.counters;
 
-    if (!done())
-        again(settings, pieces);
-
-    if (!done() && walls.spare)
-    {
-        dtQueryFilter wide = *settings.filter;
-        wide.setIncludeFlags(static_cast<unsigned short>(wide.getIncludeFlags() | walls.spare));
-        wide.setExcludeFlags(static_cast<unsigned short>(wide.getExcludeFlags() & ~walls.spare));
-        Settings spared = settings;
-        spared.filter = &wide;
-        again(spared, walls.sparePieces ? walls.sparePieces() : nullptr);
-    }
-
+    answer.counters.nodesMade += before.nodesMade;
+    answer.counters.polysTouched += before.polysTouched;
+    answer.counters.bytes += before.bytes;
     return answer;
 }
 }  // namespace
@@ -3876,7 +4195,10 @@ Answer FindRegion(dtNavMesh const& mesh, Settings const& settings, Walls const& 
 
 PlaceFault JudgePlace(dtNavMesh const& mesh, Settings const& settings, Place const& place, bool start, double* off)
 {
-    Search search(mesh, settings, nullptr);
+    Settings judged = settings;
+    if (start && InLake(mesh, settings, place))
+        judged.startFilter = settings.lakeFilter;
+    Search search(mesh, judged, nullptr);
     double outside = 0.0;
     PlaceFault const fault = search.Judge(place, start, outside);
     if (off)

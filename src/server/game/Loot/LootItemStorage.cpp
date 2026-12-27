@@ -78,6 +78,8 @@ void LootItemStorage::RemoveEntryFromDB(ObjectGuid containerGUID, uint32 itemid,
 
 void LootItemStorage::AddNewStoredLoot(Loot* loot, Player* /*player*/)
 {
+    std::lock_guard<std::recursive_mutex> guard(_lock);
+
     if (lootItemStore.find(loot->containerGUID) != lootItemStore.end())
     {
         LOG_INFO("misc", "LootItemStorage::AddNewStoredLoot (A1) - {}!", loot->containerGUID.ToString());
@@ -165,6 +167,8 @@ bool LootItemStorage::LoadStoredLoot(Item* item, Player* player)
         return false;
     }
 
+    std::lock_guard<std::recursive_mutex> guard(_lock);
+
     Loot* loot = &item->loot;
     LootItemContainer::iterator itr = lootItemStore.find(loot->containerGUID);
     if (itr == lootItemStore.end())
@@ -231,11 +235,14 @@ bool LootItemStorage::LoadStoredLoot(Item* item, Player* player)
 
 bool LootItemStorage::HasStoredLoot(ObjectGuid containerGUID) const
 {
+    std::lock_guard<std::recursive_mutex> guard(_lock);
     return lootItemStore.find(containerGUID) != lootItemStore.end();
 }
 
 void LootItemStorage::RemoveStoredLootItem(ObjectGuid containerGUID, uint32 itemid, uint32 count, Loot* loot, uint32 itemIndex, CharacterDatabaseTransaction trans /*= nullptr*/)
 {
+    std::lock_guard<std::recursive_mutex> guard(_lock);
+
     LootItemContainer::iterator itr = lootItemStore.find(containerGUID);
     if (itr == lootItemStore.end())
         return;
@@ -262,6 +269,8 @@ void LootItemStorage::RemoveStoredLootItem(ObjectGuid containerGUID, uint32 item
 
 void LootItemStorage::RemoveStoredLootMoney(ObjectGuid containerGUID, Loot* loot, CharacterDatabaseTransaction trans /*= nullptr*/)
 {
+    std::lock_guard<std::recursive_mutex> guard(_lock);
+
     LootItemContainer::iterator itr = lootItemStore.find(containerGUID);
     if (itr == lootItemStore.end())
         return;
@@ -288,6 +297,7 @@ void LootItemStorage::RemoveStoredLootMoney(ObjectGuid containerGUID, Loot* loot
 
 void LootItemStorage::RemoveStoredLoot(ObjectGuid containerGUID, CharacterDatabaseTransaction trans /*= nullptr*/)
 {
+    std::lock_guard<std::recursive_mutex> guard(_lock);
     lootItemStore.erase(containerGUID);
 
     CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_DEL_ITEMCONTAINER_CONTAINER);

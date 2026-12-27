@@ -504,13 +504,9 @@ void MotionMaster::MovePoint(uint32 id, float x, float y, float z, ForcedMovemen
 /**
  * @brief The unit will walk a way of the corner search to its end. Doesn't work with UNIT_FLAG_DISABLE_MOVE
  */
-void MotionMaster::MoveCornerWay(uint32 id, PathGenerator const& path, ForcedMovement forcedMovement)
+void MotionMaster::MoveCornerWay(uint32 id, Movement::PointsArray const& way, ForcedMovement forcedMovement)
 {
-    if (_owner->HasUnitFlag(UNIT_FLAG_DISABLE_MOVE))
-        return;
-
-    Movement::PointsArray const& way = path.GetPath();
-    if (!path.IsCornerSearch() || (path.GetPathType() & PATHFIND_NOPATH) || way.size() < 2)
+    if (_owner->HasUnitFlag(UNIT_FLAG_DISABLE_MOVE) || way.size() < 2)
         return;
 
     G3D::Vector3 const& end = way.back();
@@ -1031,6 +1027,13 @@ void MotionMaster::Mutate(MovementGenerator* m, MovementSlot slot)
         _top = slot;
 
     Impl[slot] = m;
+
+    // Only now: a Finalize above may have given an order to this slot itself
+    if (!++_lastOrderNumber)
+        ++_lastOrderNumber;
+
+    _orderNumber[slot] = _lastOrderNumber;
+
     if (_top > slot)
         _needInit[slot] = true;
     else
@@ -1160,6 +1163,22 @@ uint32 MotionMaster::GetCurrentSplineId() const
         return 0;
 
     return top()->GetSplineId();
+}
+
+uint32 MotionMaster::GetOrderNumber(MovementSlot slot) const
+{
+    if (slot >= MAX_MOTION_SLOT || !Impl[slot])
+        return 0;
+
+    return _orderNumber[slot];
+}
+
+uint32 MotionMaster::GetRunningOrderNumber() const
+{
+    if (empty() || needInitTop())
+        return 0;
+
+    return _orderNumber[_top];
 }
 
 void MotionMaster::InitTop()

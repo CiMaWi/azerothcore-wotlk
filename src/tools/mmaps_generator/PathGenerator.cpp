@@ -18,9 +18,6 @@
 #include "Config.h"
 #include "MapBuilder.h"
 #include "MeshClasses.h"
-#include "MeshPoints.h"
-#include "MeshPolygons.h"
-#include "MeshTriangles.h"
 #include "PathCommon.h"
 #include "Timer.h"
 #include "Util.h"
@@ -65,15 +62,9 @@ bool checkDirectories(std::string const& dataDirPath)
 bool handleArgs(int argc, char** argv,
                 std::string& configFilePath,
                 bool& silent,
-                char*& vessels,
                 char*& stage,
                 char*& out,
-                char*& tiles,
-                char*& trace,
-                char*& dataset,
-                double& borderDistance,
-                double& heightTolerance,
-                int& cornerCap)
+                char*& tiles)
 {
     bool hasCustomConfigPath = false;
     char* param = nullptr;
@@ -88,54 +79,17 @@ bool handleArgs(int argc, char** argv,
             hasCustomConfigPath = true;
             configFilePath = param;
         }
-        else if (strcmp(argv[i], "--vessels") == 0)
-        {
-            param = argv[++i];
-            if (!param)
-                return false;
-            vessels = param;
-        }
         else if (strcmp(argv[i], "--silent") == 0)
         {
             silent = true;
         }
-        else if (strcmp(argv[i], "--stage") == 0 || strcmp(argv[i], "--out") == 0 || strcmp(argv[i], "--tiles") == 0 ||
-                 strcmp(argv[i], "--trace") == 0 || strcmp(argv[i], "--dataset") == 0)
+        else if (strcmp(argv[i], "--stage") == 0 || strcmp(argv[i], "--out") == 0 || strcmp(argv[i], "--tiles") == 0)
         {
-            char*& to = argv[i][2] == 's'   ? stage
-                        : argv[i][2] == 'o' ? out
-                        : argv[i][2] == 'd' ? dataset
-                        : argv[i][4] == 'l' ? tiles
-                                            : trace;
+            char*& to = argv[i][2] == 's' ? stage : argv[i][2] == 'o' ? out : tiles;
             param = argv[++i];
             if (!param)
                 return false;
             to = param;
-        }
-        else if (strcmp(argv[i], "--border-distance") == 0 || strcmp(argv[i], "--height-tolerance") == 0)
-        {
-            param = argv[++i];
-            if (!param)
-                return false;
-            double const yards = atof(param);
-            if (!(yards > 0.0))
-            {
-                printf("%s takes yards above 0.\n", argv[i - 1]);
-                return false;
-            }
-            (argv[i - 1][2] == 'b' ? borderDistance : heightTolerance) = yards;
-        }
-        else if (strcmp(argv[i], "--corner-cap") == 0)
-        {
-            param = argv[++i];
-            if (!param)
-                return false;
-            cornerCap = atoi(param);
-            if (cornerCap != 0 && (cornerCap < 3 || cornerCap > MMAP::MeshPolygons::MAX_CORNERS))
-            {
-                printf("--corner-cap takes 0 (none) or 3 to %d corners.\n", MMAP::MeshPolygons::MAX_CORNERS);
-                return false;
-            }
         }
         else
         {
@@ -144,44 +98,14 @@ bool handleArgs(int argc, char** argv,
         }
     }
 
-    // the map-tile build by Recast is gone (pathing PA124b): a map's tiles come from the stages, vessels from
-    // --vessels
-    if (!stage && !vessels)
+    // --stage faces writes each listed tile's face file (pathing PA140: every source triangle with its origin and class
+    // by slope) into <out>/faces from the map data; --stage classes writes each listed tile's classes by surroundings
+    // (pathing PA142: the rules step and hillside) into <out>/classes from the face files in <out>/faces of the tile
+    // and of the tiles round it: no map data and no configuration. --tiles takes stage file names (MMMXXYY,...).
+    if (!stage || (strcmp(stage, "faces") != 0 && strcmp(stage, "classes") != 0) || !out || !tiles)
     {
-        printf("The map-tile build is gone (pathing PA124b): build a map's tiles with --stage borders, points, "
-               "triangles, polygons and tiles; --vessels builds the vessels.\n");
-        return false;
-    }
-
-    // --stage borders writes stage 1 of the staged build for the tiles of its list (stage file names) into
-    // <out>/borders, --stage points stage 2 from <out>/borders into <out>/points, --stage triangles stage 3 from
-    // <out>/points and the heights in <out>/borders into <out>/triangles, --stage polygons stage 4 from
-    // <out>/triangles and the heights into <out>/polygons, --stage tiles the Detour tiles from <out>/polygons into
-    // <dataset>/mmaps at the origin of the dataset's <map>.mmap: no other mode beside them. --stage faces writes
-    // each listed tile's face file (pathing PA140: every source triangle with its origin and class by slope) into
-    // <out>/faces from the map data, as stage 1 loads it. --stage classes writes each listed tile's classes by
-    // surroundings (pathing PA142: the rules step and hillside) into <out>/classes from the face files in
-    // <out>/faces of the tile and of the tiles round it: no map data and no configuration.
-    // --trace x,y prints the front half's spans of that world column (borders); --border-distance and
-    // --height-tolerance are stage 2's tolerances in yards, --height-tolerance also stage 3's and 4's (default: the
-    // stage before's); --corner-cap is stage 4's most corners of a polygon (0: none; default: the cap PA124a chose).
-    bool const borders = stage && strcmp(stage, "borders") == 0;
-    bool const points = stage && strcmp(stage, "points") == 0;
-    bool const triangles = stage && strcmp(stage, "triangles") == 0;
-    bool const polygons = stage && strcmp(stage, "polygons") == 0;
-    bool const tileStage = stage && strcmp(stage, "tiles") == 0;
-    bool const faces = stage && strcmp(stage, "faces") == 0;
-    bool const classes = stage && strcmp(stage, "classes") == 0;
-    if ((stage && ((!borders && !points && !triangles && !polygons && !tileStage && !faces && !classes) || !out ||
-                   !tiles || vessels)) ||
-        (trace && !borders) || (!dataset != !tileStage) || (borderDistance > 0.0 && !points) ||
-        (heightTolerance > 0.0 && !points && !triangles && !polygons) || (cornerCap >= 0 && !polygons))
-    {
-        printf("--stage borders takes --out <folder>, --tiles <MMMXXYY,...> and --trace <x,y>, --stage points "
-               "--out, --tiles, --border-distance <yd> and --height-tolerance <yd>, --stage triangles --out, --tiles "
-               "and --height-tolerance <yd>, --stage polygons --out, --tiles, --height-tolerance <yd> and "
-               "--corner-cap <corners>, --stage tiles --out, --tiles and --dataset <data folder>, --stage faces --out "
-               "and --tiles, --stage classes --out and --tiles; no --vessels.\n");
+        printf("--stage faces and --stage classes take --out <folder> and --tiles <MMMXXYY,...>; the map's tiles are "
+               "merged by the hub's tools.\n");
         return false;
     }
 
@@ -246,20 +170,13 @@ int main(int argc, char** argv)
 {
     int mapnum = -1;
     bool silent = false;
-    char* vessels = nullptr;
     std::string configFilePath = "mmaps-config.yaml";
     char* stage = nullptr;
     char* out = nullptr;
     char* tiles = nullptr;
-    char* trace = nullptr;
-    char* dataset = nullptr;
-    double borderDistance = 0.0;
-    double heightTolerance = 0.0;
-    int cornerCap = -1;
-    bool validParam = handleArgs(argc, argv, configFilePath, silent, vessels, stage, out, tiles, trace, dataset,
-                                 borderDistance, heightTolerance, cornerCap);
+    bool validParam = handleArgs(argc, argv, configFilePath, silent, stage, out, tiles);
     std::vector<std::pair<uint32, uint32>> stageTileList;
-    if (validParam && stage && !stageTiles(tiles, mapnum, stageTileList))
+    if (validParam && !stageTiles(tiles, mapnum, stageTileList))
     {
         printf("--tiles takes stage file names of one map: MMMXXYY,MMMXXYY,...\n");
         validParam = false;
@@ -269,51 +186,12 @@ int main(int argc, char** argv)
         return silent ? -1 : finish("You have specified invalid parameters", -1);
 
     // the classes stage reads the face files only: no map data and no configuration
-    if (stage && strcmp(stage, "classes") == 0)
+    if (strcmp(stage, "classes") == 0)
     {
         std::vector<std::pair<int, int>> names;
         for (auto const& [generatorX, generatorY] : stageTileList)
             names.emplace_back(int(generatorY), int(generatorX));
         return MMAP::MeshClasses::runStage(out, mapnum, names, MMAP::MeshClasses::Params(), peakMegabytes) ? 0 : 1;
-    }
-
-    // stage 2 reads stage 1's files only: no map data and no configuration
-    if (stage && strcmp(stage, "points") == 0)
-    {
-        MMAP::MeshPoints::PointsParams params;
-        if (borderDistance > 0.0)
-            params.borderDistance = borderDistance;
-        if (heightTolerance > 0.0)
-            params.heightTolerance = heightTolerance;
-        std::vector<std::pair<int, int>> names;
-        for (auto const& [generatorX, generatorY] : stageTileList)
-            names.emplace_back(int(generatorY), int(generatorX));
-        return MMAP::MeshPoints::runStage(out, mapnum, names, params, peakMegabytes) ? 0 : 1;
-    }
-
-    // stage 3 reads stage 2's files and stage 1's heights only
-    if (stage && strcmp(stage, "triangles") == 0)
-    {
-        MMAP::MeshTriangles::TrianglesParams params;
-        params.heightTolerance = heightTolerance;
-        std::vector<std::pair<int, int>> names;
-        for (auto const& [generatorX, generatorY] : stageTileList)
-            names.emplace_back(int(generatorY), int(generatorX));
-        return MMAP::MeshTriangles::runStage(out, mapnum, names, params, peakMegabytes) ? 0 : 1;
-    }
-
-    // stage 4 reads stage 3's files and stage 1's heights only
-    if (stage && strcmp(stage, "polygons") == 0)
-    {
-        // the cap PA124a chose from the counts at COUNTED_CAPS (the hub's measurements/nav/pa124-polygons.md)
-        constexpr int CHOSEN_CORNER_CAP = 8;
-        MMAP::MeshPolygons::PolygonsParams params;
-        params.heightTolerance = heightTolerance;
-        params.cornerCap = cornerCap >= 0 ? cornerCap : CHOSEN_CORNER_CAP;
-        std::vector<std::pair<int, int>> names;
-        for (auto const& [generatorX, generatorY] : stageTileList)
-            names.emplace_back(int(generatorY), int(generatorX));
-        return MMAP::MeshPolygons::runStage(out, mapnum, names, params, peakMegabytes) ? 0 : 1;
     }
 
     auto config = Config::FromFile(configFilePath);
@@ -322,34 +200,12 @@ int main(int argc, char** argv)
 
     MapBuilder builder(&config.value());
 
-    // stage 5 reads stage 4's files, the configuration's links and the dataset's map navmesh
-    if (stage && strcmp(stage, "tiles") == 0)
-        return builder.buildTiles(uint32(mapnum), stageTileList, out, dataset, peakMegabytes) ? 0 : 1;
-
     if (!checkDirectories(config->DataDirPath()))
         return silent ? -3 : finish("Press ENTER to close...", -3);
 
     uint32 start = getMSTime();
-    if (stage && strcmp(stage, "faces") == 0)
-    {
-        bool const built = builder.buildFaces(uint32(mapnum), stageTileList, out, peakMegabytes);
-        if (!silent)
-            printf("Finished. The faces were built in %s\n",
-                   secsToTimeString(GetMSTimeDiffToNow(start) / 1000).c_str());
-        return built ? 0 : 1;
-    }
-
-    if (stage)
-    {
-        bool const built = builder.buildBorders(uint32(mapnum), stageTileList, out, peakMegabytes, trace ? trace : "");
-        if (!silent)
-            printf("Finished. The borders were built in %s\n",
-                   secsToTimeString(GetMSTimeDiffToNow(start) / 1000).c_str());
-        return built ? 0 : 1;
-    }
-
-    builder.buildVessels(vessels);
+    bool const built = builder.buildFaces(uint32(mapnum), stageTileList, out, peakMegabytes);
     if (!silent)
-        printf("Finished. The vessels were built in %s\n", secsToTimeString(GetMSTimeDiffToNow(start) / 1000).c_str());
-    return 0;
+        printf("Finished. The faces were built in %s\n", secsToTimeString(GetMSTimeDiffToNow(start) / 1000).c_str());
+    return built ? 0 : 1;
 }

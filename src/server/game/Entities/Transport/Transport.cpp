@@ -289,6 +289,7 @@ void MotionTransport::Update(uint32 diff)
         SetPathProgress(GetPathProgress() + diff);
 
     uint32 timer = GetPathProgress() % GetPeriod();
+    bool justStopped = false;
 
     // Set current waypoint
     // Desired outcome: _currentFrame->DepartureTime < timer < _nextFrame->ArriveTime
@@ -306,6 +307,7 @@ void MotionTransport::Update(uint32 diff)
 
             if (timer < _currentFrame->DepartureTime)
             {
+                justStopped = IsMoving();
                 SetMoving(false);
                 if (_pendingStop && GetGoState() != GO_STATE_READY)
                 {
@@ -358,6 +360,12 @@ void MotionTransport::Update(uint32 diff)
             _currentFrame->Spline->evaluate_percent(_currentFrame->Index, t, pos);
             _currentFrame->Spline->evaluate_derivative(_currentFrame->Index, t, dir);
             UpdatePosition(pos.x, pos.y, pos.z, NormalizeOrientation(std::atan2(dir.y, dir.x) + M_PI));
+        }
+        else if (justStopped)
+        {
+            // A slow update leaves the vessel short of its stop: put it on the stop's node
+            UpdatePosition(_currentFrame->Node->x, _currentFrame->Node->y, _currentFrame->Node->z,
+                           _currentFrame->InitialOrientation);
         }
         else
         {

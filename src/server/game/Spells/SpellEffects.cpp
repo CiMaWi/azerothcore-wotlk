@@ -2480,21 +2480,23 @@ void Spell::EffectSummonChangeItem(SpellEffIndex effIndex)
     else if (player->IsEquipmentPos(pos))
     {
         uint16 dest;
+        uint8 const bagSlot = m_CastItem->GetBagSlot();
+        uint8 const slot = m_CastItem->GetSlot();
 
-        player->DestroyItem(m_CastItem->GetBagSlot(), m_CastItem->GetSlot(), true);
+        // prevent crash at access and unexpected charges counting with item update queue corrupt
+        if (m_CastItem == m_targets.GetItemTarget())
+            m_targets.SetItemTarget(nullptr);
 
-        uint8 msg = player->CanEquipItem(m_CastItem->GetSlot(), dest, pNewItem, true);
+        // An item never saved is deleted at once
+        m_CastItem = nullptr;
+        m_castItemGUID.Clear();
+        player->DestroyItem(bagSlot, slot, true);
+
+        uint8 msg = player->CanEquipItem(NULL_SLOT, dest, pNewItem, true);
 
         if (msg == EQUIP_ERR_OK || msg == EQUIP_ERR_CANT_DO_RIGHT_NOW)
         {
             if (msg == EQUIP_ERR_CANT_DO_RIGHT_NOW) dest = EQUIPMENT_SLOT_MAINHAND;
-
-            // prevent crash at access and unexpected charges counting with item update queue corrupt
-            if (m_CastItem == m_targets.GetItemTarget())
-                m_targets.SetItemTarget(nullptr);
-
-            m_CastItem = nullptr;
-            m_castItemGUID.Clear();
 
             player->EquipItem(dest, pNewItem, true);
             player->AutoUnequipOffhandIfNeed();

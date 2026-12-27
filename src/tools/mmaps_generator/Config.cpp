@@ -47,22 +47,6 @@ namespace MMAP
         }
     }
 
-    MmapTileRecastConfig ResolvedMeshConfig::toMMAPTileRecastConfig() const {
-        MmapTileRecastConfig config;
-        config.walkableSlopeAngle = walkableSlopeAngle;
-        config.walkableHeight = walkableHeight;
-        config.walkableClimb = walkableClimb;
-        config.walkableRadius = walkableRadius;
-        config.maxSimplificationError = maxSimplificationError;
-        config.cellSizeHorizontal = cellSizeHorizontal;
-        config.cellSizeVertical = cellSizeVertical;
-        config.baseUnitDim = baseUnitDim;
-        config.vertexPerMapEdge = vertexPerMapEdge;
-        config.vertexPerTileEdge = vertexPerTileEdge;
-        config.tilesPerMapEdge = tilesPerMapEdge;
-        return config;
-    }
-
     std::optional<Config> Config::FromFile(std::string_view configFile) {
         Config config;
         if (!config.LoadConfig(configFile))
@@ -91,11 +75,6 @@ namespace MMAP
         }
 
         return ResolveConfig(mapOverride, tileOverride);
-    }
-
-    ResolvedMeshConfig Config::GetGlobalConfig() const
-    {
-        return ResolveConfig(nullptr, nullptr);
     }
 
     ResolvedMeshConfig Config::ResolveConfig(MapOverride const* mapOverride, TileOverride const* tileOverride) const
@@ -155,11 +134,6 @@ namespace MMAP
         config.vertexPerTileEdge = vertexPerTile;
         config.baseUnitDim = ComputeBaseUnitDim(vertexPerMap);
         config.tilesPerMapEdge = vertexPerMap / vertexPerTile;
-        config.maxSimplificationError = resolveFloat(
-            [](TileOverride const* t) { return t->maxSimplificationError; },
-            [](MapOverride const* m) { return m->maxSimplificationError; },
-            _global.maxSimplificationError
-        );
         config.cellSizeHorizontal = config.baseUnitDim;
         config.cellSizeVertical = config.baseUnitDim;
 
@@ -221,18 +195,6 @@ namespace MMAP
         tryBoolean(mmapsNode, "skipBattlegrounds", _skipBattlegrounds);
         tryBoolean(mmapsNode, "debugOutput", _debugOutput);
 
-        if (mmapsNode.contains("offmeshConnections") && mmapsNode["offmeshConnections"].is_sequence())
-        {
-            _offmeshConnections = mmapsNode["offmeshConnections"].get_value<std::vector<std::string>>();
-        }
-        else
-        {
-            _offmeshConnections.clear();
-        }
-
-        // Marked areas: { place, map, kind: walkable|blocked|plain, box: { x: [a, b], y: [a, b], z: [a, b] } } or
-        // { place, map, kind, outline: [[x, y], ...], z: [a, b] }; an entry that does not read stops the load.
-        _markedAreas.clear();
         if (mmapsNode.contains("markedAreas") && mmapsNode["markedAreas"].is_sequence())
         {
             auto readRange = [](fkyaml::node const& n, char const* key, float& lo, float& hi)
@@ -324,7 +286,6 @@ namespace MMAP
         tryInt(mmapsNode, "walkableRadius", _global.walkableRadius);
         tryInt(mmapsNode, "verticesPerMapEdge", _global.vertexPerMapEdge);
         tryInt(mmapsNode, "verticesPerTileEdge", _global.vertexPerTileEdge);
-        tryFloat(mmapsNode, "maxSimplificationError", _global.maxSimplificationError);
 
         // Map overrides
         if (mmapsNode.contains("mapsOverrides"))
@@ -353,8 +314,6 @@ namespace MMAP
                     override.cellSizeHorizontal = mapNode["cellSizeHorizontal"].get_value<float>();
                 if (mapNode.contains("cellSizeVertical"))
                     override.cellSizeVertical = mapNode["cellSizeVertical"].get_value<float>();
-                if (mapNode.contains("maxSimplificationError"))
-                    override.maxSimplificationError = mapNode["maxSimplificationError"].get_value<float>();
 
                 // Tile overrides
                 if (mapNode.contains("tilesOverrides"))
@@ -381,8 +340,6 @@ namespace MMAP
                             tileOverride.walkableHeight = tileNode["walkableHeight"].get_value<int>();
                         if (tileNode.contains("walkableClimb"))
                             tileOverride.walkableClimb = tileNode["walkableClimb"].get_value<int>();
-                        if (tileNode.contains("maxSimplificationError"))
-                            tileOverride.maxSimplificationError = tileNode["maxSimplificationError"].get_value<float>();
 
                         override.tileOverrides[{tileX, tileY}] = std::move(tileOverride);
                     }

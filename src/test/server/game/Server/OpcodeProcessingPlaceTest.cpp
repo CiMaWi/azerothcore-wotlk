@@ -82,3 +82,12 @@ TEST_F(OpcodeProcessingPlaceTest, PetitionOpcodesAreThreadUnsafe)
         EXPECT_EQ(handler->ProcessingPlace, PROCESS_THREADUNSAFE) << handler->Name;
     }
 }
+
+// Paid from the guild's bank a repair writes the bank's money and log, which every map's members share.
+// cppcheck-suppress syntaxError
+TEST_F(OpcodeProcessingPlaceTest, RepairIsThreadUnsafe)
+{
+    ClientOpcodeHandler const* handler = (*Table)[CMSG_REPAIR_ITEM];
+    ASSERT_NE(handler, nullptr);
+    EXPECT_EQ(handler->ProcessingPlace, PROCESS_THREADUNSAFE);
+}
