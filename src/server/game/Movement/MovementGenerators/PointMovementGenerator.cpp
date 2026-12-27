@@ -216,6 +216,9 @@ void PointMovementGenerator<T>::OrderPrecomputedPath(T* unit, Movement::MoveSpli
             if (!stretch.from && _onConnection)
                 return true;
 
+            if (_takeoff)
+                return false;
+
             G3D::Vector3 const& from = m_precomputedPath[stretch.from];
             G3D::Vector3 const& to = m_precomputedPath[stretch.to];
             return Acore::JumpArc::IsWalkedOver(*unit, {from.x, from.y, from.z}, {to.x, to.y, to.z});
@@ -292,7 +295,8 @@ bool PointMovementGenerator<T>::CrossConnection(T* unit, uint32 diff)
     Acore::PathStretches::Stretch const& stretch = _stretches.front();
     G3D::Vector3 const& to = m_precomputedPath[stretch.to];
     Acore::JumpArc::CrossingChoice const choice =
-        Acore::JumpArc::Cross(*unit, {to.x, to.y, to.z}, stretch.jumpLink);
+        _takeoff ? Acore::JumpArc::Cross(*unit, {to.x, to.y, to.z}, *_takeoff)
+                 : Acore::JumpArc::Cross(*unit, {to.x, to.y, to.z}, stretch.jumpLink);
     switch (choice.step)
     {
         case Acore::JumpArc::CrossingStep::AsToday:
@@ -304,7 +308,8 @@ bool PointMovementGenerator<T>::CrossConnection(T* unit, uint32 diff)
             return false;
         case Acore::JumpArc::CrossingStep::Fly:
             _landing = choice.answer.arc.landing;
-            if (Acore::JumpArc::TakeOff(*unit, choice))
+            if (Acore::JumpArc::TakeOff(*unit, choice,
+                                        _takeoff ? Acore::JumpArc::ASKER_NEAR : Acore::JumpArc::ASKER_CONNECTION))
             {
                 _crossing = Crossing::InAir;
                 return true;

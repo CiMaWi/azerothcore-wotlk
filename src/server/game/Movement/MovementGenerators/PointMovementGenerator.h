@@ -19,7 +19,7 @@
 #define ACORE_POINTMOVEMENTGENERATOR_H
 
 #include "Creature.h"
-#include "JumpArc.h"
+#include "JumpAsk.h"
 #include "MoveSplineInit.h"
 #include "MovementGenerator.h"
 #include "PathStretches.h"
@@ -52,6 +52,9 @@ public:
         if (handedStretches)
             _stretches = *handedStretches;
     }
+
+    // The handed way ends with one connection, crossed by this take-off's arc (MotionMaster::MoveNear)
+    void SetTakeoff(Acore::JumpArc::Question const& takeoff) { _takeoff = takeoff; }
 
     void DoInitialize(T*);
     void DoFinalize(T*);
@@ -125,6 +128,7 @@ private:
     bool _endsShort{};  // gave up at a take-off: no arrival is told
     uint32 _waited{};   // ms at the take-off
     Acore::JumpArc::Point _landing;
+    std::optional<Acore::JumpArc::Question> _takeoff;  // of the way's connection (SetTakeoff); gone with the way
     bool CrossConnection(T* unit, uint32 diff);
 
     void TakeWay(PathGenerator const& path);
@@ -132,6 +136,7 @@ private:
     {
         m_precomputedPath.clear();
         _stretches.clear();
+        _takeoff.reset();
         _crossing = Crossing::None;
         _onConnection = false;
     }

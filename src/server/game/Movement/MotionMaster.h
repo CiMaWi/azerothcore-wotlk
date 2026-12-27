@@ -35,6 +35,11 @@ namespace Acore::JumpArc
     struct Trajectory;
 }
 
+namespace Acore::NearMove
+{
+    struct Answer;
+}
+
 // Creature Entry ID used for waypoints show, visible only for GMs
 #define VISUAL_WAYPOINT 1
 
@@ -267,6 +272,12 @@ public:
     // are not walked on floor (PathGenerator::GetStretches), by the points of the way as it is handed.
     void MoveCornerWay(uint32 id, Movement::PointsArray const& way, Acore::PathStretches::Stretches const& stretches,
         ForcedMovement forcedMovement = FORCED_MOVEMENT_NONE);
+    // Carries out a near move that is a jump (Acore::NearMove::Ask, asked for this unit where it stands): walks to its
+    // take-off, flies its arc and ends at the landing. The arc is asked again at the take-off: a slowed unit waits there
+    // a while, and one that no longer gets to the landing ends there. False, and nothing is ordered: no jump, no unit
+    // that flies arcs (CrossesByArc), it cannot move now, no way leads to the take-off, or it stands there and the arc
+    // does not get to the landing from its own height.
+    bool MoveNear(uint32 id, Acore::NearMove::Answer const& answer);
     void MoveSplinePath(Movement::PointsArray* path, ForcedMovement forcedMovement = FORCED_MOVEMENT_NONE);
     void MovePath(uint32 path_id, ForcedMovement forcedMovement = FORCED_MOVEMENT_NONE, PathSource pathSource = PathSource::WAYPOINT_MGR);
 

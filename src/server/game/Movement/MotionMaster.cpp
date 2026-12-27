@@ -30,6 +30,7 @@
 #include "Log.h"
 #include "MoveSpline.h"
 #include "MoveSplineInit.h"
+#include "NearMove.h"
 #include "Player.h"
 #include "PointMovementGenerator.h"
 #include "RandomMovementGenerator.h"
@@ -550,6 +551,50 @@ void MotionMaster::MoveCornerWay(uint32 id, Movement::PointsArray const& way,
     else
         Mutate(new PointMovementGenerator<Creature>(id, end.x, end.y, end.z, forcedMovement, 0.0f, 0.0f, &way, true,
             false, std::nullopt, ObjectGuid::Empty, false, &stretches), MOTION_SLOT_ACTIVE);
+}
+
+bool MotionMaster::MoveNear(uint32 id, Acore::NearMove::Answer const& answer)
+{
+    if (answer.kind != Acore::NearMove::Kind::Jump || !Acore::JumpArc::CrossesByArc(*_owner) ||
+        _owner->HasUnitFlag(UNIT_FLAG_DISABLE_MOVE) || _owner->HasUnitState(UNIT_STATE_NOT_MOVE) ||
+        _owner->IsRooted() || _owner->IsMovementPreventedByCasting())
+        return false;
+
+    // Nearer than this the unit is at the take-off
+    constexpr float AT_TAKEOFF = 0.1f;
+    Acore::JumpArc::Point const& from = answer.takeoff.from;
+    Acore::JumpArc::Point const& landing = answer.arc.arc.landing;
+    Movement::PointsArray way{G3D::Vector3(_owner->GetPositionX(), _owner->GetPositionY(), _owner->GetPositionZ())};
+    if (_owner->GetExactDist2d(from.x, from.y) > AT_TAKEOFF)
+    {
+        PathGenerator path(_owner);
+        path.SetCaller(Acore::CornerPath::Caller::PointOrder);
+        if (!path.CalculatePath(from.x, from.y, from.z) || (path.GetPathType() & PATHFIND_NOPATH) ||
+            path.GetPath().size() < 2 || !path.GetStretches().empty())
+            return false;
+
+        way = path.GetPath();
+    }
+    else if (Acore::JumpArc::Cross(*_owner, landing, answer.takeoff).step == Acore::JumpArc::CrossingStep::Refuse)
+        return false;  // the answer's take-off lies on the mesh; from the unit's own height the arc may not land there
+
+    uint32 const takeoff = static_cast<uint32>(way.size() - 1);
+    way.emplace_back(landing.x, landing.y, landing.z);
+    Acore::PathStretches::Stretches const stretches{
+        {takeoff, takeoff + 1, Acore::PathStretches::StretchKind::Connection, true}};
+    auto const order = [&](auto* generator)
+    {
+        generator->SetTakeoff(answer.takeoff);
+        Mutate(generator, MOTION_SLOT_ACTIVE);
+    };
+    if (_owner->IsPlayer())
+        order(new PointMovementGenerator<Player>(id, landing.x, landing.y, landing.z, FORCED_MOVEMENT_NONE, 0.0f, 0.0f,
+            &way, true, false, std::nullopt, ObjectGuid::Empty, false, &stretches));
+    else
+        order(new PointMovementGenerator<Creature>(id, landing.x, landing.y, landing.z, FORCED_MOVEMENT_NONE, 0.0f,
+            0.0f, &way, true, false, std::nullopt, ObjectGuid::Empty, false, &stretches));
+
+    return true;
 }
 
 void MotionMaster::MoveSplinePath(Movement::PointsArray* path, ForcedMovement forcedMovement)

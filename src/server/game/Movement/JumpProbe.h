@@ -22,6 +22,7 @@
 #include "JumpAsk.h"
 #include "JumpCrossing.h"
 #include "PathStretches.h"
+#include <chrono>
 #include <vector>
 
 class Map;
@@ -36,6 +37,29 @@ class Vector3;
 // outlive the call they are made for.
 namespace Acore::JumpArc
 {
+// Who sent a unit onto an arc, for OnUnitArcTakeoff
+inline constexpr char const* ASKER_CONNECTION = "connection";
+inline constexpr char const* ASKER_NEAR = "near";
+
+// Told what each choice of an arc took: "jump arc" (Cross) or "jump near" (NearMove::Ask of a unit), on the caller's
+// thread. Set once at the start; without it no clock is read.
+extern void (*AskTimeHook)(char const* what, uint64 nanoseconds);
+
+// Times one such choice for the hook while it lives
+class AskTimer
+{
+public:
+    explicit AskTimer(char const* what);
+    ~AskTimer();
+
+    AskTimer(AskTimer const&) = delete;
+    AskTimer& operator=(AskTimer const&) = delete;
+
+private:
+    char const* _what;
+    std::chrono::steady_clock::time_point _began;
+};
+
 // The sweep's five questions, from the terrain, the static models and the map's spawned objects (doors, lifts,
 // transports) where they are now. On the map's thread; on another one only while the map stands still, its grids round
 // the arc are loaded and its objects' tree is balanced (Map::Balance).
@@ -100,8 +124,11 @@ bool CrossesByArc(Unit const& unit);
 bool IsWalkedOver(Unit const& unit, Point const& from, Point const& to);
 // How the unit gets from where it stands over the connection to its far end. On the unit's map thread.
 CrossingChoice Cross(Unit const& unit, Point const& to, bool jumpLink);
+// The same over a gap whose take-off is known: the take-off's own arc, asked again from where the unit stands and at
+// most at its speed now, when it still lands at the far end.
+CrossingChoice Cross(Unit const& unit, Point const& to, Question const& takeoff);
 // Sends the unit onto the choice's arc and tells the scripts (OnUnitArcTakeoff). False: it cannot leave now.
-bool TakeOff(Unit& unit, CrossingChoice const& choice);
+bool TakeOff(Unit& unit, CrossingChoice const& choice, char const* asker = ASKER_CONNECTION);
 // Tells the scripts that the unit goes from where it stands to the connection's far end in a line (OnUnitGlide). A
 // connection that is walked is none.
 void NoteGlide(Unit& unit, Point const& to, CrossingChoice const& choice);

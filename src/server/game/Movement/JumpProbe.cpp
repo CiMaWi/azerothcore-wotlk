@@ -26,6 +26,7 @@
 #include <cmath>
 #include <limits>
 #include <string_view>
+#include <utility>
 
 namespace Acore::JumpArc
 {
@@ -67,6 +68,23 @@ bool IsBotSideOnFoot(Unit const& unit)
     return PathGenerator::IsBotOrItsCreature(&unit) && !unit.IsFlying() && !unit.GetTransport() && !unit.GetVehicle();
 }
 }  // namespace
+
+void (*AskTimeHook)(char const* what, uint64 nanoseconds) = nullptr;
+
+AskTimer::AskTimer(char const* what) : _what(what)
+{
+    if (AskTimeHook)
+        _began = std::chrono::steady_clock::now();
+}
+
+AskTimer::~AskTimer()
+{
+    if (!AskTimeHook)
+        return;
+
+    auto const took = std::chrono::steady_clock::now() - _began;
+    AskTimeHook(_what, uint64(std::chrono::duration_cast<std::chrono::nanoseconds>(took).count()));
+}
 
 bool MapProbe::RayHit(Point const& from, Point const& to, Point& hit) const
 {
@@ -191,6 +209,7 @@ bool IsWalkedOver(Unit const& unit, Point const& from, Point const& to)
 
 CrossingChoice Cross(Unit const& unit, Point const& to, bool jumpLink)
 {
+    AskTimer const timer("jump arc");
     Point const from{unit.GetPositionX(), unit.GetPositionY(), unit.GetPositionZ()};
     Connection connection = ConnectionOf(unit, from, to);
     connection.jumpLink = jumpLink;
@@ -203,12 +222,29 @@ CrossingChoice Cross(Unit const& unit, Point const& to, bool jumpLink)
                           { return Ask(unit, QuestionOf(unit, from, angle, speed, how, damageLimit)); });
 }
 
-bool TakeOff(Unit& unit, CrossingChoice const& choice)
+CrossingChoice Cross(Unit const& unit, Point const& to, Question const& takeoff)
+{
+    AskTimer const timer("jump arc");
+    float const speed = unit.GetSpeed(MOVE_RUN);
+    Question question = takeoff;
+    question.from = {unit.GetPositionX(), unit.GetPositionY(), unit.GetPositionZ()};
+    question.speed = std::min(takeoff.speed, speed);
+    Answer answer = Ask(unit, question);
+    if (LandsAt({question.from, to}, answer))
+        return {CrossingStep::Fly, "none", std::move(answer)};
+
+    if (speed < takeoff.speed)
+        return {CrossingStep::Wait, "too_slow", {}};
+
+    return {CrossingStep::Refuse, answer.block == Block::None ? "elsewhere" : BlockName(answer.block), {}};
+}
+
+bool TakeOff(Unit& unit, CrossingChoice const& choice, char const* asker)
 {
     if (!unit.GetMotionMaster()->MoveArc(choice.answer.arc))
         return false;
 
-    sScriptMgr->OnUnitArcTakeoff(&unit, choice.answer);
+    sScriptMgr->OnUnitArcTakeoff(&unit, choice.answer, asker);
     return true;
 }
 

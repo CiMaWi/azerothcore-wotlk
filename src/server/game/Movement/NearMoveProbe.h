@@ -31,7 +31,8 @@ namespace Acore::NearMove
 // than the price; damageOfHealth: the most its landing may cost, as a share of the current health. On the unit's map
 // thread; it moves nothing.
 // A unit that no arc is asked for gets Kind::Walk with 0 seconds and nothing searched, so its own order decides: in
-// liquid, flying, aboard a transport or vehicle, on a moving floor away from its rest, on a map without a mesh.
+// liquid, flying, aboard a transport or vehicle, on a map without a mesh, on a moving floor away from its rest for a
+// goal on such a floor. MotionMaster::MoveNear carries a jump out.
 Answer Ask(Unit const& unit, Point const& goal, float goalRadius, float price, float damageOfHealth = DAMAGE_OF_HEALTH);
 // The same with no unit: the question's body, in a phase, on the floor of the filter. On the query's thread; where that
 // is not the map's, as MapProbe says (JumpProbe.h).

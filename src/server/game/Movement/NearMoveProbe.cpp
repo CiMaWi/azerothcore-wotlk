@@ -41,6 +41,7 @@ Answer JustWalk()
 
 Answer Ask(Unit const& unit, Point const& goal, float goalRadius, float price, float damageOfHealth)
 {
+    JumpArc::AskTimer const timer("jump near");
     Map& map = *unit.GetMap();
     dtNavMeshQuery const* query = map.GetMapCollisionData().GetMMapData().GetNavMeshQuery();
     if (!query || unit.GetTransport() || unit.GetVehicle() || unit.IsFlying())
@@ -68,8 +69,12 @@ Answer Ask(Map& map, uint32 phaseMask, dtNavMeshQuery const& query, dtQueryFilte
     if (!tables || probe.LiquidZ(from.x, from.y, from.z) > JumpArc::NO_HEIGHT)
         return JustWalk();
 
-    std::optional<uint16> const kinds =
-        PathGenerator::KindsAround(map, query, tables->floors.KindsOf(filter), {from.x, from.y, from.z});
+    uint16 const all = tables->floors.KindsOf(filter);
+    std::optional<uint16> kinds = PathGenerator::KindsAround(map, query, all, {from.x, from.y, from.z});
+    // From a top that moved only a jump leads down: its own polygons lie elsewhere, so the floor is the goal's.
+    if (!kinds)
+        kinds = PathGenerator::KindsAround(map, query, all, {question.goal.x, question.goal.y, question.goal.z});
+
     if (!kinds)
         return JustWalk();
 

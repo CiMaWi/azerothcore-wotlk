@@ -146,13 +146,14 @@ public:
     virtual void OnUnitArcLanding(Unit* /*unit*/, Acore::JumpArc::FlightLanding const& /*landing*/, uint32 /*damage*/) { }
 
     /**
-     * @brief This hook runs when a unit on its way leaves for the arc over an off-mesh connection. Not for an arc that
-     * something else orders with MotionMaster::MoveArc. It must not move the unit
+     * @brief This hook runs when a unit on its way leaves for an arc: over an off-mesh connection, or the near move's.
+     * Not for an arc that something else orders with MotionMaster::MoveArc. It must not move the unit
      *
      * @param unit It still stands at the take-off
      * @param answer The arc, its time in the air and the damage it foretells (JumpAsk.h)
+     * @param asker Who wanted it: "connection" or "near" (JumpProbe.h)
      */
-    virtual void OnUnitArcTakeoff(Unit* /*unit*/, Acore::JumpArc::Answer const& /*answer*/) { }
+    virtual void OnUnitArcTakeoff(Unit* /*unit*/, Acore::JumpArc::Answer const& /*answer*/, char const* /*asker*/) { }
 
     /**
      * @brief This hook runs when a bot, or a creature of a bot, is ordered over an off-mesh connection in a straight
