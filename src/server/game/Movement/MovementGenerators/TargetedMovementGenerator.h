@@ -119,7 +119,9 @@ public:
 
 private:
     void FetchFollower(T* owner);
+    bool JumpsAfter(T* owner);
     void LaunchWay(T* owner, bool line);
+    void Launch(T* owner, Movement::MoveSplineInit& init, G3D::Vector3 const& end);
 
     WayCrossing _crossing;
     std::unique_ptr<PathGenerator> i_path;
@@ -132,6 +134,7 @@ private:
     ChaseAngle _angle;
     bool _inheritWalkState;
     bool _inheritSpeed;
+    bool _jumpOwed = false;  // no way was found while the target was on the move: asked for a jump once it stands
 };
 
 #endif

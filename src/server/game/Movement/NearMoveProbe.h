@@ -45,6 +45,17 @@ Answer Ask(Unit const& unit, Point const& goal, float goalRadius, float price, f
 Answer Ask(Map& map, uint32 phaseMask, dtNavMeshQuery const& query, dtQueryFilter const& filter,
            Question const& question);
 
+struct JumpWay
+{
+    Movement::PointsArray points;  // from the unit to the take-off, and then the landing
+    PathStretches::Stretches stretches;
+};
+
+// The unit's way over the answer's jump: walked to the take-off, with one connection from there to the landing. None:
+// no jump, no way on floor leads to the take-off, or the unit stands there and the arc does not get to the landing
+// from its own height. On the unit's map thread.
+std::optional<JumpWay> WayOver(Unit const& unit, Answer const& answer);
+
 struct WayCrossingChoice
 {
     JumpArc::CrossingChoice crossing;

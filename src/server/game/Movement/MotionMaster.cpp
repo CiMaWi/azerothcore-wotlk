@@ -30,7 +30,7 @@
 #include "Log.h"
 #include "MoveSpline.h"
 #include "MoveSplineInit.h"
-#include "NearMove.h"
+#include "NearMoveProbe.h"
 #include "Player.h"
 #include "PointMovementGenerator.h"
 #include "RandomMovementGenerator.h"
@@ -555,37 +555,15 @@ void MotionMaster::MoveCornerWay(uint32 id, Movement::PointsArray const& way,
 
 bool MotionMaster::MoveNear(uint32 id, Acore::NearMove::Answer const& answer)
 {
-    if (answer.kind != Acore::NearMove::Kind::Jump || !Acore::JumpArc::CrossesByArc(*_owner) ||
-        _owner->HasUnitFlag(UNIT_FLAG_DISABLE_MOVE) || _owner->HasUnitState(UNIT_STATE_NOT_MOVE) ||
-        _owner->IsRooted() || _owner->IsMovementPreventedByCasting())
+    if (!Acore::JumpArc::CrossesByArc(*_owner) || _owner->HasUnitFlag(UNIT_FLAG_DISABLE_MOVE) ||
+        _owner->HasUnitState(UNIT_STATE_NOT_MOVE) || _owner->IsRooted() || _owner->IsMovementPreventedByCasting())
         return false;
 
-    // Nearer than this the unit is at the take-off
-    constexpr float AT_TAKEOFF = 0.1f;
-    Acore::JumpArc::Point const& from = answer.takeoff.from;
+    std::optional<Acore::NearMove::JumpWay> const way = Acore::NearMove::WayOver(*_owner, answer);
+    if (!way)
+        return false;
+
     Acore::JumpArc::Point const& landing = answer.arc.arc.landing;
-    Movement::PointsArray way{G3D::Vector3(_owner->GetPositionX(), _owner->GetPositionY(), _owner->GetPositionZ())};
-    if (_owner->GetExactDist2d(from.x, from.y) > AT_TAKEOFF)
-    {
-        PathGenerator path(_owner);
-        path.SetCaller(Acore::CornerPath::Caller::PointOrder);
-        if (!path.CalculatePath(from.x, from.y, from.z) || (path.GetPathType() & PATHFIND_NOPATH) ||
-            path.GetPath().size() < 2 || !path.GetStretches().empty())
-            return false;
-
-        // The search puts the first point on the floor. A unit between two points of a way can be a yard off it, and
-        // the generator walks no way that starts elsewhere
-        G3D::Vector3 const here = way.front();
-        way = path.GetPath();
-        way.front() = here;
-    }
-    else if (Acore::JumpArc::Cross(*_owner, landing, answer.takeoff).step == Acore::JumpArc::CrossingStep::Refuse)
-        return false;  // the answer's take-off lies on the mesh; from the unit's own height the arc may not land there
-
-    uint32 const takeoff = static_cast<uint32>(way.size() - 1);
-    way.emplace_back(landing.x, landing.y, landing.z);
-    Acore::PathStretches::Stretches const stretches{
-        {takeoff, takeoff + 1, Acore::PathStretches::StretchKind::Connection, true}};
     auto const order = [&](auto* generator)
     {
         generator->SetTakeoff(answer.takeoff);
@@ -593,10 +571,10 @@ bool MotionMaster::MoveNear(uint32 id, Acore::NearMove::Answer const& answer)
     };
     if (_owner->IsPlayer())
         order(new PointMovementGenerator<Player>(id, landing.x, landing.y, landing.z, FORCED_MOVEMENT_NONE, 0.0f, 0.0f,
-            &way, true, false, std::nullopt, ObjectGuid::Empty, false, &stretches));
+            &way->points, true, false, std::nullopt, ObjectGuid::Empty, false, &way->stretches));
     else
         order(new PointMovementGenerator<Creature>(id, landing.x, landing.y, landing.z, FORCED_MOVEMENT_NONE, 0.0f,
-            0.0f, &way, true, false, std::nullopt, ObjectGuid::Empty, false, &stretches));
+            0.0f, &way->points, true, false, std::nullopt, ObjectGuid::Empty, false, &way->stretches));
 
     return true;
 }

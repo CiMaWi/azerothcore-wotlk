@@ -19,13 +19,20 @@
 #define ACORE_WAYCROSSING_H
 
 #include "Define.h"
+#include "JumpAsk.h"
 #include "MoveSplineInitArgs.h"
 #include "PathStretches.h"
 #include <cstddef>
+#include <optional>
 #include <utility>
 
 class PathGenerator;
 class Unit;
+
+namespace Acore::NearMove
+{
+struct JumpWay;
+}
 
 namespace Movement
 {
@@ -54,6 +61,9 @@ public:
     void Order(Unit& unit, Movement::MoveSplineInit& init, PathGenerator const& path);
     // The way over the connection in a line, after Step::Line
     void OrderLine(Unit& unit, Movement::MoveSplineInit& init);
+    // The first piece of a way over a near move's jump, as Order; the take-off's own arc is asked again there
+    void OrderJump(Unit& unit, Movement::MoveSplineInit& init, Acore::NearMove::JumpWay way,
+                   Acore::JumpArc::Question const& takeoff);
     // Where the last ordered piece has ended
     Step Cross(Unit& unit, uint32 diff);
     // Whether the unit is on a connection it crosses in a line: it can neither stop there nor search from there
@@ -69,6 +79,7 @@ private:
     // The way from the take-off on, while the unit goes or stands there
     Movement::PointsArray _way;
     Acore::PathStretches::Stretches _stretches;
+    std::optional<Acore::JumpArc::Question> _takeoff;  // the way is OrderJump's
     bool _atTakeoff{};      // the ordered piece ends at a take-off, or the unit stands there
     bool _inAir{};
     std::size_t _lineEnd{}; // the ordered way starts with a connection crossed in a line, up to this point of it

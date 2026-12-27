@@ -99,6 +99,40 @@ Answer Ask(Map& map, uint32 phaseMask, dtNavMeshQuery const& query, dtQueryFilte
     return Choose(question, floor, probe, JumpArc::MeshPlaces(probe, &query, floorFilter));
 }
 
+std::optional<JumpWay> WayOver(Unit const& unit, Answer const& answer)
+{
+    if (answer.kind != Kind::Jump)
+        return std::nullopt;
+
+    // Nearer than this the unit is at the take-off
+    constexpr float AT_TAKEOFF = 0.1f;
+    Point const& from = answer.takeoff.from;
+    Point const& landing = answer.arc.arc.landing;
+    JumpWay way;
+    way.points.emplace_back(unit.GetPositionX(), unit.GetPositionY(), unit.GetPositionZ());
+    if (unit.GetExactDist2d(from.x, from.y) > AT_TAKEOFF)
+    {
+        PathGenerator path(&unit);
+        path.SetCaller(CornerPath::Caller::PointOrder);
+        if (!path.CalculatePath(from.x, from.y, from.z) || (path.GetPathType() & PATHFIND_NOPATH) ||
+            path.GetPath().size() < 2 || !path.GetStretches().empty())
+            return std::nullopt;
+
+        // The search puts the first point on the floor. A unit between two points of a way can be a yard off it, and
+        // the point generator walks no way that starts elsewhere
+        G3D::Vector3 const here = way.points.front();
+        way.points = path.GetPath();
+        way.points.front() = here;
+    }
+    else if (JumpArc::Cross(unit, landing, answer.takeoff).step == JumpArc::CrossingStep::Refuse)
+        return std::nullopt;  // the answer's take-off lies on the mesh, the unit perhaps not
+
+    uint32 const takeoff = static_cast<uint32>(way.points.size() - 1);
+    way.points.emplace_back(landing.x, landing.y, landing.z);
+    way.stretches = {{takeoff, takeoff + 1, PathStretches::StretchKind::Connection, true}};
+    return way;
+}
+
 WayCrossingChoice CrossWay(Unit const& unit, Movement::PointsArray const& way,
                            PathStretches::Stretches const& stretches, bool newThere)
 {

@@ -34,6 +34,7 @@ static bool StandsAt(Unit const& unit, G3D::Vector3 const& point)
 void WayCrossing::Order(Unit& unit, Movement::MoveSplineInit& init, PathGenerator const& path)
 {
     _atTakeoff = false;
+    _takeoff.reset();
     _lineEnd = 0;
     if (path.IsCornerSearch() && !path.GetStretches().empty() && Acore::JumpArc::CrossesByArc(unit))
     {
@@ -57,6 +58,14 @@ void WayCrossing::OrderLine(Unit& unit, Movement::MoveSplineInit& init)
     OrderPiece(unit, init, std::move(_way), std::move(_stretches), true);
 }
 
+void WayCrossing::OrderJump(Unit& unit, Movement::MoveSplineInit& init, Acore::NearMove::JumpWay way,
+                            Acore::JumpArc::Question const& takeoff)
+{
+    _lineEnd = 0;
+    _takeoff = takeoff;
+    OrderPiece(unit, init, std::move(way.points), std::move(way.stretches), false);
+}
+
 void WayCrossing::OrderPiece(Unit& unit, Movement::MoveSplineInit& init, Movement::PointsArray way,
                              Acore::PathStretches::Stretches stretches, bool line)
 {
@@ -65,6 +74,9 @@ void WayCrossing::OrderPiece(Unit& unit, Movement::MoveSplineInit& init, Movemen
         {
             if (!stretch.from && line)
                 return true;
+
+            if (_takeoff)
+                return false;
 
             G3D::Vector3 const& from = way[stretch.from];
             G3D::Vector3 const& to = way[stretch.to];
@@ -106,7 +118,9 @@ WayCrossing::Step WayCrossing::Cross(Unit& unit, uint32 diff)
 
     G3D::Vector3 const& end = _way[_stretches.front().to];
     Acore::JumpArc::Point const to{end.x, end.y, end.z};
-    auto const [choice, leavesWay] = Acore::NearMove::CrossWay(unit, _way, _stretches, !_waited);
+    auto const [choice, leavesWay] =
+        _takeoff ? Acore::NearMove::WayCrossingChoice{Acore::JumpArc::Cross(unit, to, *_takeoff), true}
+                 : Acore::NearMove::CrossWay(unit, _way, _stretches, !_waited);
     switch (choice.step)
     {
         case Acore::JumpArc::CrossingStep::AsToday:

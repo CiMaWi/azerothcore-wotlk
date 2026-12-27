@@ -19,7 +19,10 @@
 #include "ChaseDestination.h"
 #include "Creature.h"
 #include "CreatureAI.h"
+#include "JumpProbe.h"
+#include "MoveSpline.h"
 #include "MoveSplineInit.h"
+#include "NearMoveProbe.h"
 #include "Pet.h"
 #include "Player.h"
 #include "Spell.h"
@@ -777,24 +780,69 @@ void FollowMovementGenerator<T>::FetchFollower(T* owner)
     }
 }
 
+// Whether a follower may jump after the target: not while it walks, jumps, falls or rides
+static bool StandsToJump(Unit const* target)
+{
+    return target->movespline->Finalized() && !target->isMoving() && !target->IsFalling() && !target->IsInFlight() &&
+        !target->GetTransport() && !target->GetVehicle();
+}
+
+// No way leads to the target: a bot's creature takes the near move after its standing owner that gets there, a jump or
+// a run-off. True: it is on its way to the take-off. This generator carries it, so the follow goes on from the landing.
+template<class T>
+bool FollowMovementGenerator<T>::JumpsAfter(T* owner)
+{
+    Unit* target = GetTarget();
+    if (!owner->IsCreature() || owner->GetCharmerOrOwnerGUID() != target->GetGUID() ||
+        !Acore::JumpArc::CrossesByArc(*owner) || owner->GetExactDist2d(target) > Acore::NearMove::LINE_LENGTH)
+        return false;
+
+    _jumpOwed = !StandsToJump(target);
+    if (_jumpOwed)
+        return false;
+
+    float const price = owner->IsInCombat() ? Acore::NearMove::PRICE_FIGHT : Acore::NearMove::PRICE_CALM;
+    Acore::NearMove::Answer const answer = Acore::NearMove::Ask(*owner,
+        {target->GetPositionX(), target->GetPositionY(), target->GetPositionZ()}, 0.0f, price);
+    if (!answer.reachesGoal)
+        return false;
+
+    std::optional<Acore::NearMove::JumpWay> way = Acore::NearMove::WayOver(*owner, answer);
+    if (!way)
+        return false;
+
+    G3D::Vector3 const landing = way->points.back();
+    Movement::MoveSplineInit init(owner);
+    _crossing.OrderJump(*owner, init, std::move(*way), answer.takeoff);
+    Launch(owner, init, landing);
+    return true;
+}
+
 // A piece of the way to the spline: i_path's first, or the rest of the last way over a connection in a line
 template<class T>
 void FollowMovementGenerator<T>::LaunchWay(T* owner, bool line)
 {
-    Unit* target = GetTarget();
     Movement::MoveSplineInit init(owner);
     if (line)
         _crossing.OrderLine(*owner, init);
     else
         _crossing.Order(*owner, init, *i_path);
 
+    Launch(owner, init, i_path->GetActualEndPosition());
+}
+
+// The piece just ordered, at the follow's pace; end: where its way leads
+template<class T>
+void FollowMovementGenerator<T>::Launch(T* owner, Movement::MoveSplineInit& init, G3D::Vector3 const& end)
+{
+    Unit* target = GetTarget();
     // Stands at a take-off too
     owner->AddUnitState(UNIT_STATE_FOLLOW_MOVE);
     if (_inheritWalkState)
         init.SetWalk(target->IsWalking());
 
     if (_inheritSpeed)
-        if (Optional<float> velocity = GetVelocity(owner, target, i_path->GetActualEndPosition(), owner->IsGuardian()))
+        if (Optional<float> velocity = GetVelocity(owner, target, end, owner->IsGuardian()))
             init.SetVelocity(*velocity);
 
     init.Launch();
@@ -865,6 +913,13 @@ bool FollowMovementGenerator<T>::DoUpdate(T* owner, uint32 time_diff)
 
     bool targetIsMoving = false;
     bool isPlayerPet = owner->IsGuardian() && target->IsPlayer();
+
+    if (_jumpOwed && StandsToJump(target))
+    {
+        _jumpOwed = false;
+        _lastTargetPosition.reset();
+        _lastPredictedPosition.reset();
+    }
 
     if (PositionOkay(target, isPlayerPet, targetIsMoving, time_diff))
     {
@@ -963,10 +1018,13 @@ bool FollowMovementGenerator<T>::DoUpdate(T* owner, uint32 time_diff)
             if (!owner->IsStopped())
                 owner->StopMoving();
 
-            FetchFollower(owner);
+            if (!JumpsAfter(owner))
+                FetchFollower(owner);
+
             return true;
         }
 
+        _jumpOwed = false;
         LaunchWay(owner, false);
     }
 
@@ -982,6 +1040,7 @@ void FollowMovementGenerator<T>::DoInitialize(T* owner)
     // else a place predicted before an arc could end the search from the landing
     _lastPredictedPosition.reset();
     _crossing.Reset();
+    _jumpOwed = false;
     owner->AddUnitState(UNIT_STATE_FOLLOW);
 }
 
