@@ -38,6 +38,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <utility>
 #include <vector>
 
 void (*PathGenerator::CalculatePathTimeHook)(PathGenerator::PathCall const& call) = nullptr;
@@ -248,6 +249,7 @@ bool PathGenerator::CalculatePath(float x, float y, float z, float destX, float 
     _forceDestination = forceDest;
     _searchStatus = 0;
     _cornerSearch = CornerSearch();
+    _stretches.clear();
     _vesselAnswer = false;
     // map-chunks MC32: a query taken from the map is taken again at each calculation, as a movement generator keeps
     // its path object over passes that may run on other threads (MMapData::GetNavMeshQuery: a phase's thread has its
@@ -425,6 +427,7 @@ bool PathGenerator::CalculateRegionPath(float x, float y, float z, PathRegion co
     _forceDestination = false;
     _searchStatus = 0;
     _cornerSearch = CornerSearch();
+    _stretches.clear();
     _vesselAnswer = false;
     _ruleBound = 0.0f;
     // map-chunks MC32: as CalculatePath, the mesh, its tables and the query from the unit's map
@@ -560,7 +563,8 @@ bool PathGenerator::CalculateVesselPath(G3D::Vector3 const& start, G3D::Vector3 
     }
 
     Movement::PointsArray points;
-    PathType const type = FindVesselPath(navMesh.get(), navMeshQuery, deckFilter, startOffset, endOffset, points, _lengthLimit, _useStraightPath, _useRaycast);
+    PathType const type = FindVesselPath(navMesh.get(), navMeshQuery, deckFilter, startOffset, endOffset, points, _lengthLimit, _useStraightPath, _useRaycast,
+                                         &_stretches);
 
     if ((type & PATHFIND_NOPATH) || points.size() < 2)
     {
@@ -588,9 +592,13 @@ bool PathGenerator::CalculateVesselPath(G3D::Vector3 const& start, G3D::Vector3 
 }
 
 PathType PathGenerator::FindVesselPath(dtNavMesh const* navMesh, dtNavMeshQuery const* navMeshQuery, dtQueryFilterExt const& filter,
-    G3D::Vector3 const& start, G3D::Vector3 const& end, Movement::PointsArray& points, float lengthLimit, bool useStraightPath, bool useRaycast)
+    G3D::Vector3 const& start, G3D::Vector3 const& end, Movement::PointsArray& points, float lengthLimit, bool useStraightPath, bool useRaycast,
+    Acore::PathStretches::Stretches* stretches)
 {
     points.clear();
+    if (stretches)
+        stretches->clear();
+
     if (!navMesh || !navMeshQuery)
         return PATHFIND_NOPATH;
 
@@ -600,7 +608,11 @@ PathType PathGenerator::FindVesselPath(dtNavMesh const* navMesh, dtNavMeshQuery 
     search._lengthLimit = lengthLimit;
     search._useStraightPath = useStraightPath;
     search._useRaycast = useRaycast;
-    return search.BuildVesselPath(start, end, points);
+    PathType const type = search.BuildVesselPath(start, end, points);
+    if (stretches)
+        *stretches = std::move(search._stretches);
+
+    return type;
 }
 
 namespace
@@ -1142,13 +1154,14 @@ static constexpr uint16 HURTING_LIQUIDS = NAV_MAGMA | NAV_SLIME;
 // The points of a corner search's answer after its first, in game order: the way's turns and its end, and with
 // stepped between two of them a point every SMOOTH_PATH_STEP_SIZE on the map (callers count on that step: chase's
 // ShortenPathUntilDist, the flee's slope check). Heights are the mesh's along each straight piece, lift above it.
-// Returns the index in points of the shore where the way leaves a liquid that hurts, 0 without one.
-static uint32 AppendCornerPoints(dtNavMesh const& mesh, Acore::CornerPath::Answer const& answer, bool stepped,
-                                 float lift, Movement::PointsArray& points)
+// stretches gets the way's pieces off the floor: its connections, and the way out of a liquid that hurts up to the shore.
+static void AppendCornerPoints(dtNavMesh const& mesh, Acore::CornerPath::Answer const& answer, bool stepped,
+                               float lift, Movement::PointsArray& points,
+                               Acore::PathStretches::Stretches& stretches)
 {
     namespace CP = Acore::CornerPath;
+    using Acore::PathStretches::StretchKind;
 
-    uint32 shore = 0;
     for (std::size_t i = 0; i + 1 < answer.points.size(); ++i)
     {
         CP::PathPoint const& from = answer.points[i];
@@ -1171,11 +1184,12 @@ static uint32 AppendCornerPoints(dtNavMesh const& mesh, Acore::CornerPath::Answe
         }
 
         points.emplace_back(to.pos[2], to.pos[0], to.pos[1] + lift);
-        if (to.kind == CP::PointKind::SHORE)
-            shore = uint32(points.size() - 1);
+        uint32 const last = uint32(points.size() - 1);
+        if (hop)
+            stretches.push_back({last - 1, last, StretchKind::Connection});
+        else if (to.kind == CP::PointKind::SHORE)
+            stretches.assign(1, {0, last, StretchKind::Lake});  // all of the way so far
     }
-
-    return shore;
 }
 
 bool PathGenerator::CornerPlace(float const* point, dtQueryFilter const& filter, dtPolyRef& ref, float* onPoly) const
@@ -1306,7 +1320,7 @@ PathType PathGenerator::BuildVesselPath(G3D::Vector3 const& start, G3D::Vector3 
     if (dtVdist2DSqr(first, startPoint) > 0.01f)
         points.emplace_back(first[2], first[0], first[1]);
 
-    AppendCornerPoints(*_navMesh, answer, !_useStraightPath, 0.0f, points);
+    AppendCornerPoints(*_navMesh, answer, !_useStraightPath, 0.0f, points, _stretches);
     points.back() = G3D::Vector3(endPoint[2], endPoint[0], endPoint[1]);
     return PATHFIND_NORMAL;
 }
@@ -1537,17 +1551,17 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
     // path, on a mesh with a detail mesh and on one without; the start is the unit's own place and keeps the lookup's.
     // On a top that moved the mesh's height is the top's live height (IslandOf).
     float const lift = 0.5f + island.rise;
-    _pathPoints.clear();
+    Clear();
     _pathPoints.push_back(startPos);
     float const* first = answer.points.front().pos;
     if (dtVdist2DSqr(first, startPoint) > 0.01f)
         _pathPoints.emplace_back(first[2], first[0], first[1] + lift);
 
-    uint32 const shore = AppendCornerPoints(*_navMesh, answer, !_useStraightPath, lift, _pathPoints);
+    AppendCornerPoints(*_navMesh, answer, !_useStraightPath, lift, _pathPoints, _stretches);
     std::size_t const onMesh = _pathPoints.size();
     // a way that ends on the shore names no other place there (rule 11)
-    if (lakeStart)
-        _cornerSearch.shore = shore ? shore : uint32(onMesh - 1);
+    if (lakeStart && onMesh > 1 && !Acore::PathStretches::LakeEnd(_stretches))
+        _stretches.assign(1, {0, uint32(onMesh - 1), Acore::PathStretches::StretchKind::Lake});
 
     if (_pathPoints.size() < 2)
         _pathPoints.push_back(_pathPoints.back());
@@ -1563,6 +1577,9 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
     uint32 kept = 0;
     for (std::size_t i = 1; i < onMesh; ++i)
     {
+        if (Acore::PathStretches::InsideDive(_stretches, uint32(i)))
+            continue;
+
         G3D::Vector3& point = _pathPoints[i];
         float drop = meshHeights[i] - point.z;
         if (drop > CORNER_GROUND_DROP_YARDS && _source->GetMap()->IsInWater(_source->GetPhaseMask(), point.x, point.y,
@@ -1608,6 +1625,7 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
             }
 
             _pathPoints.resize(i + 1);
+            Acore::PathStretches::CutEnd(_stretches, uint32(i + 1));
             cut = true;
         }
     }
@@ -1620,6 +1638,7 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
     {
         SetActualEndPosition(GetEndPosition());
         _pathPoints.back() = GetEndPosition();
+        Acore::PathStretches::CutEnd(_stretches, uint32(_pathPoints.size() - 1));
         _type = PathType(PATHFIND_NORMAL | PATHFIND_NOT_USING_PATH);
     }
 }
@@ -1963,8 +1982,12 @@ std::vector<PathRegion::Point> PathGenerator::FloorPoints(Map const* map, PathRe
 void PathGenerator::NormalizePath()
 {
     bool const snapBladeEdgeArenaRopes = _source->GetMapId() == MAP_BLADES_EDGE_ARENA;
-    for (G3D::Vector3& point : _pathPoints)
+    for (std::size_t i = 0; i < _pathPoints.size(); ++i)
     {
+        if (Acore::PathStretches::InsideDive(_stretches, uint32(i)))
+            continue;
+
+        G3D::Vector3& point = _pathPoints[i];
         if (snapBladeEdgeArenaRopes && TrySnapToBladeEdgeArenaRope(point))
             continue;
 
@@ -2194,6 +2217,7 @@ void PathGenerator::ShortenPathUntilDist(G3D::Vector3 const& target, float dist)
         {
             // whenver we find a point that is not valid anymore, simply use last valid path
             _pathPoints.resize(i + 1);
+            Acore::PathStretches::CutEnd(_stretches, uint32(i + 1));
             return;
         }
 
@@ -2202,6 +2226,7 @@ void PathGenerator::ShortenPathUntilDist(G3D::Vector3 const& target, float dist)
             // no point found that fulfills the condition
             _pathPoints[0] = _pathPoints[1];
             _pathPoints.resize(2);
+            _stretches.clear();
             return;
         }
     }
@@ -2211,6 +2236,7 @@ void PathGenerator::ShortenPathUntilDist(G3D::Vector3 const& target, float dist)
     // (@todo review this)
     _pathPoints[i] += (_pathPoints[i - 1] - _pathPoints[i]).direction() * (dist - (_pathPoints[i] - target).length());
     _pathPoints.resize(i + 1);
+    Acore::PathStretches::CutEnd(_stretches, uint32(i));  // point i moved
 }
 
 bool PathGenerator::IsInvalidDestinationZ(Unit const* target) const

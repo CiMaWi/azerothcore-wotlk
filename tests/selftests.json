@@ -125,6 +125,13 @@
       "success": "move-pieces: \\d+ passed, 0 failed"
     },
     {
+      "file": "path-stretches-selftest.cpp",
+      "includes": [
+        "src/common/Navigation"
+      ],
+      "success": "path-stretches: \\d+ passed, 0 failed"
+    },
+    {
       "file": "mesh-faces-selftest.cpp",
       "includes": [
         "src/tools/mmaps_generator",

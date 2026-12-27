@@ -23,6 +23,7 @@
 #include "MMapMgr.h"
 #include "MapDefines.h"
 #include "MoveSplineInitArgs.h"
+#include "PathStretches.h"
 #include "SearchBound.h"
 #include "SharedDefines.h"
 #include "StraightStep.h"
@@ -184,10 +185,12 @@ class PathGenerator
         // end and points are passenger offsets. It is the corner search on the deck's mesh (pathing PA115d2), which
         // has no tables and needs none; what it answers where the world's search would look at the world or leave
         // the mesh is said at BuildVesselPath. lengthLimit is the longest way wanted in yards (SetPathLengthLimit),
-        // 0 for none. No path leaves points empty. The query is not thread safe: one per caller's thread.
+        // 0 for none. No path leaves points empty. stretches, when given, gets the way's stretches (GetStretches). The
+        // query is not thread safe: one per caller's thread.
         static PathType FindVesselPath(dtNavMesh const* navMesh, dtNavMeshQuery const* navMeshQuery, dtQueryFilterExt const& filter,
                                        G3D::Vector3 const& start, G3D::Vector3 const& end, Movement::PointsArray& points,
-                                       float lengthLimit = 0.0f, bool useStraightPath = false, bool useRaycast = false);
+                                       float lengthLimit = 0.0f, bool useStraightPath = false, bool useRaycast = false,
+                                       Acore::PathStretches::Stretches* stretches = nullptr);
 
         // Deck places on a vessel's mesh, in offsets, with the caller's query: the nearest deck point to an offset,
         // found by the search's two boxes (3 x 5 x 3 yd, then 3 x 50 x 3 yd); and a random deck point within a
@@ -274,6 +277,8 @@ class PathGenerator
         //   PB57c): the way leads over the liquid to the nearest shore from which the end can be reached, wherever the
         //   end lies, and from there on as any way; it never leads back in. A region's too: one round the bot itself is
         //   the way out alone. A limit or a bound of the caller's counts from the shore.
+        // - the pieces of a way that are not walked on floor are named by GetStretches: the way out of such a liquid and
+        //   each off-mesh connection, on a vessel's deck too. A way on floor alone names none.
         // - water deeper than the bound: for a unit that is no bot, an end in liquid without a place stands on the
         //   liquid polygon of its floor under it. The way then leads along the bed to under the point, and from the
         //   water the line above goes on (before: the partial way to that polygon).
@@ -296,8 +301,6 @@ class PathGenerator
             Acore::CornerPath::Caller caller = Acore::CornerPath::Caller::Other;  // SetCaller's
             bool refused = false;  // over the bound's range: no search ran (status 0), the answer is no way (PA158)
             bool answer = false;   // refused: the caller ends its chase on it (SetRefusalIsAnswer)
-            uint32 shore = 0;  // out of a liquid that hurts: GetPath's point on the shore, those between it and the
-                               // start lie in the liquid; 0 for any other way (Acore::CornerPath, rule 11)
             bool ignoredWalls = false;  // SetWalls left no way: this one may cross the walls (nodes: of all asks)
         };
         // A unit of the corner search: its world paths are corner searches. And whether the last CalculatePath's
@@ -408,6 +411,10 @@ class PathGenerator
         [[nodiscard]] G3D::Vector3 const& GetActualEndPosition() const { return _actualEndPosition; }
 
         [[nodiscard]] Movement::PointsArray const& GetPath() const { return _pathPoints; }
+        // The pieces of GetPath that are not walked on floor, in order and not overlapping; none for nearly every way.
+        // What changes the points here keeps the list right (Acore::PathStretches): a stretch whose end is cut off or
+        // moved (ShortenPathUntilDist, the slope check, a forced end) is gone.
+        [[nodiscard]] Acore::PathStretches::Stretches const& GetStretches() const { return _stretches; }
 
         [[nodiscard]] PathType GetPathType() const { return _type; }
         // The status of the last CalculatePath's corner search in Detour's words (CornerSearch, above), 0 when it ran
@@ -448,6 +455,7 @@ class PathGenerator
         void Clear()
         {
             _pathPoints.clear();
+            _stretches.clear();
         }
 
     private:
@@ -456,6 +464,7 @@ class PathGenerator
         [[nodiscard]] bool IsVesselSearch() const { return !_source; }
 
         Movement::PointsArray _pathPoints;  // our actual (x,y,z) path to the target
+        Acore::PathStretches::Stretches _stretches;  // the pieces of it that are not walked on floor
         PathType _type;                     // tells what kind of path this is
 
         bool _useStraightPath;  // type of path will be generated (do not use it for movement paths)
