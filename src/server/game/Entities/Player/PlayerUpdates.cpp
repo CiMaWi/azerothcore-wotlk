@@ -2407,8 +2407,9 @@ static void UpdateHeadlessSwimState(Player& player, LiquidData const& liquid, fl
         swims = Acore::SwimState::Swims(place, swimsNow);
     }
 
-    // The flag is asked too: a teleport takes it from a swimmer that lands in water
-    if (swims == swimsNow && swims == player.HasUnitMovementFlag(MOVEMENTFLAG_SWIMMING))
+    // Both flags are asked too: a teleport takes the movement flag from a swimmer and leaves the unit field
+    if (swims == swimsNow && swims == player.HasUnitMovementFlag(MOVEMENTFLAG_SWIMMING) &&
+        swims == player.HasUnitFlag(UNIT_FLAG_SWIMMING))
         return;
 
     if (player.SetSwim(swims))
@@ -2423,6 +2424,12 @@ static void UpdateHeadlessSwimState(Player& player, LiquidData const& liquid, fl
         // The running move takes the speed of its new state
         player.propagateSpeedChange();
     }
+
+    // SetSwim leaves the unit field alone when the movement flag already agrees
+    if (swims)
+        player.SetUnitFlag(UNIT_FLAG_SWIMMING);
+    else
+        player.RemoveUnitFlag(UNIT_FLAG_SWIMMING);
 
     player.SetInWater(swims);
 }
