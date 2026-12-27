@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <optional>
@@ -955,10 +956,56 @@ TEST(JumpArc, HowToCross)
     EXPECT_NEAR(level.speed * level.airTime, 4.0f, 0.001f);
     EXPECT_EQ(HowToCross(4.0f, 0.0f, 3.5f).how, Crossing::TooSlow);
 }
+
+// The closed numbers over a grid that crosses every edge, for a copy of them in another language (wow-bots,
+// tools/nav/lib/jump-arc.js) to be held to: one line per input, floats with nine digits so they round-trip.
+void PrintTable()
+{
+    float const rises[] = {-400.0f, -100.0f, -93.8f, -30.0f, -14.0f, -13.48f, -13.0f, -5.0f, -1.08f, -1.07f,
+                           0.0f,    1.07f,   1.08f,  1.5f,   1.63f,  1.65f,   3.0f};
+    float const distances[] = {0.0f, 1.5f, 2.0f, 2.01f, 3.0f, 4.0f, 5.7f, 5.8f, 6.0f, 8.0f, 12.0f, 40.0f};
+    float const speeds[] = {3.5f, RUN_SPEED};
+    float const falls[] = {0.0f, 13.0f, 13.47f, 13.48f, 13.5f, 20.0f, 30.0f, 50.0f, 70.0f, 100.0f, 400.0f};
+    float const ups[] = {0.0f, JUMP_VELOCITY, 12.0f};
+    bool const water[][2] = {{false, false}, {true, false}, {false, true}};
+
+    std::cout << std::setprecision(9);
+    for (float up : ups)
+    {
+        std::cout << "apex " << up << ' ' << ApexHeight(up) << '\n';
+        for (float rise : rises)
+        {
+            std::optional<float> const time = AirTime(rise, up);
+            std::cout << "air " << rise << ' ' << up << ' ' << (time ? *time : -1.0f) << '\n';
+            for (float distance : distances)
+                std::cout << "reach " << distance << ' ' << rise << ' ' << RUN_SPEED << ' ' << up << ' '
+                          << Reaches(distance, rise, RUN_SPEED, up) << '\n';
+        }
+    }
+    for (float fall : falls)
+        for (int32 safeFall : {0, 17})
+            std::cout << "fall " << fall << ' ' << safeFall << ' ' << FallDamageShare(fall, safeFall) << '\n';
+    for (float distance : distances)
+        for (float rise : rises)
+            for (float speed : speeds)
+                for (auto const& in : water)
+                {
+                    CrossingPlan const plan = HowToCross(distance, rise, speed, in[0], in[1]);
+                    std::cout << "cross " << distance << ' ' << rise << ' ' << speed << ' ' << in[0] << ' ' << in[1]
+                              << ' ' << static_cast<int>(plan.how) << ' ' << plan.speed << ' ' << plan.airTime
+                              << '\n';
+                }
+}
 }  // namespace
 
-int main()
+int main(int argc, char** argv)
 {
+    if (argc > 1 && std::string(argv[1]) == "--table")
+    {
+        PrintTable();
+        return 0;
+    }
+
     for (Case const& test : Cases())
         test.run();
     std::cout << "jump-arc: " << passed << " passed, " << failed << " failed\n";
