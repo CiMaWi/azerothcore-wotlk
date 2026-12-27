@@ -573,7 +573,11 @@ bool MotionMaster::MoveNear(uint32 id, Acore::NearMove::Answer const& answer)
             path.GetPath().size() < 2 || !path.GetStretches().empty())
             return false;
 
+        // The search puts the first point on the floor. A unit between two points of a way can be a yard off it, and
+        // the generator walks no way that starts elsewhere
+        G3D::Vector3 const here = way.front();
         way = path.GetPath();
+        way.front() = here;
     }
     else if (Acore::JumpArc::Cross(*_owner, landing, answer.takeoff).step == Acore::JumpArc::CrossingStep::Refuse)
         return false;  // the answer's take-off lies on the mesh; from the unit's own height the arc may not land there
