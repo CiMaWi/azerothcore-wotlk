@@ -160,9 +160,13 @@ class PathGenerator
         // implicitly convert through uint16).
         void SetExcludeFlags(uint16 flags) { _filter.setExcludeFlags(flags); }
         // The bots' rules of the start and the end (the steep start; no line and no liquid place off the floor) for an
-        // owner that is no player: a check that asks as a bot does. The filter stays the caller's, and a start in a
-        // liquid that hurts stays none.
-        void SetBotRules() { _cornerBot = true; }
+        // owner that is no player: a check that asks as a bot does. It takes the jump links too, as a bot does
+        // (CreateFilter); the rest of the filter stays the caller's, and a start in a liquid that hurts stays none.
+        void SetBotRules()
+        {
+            _cornerBot = true;
+            _filter.setIncludeFlags(static_cast<uint16>(_filter.getIncludeFlags() | NAV_JUMP));
+        }
         // Ground the way goes round where another way leads (pathing-instances PI4): isWall is asked with a polygon's
         // centre (the mean of its vertices, in the world's coordinates at the mesh's height) and says whether that
         // polygon is a wall. Where that leaves no way, also because the start or the end lies in a wall, the search is
