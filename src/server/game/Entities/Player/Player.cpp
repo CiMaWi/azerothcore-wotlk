@@ -11454,6 +11454,18 @@ void Player::LeaveBattleground(Battleground* bg)
     if (!bg)
         return;
 
+    // Leaving ends in the raid, the dungeon finder's stores and the list of groups, which are no map's own
+    if (!sBattlefieldMgr->IsWorldThread())
+    {
+        sGameEventMgr->RunAfterMaps([guid = GetGUID(), instanceId = bg->GetInstanceID()]
+        {
+            Player* player = ObjectAccessor::FindConnectedPlayer(guid);
+            if (player && player->GetBattlegroundId() == instanceId)
+                player->LeaveBattleground();
+        });
+        return;
+    }
+
     // Deserter tracker - leave BG
     if (bg->isBattleground() && (bg->GetStatus() == STATUS_IN_PROGRESS || bg->GetStatus() == STATUS_WAIT_JOIN))
     {
