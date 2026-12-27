@@ -34,7 +34,9 @@
 //      such floor, sampled, and goes on as the plain answer from there; a start on floor gets the plain answer;
 //  11. links that lead one way (Pieces, jump-movement JM4a): cases by hand, and on 20,000 small random meshes of
 //      floors, connections and cut links every pair of polygons held against a walk over the links, with ways and
-//      regions asked with the pieces and without.
+//      regions asked with the pieces and without;
+//  12. the questions asked backwards (rule 12, jump-movement JM5a): cases by hand, and on the random meshes of 6, 8 and
+//      11 the backwards answer from a place held against FindPath from each of several others to it.
 // Run by the hub's tools/selftests.js (tests/selftests.json), which asks for 10,000 random meshes.
 //
 // Arguments: --seed N (the seed of the random meshes; it is printed), --meshes N (how many), --mesh K (only random
@@ -58,6 +60,7 @@
 #include <map>
 #include <memory>
 #include <queue>
+#include <span>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -123,6 +126,10 @@ constexpr double ON_LINE_SLACK = 0.004;
 // coincidences; the plain meshes and the hand cases stay a hard gate). Lower it to the new count whenever a run
 // shows fewer (the line "moved copies: N failed of M" names both); it is never raised without a decision.
 constexpr int MOVED_REDS_PER_10K = 42;
+// The same ratchet for the goals asked backwards on the moved copies (AskBackwards: each about a dozen searches in
+// either direction, held against each other). A red one says that one of the two directions fell into such a
+// coincidence, about as often the forward one. Set at JM5a's count.
+constexpr int MOVED_BACKWARDS_PER_10K = 81;
 
 // The areas of MapDefines.h; flags == area, as on generated tiles.
 constexpr unsigned char GROUND = 0x01;
@@ -4344,6 +4351,22 @@ struct Options
     int fieldOutward = 0;
 };
 
+// The questions asked backwards (AskBackwards).
+struct BackwardsTally
+{
+    int asked = 0;
+    int red = 0;
+    int pairs = 0;      // a goal and one start
+    int apart = 0;      // of those: no way leads from the start to the goal
+    int oneWay = 0;     // a way leads there and none back
+    int otherCost = 0;  // the way back costs another sum
+    int entering = 0;   // the way makes entries into water
+    int connected = 0;  // it walks a connection
+    int regions = 0;    // regions round one of the starts: FOUND
+    int regionShort = 0;
+    int rules[4] = {0, 0, 0, 0};  // pairs with several entries, by water rule
+};
+
 struct RandomTally
 {
     void Fault(std::string const& what)
@@ -4424,11 +4447,14 @@ struct RandomTally
     int wallIgnored = 0;
     int wallShort = 0;
     int wallNoWay = 0;
+    BackwardsTally backwards;
+    BackwardsTally movedBackwards;  // on the copies with a tile off its place
 };
 
 constexpr int RANDOM_QUESTIONS = 8;  // per mesh; the last two outward
 constexpr int RANDOM_WALLS = 4;      // per mesh: questions round walls, every second one to a region
 constexpr int RANDOM_REGIONS = 2;    // per mesh: FindRegion's questions
+constexpr int BACKWARDS_QUESTIONS = 2;  // per mesh and moved copy: a goal and its starts, asked backwards
 
 // The mean of a polygon's vertices: what a wall is asked with (Walls::wall).
 std::array<float, 3> CentreOf(BuiltMesh const& mesh, dtPolyRef ref)
@@ -4521,6 +4547,11 @@ void AskRandomWalls(Options const& options, std::string const& label, std::uint6
         Answer const got = toRegion ? FindRegion(*mesh.nav, settings, walls, start, region, handed, &rims)
                                     : FindPath(*mesh.nav, settings, walls, start, goal, handed, &rims);
         Answer const plain = plainly(handed);
+        // the region again backwards: the pieces are those of the floor without walls, whatever is painted
+        Settings back = settings;
+        back.backwards = true;
+        Answer const gotBack = FindRegion(*mesh.nav, back, walls, start, region, &pieces, &rims);
+        Answer const plainBack = FindRegion(*mesh.nav, back, start, region, &pieces, &rims);
         std::vector<unsigned short> flags;
         for (dtPolyRef ref : walled)
         {
@@ -4528,12 +4559,20 @@ void AskRandomWalls(Options const& options, std::string const& label, std::uint6
             mesh.nav->setPolyFlags(ref, 0);
         }
         Answer const painted = plainly(nullptr);
+        Pieces const paintedPieces = BuildPieces(*mesh.nav, *settings.filter);
+        Answer const paintedBack = FindRegion(*mesh.nav, back, start, region, &paintedPieces, &rims);
         for (std::size_t i = 0; i < walled.size(); ++i)
             mesh.nav->setPolyFlags(walled[i], flags[i]);
 
         std::string why = JudgeWalls(got, painted, plain, walled, &region);
         if (why.empty() && toRegion && got.status == Status::NO_CONNECTION)
             why = "no end, where the nearest point the start reaches is the answer";
+        if (why.empty() && toRegion)
+        {
+            why = JudgeWalls(gotBack, paintedBack, plainBack, walled, &region);
+            if (!why.empty())
+                why = "backwards: " + why;
+        }
         tally.wallDearer += got.status == Status::FOUND && !got.ignoredWalls && got.cost > plain.cost + 0.01 ? 1 : 0;
         tally.wallIgnored += got.ignoredWalls ? 1 : 0;
         tally.wallShort += got.status == Status::SHORT && !got.ignoredWalls ? 1 : 0;
@@ -4544,6 +4583,186 @@ void AskRandomWalls(Options const& options, std::string const& label, std::uint6
             tally.reds.push_back(label + ", walls " + std::to_string(q) + (toRegion ? " (region" : " (goal") +
                                  (handed ? ", with the pieces): " : "): ") + why);
     }
+}
+
+// Rule 12 on one mesh: a goal and one to five starts drawn among the polygons, under a drawn water rule. The answers
+// backwards from the goal are held against FindPath from each start to it: each start alone (FindNearest), the nearest,
+// all in their order (FindNearestEnds), as a region's listed points with a height price or none, and a region round one
+// of the starts, whose own end is asked forwards. Empty: green.
+std::string AskBackwards(Rng& rng, BuiltMesh const& mesh, FilterKind kind, Pieces const& pieces,
+                         std::vector<dtPolyRef> const& grounds, BackwardsTally& tally)
+{
+    constexpr double SAME = 0.01;
+    constexpr double NONE_LEADS = std::numeric_limits<double>::infinity();
+    static constexpr WaterRule RULES[4] = {WaterRule::FLAT, WaterRule::AT_MOST, WaterRule::HALVING,
+                                           WaterRule::GOAL_FREE};
+    static constexpr double PENALTIES[4] = {3.0, 8.0, 20.0, 40.0};
+    dtNavMesh const& nav = *mesh.nav;
+    auto const place = [&]()
+    {
+        Place at = RandomPlace(rng, mesh, grounds[rng.Below(Size(grounds))]);
+        at.pos[1] = static_cast<float>(GroundAt(mesh, at.ref, mesh.MapOf(at.pos)));
+        return at;
+    };
+    int const rule = rng.Below(4);
+    Settings settings;
+    settings.filter = &FilterOf(kind);
+    settings.waterFlags = WATER;
+    settings.waterRule = RULES[rule];
+    settings.waterEntryPenalty = PENALTIES[rng.Below(4)];
+    settings.waterEntriesCounted = 1 + static_cast<std::uint32_t>(rng.Below(3));
+    Settings back = settings;
+    back.backwards = true;
+    ++tally.asked;
+
+    Place const goal = place();
+    std::vector<Place> starts;
+    for (int i = 1 + rng.Below(5); i > 0; --i)
+        starts.push_back(place());
+    std::string const under = std::string(", under ") + Name(settings.waterRule) + " at " +
+                              Num(settings.waterEntryPenalty) + ", " + std::to_string(settings.waterEntriesCounted) +
+                              " counted";
+
+    // what an answer backwards says of its own end: a way of its entries, and of the cost FindPath gives from that end
+    auto const own = [&](Answer const& got)
+    {
+        if (got.points.size() < 2 || got.polys.empty() || got.polys.front() != goal.ref)
+            return std::string("no way from the goal on");
+        if (std::fabs(got.cost - got.endPrice - got.mapLength -
+                      EntriesCost(settings.waterRule, settings.waterEntriesCounted, settings.waterEntryPenalty,
+                                  got.waterEntries.size(), Wet(mesh, goal.ref))) > 1e-6)
+            return std::string("the cost is not its length and entries");
+        for (WaterEntry const& entry : got.waterEntries)
+            if (Wet(mesh, entry.from) || !Wet(mesh, entry.into))
+                return std::string("an entry that is none");
+        Place end;
+        end.ref = got.polys.back();
+        std::copy(got.points.back().pos, got.points.back().pos + 3, end.pos);
+        Answer const there = FindPath(nav, settings, end, goal, &pieces);
+        if (there.status != Status::FOUND || std::fabs(there.cost - (got.cost - got.endPrice)) > SAME)
+            return "its end's way costs " + Num(got.cost - got.endPrice) + ", forwards " + Name(there.status) + " " +
+                   Num(there.cost);
+        return std::string();
+    };
+
+    std::vector<double> costs;
+    double least = NONE_LEADS;
+    std::size_t leading = 0;
+    for (std::size_t i = 0; i < starts.size(); ++i)
+    {
+        Answer const there = FindPath(nav, settings, starts[i], goal, &pieces);
+        bool const leads = there.status == Status::FOUND;
+        costs.push_back(leads ? there.cost : NONE_LEADS);
+        least = std::min(least, costs.back());
+        leading += leads ? 1 : 0;
+        Answer const returns = FindPath(nav, settings, goal, starts[i], &pieces);
+        ++tally.pairs;
+        tally.apart += leads ? 0 : 1;
+        tally.oneWay += leads && returns.status == Status::NO_CONNECTION ? 1 : 0;
+        tally.otherCost += leads && returns.status == Status::FOUND && std::fabs(returns.cost - there.cost) > SAME;
+        tally.entering += there.waterEntries.empty() ? 0 : 1;
+        tally.rules[rule] += there.waterEntries.size() > 1 ? 1 : 0;
+        for (PathPoint const& point : there.points)
+            if (point.kind == PointKind::CONNECTION_START)
+            {
+                ++tally.connected;
+                break;
+            }
+
+        Answer const got = FindNearest(nav, back, goal, {starts[i]}, &pieces);
+        if (got.status != there.status || (leads && std::fabs(got.cost - there.cost) > SAME))
+            return "start " + std::to_string(i) + ": " + Name(got.status) + " " + Num(got.cost) + " backwards, " +
+                   Name(there.status) + " " + Num(there.cost) + " forwards" + under;
+        std::string const why = leads ? own(got) : "";
+        if (!why.empty())
+            return "start " + std::to_string(i) + ": " + why + under;
+    }
+
+    Answer const nearest = FindNearest(nav, back, goal, starts, &pieces);
+    if (nearest.status != (leading ? Status::FOUND : Status::NO_CONNECTION) ||
+        (leading && std::fabs(nearest.cost - least) > SAME))
+        return std::string("the nearest: ") + Name(nearest.status) + " " + Num(nearest.cost) + ", forwards " +
+               Num(least) + under;
+    NearestEnds const all = FindNearestEnds(nav, back, goal, starts, starts.size(), 1e9, &pieces);
+    if (all.ends.size() != leading)
+        return std::to_string(all.ends.size()) + " starts of " + std::to_string(leading) + " that lead there" + under;
+    for (ReachedEnd const& end : all.ends)
+        if (std::fabs(end.cost - costs[static_cast<std::size_t>(end.end)]) > SAME)
+            return "start " + std::to_string(end.end) + " among all: " + Num(end.cost) + ", forwards " +
+                   Num(costs[static_cast<std::size_t>(end.end)]) + under;
+
+    // the floor point nearest a region's centre that leads to the goal: as far from it as the answer's end
+    LinkGraph const graph(mesh, kind);
+    auto const shortOf = [&](Region const& region, Answer const& got)
+    {
+        XZ const centre = mesh.MapOf(region.centre);
+        double nearestLeads = NONE_LEADS;
+        for (dtPolyRef ref : grounds)
+        {
+            if (!graph.Leads(ref, goal.ref))
+                continue;
+            std::vector<XZ> const c = Corners(mesh, ref);
+            double off = OnPoly(mesh, ref, centre, 0.0) ? 0.0 : NONE_LEADS;
+            for (std::size_t i = 0; i < c.size(); ++i)
+                off = std::min(off, DistToSegment(centre, c[i], c[(i + 1) % c.size()]));
+            nearestLeads = std::min(nearestLeads, off);
+        }
+        double const off = got.points.empty() ? NONE_LEADS : Dist(mesh.MapOf(got.points.back().pos), centre);
+        return std::fabs(off - nearestLeads) <= SAME
+                   ? std::string()
+                   : "short " + Num(off) + " yd off the centre, floor that leads there " + Num(nearestLeads) + " yd";
+    };
+
+    Region listed;
+    std::copy(starts[0].pos, starts[0].pos + 3, listed.centre);
+    listed.greatest = REGION_GREATEST_MOST;
+    listed.below = listed.above = 1000.0;
+    listed.heightPrice = rng.Chance(50) ? 0.0 : 2.0;
+    listed.points = starts;
+    double cheapest = NONE_LEADS;
+    for (std::size_t i = 0; i < starts.size(); ++i)
+        cheapest = std::min(cheapest, costs[i] + HeightPrice(listed, starts[i].pos[1]));
+    for (bool ring : {false, true})
+    {
+        Region region = listed;
+        if (ring)
+        {
+            region.points.clear();
+            region.greatest = 1.0 + 4.0 * rng.Unit();
+            region.least = rng.Chance(50) ? 0.0 : region.greatest * rng.Unit();
+            region.below = region.above = 2.0;
+        }
+        std::string const name = ring ? "a region: " : "the listed starts: ";
+        Answer const got = FindRegion(nav, back, goal, region, &pieces);
+        std::string const told = name + Name(got.status) + " " + Num(got.cost) + ", ";
+        if (got.status != Status::FOUND && got.status != Status::SHORT)
+            return told + "no end" + under;
+        std::string why = own(got);
+        if (why.empty() && got.status == Status::SHORT)
+            why = shortOf(region, got);
+        if (!why.empty())
+            return told + why + under;
+        if (!ring &&
+            ((got.status == Status::FOUND) != (leading > 0) || (leading && std::fabs(got.cost - cheapest) > SAME)))
+            return told + "forwards " + Num(cheapest) + under;
+        if (!ring)
+            continue;
+        tally.regions += got.status == Status::FOUND ? 1 : 0;
+        tally.regionShort += got.status == Status::SHORT ? 1 : 0;
+        // no start that lies in the region is cheaper
+        for (std::size_t i = 0; i < starts.size(); ++i)
+        {
+            if (!std::isfinite(costs[i]) || !InRegion(mesh, region, starts[i].ref, mesh.MapOf(starts[i].pos), 0.0))
+                continue;
+            // with a height price a region takes its ends on triangles, and one without area holds none
+            if (region.heightPrice > 0.0 && Area(Corners(mesh, starts[i].ref)) < 1e-6)
+                continue;
+            double const price = HeightPrice(region, starts[i].pos[1]);
+            if (got.status == Status::SHORT || got.cost > costs[i] + price + SAME)
+                return told + "start " + std::to_string(i) + " lies in it, forwards " + Num(costs[i] + price) + under;
+        }
+    }
+    return "";
 }
 
 // One random mesh and its questions: the reference's answers, read by the judge, and the search's against them.
@@ -4905,6 +5124,25 @@ void AskRandom(Options const& options, int index, RandomTally& tally)
         else if (++tally.listedRed <= options.reds)
             tally.reds.push_back(listed.name + ": " + whyListed);
     }
+    // The questions backwards, from draws of their own, on this mesh and on the one with a tile off its place
+    Rng more(seed ^ 0x6a09e667f3bcc909ull);
+    for (BuiltMesh const* one : {&mesh, static_cast<BuiltMesh const*>(moved.mesh.get())})
+        for (int q = 0; one && q < BACKWARDS_QUESTIONS; ++q)
+        {
+            int const k = more.Chance(80) ? 0 : 1;
+            std::vector<dtPolyRef> grounds;
+            for (dtPolyRef ref : one->polys)
+                if (Passes(*one, kinds[k], ref))
+                    grounds.push_back(ref);
+            if (grounds.empty())
+                continue;
+            Pieces const pieces = BuildPieces(*one->nav, FilterOf(kinds[k]));
+            BackwardsTally& its = one == &mesh ? tally.backwards : tally.movedBackwards;
+            std::string const why = AskBackwards(more, *one, kinds[k], pieces, grounds, its);
+            if (!why.empty() && ++its.red <= options.reds)
+                tally.reds.push_back(label + (one == &mesh ? "" : ", moved") + ", backwards " + std::to_string(q) +
+                                     ": " + why);
+        }
     for (int k = 0; k < 2; ++k)
         if (!references[k]->Faults().empty())
             tally.Fault(label + ": the reference: " + references[k]->Faults().front());
@@ -5861,10 +6099,11 @@ void CheckOneWayCases()
                     why = JudgePair(table, mesh->polys[ledge], mesh->polys[end], true, false);
         if (why.empty())
             why = JudgePair(table, mesh->polys[ledges.front()], mesh->polys[ledges.back()], false, false);
-        // per polygon one number, per one-way link its two polygons, per piece a row and a column, and two rows
+        // per polygon one number, per one-way link its two polygons in either order, per piece a row and a
+        // column, and two rows
         std::size_t const links = LEDGES + 1;
         std::size_t const most = 3 * sizeof(std::uint32_t) + table.PolygonCount() * sizeof(std::uint32_t) +
-                                 links * sizeof(Pieces::OneWayLink) + (LEDGES + 2) * 2 * sizeof(std::uint32_t) +
+                                 2 * links * sizeof(Pieces::OneWayLink) + (LEDGES + 2) * 2 * sizeof(std::uint32_t) +
                                  2 * sizeof(std::uint64_t);
         Check(why.empty() && table.OneWayLinks().size() == links && table.Bytes() <= most,
               "one way/a hundred ledges over one ground: " + why + ", " + std::to_string(table.OneWayLinks().size()) +
@@ -5959,6 +6198,7 @@ struct OneWayTally
     int apart = 0;
     int found = 0;
     int cutShort = 0;
+    BackwardsTally backwards;
 };
 
 // One random mesh of floors of 8 yd, some a kind the bots leave out, which touch or stand alone, with connections
@@ -6051,6 +6291,20 @@ std::string AskOneWay(std::uint64_t seed, bool large, OneWayTally& tally)
         return std::to_string(pieces.OneWayLinks().size()) + " one-way links, not the mesh's " +
                std::to_string(oneWay.size()) + "\n" + told;
 
+    for (dtPolyRef ref : graph.polys)
+    {
+        std::vector<dtPolyRef> arriving;
+        for (std::array<dtPolyRef, 2> const& link : oneWay)
+            if (link[1] == ref && IsConnection(mesh, link[0]))
+                arriving.push_back(link[0]);
+        std::span<Pieces::OneWayLink const> const listed = pieces.Arriving(ref);
+        if (!std::equal(arriving.begin(), arriving.end(), listed.begin(), listed.end(),
+                        [ref](dtPolyRef want, Pieces::OneWayLink const& got)
+                        { return got.from == want && got.to == ref; }))
+            return std::to_string(listed.size()) + " connections arrive on a polygon, not the mesh's " +
+                   std::to_string(arriving.size()) + "\n" + told;
+    }
+
     std::vector<std::vector<char>> reached;
     for (dtPolyRef ref : graph.polys)
         reached.push_back(graph.From(ref));
@@ -6116,13 +6370,103 @@ std::string AskOneWay(std::uint64_t seed, bool large, OneWayTally& tally)
         return std::string("a region: ") + Name(got.status) + " " + Num(got.cost) + ", " + Num(off(got)) +
                " yd off with the pieces, " + Name(plain.status) + " " + Num(plain.cost) + ", " + Num(off(plain)) +
                " yd without\n" + told;
-    return "";
+
+    std::string const why = AskBackwards(rng, mesh, kind, pieces, grounds, tally.backwards);
+    return why.empty() ? "" : "backwards: " + why + "\n" + told;
+}
+
+// The questions backwards were of every kind: what they hold against the forward answers is there to be found.
+void CheckBackwardsTally(std::string const& name, BackwardsTally const& tally)
+{
+    std::cout << "corner-path: " << name << ", backwards: " << tally.asked << " goals, " << tally.pairs
+              << " starts: " << tally.apart << " do not lead there, " << tally.oneWay << " lead there and not back, "
+              << tally.otherCost << " cost another sum back, " << tally.entering
+              << " enter water (several times, by rule: " << tally.rules[0] << ", " << tally.rules[1] << ", "
+              << tally.rules[2] << ", " << tally.rules[3] << "), " << tally.connected << " walk a connection; regions "
+              << tally.regions << " found, " << tally.regionShort << " short; " << tally.red << " red\n";
+    bool const every = tally.apart && tally.oneWay && tally.otherCost && tally.connected && tally.regions &&
+                       tally.regionShort && tally.rules[0] && tally.rules[1] && tally.rules[2] && tally.rules[3];
+    Check(every, name + ": the questions backwards hold every kind");
+}
+
+// Rule 12 by hand: the drops, which lead one way, and a pond.
+void CheckBackwardsCases()
+{
+    DropsMesh const drops = MakeDrops();
+    BuiltMesh const& m = *drops.mesh;
+    Settings back;
+    back.filter = &FilterOf(FilterKind::BOTS);
+    back.backwards = true;
+    Pieces const pieces = BuildPieces(*m.nav, *back.filter);
+    Place const top = At(m, drops.top, 5, 5, 12);
+    Place const mid = At(m, drops.mid, 25, 5, 6);
+    Place const low = At(m, drops.low, 45, 5);
+    Place const isle = At(m, drops.isle, 65, 5);
+    auto const wants = [](std::string const& name, Answer const& got, Status status, double cost = 0.0, int end = -1)
+    {
+        Check(got.status == status && std::fabs(got.cost - cost) <= 0.01 && got.end == end,
+              "backwards/" + name + ": " + Name(got.status) + " " + Num(got.cost) + ", end " + std::to_string(got.end) +
+                  "; wants " + Name(status) + " " + Num(cost) + ", end " + std::to_string(end));
+    };
+    wants("from two floors above", FindNearest(*m.nav, back, low, {isle, top}, &pieces), Status::FOUND, 40.0, 1);
+    wants("the floor between is nearer", FindNearest(*m.nav, back, low, {top, mid}, &pieces), Status::FOUND, 20.0, 1);
+    wants("nothing leads up", FindNearest(*m.nav, back, top, {mid, low}, &pieces), Status::NO_CONNECTION);
+    // the pieces list the connections that arrive: without them, or with another floor's, nothing is answered
+    wants("without the pieces", FindNearest(*m.nav, back, low, {top}), Status::BAD_INPUT);
+    Pieces const others = BuildPieces(*m.nav, FilterOf(FilterKind::ALL));
+    wants("with another floor's pieces", FindNearest(*m.nav, back, low, {top}, &others), Status::BAD_INPUT);
+    wants("a way between two places", FindPath(*m.nav, back, low, top, &pieces), Status::BAD_INPUT);
+
+    Region region;
+    std::copy(top.pos, top.pos + 3, region.centre);
+    region.greatest = 2.0;
+    region.below = region.above = 2.0;
+    wants("a region two floors above", FindRegion(*m.nav, back, low, region, &pieces), Status::FOUND, 38.0, 0);
+    wants("a region without the pieces", FindRegion(*m.nav, back, low, region), Status::BAD_INPUT);
+    std::copy(low.pos, low.pos + 3, region.centre);
+    // nothing on the lowest floor leads up: the nearest to it that leads to the middle one is that floor's own side
+    wants("a region below", FindRegion(*m.nav, back, mid, region, &pieces), Status::SHORT, 5.0, 0);
+
+    // an entry is paid where the walk goes in: from the bank into the water, not from the water onto the bank
+    MeshPlan plan("bank and water", 64, 0.0f, 0.0f, 0.0f);
+    int const bank = plan.Rect(0, 0, 10, 10, 0, GROUND);
+    int const water = plan.Rect(10, 0, 20, 10, 0, WATER);
+    int const lava = plan.Rect(20, 0, 30, 10, 0, MAGMA);
+    std::unique_ptr<BuiltMesh> const shore = plan.Build();
+    Pieces const its = BuildPieces(*shore->nav, *back.filter);
+    Place const dry = At(*shore, bank, 5, 5);
+    Place const wet = At(*shore, water, 15, 5);
+    back.waterFlags = WATER;
+    back.waterEntryPenalty = 7.0;
+    Answer const into = FindNearest(*shore->nav, back, wet, {dry}, &its);
+    wants("into water", into, Status::FOUND, 17.0, 0);
+    Check(into.waterEntries.size() == 1 && into.waterEntries[0].from == dry.ref && into.waterEntries[0].into == wet.ref,
+          "backwards/the entry leads from the bank into the water");
+    wants("out of water", FindNearest(*shore->nav, back, dry, {wet}, &its), Status::FOUND, 10.0, 0);
+    back.waterRule = WaterRule::GOAL_FREE;
+    wants("into water, the goal's entry free", FindNearest(*shore->nav, back, wet, {dry}, &its), Status::FOUND, 10.0,
+          0);
+    wants("a straight way between two places", FindPath(*shore->nav, back, wet, dry, &its), Status::BAD_INPUT);
+    // a way may begin in a lake that hurts or on a start's own floor; backwards neither is asked
+    Place const burning = At(*shore, lava, 25, 5);
+    std::copy(dry.pos, dry.pos + 3, region.centre);
+    for (bool lake : {false, true})
+    {
+        back.lakeFilter = lake ? &LakeFlags() : nullptr;
+        back.startFilter = lake ? nullptr : &FilterOf(FilterKind::ALL);
+        std::string const passed = lake ? ", in a lake" : ", a start's own";
+        wants("an end that is no floor" + passed, FindNearest(*shore->nav, back, wet, {burning}, &its),
+              Status::BAD_INPUT);
+        wants("a start that is no floor" + passed, FindRegion(*shore->nav, back, burning, region, &its),
+              Status::BAD_INPUT);
+    }
 }
 
 void CheckOneWay(Options const& options)
 {
     CheckOneWayCases();
     CheckJumpLinkFloors();
+    CheckBackwardsCases();
     if (options.replay >= 0)
         return;
     constexpr int MESHES = 20000;  // small ones: seconds, whatever --meshes asks of the other sections
@@ -6146,6 +6490,7 @@ void CheckOneWay(Options const& options)
     bool const every =
         tally.cut && tally.oneWay && tally.circled && tally.apart && tally.found && tally.cutShort && tally.most > 128;
     Check(every, "one way: the random meshes hold every kind of question");
+    CheckBackwardsTally("one way", tally.backwards);
 }
 
 int Run(Options const& options)
@@ -8853,6 +9198,19 @@ int Run(Options const& options)
               << " red of " << (tally.wallGreen + tally.wallRed) << " (a longer way round " << tally.wallDearer
               << ", walls ignored " << tally.wallIgnored << ", short of a region round them " << tally.wallShort
               << ", no way " << tally.wallNoWay << ")\n";
+    if (options.replay < 0)
+    {
+        CheckBackwardsTally("random meshes", tally.backwards);
+        CheckBackwardsTally("moved copies", tally.movedBackwards);
+    }
+    int const backwardsCeiling = options.replay >= 0 ? 0 : MOVED_BACKWARDS_PER_10K * tally.meshes / 10000;
+    bool const backwardsOver = tally.movedBackwards.red > backwardsCeiling;
+    std::cout << "corner-path: moved copies, backwards: " << tally.movedBackwards.red << " failed of "
+              << tally.movedBackwards.asked << " (ceiling " << backwardsCeiling << ", MOVED_BACKWARDS_PER_10K "
+              << MOVED_BACKWARDS_PER_10K << ": " << (backwardsOver ? "over it, a failure" : "within it, not a failure")
+              << ")\n";
+    passed += tally.backwards.asked - tally.backwards.red + tally.movedBackwards.asked - tally.movedBackwards.red;
+    failed += tally.backwards.red + (backwardsOver ? tally.movedBackwards.red : 0);
     passed += green + tally.green + tally.nudgedGreen + tally.bentGreen + tally.regionGreen + tally.gridGreen +
               tally.listedGreen + tally.wallGreen;
     failed += red + tally.red + tally.bentRed + (movedOver ? tally.nudgedRed : 0) + tally.regionRed + tally.gridRed +

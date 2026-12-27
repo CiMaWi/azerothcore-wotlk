@@ -128,6 +128,14 @@
 //     root, the point of a circle that faces the root, or a point where two of those meet (NearestIn): along a side or
 //     an arc the distance from the root has no other low point. The region's work is done in a frame at its centre.
 //
+//   - Backwards (rule 12) the search is the same one on the mesh turned round. It still goes from the start outward;
+//     what it asks of the mesh is asked against the walk: a connection is stepped onto at the vertex where the walk
+//     leaves it (ReadHops), the connections that only arrive on a polygon come from the pieces (ReadDoors), and the
+//     pieces are asked from the end to the start (Parted). An entry is met from its far side, so the search takes dry
+//     floor for what an entry leads into (Wet): the rings, the toll and the layers then hold as they stand. Every water
+//     rule but GOAL_FREE goes by the number of entries alone; there the free entry hangs on the start's polygon
+//     (Prices).
+//
 // Everything is measured in doubles on the map (Detour x and z). A float holds a vertex exactly as a double, so no
 // frame is needed.
 namespace Acore::CornerPath
@@ -1222,9 +1230,12 @@ constexpr std::size_t LINE_POLYGONS = 512;
 class Search : private Memory
 {
 public:
-    Search(dtNavMesh const& mesh, Settings const& settings, Rims const* rims)
+    // links: where a backwards search reads the connections that only arrive on a polygon (rule 12)
+    Search(dtNavMesh const& mesh, Settings const& settings, Rims const* rims, Pieces const* links = nullptr)
         : _mesh(mesh), _settings(settings), _known(rims)
     {
+        if (settings.backwards && links && settings.filter && links->BuiltFor(*settings.filter))
+            _links = links;
         // A second search while this one lives finds nothing kept and makes its own memory
         std::swap(static_cast<Memory&>(*this), Kept());
     }
@@ -1461,7 +1472,8 @@ public:
 
     // To the cheapest of the ends. With `estimate` the open list is ordered towards the nearest of them; else outward.
     // With `several` (FindNearestEnds): on past the first end to the `most` cheapest, each written there as it leaves
-    // the list: the first at any cost, the others while the cost stays within `reach`.
+    // the list: the first at any cost, the others while the cost stays within `reach`. `pieces` hold ends apart before
+    // the search.
     Answer Run(Place const& start, Place const* ends, std::size_t count, bool estimate, Pieces const* pieces,
                NearestEnds* several = nullptr, std::size_t most = 1, double reach = 0.0)
     {
@@ -1469,7 +1481,7 @@ public:
         View view;
         bool const counted =
             _settings.waterRule != WaterRule::AT_MOST || _settings.waterEntriesCounted <= MOST_ENTRIES_COUNTED;
-        if (!_settings.filter || !counted || !Good(start, view, true))
+        if (!_settings.filter || !counted || (_settings.backwards && !_links) || !Good(start, view, true))
         {
             answer.status = Status::BAD_INPUT;
             return answer;
@@ -1535,7 +1547,7 @@ public:
             {
                 bool apart = true;
                 for (dtPolyRef const ref : starts)
-                    apart = apart && pieces->Apart(ref, end.ref);
+                    apart = apart && Parted(*pieces, ref, end.ref);
                 if (!apart)
                     _goals.push_back(end);
             }
@@ -1550,7 +1562,7 @@ public:
         // every way on from a dry place makes an entry only when every end lies in water (Toll)
         _goalWet = std::all_of(_goals.begin(), _goals.end(), [](Target const& goal) { return goal.wet; });
         _penalty = std::max(0.0, _settings.waterEntryPenalty);
-        Prices();
+        Prices(InWater(view.poly));
 
         bool fresh = false;
         _table.At(Key{{KEY_STATE, start.ref, Bits(from.x), Bits(from.z)}}, 0, fresh);
@@ -1657,11 +1669,21 @@ public:
     }
 
 private:
-    bool Wet(dtPoly const* poly) const { return (poly->flags & _settings.waterFlags) != 0; }
+    bool InWater(dtPoly const* poly) const { return (poly->flags & _settings.waterFlags) != 0; }
+
+    // Whether the polygon is of the kind that an entry leads into, in the direction of the search: water, and dry floor
+    // for a search backwards, which meets every entry from its far side. Every `wet` of the search is this one.
+    bool Wet(dtPoly const* poly) const { return InWater(poly) != _settings.backwards; }
+
+    // Whether by the pieces no way joins the start's floor polygon and an end's, in the direction of the walk.
+    bool Parted(Pieces const& pieces, dtPolyRef start, dtPolyRef end) const
+    {
+        return _settings.backwards ? pieces.Apart(end, start) : pieces.Apart(start, end);
+    }
 
     // The water rule as a list of prices (rule 6): _price[i] is what an entry costs a way that has made i before it,
     // and after more than the list holds, what the last one says. A list of one price is the flat rule.
-    void Prices()
+    void Prices(bool startInWater)
     {
         _price.assign(1, _penalty);
         _dryEnd = 0.0;
@@ -1684,10 +1706,13 @@ private:
             bool wet = _region != nullptr;  // a region's ends may lie in water or not
             for (Target const& end : _ends)
                 wet = wet || end.wet;
+            // backwards every way ends in the start's polygon: which rule holds is known, and no end pays later
+            if (_settings.backwards)
+                wet = startInWater;
             if (wet)
             {
                 _price = {0.0, _penalty};
-                _dryEnd = _penalty;
+                _dryEnd = _settings.backwards ? 0.0 : _penalty;
             }
         }
         while (_price.size() > 1 && _price[_price.size() - 2] == _price.back())
@@ -1761,7 +1786,8 @@ private:
         if (poly->getType() == DT_POLYTYPE_OFFMESH_CONNECTION)
             return PlaceFault::CONNECTION;
         if (!_settings.filter->passFilter(place.ref, tile, poly) &&
-            !(start && _settings.startFilter && _settings.startFilter->passFilter(place.ref, tile, poly)))
+            !(start && _settings.startFilter && !_settings.backwards &&
+              _settings.startFilter->passFilter(place.ref, tile, poly)))
             return PlaceFault::NOT_FLOOR;
         Fill(view, place.ref, tile, poly);
         if (view.count < 3)
@@ -1947,7 +1973,7 @@ private:
 
     static double Beside(bool upright, Vec at) { return upright ? at.z : at.x; }
 
-    // Rule 5: the ends of a connection that the polygon may step onto.
+    // Rule 5: the ends of a connection that the polygon may step onto; backwards, those at which the walk leaves it.
     void ReadHops(View const& view, dtPolyRef ref, dtMeshTile const* tile, dtPoly const* poly)
     {
         dtPolyRef lands[2] = {0, 0};
@@ -1969,9 +1995,10 @@ private:
         int const index = static_cast<int>(poly - tile->polys) - tile->header->offMeshBase;
         bool const both = index >= 0 && index < tile->header->offMeshConCount &&
                           (tile->offMeshCons[index].flags & DT_OFFMESH_CON_BIDIR) != 0;
+        int const against = _settings.backwards ? 0 : 1;  // the end that only a connection both ways is taken from
         for (int k = 0; k < 2; ++k)
         {
-            if (lands[k] != view.ref || !lands[1 - k] || (k == 1 && !both))
+            if (lands[k] != view.ref || !lands[1 - k] || (k == against && !both))
                 continue;
             bool known = false;
             for (Hop const& hop : _hops)
@@ -2024,6 +2051,18 @@ private:
             if (door.border && !BorderDoor(link, tile, poly, door))
                 continue;
             _doors.push_back(door);
+        }
+        if (!_links)
+            return;
+
+        for (Pieces::OneWayLink const& link : _links->Arriving(view.ref))
+        {
+            // its tile may have gone since the pieces were built
+            dtMeshTile const* tile = nullptr;
+            dtPoly const* poly = nullptr;
+            if (dtStatusSucceed(_mesh.getTileAndPolyByRef(link.from, &tile, &poly)) &&
+                _settings.filter->passFilter(link.from, tile, poly))
+                ReadHops(view, link.from, tile, poly);
         }
     }
 
@@ -3246,14 +3285,14 @@ private:
             entry.pos[0] = static_cast<float>(at.x);
             entry.pos[1] = static_cast<float>(PosOf(from)[1] + (PosOf(to)[1] - PosOf(from)[1]) * part);
             entry.pos[2] = static_cast<float>(at.z);
-            entry.from = row[soak.into - 1];
-            entry.into = row[soak.into];
+            entry.from = row[soak.into - (_settings.backwards ? 0 : 1)];
+            entry.into = row[soak.into - (_settings.backwards ? 1 : 0)];
             answer.waterEntries.push_back(entry);
         }
         dtMeshTile const* endTile = nullptr;
         dtPoly const* endPoly = nullptr;
-        _mesh.getTileAndPolyByRefUnsafe(goal.ref, &endTile, &endPoly);
-        answer.cost = answer.mapLength + WaterCost(_settings, soaks.size(), Wet(endPoly));
+        _mesh.getTileAndPolyByRefUnsafe(_settings.backwards ? start.ref : goal.ref, &endTile, &endPoly);
+        answer.cost = answer.mapLength + WaterCost(_settings, soaks.size(), InWater(endPoly));
         answer.end = static_cast<int>(_nodes[last].pens);
         answer.status = Status::FOUND;
         if (_shore)
@@ -3594,7 +3633,7 @@ private:
                     continue;
                 bool joined = false;
                 for (dtPolyRef const from : starts)
-                    joined = joined || !pieces.Apart(from, ref);
+                    joined = joined || !Parted(pieces, from, ref);
                 if (!joined)
                     continue;
                 dtMeshTile const* tile = nullptr;
@@ -3614,7 +3653,7 @@ private:
                             return;
                         bool joined = false;
                         for (dtPolyRef const from : starts)
-                            joined = joined || !pieces.Apart(from, ref);
+                            joined = joined || !Parted(pieces, from, ref);
                         if (!joined)
                             return;
                         View view;
@@ -3655,7 +3694,7 @@ private:
         {
             bool reached = false;
             for (dtPolyRef const from : starts)
-                reached = reached || pieces.Reaches(from, ref);
+                reached = reached || (_settings.backwards ? pieces.Reaches(ref, from) : pieces.Reaches(from, ref));
             if (!reached)
                 return;
 
@@ -3696,7 +3735,8 @@ private:
 
     dtNavMesh const& _mesh;
     Settings const& _settings;
-    Rims const* _known = nullptr;  // the caller's
+    Rims const* _known = nullptr;    // the caller's
+    Pieces const* _links = nullptr;  // backwards only: they list the connections that arrive on a polygon
     bool _estimate = false;
     bool _goalWet = false;  // every end the estimate aims at lies in water
     double _penalty = 0.0;
@@ -3899,6 +3939,12 @@ bool Pieces::Same(dtPolyRef from, dtPolyRef to) const
     return Hold(from, to, first, second) && first == second;
 }
 
+std::span<Pieces::OneWayLink const> Pieces::Arriving(dtPolyRef to) const
+{
+    auto const found = std::ranges::equal_range(_arriving, to, {}, &OneWayLink::to);
+    return {found.begin(), found.end()};
+}
+
 bool Pieces::BuiltFor(dtQueryFilter const& filter) const
 {
     return _mesh && filter.getIncludeFlags() == _include && filter.getExcludeFlags() == _exclude;
@@ -3982,6 +4028,17 @@ void Pieces::Direct()
     _oneWay.erase(std::unique(_oneWay.begin(), _oneWay.end(), equal), _oneWay.end());
     _oneWay.shrink_to_fit();
 
+    for (OneWayLink const& link : _oneWay)
+    {
+        dtMeshTile const* tile = nullptr;
+        dtPoly const* poly = nullptr;
+        _mesh->getTileAndPolyByRefUnsafe(link.from, &tile, &poly);
+        if (poly->getType() == DT_POLYTYPE_OFFMESH_CONNECTION)
+            _arriving.push_back(link);
+    }
+    std::ranges::stable_sort(_arriving, {}, &OneWayLink::to);
+    _arriving.shrink_to_fit();
+
     // the pieces that such links join, and where they lead
     std::vector<std::array<std::uint32_t, 2>> joins;
     std::vector<std::uint32_t> touched;
@@ -4058,7 +4115,7 @@ void Pieces::Direct()
 std::size_t Pieces::Bytes() const
 {
     return _salt.capacity() * sizeof(unsigned int) + (_first.capacity() + _piece.capacity()) * sizeof(std::uint32_t) +
-           _oneWay.capacity() * sizeof(OneWayLink) + _crossings.capacity() * sizeof(Crossing) +
+           (_oneWay.capacity() + _arriving.capacity()) * sizeof(OneWayLink) + _crossings.capacity() * sizeof(Crossing) +
            _reach.capacity() * sizeof(std::uint64_t);
 }
 
@@ -4182,7 +4239,7 @@ bool InLake(dtNavMesh const& mesh, Settings const& settings, Place const& start)
 {
     dtMeshTile const* tile = nullptr;
     dtPoly const* poly = nullptr;
-    return settings.lakeFilter && settings.filter && start.ref &&
+    return settings.lakeFilter && settings.filter && !settings.backwards && start.ref &&
            dtStatusSucceed(mesh.getTileAndPolyByRef(start.ref, &tile, &poly)) &&
            settings.lakeFilter->passFilter(start.ref, tile, poly) &&
            !settings.filter->passFilter(start.ref, tile, poly) &&
@@ -4261,6 +4318,12 @@ Answer FindShore(dtNavMesh const& mesh, Settings const& settings, Place const& s
 Answer FindPath(dtNavMesh const& mesh, Settings const& settings, Place const& start, Place const& goal,
                 Pieces const* pieces, Rims const* rims)
 {
+    if (settings.backwards)
+    {
+        Answer bad;
+        bad.status = Status::BAD_INPUT;
+        return bad;
+    }
     if (InLake(mesh, settings, start))
     {
         std::function<bool(dtPolyRef)> joined;
@@ -4279,12 +4342,17 @@ Answer FindPath(dtNavMesh const& mesh, Settings const& settings, Place const& st
     return search.Run(start, &goal, 1, true, pieces);
 }
 
-Answer FindRegion(dtNavMesh const& mesh, Settings const& settings, Place const& start, Region const& region,
-                  Pieces const* pieces, Rims const* rims)
+namespace
+{
+// FindRegion. links: the pieces a backwards search reads its connections from (rule 12), also where none are handed in
+// to hold floor apart.
+Answer AnswerRegion(dtNavMesh const& mesh, Settings const& settings, Place const& start, Region const& region,
+                    Pieces const* pieces, Pieces const* links, Rims const* rims)
 {
     if (InLake(mesh, settings, start))
     {
-        auto const ask = [&](Place const& shore) { return FindRegion(mesh, settings, shore, region, pieces, rims); };
+        auto const ask = [&](Place const& shore)
+        { return AnswerRegion(mesh, settings, shore, region, pieces, links, rims); };
         Search ends(mesh, settings, rims);
         Answer way;
         if (pieces && pieces->BuiltFor(*settings.filter) && ends.Aim(region))
@@ -4305,7 +4373,7 @@ Answer FindRegion(dtNavMesh const& mesh, Settings const& settings, Place const& 
         return AskFromShore(std::move(way), ask);
     }
 
-    Search search(mesh, settings, rims);
+    Search search(mesh, settings, rims, links);
     if (!search.Aim(region))
     {
         Answer bad;
@@ -4317,11 +4385,18 @@ Answer FindRegion(dtNavMesh const& mesh, Settings const& settings, Place const& 
     if (!search.Apart(nearest) || !nearest.ref)
         return answer;
     // the region's floor lies apart from the start: the way to the nearest point that the start reaches
-    Search to(mesh, settings, rims);
+    Search to(mesh, settings, rims, links);
     Answer way = to.Run(start, &nearest, 1, true, pieces);
     if (way.status == Status::FOUND)
         way.status = Status::SHORT;
     return way;
+}
+}  // namespace
+
+Answer FindRegion(dtNavMesh const& mesh, Settings const& settings, Place const& start, Region const& region,
+                  Pieces const* pieces, Rims const* rims)
+{
+    return AnswerRegion(mesh, settings, start, region, pieces, pieces, rims);
 }
 
 namespace
@@ -4401,7 +4476,7 @@ Answer FindRegion(dtNavMesh const& mesh, Settings const& settings, Walls const& 
                              // start reaches by the pieces. They know no walls, so that point may lie behind one: the
                              // search without them finds the nearest it reaches round the walls.
                              if (walled && askedPieces && answer.status == Status::NO_CONNECTION)
-                                 answer = FindRegion(mesh, asked, start, region, nullptr, rims);
+                                 answer = AnswerRegion(mesh, asked, start, region, nullptr, askedPieces, rims);
 
                              return answer;
                          });
@@ -4423,7 +4498,7 @@ PlaceFault JudgePlace(dtNavMesh const& mesh, Settings const& settings, Place con
 Answer FindNearest(dtNavMesh const& mesh, Settings const& settings, Place const& start, std::vector<Place> const& ends,
                    Pieces const* pieces, Rims const* rims)
 {
-    Search search(mesh, settings, rims);
+    Search search(mesh, settings, rims, pieces);
     return search.Run(start, ends.data(), ends.size(), false, pieces);
 }
 
@@ -4437,7 +4512,7 @@ NearestEnds FindNearestEnds(dtNavMesh const& mesh, Settings const& settings, Pla
         nearest.status = Status::BAD_INPUT;
         return nearest;
     }
-    Search search(mesh, settings, rims);
+    Search search(mesh, settings, rims, pieces);
     Answer const answer =
         search.Run(start, ends.data(), ends.size(), true, pieces, &nearest, most, std::max(0.0, reach));
     nearest.status = nearest.ends.empty() ? answer.status : Status::FOUND;

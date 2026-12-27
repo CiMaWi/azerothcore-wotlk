@@ -12,6 +12,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <vector>
 
 #include "DetourNavMesh.h"
@@ -132,6 +133,23 @@
 //     (rule 1), and a start on floor never gets a way through the liquid. FindPath and FindRegion know the rule; for
 //     the other questions such a start is no place.
 //
+// 12. Backwards. With Settings::backwards the questions to several ends (FindNearest, FindNearestEnds, FindRegion)
+//     answer the ways that lead to the start: from which of the ends it is reached at the lowest cost, and at what
+//     cost. The start is where such a way ends, and the end is where it begins. Every rule above holds in the direction
+//     of the walk, from the end to the start: a connection is walked the way it leads, an entry is a step from dry
+//     into water, and under GOAL_FREE the start's polygon says whether an entry is free. So each end's cost is the one
+//     FindPath answers from it to the start (and what the end itself adds, Answer::endPrice). A region's SHORT is the
+//     floor point nearest the centre that leads to the start.
+//     - The pieces are required: a floor polygon has no link to a connection that only arrives on it, and the pieces
+//       list those (Pieces::Arriving). Without pieces of the filter's flags the answer is BAD_INPUT, never one that
+//       leaves such ways out. A connection of a tile loaded since they were built is not known.
+//     - The start and the ends are floor. A way may begin on a place that Settings::startFilter or lakeFilter passes
+//       (rules 1 and 11), but no such end is looked for here: it is no good place, and neither is such a start.
+//     - The answer is written as it was searched, from the start to the end, against the walk: its points, its row and
+//       the order of its entries. A CONNECTION_START is where the walk steps off. An entry is told as it is walked:
+//       WaterEntry::from is the dry polygon.
+//     - FindPath and FindShore with it are BAD_INPUT: a way between two places is asked the way it is walked.
+//
 // What the rules lean on: two things about the mesh, which Detour's own searches need as well.
 //
 // Every polygon is convex on the map. The search takes the straight line between two points of a polygon's border for
@@ -237,6 +255,8 @@ struct Settings
     std::size_t maxNodes = 0;
     // 0: no bound. Else the search answers no way that costs more, and Status::TOO_LONG when there is none (rule 10).
     double maxCost = 0.0;
+    // The ways that lead to the start instead of those that lead from it (rule 12): not for FindPath and FindShore.
+    bool backwards = false;
 };
 
 enum class PointKind : std::uint8_t
@@ -295,7 +315,7 @@ struct Answer
     // piece from points[i] to points[i + 1] crosses polys[points[i].firstPoly] .. polys[points[i + 1].firstPoly]. A
     // polygon the way only passes in a vertex stands with either of the two pieces that meet there.
     std::vector<dtPolyRef> polys;
-    // One per step of the row from dry to water, in order (rule 6).
+    // One per step of the walk from dry to water, in the order of the row (rule 6).
     std::vector<WaterEntry> waterEntries;
     // Yards walked on the map, hops included.
     double mapLength = 0.0;
@@ -346,6 +366,10 @@ public:
     // two polygons another way joins back.
     std::vector<OneWayLink> const& OneWayLinks() const { return _oneWay; }
 
+    // Those of the one-way links that lead from a connection to this floor polygon: the connections that arrive on it
+    // and that it has no link to.
+    std::span<OneWayLink const> Arriving(dtPolyRef to) const;
+
     // The floor polygons it holds.
     std::size_t PolygonCount() const { return _floor; }
 
@@ -376,8 +400,8 @@ private:
     // Whether the links lead from one piece to another, or the two are one.
     bool Leads(std::uint32_t from, std::uint32_t to) const;
 
-    // After the links that lead both ways have made the pieces: numbers those that one-way links touch and fills
-    // _crossings and _reach.
+    // After the links that lead both ways have made the pieces: sorts the one-way links, numbers the pieces they touch
+    // and fills _crossings and _reach.
     void Direct();
 
     dtNavMesh const* _mesh = nullptr;
@@ -389,6 +413,7 @@ private:
     // one-way links touch it, ONE_WAY and its index in _crossings
     std::vector<std::uint32_t> _piece;
     std::vector<OneWayLink> _oneWay;
+    std::vector<OneWayLink> _arriving;  // those of _oneWay that lead from a connection to a floor, by the floor
     std::vector<Crossing> _crossings;
     std::vector<std::uint64_t> _reach;  // a row of _words words: a bit per column, set where the row's piece leads
     std::size_t _words = 0;
@@ -498,6 +523,7 @@ Answer FindShore(dtNavMesh const& mesh, Settings const& settings, Place const& s
 // no good end can be reached. Several ends may lie in one polygon, also in the start's. Every water rule holds here
 // as in FindPath; under GOAL_FREE each end is priced by its own polygon (an end in water has one entry free, a dry
 // one none), and the ends may be of both kinds.
+// With Settings::backwards the end from which the start is cheapest to reach (rule 12).
 Answer FindNearest(dtNavMesh const& mesh, Settings const& settings, Place const& start, std::vector<Place> const& ends,
                    Pieces const* pieces = nullptr, Rims const* rims = nullptr);
 
