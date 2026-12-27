@@ -26,11 +26,12 @@
 // The face file of a map tile (pathing PA140, PA.29): every source triangle the generator loads for the tile, with
 // its corners, its origin (terrain; a placed WMO or M2 with its model's name, placement and group; a liquid with its
 // kind), an identity that stays the same when the tile is generated again, its neighbours across its edges and its
-// class by slope (floor, steep, none) or liquid. The later steps read it: marks by face, patch, placed model and
-// model (PA141), classes by surroundings (PA142), faces merged into pieces (PA143), obstacles and shore lines
-// (PA144). The format's description is the header comment of the hub's tools/nav/lib/mesh-face.js; this writer is
-// built from it and refuses what that reader refuses (the reader's codes head each error). No game types: the
-// loaders (TerrainBuilder.cpp) fill Source and Model, so tests/mesh-faces-selftest.cpp compiles this alone.
+// class by slope (floor, steep, none) or liquid. The hub's tools read it in the later steps: marks by face,
+// patch, placed model and model (PA141), classes by surroundings (PA142), faces merged into pieces (PA143),
+// obstacles and shore lines (PA144). The format's description is the header comment of the hub's
+// tools/nav/lib/mesh-face.js; this writer is built from it and refuses what that reader refuses (the reader's codes
+// head each error). No game types: the loaders (TerrainBuilder.cpp) fill Source and Model, so
+// tests/mesh-faces-selftest.cpp compiles this alone.
 namespace MMAP::MeshFaces
 {
     inline constexpr std::uint8_t ORIGIN_TERRAIN = 0;

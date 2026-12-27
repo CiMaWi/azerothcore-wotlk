@@ -17,7 +17,6 @@
 
 #include "Config.h"
 #include "MapBuilder.h"
-#include "MeshClasses.h"
 #include "PathCommon.h"
 #include "Timer.h"
 #include "Util.h"
@@ -99,13 +98,11 @@ bool handleArgs(int argc, char** argv,
     }
 
     // --stage faces writes each listed tile's face file (pathing PA140: every source triangle with its origin and class
-    // by slope) into <out>/faces from the map data; --stage classes writes each listed tile's classes by surroundings
-    // (pathing PA142: the rules step and hillside) into <out>/classes from the face files in <out>/faces of the tile
-    // and of the tiles round it: no map data and no configuration. --tiles takes stage file names (MMMXXYY,...).
-    if (!stage || (strcmp(stage, "faces") != 0 && strcmp(stage, "classes") != 0) || !out || !tiles)
+    // by slope) into <out>/faces from the map data. --tiles takes stage file names (MMMXXYY,...).
+    if (!stage || strcmp(stage, "faces") != 0 || !out || !tiles)
     {
-        printf("--stage faces and --stage classes take --out <folder> and --tiles <MMMXXYY,...>; the map's tiles are "
-               "merged by the hub's tools.\n");
+        printf("--stage faces takes --out <folder> and --tiles <MMMXXYY,...>; the classes and the map's tiles are made "
+               "by the hub's tools.\n");
         return false;
     }
 
@@ -184,15 +181,6 @@ int main(int argc, char** argv)
 
     if (!validParam)
         return silent ? -1 : finish("You have specified invalid parameters", -1);
-
-    // the classes stage reads the face files only: no map data and no configuration
-    if (strcmp(stage, "classes") == 0)
-    {
-        std::vector<std::pair<int, int>> names;
-        for (auto const& [generatorX, generatorY] : stageTileList)
-            names.emplace_back(int(generatorY), int(generatorX));
-        return MMAP::MeshClasses::runStage(out, mapnum, names, MMAP::MeshClasses::Params(), peakMegabytes) ? 0 : 1;
-    }
 
     auto config = Config::FromFile(configFilePath);
     if (!config)
