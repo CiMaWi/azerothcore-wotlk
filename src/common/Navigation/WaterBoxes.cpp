@@ -316,6 +316,18 @@ std::shared_ptr<Water const> Water::Make(std::vector<TileFile> const& tiles, std
     water->_side = TILE_YARDS / water->_cells;
     water->_height = tiles.front().Height;
     water->_tileAt.assign(std::size_t(GRID) * GRID, NONE);
+    std::size_t boxes = 0;
+    std::size_t links = 0;
+    for (TileFile const& tile : tiles)
+    {
+        boxes += tile.Boxes.size();
+        links += tile.Links.size();
+    }
+
+    // They stay as long as the map does, so without the room a growing vector takes ahead
+    water->_boxes.reserve(boxes);
+    water->_firstLink.reserve(boxes + 1);
+    water->_links.reserve(links);
     water->_firstLink.push_back(0);
     for (TileFile const& tile : tiles)
     {

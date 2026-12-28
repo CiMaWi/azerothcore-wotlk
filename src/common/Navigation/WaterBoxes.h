@@ -144,8 +144,9 @@ public:
     bool IsClear(Point const& from, Point const& to) const;
 
     // The way between two places, no longer than limit yards: the straight line where it is clear, else a search over
-    // the boxes. The way is close to the shortest, not always the shortest: one that fits the limit by a little may be
-    // answered with Deep. The limit bounds the search too, to the boxes a way of that length can touch.
+    // the boxes. A bent way is not always the shortest, and the way back may have another length: on real tiles one in
+    // twenty is over 1.1 times the shorter of the two, the worst 1.45 times. So Deep can also be said of a place that
+    // a way within the limit reaches. The limit bounds the search too, to the boxes a way of that length can touch.
     Way Between(Point const& from, Point const& to, double limit) const;
 
     // The way to the place to breathe that the boxes' stored air leads to. No limit: the caller compares its yards.
