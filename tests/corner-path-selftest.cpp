@@ -6345,6 +6345,29 @@ void CheckMainFloor()
 
 // Two floors that only a jump link joins: a way for a bot and its pets, along the link's direction, and none for any
 // other creature or a real player. The floors are those of MMapMgr.h (PathGenerator.cpp asserts the numbers).
+// A bot with its head under lava: PathGenerator::UpdateFilter adds the lava to what its filter includes, and the filter
+// still excludes it. No goal of such a bot lies in the lava; the way to the shore is rule 11's.
+void CheckLavaIsNoFloor()
+{
+    constexpr unsigned short BOT = GROUND | WATER | 0x60 | JUMP;
+    MeshPlan plan("a lava lake", 64, 0.0f, 0.0f, 0.0f);
+    int const shore = plan.Rect(0, 0, 10, 10);
+    int const lava = plan.Rect(10, 0, 20, 10, 0, MAGMA);
+    std::unique_ptr<BuiltMesh> const mesh = plan.Build();
+    Floors const floors(*mesh->nav, 0xff);
+    dtQueryFilter filter;
+    filter.setIncludeFlags(BOT | MAGMA);
+    filter.setExcludeFlags(0xff & ~BOT);
+    Settings settings;
+    settings.filter = &filter;
+    Place const dry = At(*mesh, shore, 5, 5);
+    Place const hot = At(*mesh, lava, 15, 5);
+    Check(floors.Holds(MAGMA) && !(floors.KindsOf(filter) & MAGMA), "under lava: lava is none of the bot's kinds");
+    Check(FindPath(*mesh->nav, settings, dry, hot, nullptr).status != Status::FOUND &&
+              FindPath(*mesh->nav, settings, hot, dry, nullptr).status != Status::FOUND,
+          "under lava: no way over the lava");
+}
+
 void CheckJumpLinkFloors()
 {
     constexpr unsigned short MOVING = 0x60;
@@ -6703,7 +6726,7 @@ struct WetWorld
     static constexpr float ORIGIN = 64.0f;
     static constexpr float LOWEST = -32.0f;
 
-    enum class Top { NONE, LAND, LAKE };
+    enum class Top { NONE, LAND, LAKE, STEEP };
     enum class Block { ROCK, WATER, ROOM };
 
     WetWorld(int columns, int rows)
@@ -6757,7 +6780,9 @@ struct WetWorld
             for (int r = 0; r < Rows; ++r)
             {
                 if (TopOf(c, r) != Top::NONE)
-                    TopPolys[c * Rows + r] = rect(c, r, int(-LOWEST), TopOf(c, r) == Top::LAKE ? WATER : GROUND);
+                    TopPolys[c * Rows + r] = rect(c, r, int(-LOWEST), TopOf(c, r) == Top::LAKE    ? WATER
+                                                                    : TopOf(c, r) == Top::STEEP ? STEEP
+                                                                                                : GROUND);
 
                 for (int d = 0; d < DEEP; ++d)
                 {
@@ -6865,7 +6890,7 @@ struct WetWorld
 
 std::string Name(WW::Word word)
 {
-    static char const* const names[] = {"Found", "NoDive", "NoWater", "Blocked", "Deep", "TooLong", "Cut"};
+    static char const* const names[] = {"NoDive", "Found", "NoWater", "Blocked", "Deep", "TooLong", "Cut"};
     return names[static_cast<int>(word)];
 }
 
@@ -6967,6 +6992,33 @@ std::string JudgeWet(WetWorld const& world, WW::Question const& q, WW::Answer co
     return "";
 }
 
+// The same way with points at most so many yards apart in its dives: every turn kept and no yard added,
+// so it is the line JudgeWet has judged
+std::string JudgeStepped(WW::Answer const& got, double yards)
+{
+    WW::Answer stepped = got;
+    WW::Step(stepped, yards);
+    for (std::size_t i = 0; i < stepped.Legs.size(); ++i)
+    {
+        std::vector<WB::Point> const& places = stepped.Legs[i].Swim;
+        std::size_t kept = 0;
+        double swum = 0.0;
+        for (std::size_t k = 0; k < places.size(); ++k)
+        {
+            swum += k ? YardsOf(places[k - 1], places[k]) : 0.0;
+            if (k && YardsOf(places[k - 1], places[k]) > yards + 1e-6)
+                return "a step of " + Num(YardsOf(places[k - 1], places[k])) + " yd";
+            if (kept < got.Legs[i].Swim.size() && YardsOf(places[k], got.Legs[i].Swim[kept]) < 1e-9)
+                ++kept;
+        }
+        if (kept != got.Legs[i].Swim.size())
+            return "a dive that lost a turn between its steps";
+        if (std::fabs(swum - got.Legs[i].Yards) > 1e-6)
+            return "steps beside the dive's line";
+    }
+    return "";
+}
+
 // Every place where an end's water can be left, each with the swim there: what the search picks from, without its looks
 // and limits. An end on floor is one place at no swim.
 struct WetPlace
@@ -7050,6 +7102,8 @@ void AskWet(std::uint64_t seed, WetTally& tally, bool tell)
         WW::Answer const got = WW::Find(q);
         ++tally.words[static_cast<int>(got.Is)];
         std::string why = JudgeWet(world, q, got);
+        if (why.empty())
+            why = JudgeStepped(got, 4.0);
 
         bool const under = q.Start.Under || q.Goal.Under;
         auto const boxless = [&](WW::End const& end) { return end.Under && world.Water->BoxAt(end.At) == WB::NONE; };
@@ -7239,6 +7293,24 @@ void CheckWetCases(int worlds)
         }
     }
 
+    // A start on steep ground, which is no floor of the pieces: a goal past the first look all the same
+    {
+        WetWorld slope(14, 1);
+        slope.TopOf(0, 0) = Top::STEEP;
+        slope.TopOf(1, 0) = Top::LAKE;
+        slope.At(1, 0, 0) = Block::WATER;
+        for (int c = 1; c < 14; ++c)
+            slope.At(c, 0, 1) = Block::WATER;
+        slope.Build();
+        dtQueryFilter steep = FilterOf(FilterKind::BOTS);
+        steep.setIncludeFlags(static_cast<unsigned short>(steep.getIncludeFlags() | STEEP));
+        steep.setExcludeFlags(static_cast<unsigned short>(steep.getExcludeFlags() & ~STEEP));
+        WW::Question from = slope.Ask(slope.OnTop(0, 0), slope.Below(13, 0, 1), 200.0);
+        from.Settings.startFilter = &steep;
+        WW::Answer const way = WW::Find(from);
+        Check(way.Is == WW::Word::Found && way.SwimYards > 60.0, "wet/from steep ground: " + Name(way.Is));
+    }
+
     WetTally tally;
     for (int i = 0; i < worlds; ++i)
         AskWet(20261228 + std::uint64_t(i), tally, true);
@@ -7353,6 +7425,7 @@ void CheckOneWay(Options const& options)
     CheckOneWayCases();
     CheckMainFloor();
     CheckJumpLinkFloors();
+    CheckLavaIsNoFloor();
     CheckBackwardsCases();
     CheckPricedCases();
     CheckWetCases(options.wet < 0 ? options.meshes / 3 : options.wet);

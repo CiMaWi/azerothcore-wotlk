@@ -883,7 +883,7 @@ uint32 Player::EnvironmentalDamage(EnviromentalDamage type, uint32 damage)
     return final_damage;
 }
 
-int32 Player::getMaxTimer(MirrorTimerType timer)
+int32 Player::getMaxTimer(MirrorTimerType timer) const
 {
     switch (timer)
     {
@@ -908,7 +908,16 @@ int32 Player::getMaxTimer(MirrorTimerType timer)
     }
 }
 
-std::optional<uint32> Player::GetBreathLeft()
+std::optional<uint32> Player::GetFullBreath() const
+{
+    int32 const full = getMaxTimer(BREATH_TIMER);
+    if (full == DISABLED_MIRROR_TIMER)
+        return std::nullopt;
+
+    return uint32(std::max<int32>(full, 0));
+}
+
+std::optional<uint32> Player::GetBreathLeft() const
 {
     if (m_MirrorTimer[BREATH_TIMER] == DISABLED_MIRROR_TIMER || getMaxTimer(BREATH_TIMER) == DISABLED_MIRROR_TIMER)
         return std::nullopt;

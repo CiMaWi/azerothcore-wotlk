@@ -2169,7 +2169,9 @@ public:
     bool IsMirrorTimerActive(MirrorTimerType type) { return m_MirrorTimer[type] == getMaxTimer(type); }
     // Milliseconds of breath left while the breath timer is below full; none while it is off (full again) or the
     // player needs no breath now (dead, water breathing)
-    std::optional<uint32> GetBreathLeft();
+    std::optional<uint32> GetBreathLeft() const;
+    // Milliseconds of a full breath; none while the player needs no breath
+    std::optional<uint32> GetFullBreath() const;
     // Sets the breath left, at most the full breath; false while the player needs no breath
     bool SetBreathLeft(uint32 milliseconds);
 
@@ -2935,7 +2937,7 @@ protected:
     void SendMirrorTimer(MirrorTimerType Type, uint32 MaxValue, uint32 CurrentValue, int32 Regen);
     void StopMirrorTimer(MirrorTimerType Type);
     void HandleDrowning(uint32 time_diff);
-    int32 getMaxTimer(MirrorTimerType timer);
+    int32 getMaxTimer(MirrorTimerType timer) const;
 
     /*********************************************************/
     /***                  HONOR SYSTEM                     ***/

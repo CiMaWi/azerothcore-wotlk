@@ -82,16 +82,25 @@ struct Question
     double GoalLimit = 0.0;
 };
 
+// PathGenerator.h declares it without this header: 0 is a path that asked nothing here
 enum class Word : std::uint8_t
 {
-    Found,
     NoDive,   // neither end is under water: not a question for this search
+    Found,
     NoWater,  // an end is in water that has no boxes, or in neither water nor on floor
     Blocked,  // the boxes, and the floor where the water can be left, do not join the two
     Deep,     // they do, but no way was found within the limits
     TooLong,  // a way there is, but it costs more than Settings::maxCost
     Cut       // a corner search gave up at Settings::maxNodes: nothing is known
 };
+
+// The refusals of this search alone, as the logs and the module's rows name them; empty for the other words, which a
+// corner search has too
+constexpr char const* RefusalOf(Word word)
+{
+    return word == Word::NoWater ? "no_water" : word == Word::Blocked ? "dive_blocked"
+        : word == Word::Deep ? "dive_deep" : "";
+}
 
 // A piece of the way: under water, or over the floor
 struct Leg
@@ -125,6 +134,10 @@ struct Answer
 
 // Any thread may ask, for a mesh and boxes that nobody changes during the call.
 Answer Find(Question const& question);
+
+// Puts points into the way's dives, so that no two of them in turn lie farther apart than so many yards. The lines and
+// their lengths stay.
+void Step(Answer& answer, double yards);
 
 // Writes a found way as one list of points with its dives marked in stretches. toPoint makes the caller's point from a
 // WaterBoxes::Point; addWalk(walk, points, stretches) adds the points of a walk after its first, and its own stretches.

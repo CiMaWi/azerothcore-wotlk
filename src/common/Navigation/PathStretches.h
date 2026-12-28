@@ -122,6 +122,13 @@ inline void InsertPoints(Stretches& stretches, std::uint32_t at, std::uint32_t c
     return std::any_of(stretches.begin(), stretches.end(), [point](Stretch const& stretch)
                        { return stretch.kind == StretchKind::Dive && stretch.from < point && point < stretch.to; });
 }
+
+// Whether the way goes on under water from the point to the next one
+[[nodiscard]] inline bool DivesFrom(Stretches const& stretches, std::uint32_t point)
+{
+    return std::any_of(stretches.begin(), stretches.end(), [point](Stretch const& stretch)
+                       { return stretch.kind == StretchKind::Dive && stretch.from <= point && point < stretch.to; });
+}
 }  // namespace Acore::PathStretches
 
 #endif

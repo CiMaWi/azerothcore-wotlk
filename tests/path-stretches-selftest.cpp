@@ -169,6 +169,9 @@ int main(int argc, char** argv)
     for (std::uint32_t point = 0; point < 10; ++point)
         Check(PS::InsideDive(dive, point) == (point == 5 || point == 6),
               "point " + std::to_string(point) + " of a dive");
+    for (std::uint32_t point = 0; point < 10; ++point)
+        Check(PS::DivesFrom(dive, point) == (point >= 4 && point <= 6),
+              "the step from point " + std::to_string(point) + " of a dive");
     PS::Stretches const jump = {{3, 5, StretchKind::Connection}};
     for (std::uint32_t point = 0; point < 10; ++point)
         Check(PS::Touches(jump, point) == (point >= 3 && point <= 5),

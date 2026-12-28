@@ -424,12 +424,13 @@ private:
             [&](dtPolyRef floor) { return _ask.Pieces->Same(floor, ref); });
     }
 
-    // Whether the water can be left, however far off, at a place that is joined to the floor
+    // Whether the water can be left, however far off, at a place that is joined to the floor. A steep start is no floor
+    // the pieces know: from there nothing is known to be apart.
     bool OutOf(Point const& wet, dtPolyRef floor, bool fromWater)
     {
         for (WaterBoxes::Exit const& exit : _ask.Water->AllExits(_ask.Water->BoxAt(wet)))
             if (std::optional<CP::Place> const place = FloorAt(exit);
-                place && _ask.Pieces->Reaches(fromWater ? place->ref : floor, fromWater ? floor : place->ref))
+                place && !Apart(floor, place->ref, fromWater))
                 return true;
 
         return false;
@@ -516,5 +517,30 @@ private:
 Answer Find(Question const& question)
 {
     return Finder(question).Run();
+}
+
+void Step(Answer& answer, double yards)
+{
+    for (Leg& leg : answer.Legs)
+    {
+        if (!leg.IsDive())
+            continue;
+
+        std::vector<Point> places{leg.Swim.front()};
+        for (Point const& to : std::span(leg.Swim).subspan(1))
+        {
+            Point const from = places.back();
+            int const steps = std::max(1, static_cast<int>(std::ceil(YardsBetween(from, to) / yards)));
+            for (int step = 1; step < steps; ++step)
+            {
+                double const t = double(step) / steps;
+                places.push_back({std::lerp(from.X, to.X, t), std::lerp(from.Y, to.Y, t), std::lerp(from.Z, to.Z, t)});
+            }
+
+            places.push_back(to);
+        }
+
+        leg.Swim = std::move(places);
+    }
 }
 }
