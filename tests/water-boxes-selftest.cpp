@@ -1314,9 +1314,25 @@ void TestFolder()
     write("0083131.mwater", sound);  // another map's
     write("0073131.mmtile", sound);
     write("007x131.mwater", sound);
+    std::string const doors = "map\ttile\tx\ty\tz\tcells\n"
+        "7\t0073131\t8.9\t1.6\t-2.5\t3\n"     // east of the second box
+        "7\t0073131\t60.0\t1.6\t-2.5\t3\n"    // beside no water
+        "7\t0073131\t1.6\t1.6\t-2.5\t3\n"     // in the water
+        "8\t0083131\t8.9\t1.6\t-2.5\t3\n"     // another map's
+        "7\t0073131\tnowhere\n";
+    write(WB::DOOR_FILE, Bytes(doors.begin(), doors.end()));
     std::shared_ptr<WB::Water const> const water = WB::Water::Load(folder.string(), MAP, refusals);
     Check(water && water->GetBoxes().size() == 6, "the sound files of the map are loaded");
-    Check(refusals.size() == 3 && refusals[0].starts_with("0073032.mwater: bad-tile:") &&
+    std::span<WB::RoomDoor const> const list = water->GetDoors();
+    Check(list.size() == 1 && water->BoxAt(list[0].Wet) == list[0].Box && water->BoxAt(list[0].Room) == NONE,
+        "the map's one sound door is there");
+    std::vector<WB::Exit> const exits = water->Exits({6.0, 1.6, -2.5}, 20.0);
+    Check(exits.size() == 2 && exits[0].Door == 0 && exits[0].Yards < 3.0 &&
+        exits[1].Door == NONE && water->AllExits(water->BoxAt({6.0, 1.6, -2.5})).size() == 2,
+        "a door is a place to leave the water, like the surface");
+    Check(refusals.size() == 6 && std::count_if(refusals.begin(), refusals.end(),
+        [](std::string const& r) { return r.starts_with("bad-door:"); }) == 3, "the doors that are none are named");
+    Check(refusals.size() >= 3 && refusals[0].starts_with("0073032.mwater: bad-tile:") &&
         refusals[1].starts_with("0073033.mwater: truncated:") && refusals[2].starts_with("0073034.mwater: truncated:"),
         "the others are named");
     std::error_code error;

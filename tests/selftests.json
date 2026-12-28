@@ -9,6 +9,8 @@
       "sources": [
         "src/common/Navigation/CornerPath.cpp",
         "src/common/Navigation/FloorGrid.cpp",
+        "src/common/Navigation/WaterBoxes.cpp",
+        "src/common/Navigation/WaterWay.cpp",
         "deps/recastnavigation/Detour/Source/DetourAlloc.cpp",
         "deps/recastnavigation/Detour/Source/DetourAssert.cpp",
         "deps/recastnavigation/Detour/Source/DetourCommon.cpp",

@@ -23,7 +23,9 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <queue>
+#include <sstream>
 #include <system_error>
 #include <unordered_map>
 #include <utility>
@@ -252,6 +254,28 @@ std::optional<TileFile> Read(std::span<std::uint8_t const> bytes, std::string& r
     return file;
 }
 
+std::vector<Point> ReadDoors(std::string const& text, std::uint32_t mapId, std::vector<std::string>& refusals)
+{
+    std::vector<Point> doors;
+    std::istringstream lines(text);
+    std::string line;
+    std::getline(lines, line);
+    for (std::size_t number = 2; std::getline(lines, line); ++number)
+    {
+        std::istringstream row(line);
+        std::uint32_t map = 0;
+        std::string tile;
+        Point place;
+        std::uint32_t cells = 0;
+        if (!(row >> map >> tile >> place.X >> place.Y >> place.Z >> cells))
+            refusals.push_back("bad-door: line " + std::to_string(number) + " of " + DOOR_FILE);
+        else if (map == mapId)
+            doors.push_back(place);
+    }
+
+    return doors;
+}
+
 std::shared_ptr<Water const> Water::Load(std::string const& folder, std::uint32_t mapId,
     std::vector<std::string>& refusals)
 {
@@ -303,10 +327,16 @@ std::shared_ptr<Water const> Water::Load(std::string const& folder, std::uint32_
             refusals.push_back(name + ": " + refusal);
     }
 
-    return Make(tiles, refusals);
+    std::vector<Point> doors;
+    if (!tiles.empty())
+        if (std::ifstream list(std::filesystem::path(folder) / DOOR_FILE, std::ios::binary); list)
+            doors = ReadDoors({std::istreambuf_iterator<char>(list), {}}, mapId, refusals);
+
+    return Make(tiles, refusals, doors);
 }
 
-std::shared_ptr<Water const> Water::Make(std::vector<TileFile> const& tiles, std::vector<std::string>& refusals)
+std::shared_ptr<Water const> Water::Make(std::vector<TileFile> const& tiles, std::vector<std::string>& refusals,
+    std::vector<Point> const& doors)
 {
     if (tiles.empty())
         return nullptr;
@@ -342,6 +372,21 @@ std::shared_ptr<Water const> Water::Make(std::vector<TileFile> const& tiles, std
 
     water->Index();
     water->Join();
+
+    water->_doors.reserve(doors.size());
+    for (Point const& room : doors)
+    {
+        // The water is the next cell; half a cell more for the list's rounding, and still short of the cell past it
+        std::optional<Point> const wet = water->Near(room, 1.5 * water->_side);
+        if (wet && water->BoxAt(room) == NONE)
+            water->_doors.push_back({room, *wet, water->BoxAt(*wet)});
+        else
+            refusals.push_back("bad-door: " + std::to_string(room.X) + ", " + std::to_string(room.Y) + ", " +
+                std::to_string(room.Z) + (wet ? " lies in the water" : " has no water beside it"));
+    }
+
+    std::stable_sort(water->_doors.begin(), water->_doors.end(),
+        [](RoomDoor const& a, RoomDoor const& b) { return a.Box < b.Box; });
     return water;
 }
 
@@ -1025,15 +1070,21 @@ std::vector<Exit> Water::Exits(Point const& from, double limit) const
     for (std::uint32_t box = search.Next(); box != NONE; box = search.Next())
     {
         Search::Node const& node = search.NodeOf(box);
-        if (_boxes[box].Surface)
+        auto const add = [&](Point const& place, std::uint32_t door)
         {
-            Point const place = ToWorld(AirPoint(box, *ToCells(node.At)));
             Search::Node const& bend = search.ParentOf(node);
             double const yards = IsClear(bend.At, place) ? bend.Yards + YardsBetween(bend.At, place)
                                                          : node.Yards + YardsBetween(node.At, place);
             if (yards <= limit)
-                exits.push_back({place, yards, box});
-        }
+                exits.push_back({place, yards, box, door});
+        };
+        if (_boxes[box].Surface)
+            add(ToWorld(AirPoint(box, *ToCells(node.At))), NONE);
+
+        for (auto door = std::lower_bound(_doors.begin(), _doors.end(), box,
+                 [](RoomDoor const& a, std::uint32_t b) { return a.Box < b; });
+             door != _doors.end() && door->Box == box; ++door)
+            add(door->Wet, static_cast<std::uint32_t>(door - _doors.begin()));
 
         if (node.Yards <= limit)
             search.Expand(box);
@@ -1041,6 +1092,22 @@ std::vector<Exit> Water::Exits(Point const& from, double limit) const
 
     std::sort(exits.begin(), exits.end(), [](Exit const& a, Exit const& b)
         { return a.Yards != b.Yards ? a.Yards < b.Yards : a.Box < b.Box; });
+    return exits;
+}
+
+std::vector<Exit> Water::AllExits(std::uint32_t box) const
+{
+    std::vector<Exit> exits;
+    std::uint32_t const piece = _boxes[box].Piece;
+    for (std::uint32_t i = 0; i < _boxes.size(); ++i)
+        if (Box const& other = _boxes[i]; other.Surface && other.Piece == piece)
+            exits.push_back({ToWorld(AirPoint(i, {(other.Min[0] + other.Max[0]) / 2.0,
+                                 (other.Min[1] + other.Max[1]) / 2.0, other.Max[2] - 0.5})), 0.0, i});
+
+    for (std::uint32_t i = 0; i < _doors.size(); ++i)
+        if (_boxes[_doors[i].Box].Piece == piece)
+            exits.push_back({_doors[i].Wet, 0.0, _doors[i].Box, i});
+
     return exits;
 }
 }

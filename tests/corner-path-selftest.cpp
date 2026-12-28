@@ -37,10 +37,14 @@
 //      regions asked with the pieces and without;
 //  12. the questions asked backwards (rule 12, jump-movement JM5a): cases by hand, and on the random meshes of 6, 8 and
 //      11 the backwards answer from a place held against FindPath from each of several others to it, and a region's
-//      listed points with prices of their own (jump-movement JM5b) in both directions.
+//      listed points with prices of their own (jump-movement JM5b) in both directions;
+//  13. ways with an end under water (WaterWay.h, water-movement WM7b): a lake, a dry room under water and a flooded
+//      tunnel between two lakes by hand, and random worlds of land, water, rock and rooms, a mesh with boxes under it,
+//      where every way is walked and swum again and every word is held against all the places the water can be left.
 // Run by the hub's tools/selftests.js (tests/selftests.json), which asks for 10,000 random meshes.
 //
-// Arguments: --seed N (the seed of the random meshes; it is printed), --meshes N (how many), --mesh K (only random
+// Arguments: --seed N (the seed of the random meshes; it is printed), --meshes N (how many), --wet N (how many worlds
+// with water, else a third as many), --mesh K (only random
 // mesh K of that seed, with its plan, its questions and the reference's ways), --sampled N (on how many of the
 // meshes the reference is held against the coarse answer), --reds N (how many red random questions are told).
 //
@@ -78,6 +82,7 @@
 #include "FloorGrid.h"
 #include "MapHeights.h"
 #include "PricedEnds.h"
+#include "WaterWay.h"
 
 namespace
 {
@@ -4343,6 +4348,7 @@ struct Options
 {
     std::uint64_t seed = 20261129;
     int meshes = 300;
+    int wet = -1;      // random worlds with water under the mesh; -1: a third of meshes
     int replay = -1;   // only this mesh, told in full
     int sampled = 50;  // on so many of the meshes the reference is held against the coarse second answer
     int reds = 5;      // so many red random questions are told
@@ -6680,6 +6686,571 @@ void CheckPricedCases()
     wants("no place leads here", true, top, {{isle, 0.0}, {low, 0.0}}, 0.0, std::nullopt);
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Ways with an end under water (WaterWay.h)
+// ---------------------------------------------------------------------------------------------------------------
+
+namespace WB = Acore::WaterBoxes;
+namespace WW = Acore::WaterWay;
+
+// Blocks of 8 x 8 yd, 8 yd high, in columns of three below the ground. On top each column is land, a lake's surface
+// (the mesh has water there) or nothing; below, each block is open water, a dry room with a floor, or rock.
+struct WetWorld
+{
+    static constexpr int BLOCK = 8;
+    static constexpr int DEEP = 3;
+    static constexpr int CELLS_PER_YARD = 3;  // 1600 cells to a tile of 1600 / 3 yd
+    static constexpr float ORIGIN = 64.0f;
+    static constexpr float LOWEST = -32.0f;
+
+    enum class Top { NONE, LAND, LAKE };
+    enum class Block { ROCK, WATER, ROOM };
+
+    WetWorld(int columns, int rows)
+        : Columns(columns), Rows(rows), Tops(columns * rows, Top::NONE), Blocks(columns * rows * DEEP, Block::ROCK)
+    {
+    }
+
+    Top& TopOf(int c, int r) { return Tops[c * Rows + r]; }
+    Block& At(int c, int r, int d) { return Blocks[(c * Rows + r) * DEEP + d]; }
+
+    // The middle of a block; Detour's x is the world's y
+    WB::Point Middle(int c, int r, int d) const
+    {
+        return {ORIGIN + (r + 0.5) * BLOCK, ORIGIN + (c + 0.5) * BLOCK, -(d + 0.5) * BLOCK};
+    }
+
+    WW::End OnTop(int c, int r) const
+    {
+        WW::End end;
+        end.At = {ORIGIN + (r + 0.5) * BLOCK, ORIGIN + (c + 0.5) * BLOCK, 0.0};
+        end.Floor = ::At(*Mesh, TopPolys[c * Rows + r], (c + 0.5f) * BLOCK, (r + 0.5f) * BLOCK, -LOWEST);
+        return end;
+    }
+
+    WW::End InRoom(int c, int r, int d) const
+    {
+        WW::End end;
+        end.At = Middle(c, r, d);
+        end.Floor = ::At(*Mesh, RoomPolys[(c * Rows + r) * DEEP + d], (c + 0.5f) * BLOCK, (r + 0.5f) * BLOCK,
+                         -(d + 1) * BLOCK - LOWEST);
+        return end;
+    }
+
+    WW::End Below(int c, int r, int d) const { return {Middle(c, r, d), true, {}}; }
+
+    void Build(bool doors = true)
+    {
+        MeshPlan plan("wet", 64, ORIGIN, LOWEST, ORIGIN);
+        WB::TileFile file;
+        file.TileX = file.TileY = 31;
+        file.Cells = 1600;
+        file.Height = 1.0f;
+        std::vector<std::vector<std::uint32_t>> links;
+        std::vector<int> number(Blocks.size(), -1);
+        std::vector<WB::Point> rooms;
+        TopPolys.assign(Tops.size(), -1);
+        RoomPolys.assign(Blocks.size(), -1);
+        auto const rect = [&](int c, int r, int h, unsigned char area)
+        { return plan.Rect(c * BLOCK, r * BLOCK, (c + 1) * BLOCK, (r + 1) * BLOCK, h, area); };
+        for (int c = 0; c < Columns; ++c)
+            for (int r = 0; r < Rows; ++r)
+            {
+                if (TopOf(c, r) != Top::NONE)
+                    TopPolys[c * Rows + r] = rect(c, r, int(-LOWEST), TopOf(c, r) == Top::LAKE ? WATER : GROUND);
+
+                for (int d = 0; d < DEEP; ++d)
+                {
+                    int const i = (c * Rows + r) * DEEP + d;
+                    if (At(c, r, d) == Block::ROOM)
+                        RoomPolys[i] = rect(c, r, int(-LOWEST) - (d + 1) * BLOCK, GROUND);
+
+                    if (At(c, r, d) != Block::WATER)
+                        continue;
+
+                    int const side = BLOCK * CELLS_PER_YARD;
+                    int const first = int(ORIGIN) * CELLS_PER_YARD;
+                    WB::Box box;
+                    box.Min = {first + r * side, first + c * side, -(d + 1) * BLOCK};
+                    box.Max = {box.Min[0] + side, box.Min[1] + side, -d * BLOCK};
+                    if (!d && TopOf(c, r) == Top::LAKE)
+                    {
+                        box.Surface = std::uint16_t(side * side);
+                        box.AirX = box.AirY = std::uint8_t(side / 2);
+                        box.Air = 3.5f;
+                    }
+                    number[i] = Size(file.Boxes);
+                    file.Boxes.push_back(box);
+                    links.emplace_back();
+                    auto const join = [&](int other)
+                    {
+                        if (number[other] < 0)
+                            return;
+                        links[number[i]].push_back(number[other]);
+                        links[number[other]].push_back(number[i]);
+                    };
+                    if (d)
+                        join(i - 1);
+                    if (r)
+                        join(i - DEEP);
+                    if (c)
+                        join(i - Rows * DEEP);
+                }
+            }
+        for (int c = 0; doors && c < Columns; ++c)
+            for (int r = 0; r < Rows; ++r)
+                for (int d = 0; d < DEEP; ++d)
+                    for (std::array<int, 2> const by : {std::array{1, 0}, {-1, 0}, {0, 1}, {0, -1}})
+                    {
+                        int const c2 = c + by[0], r2 = r + by[1];
+                        if (At(c, r, d) != Block::ROOM || c2 < 0 || r2 < 0 || c2 >= Columns || r2 >= Rows ||
+                            At(c2, r2, d) != Block::WATER)
+                            continue;
+                        WB::Point room = Middle(c, r, d);
+                        double const off = 0.5 * BLOCK - 0.5 / CELLS_PER_YARD;
+                        room.X += by[1] * off + (by[1] ? 0.0 : 0.5 / CELLS_PER_YARD);
+                        room.Y += by[0] * off + (by[0] ? 0.0 : 0.5 / CELLS_PER_YARD);
+                        room.Z -= 0.5 * BLOCK - 0.5;
+                        rooms.push_back(room);
+                    }
+        file.First.push_back(0);
+        for (std::vector<std::uint32_t>& list : links)
+        {
+            std::sort(list.begin(), list.end());
+            file.Links.insert(file.Links.end(), list.begin(), list.end());
+            file.First.push_back(std::uint32_t(file.Links.size()));
+        }
+        for (std::array<int, 2> const drop : Drops)
+            plan.Con({drop[0] * BLOCK + 4, 4, int(-LOWEST)}, {drop[1] * BLOCK + 4, 4, int(-LOWEST)}, false);
+        std::vector<std::string> refusals;
+        Mesh = plan.Build();
+        Query.reset(dtAllocNavMeshQuery());
+        Water = file.Boxes.empty() ? nullptr : WB::Water::Make({file}, refusals, rooms);
+        Floor = BuildPieces(*Mesh->nav, FilterOf(FilterKind::BOTS));
+        Check(Mesh && dtStatusSucceed(Query->init(Mesh->nav, 512)) && refusals.empty(), "wet: the world is built");
+    }
+
+    WW::Question Ask(WW::End const& start, WW::End const& goal, double limit) const
+    {
+        WW::Question q;
+        q.Mesh = Mesh->nav;
+        q.Query = Query.get();
+        q.Settings.filter = &FilterOf(FilterKind::BOTS);
+        q.Settings.waterEntryPenalty = PENALTY;
+        q.Pieces = &Floor;
+        q.Water = Water.get();
+        q.Start = start;
+        q.Goal = goal;
+        q.StartLimit = q.GoalLimit = limit;
+        return q;
+    }
+
+    struct FreeQuery
+    {
+        void operator()(dtNavMeshQuery* query) const { dtFreeNavMeshQuery(query); }
+    };
+
+    int Columns;
+    int Rows;
+    std::vector<Top> Tops;
+    std::vector<Block> Blocks;
+    std::vector<std::array<int, 2>> Drops;  // from the top of one column of row 0 to another's, one way
+    std::vector<int> TopPolys;
+    std::vector<int> RoomPolys;
+    std::unique_ptr<BuiltMesh> Mesh;
+    std::unique_ptr<dtNavMeshQuery, FreeQuery> Query;
+    std::shared_ptr<WB::Water const> Water;
+    Pieces Floor;
+};
+
+std::string Name(WW::Word word)
+{
+    static char const* const names[] = {"Found", "NoDive", "NoWater", "Blocked", "Deep", "TooLong", "Cut"};
+    return names[static_cast<int>(word)];
+}
+
+double YardsOf(WB::Point const& a, WB::Point const& b)
+{
+    return std::hypot(a.X - b.X, a.Y - b.Y, a.Z - b.Z);
+}
+
+std::string Text(WB::Point const& p) { return "(" + Num(p.X) + ", " + Num(p.Y) + ", " + Num(p.Z) + ")"; }
+
+// Walks and swims an answer again. Empty when it is a way from the start to the goal by the header's rules.
+std::string JudgeWet(WetWorld const& world, WW::Question const& q, WW::Answer const& got)
+{
+    if (got.Is != WW::Word::Found)
+        return got.Legs.empty() ? "" : "a word with legs";
+    if (got.Legs.empty())
+        return "no legs";
+
+    std::vector<WB::Point> points;
+    Acore::PathStretches::Stretches stretches;
+    WW::Lay(got, points, stretches, [](WB::Point const& p) { return p; },
+            [](Answer const& walk, std::vector<WB::Point>& out, Acore::PathStretches::Stretches&)
+            {
+                for (std::size_t i = 1; i < walk.points.size(); ++i)
+                    out.push_back({walk.points[i].pos[2], walk.points[i].pos[0], walk.points[i].pos[1]});
+            });
+    auto const is = [](WB::Point const& a, WB::Point const& b) { return YardsOf(a, b) < 0.1; };
+    auto const place = [](WW::End const& end)
+    { return end.Under ? end.At : WB::Point{end.Floor.pos[2], end.Floor.pos[0], end.Floor.pos[1]}; };
+    // a place beside the boxes: the way starts there all the same, and ends in the nearest box
+    bool const beside = q.Start.Under && world.Water->BoxAt(q.Start.At) == WB::NONE;
+    WB::Point goal = place(q.Goal);
+    if (q.Goal.Under && world.Water->BoxAt(goal) == WB::NONE)
+        goal = world.Water->Near(goal, WW::BOX_REACH).value_or(goal);
+    if (!is(points.front(), place(q.Start)) || !is(points.back(), goal))
+        return "it does not lead from the start to the goal";
+
+    double cost = 0.0;
+    std::size_t dives = 0;
+    for (std::size_t i = 0; i < got.Legs.size(); ++i)
+    {
+        WW::Leg const& leg = got.Legs[i];
+        if (i && leg.IsDive() == got.Legs[i - 1].IsDive())
+            return "two dives or two walks in turn";
+        if (!leg.IsDive())
+        {
+            PathPoint const& first = leg.Walk.points.front();
+            PathPoint const& last = leg.Walk.points.back();
+            Place from, to;
+            from.ref = leg.Walk.polys.front();
+            to.ref = leg.Walk.polys.back();
+            std::copy(first.pos, first.pos + 3, from.pos);
+            std::copy(last.pos, last.pos + 3, to.pos);
+            Answer const walk = FindPath(*q.Mesh, q.Settings, from, to, q.Pieces);
+            if (walk.status != Status::FOUND || std::fabs(walk.cost - (leg.Walk.cost - leg.Walk.endPrice)) > 0.01)
+                return "a walk of " + Num(leg.Walk.cost) + " yd that costs " + Num(walk.cost);
+            cost += walk.cost;
+            continue;
+        }
+
+        if (stretches.size() <= dives)
+            return "a dive without a stretch";
+        Acore::PathStretches::Stretch const& stretch = stretches[dives++];
+        if (stretch.from >= stretch.to || stretch.to >= points.size() ||
+            stretch.kind != Acore::PathStretches::StretchKind::Dive || !is(points[stretch.from], leg.Swim.front()) ||
+            !is(points[stretch.to], leg.Swim.back()))
+            return "a stretch that is not its dive";
+        double yards = 0.0;
+        for (std::size_t k = stretch.from; k < stretch.to; ++k)
+        {
+            yards += YardsOf(points[k], points[k + 1]);
+            // a joint with the floor: a point at the water's level, or one on a room's floor behind its door
+            bool const joint = (k == stretch.from && i) || (k + 1 == stretch.to && i + 1 < got.Legs.size());
+            auto const level = [&](WB::Point p)
+            {
+                p.Z -= world.Water->BoxAt(p) == WB::NONE ? 0.5 : 0.0;
+                return p;
+            };
+            // lines that pass a corner of the rock: a few hundredths of a yard are no wall
+            auto const clear = [&](WB::Point from, WB::Point to)
+            {
+                for (std::array<double, 3> const by : {std::array{0.0, 0.0, 0.0}, {0.05, 0.0, 0.0}, {-0.05, 0.0, 0.0},
+                         {0.0, 0.05, 0.0}, {0.0, -0.05, 0.0}, {0.0, 0.0, 0.05}, {0.0, 0.0, -0.05}})
+                    if (world.Water->IsClear({from.X + by[0], from.Y + by[1], from.Z + by[2]},
+                                             {to.X + by[0], to.Y + by[1], to.Z + by[2]}))
+                        return true;
+                return false;
+            };
+            if (!(beside && !k) && !clear(level(points[k]), level(points[k + 1])) &&
+                !(joint && YardsOf(points[k], points[k + 1]) < 3.0))
+                return "a dive that leaves the water from " + Text(points[k]) + " to " + Text(points[k + 1]);
+        }
+        if (yards > (i ? q.GoalLimit : q.StartLimit) + 0.01 || std::fabs(yards - leg.Yards) > 0.1)
+            return "a dive of " + Num(yards) + " yd, told as " + Num(leg.Yards);
+        cost += WW::SWIM_PRICE * yards;
+    }
+    if (dives != stretches.size() || std::fabs(cost - got.Cost) > 0.2)
+        return "a cost of " + Num(got.Cost) + " that is " + Num(cost);
+    return "";
+}
+
+// Every place where an end's water can be left, each with the swim there: what the search picks from, without its looks
+// and limits. An end on floor is one place at no swim.
+struct WetPlace
+{
+    Place Floor;
+    double Yards;
+};
+
+std::vector<WetPlace> WetPlaces(WW::Question const& q, WW::End const& end)
+{
+    if (!end.Under)
+        return {{end.Floor, 0.0}};
+
+    std::vector<WetPlace> places;
+    for (WB::Exit const& exit : q.Water->AllExits(q.Water->BoxAt(end.At)))
+    {
+        WB::Way const out = q.Water->Between(end.At, exit.Place, 1e6);
+        WB::Way const back = q.Water->Between(exit.Place, end.At, 1e6);
+        WB::Point const at = exit.Door == WB::NONE ? exit.Place : q.Water->GetDoors()[exit.Door].Room;
+        float const point[3] = {float(at.Y), float(at.Z), float(at.X)};
+        float const extents[3] = {1.0f, 1.0f, 1.0f};
+        WetPlace place;
+        place.Floor.ref = NearestPlace(*q.Query, point, extents, *q.Settings.filter, place.Floor.pos);
+        place.Yards = std::min(out.Yards, back.Yards);
+        if (place.Floor.ref)
+            places.push_back(place);
+    }
+    return places;
+}
+
+struct WetTally
+{
+    std::array<int, 7> words{};
+    int two = 0;    // dives with a walk between them
+    int doors = 0;  // ways through a door
+    int cheap = 0;  // ways held against the cheapest
+    int red = 0;
+};
+
+// Random worlds against every place the water can be left, one walk each.
+void AskWet(std::uint64_t seed, WetTally& tally, bool tell)
+{
+    Rng rng(seed);
+    WetWorld world(3 + rng.Below(6), 1 + rng.Below(6));
+    int const wet = 30 + rng.Below(50);
+    for (int c = 0; c < world.Columns; ++c)
+        for (int r = 0; r < world.Rows; ++r)
+        {
+            for (int d = 0; d < WetWorld::DEEP; ++d)
+                world.At(c, r, d) = rng.Chance(wet) ? WetWorld::Block::WATER
+                    : d && rng.Chance(40) ? WetWorld::Block::ROOM : WetWorld::Block::ROCK;
+            bool const water = world.At(c, r, 0) == WetWorld::Block::WATER;
+            world.TopOf(c, r) = water && rng.Chance(50) ? WetWorld::Top::LAKE
+                : rng.Chance(70) ? WetWorld::Top::LAND : WetWorld::Top::NONE;
+        }
+    // A mesh needs a polygon
+    world.TopOf(0, 0) = WetWorld::Top::LAND;
+    world.Build();
+    if (!world.Water)
+        return;
+
+    auto const any = [&]
+    {
+        for (;;)
+        {
+            int const c = rng.Below(world.Columns), r = rng.Below(world.Rows), d = rng.Below(WetWorld::DEEP);
+            WetWorld::Block const block = world.At(c, r, d);
+            if (rng.Chance(35) && world.TopOf(c, r) != WetWorld::Top::NONE)
+                return world.OnTop(c, r);
+            if (block == WetWorld::Block::ROOM && rng.Chance(40))
+                return world.InRoom(c, r, d);
+            if (block == WetWorld::Block::WATER || rng.Chance(5))
+                return world.Below(c, r, d);
+        }
+    };
+    for (int ask = 0; ask < 6; ++ask)
+    {
+        static constexpr double LIMITS[] = {8.0, 20.0, 40.0, 70.0, 400.0};
+        WW::Question q = world.Ask(any(), any(), LIMITS[rng.Below(5)]);
+        q.GoalLimit = LIMITS[rng.Below(5)];
+        WW::Answer const got = WW::Find(q);
+        ++tally.words[static_cast<int>(got.Is)];
+        std::string why = JudgeWet(world, q, got);
+
+        bool const under = q.Start.Under || q.Goal.Under;
+        auto const boxless = [&](WW::End const& end) { return end.Under && world.Water->BoxAt(end.At) == WB::NONE; };
+        if (why.empty() && (!under != (got.Is == WW::Word::NoDive)))
+            why = "NoDive is for two dry ends";
+        if (why.empty() && got.Is == WW::Word::NoWater && !boxless(q.Start) && !boxless(q.Goal))
+            why = "NoWater with both in it";
+        if (why.empty() && under && !boxless(q.Start) && !boxless(q.Goal))
+        {
+            // the least any way costs within the limits, and whether there is one without them. The search leaves a
+            // box where the swim comes into it, not in its middle, so a limit is held with some room on either side
+            double best = std::numeric_limits<double>::infinity();
+            double sure = best;
+            bool past = false;  // the sure one's swim is longer than the first look
+            bool joined = false;
+            auto const offer = [&](double cost, double up, double down)
+            {
+                joined = true;
+                if (0.75 * up - 6.0 <= q.StartLimit && 0.75 * down - 6.0 <= q.GoalLimit)
+                    best = std::min(best, cost);
+                if (1.25 * up + 6.0 <= q.StartLimit && 1.25 * down + 6.0 <= q.GoalLimit && cost < sure)
+                {
+                    sure = cost;
+                    past = std::max(up, down) + 6.0 > WW::FIRST_LOOKS[0];
+                }
+            };
+            WB::Way through;
+            if (q.Start.Under && q.Goal.Under)
+                through = world.Water->Between(q.Start.At, q.Goal.At, 1e6);
+            if (through.Is == WB::Answer::Found)
+                offer(WW::SWIM_PRICE * through.Yards, through.Yards, through.Yards);
+            for (WetPlace const& up : WetPlaces(q, q.Start))
+                for (WetPlace const& down : WetPlaces(q, q.Goal))
+                {
+                    Answer const walk = FindPath(*q.Mesh, q.Settings, up.Floor, down.Floor, q.Pieces);
+                    if (walk.status == Status::FOUND)
+                        offer(walk.cost + WW::SWIM_PRICE * (up.Yards + down.Yards), up.Yards, down.Yards);
+                }
+            bool const found = got.Is == WW::Word::Found;
+            if (!found && std::isfinite(sure))
+                why = "a way of " + Num(sure) + " yd is there";
+            else if (!found && got.Is != (joined ? WW::Word::Deep : WW::Word::Blocked))
+                why = joined ? "a longer way is there" : "nothing joins them";
+            else if (found && !joined)
+                why = "a way where nothing joins them";
+            // both under water: any way will do, the search does not weigh all pairs
+            else if (found && std::isfinite(sure) && !(q.Start.Under && q.Goal.Under))
+            {
+                ++tally.cheap;
+                // and past the first look the search takes what is cheap enough
+                if (got.Cost > (past ? WW::CHEAP_ENOUGH : 1.15) * sure + 12.0 || got.Cost < best / 1.45 - 20.0)
+                    why = "it costs " + Num(got.Cost) + " yd, the cheapest " + Num(sure);
+            }
+            tally.two += found && Size(got.Legs) == 3;
+            tally.doors += found && under && (!q.Start.Under || !q.Goal.Under) &&
+                (q.Start.Under ? q.Goal : q.Start).Floor.pos[1] < -1.0f;
+        }
+        if (!why.empty() && ++tally.red <= 5 && tell)
+            std::cout << "red: wet world " << seed << ", ask " << ask << ", " << Text(q.Start.At) << " to "
+                      << Text(q.Goal.At) << ", limits " << q.StartLimit << " and " << q.GoalLimit << ": "
+                      << Name(got.Is) << ": " << why << "\n";
+    }
+}
+
+void CheckWetCases(int worlds)
+{
+    using Top = WetWorld::Top;
+    using Block = WetWorld::Block;
+    // Seen from the side, columns 0 to 8:
+    //
+    //        land | lake | lake | rock | rock | lake | land | land | land
+    //   0         | ~~~~ | ~~~~ |      |      | ~~~~ |      |      |
+    //   1         | ~~~~ | ~~~~ | ~tunnel~~~~ | ~~~~ |      | ~~~~ |        a pocket under land without a way out
+    //   2         |      | ~~~~ | room |      |      |      |      |
+    //
+    // Nothing on the mesh joins the first lake to the second, or the room to anything.
+    WetWorld world(9, 1);
+    for (int const c : {0, 6, 7, 8})
+        world.TopOf(c, 0) = Top::LAND;
+    for (int const c : {1, 2, 5})
+    {
+        world.TopOf(c, 0) = Top::LAKE;
+        world.At(c, 0, 0) = world.At(c, 0, 1) = Block::WATER;
+    }
+    world.At(2, 0, 2) = world.At(3, 0, 1) = world.At(4, 0, 1) = world.At(7, 0, 1) = Block::WATER;
+    world.At(3, 0, 2) = Block::ROOM;
+    world.Build();
+    WW::End const west = world.OnTop(0, 0), east = world.OnTop(6, 0), room = world.InRoom(3, 0, 2);
+    WW::End const tunnel = world.Below(3, 0, 1), deep = world.Below(2, 0, 2);
+    auto const wants = [&](std::string const& name, WW::End const& start, WW::End const& goal, double limit,
+                           WW::Word word, double cost = 0.0)
+    {
+        WW::Question const q = world.Ask(start, goal, limit);
+        WW::Answer const got = WW::Find(q);
+        std::string const why = JudgeWet(world, q, got);
+        Check(got.Is == word && why.empty() && (!cost || std::fabs(got.Cost - cost) < 1.0),
+              "wet/" + name + ": " + Name(got.Is) + ", " + Num(got.Cost) + " yd" + (why.empty() ? "" : ": " + why));
+    };
+    wants("from land down into a lake", west, deep, 100.0, WW::Word::Found);
+    wants("from the lake back to land", deep, west, 100.0, WW::Word::Found);
+    wants("into the tunnel", west, tunnel, 40.0, WW::Word::Found);
+    wants("out of the tunnel", tunnel, east, 40.0, WW::Word::Found);
+    wants("into the tunnel, out of breath", west, tunnel, 9.0, WW::Word::Deep);
+    wants("the tunnel is no way from floor to floor", west, east, 400.0, WW::Word::NoDive);
+    Check(FindPath(*world.Mesh->nav, world.Ask(west, east, 0.0).Settings, west.Floor, east.Floor).status ==
+              Status::NO_CONNECTION, "wet/the mesh does not join the two lakes");
+    wants("into the room", tunnel, room, 60.0, WW::Word::Found);
+    wants("out of the room", room, deep, 60.0, WW::Word::Found);
+    wants("into the room, out of breath", tunnel, room, 5.0, WW::Word::Deep);
+    wants("the pocket under the land", east, world.Below(7, 0, 1), 400.0, WW::Word::Blocked);
+    wants("between the pocket and the tunnel", tunnel, world.Below(7, 0, 1), 400.0, WW::Word::Blocked);
+    wants("a place in rock", west, world.Below(6, 0, 2), 400.0, WW::Word::NoWater);
+    // straight through: 16 yd
+    wants("from water to water", world.Below(2, 0, 1), world.Below(4, 0, 1), 20.0, WW::Word::Found, 24.0);
+    world.Build(false);
+    wants("a room without a door", tunnel, world.InRoom(3, 0, 2), 400.0, WW::Word::Blocked);
+    WW::Question dear = world.Ask(west, tunnel, 40.0);
+    dear.Settings.maxCost = 30.0;
+    Check(WW::Find(dear).Is == WW::Word::TooLong, "wet/a cost bound");
+    dear.Water = nullptr;
+    Check(WW::Find(dear).Is == WW::Word::NoWater, "wet/a map without boxes");
+
+    // Two wells in land, not joined below: up, over the land, down
+    WetWorld wells(6, 1);
+    for (int c = 0; c < 6; ++c)
+        wells.TopOf(c, 0) = c == 1 || c == 4 ? Top::LAKE : Top::LAND;
+    for (int const c : {1, 4})
+        wells.At(c, 0, 0) = wells.At(c, 0, 1) = Block::WATER;
+    wells.Build();
+    WW::Question const q = wells.Ask(wells.Below(1, 0, 1), wells.Below(4, 0, 1), 20.0);
+    WW::Answer const over = WW::Find(q);
+    std::string const why = JudgeWet(wells, q, over);
+    Check(over.Is == WW::Word::Found && Size(over.Legs) == 3 && why.empty(), "wet/from well to well over land: " +
+          Name(over.Is) + " " + why);
+
+    // A lake with a shore, and a drop from there to a land of its own: a way out of the water, none into it
+    WetWorld drop(4, 1);
+    drop.TopOf(0, 0) = Top::LAKE;
+    drop.TopOf(1, 0) = drop.TopOf(3, 0) = Top::LAND;
+    drop.At(0, 0, 0) = drop.At(0, 0, 1) = Block::WATER;
+    drop.Drops = {{1, 3}};
+    drop.Build();
+    WW::Question const out = drop.Ask(drop.Below(0, 0, 1), drop.OnTop(3, 0), 100.0);
+    WW::Question const in = drop.Ask(drop.OnTop(3, 0), drop.Below(0, 0, 1), 100.0);
+    WW::Answer const down = WW::Find(out);
+    Check(down.Is == WW::Word::Found && JudgeWet(drop, out, down).empty() && WW::Find(in).Is == WW::Word::Blocked,
+          "wet/a drop on the way leads out of the water and not into it");
+
+    // A lake over the swimmer whose shore leads to the goal by 370 yd of winding land or, without its first piece, not
+    // at all; a tunnel of 80 yd to another lake beside the goal. Both need a look past the first, FIRST_LOOKS.
+    for (bool const joined : {true, false})
+    {
+        WetWorld wide(14, 7);
+        auto const land = [&](int c0, int r0, int c1, int r1)
+        {
+            for (int c = c0; c <= c1; ++c)
+                for (int r = r0; r <= r1; ++r)
+                    wide.TopOf(c, r) = Top::LAND;
+        };
+        land(0, 1, 0, 2);
+        land(0, 2, 11, 2);
+        land(11, 3, 11, 4);
+        land(0, 4, 11, 4);
+        land(0, 5, 0, 6);
+        land(0, 6, 13, 6);
+        land(13, 0, 13, 6);
+        land(11, 0, 13, 0);
+        if (!joined)
+            wide.TopOf(0, 1) = Top::NONE;
+        for (int const c : {0, 10})
+        {
+            wide.TopOf(c, 0) = Top::LAKE;
+            wide.At(c, 0, 0) = Block::WATER;
+        }
+        for (int c = 0; c <= 10; ++c)
+            wide.At(c, 0, 1) = Block::WATER;
+        wide.Build();
+        for (bool const up : {true, false})
+        {
+            WW::End const below = wide.Below(0, 0, 1), goal = wide.OnTop(11, 0);
+            WW::Question const far = up ? wide.Ask(below, goal, 200.0) : wide.Ask(goal, below, 200.0);
+            WW::Answer const way = WW::Find(far);
+            std::string const fault = JudgeWet(wide, far, way);
+            Check(way.Is == WW::Word::Found && way.SwimYards > 60.0 && way.Cost < 200.0 && fault.empty(),
+                  "wet/the far way out, " + std::string(joined ? "dear" : "no") + " way by the near one: " +
+                      Name(way.Is) + ", " + Num(way.Cost) + " yd " + fault);
+        }
+    }
+
+    WetTally tally;
+    for (int i = 0; i < worlds; ++i)
+        AskWet(20261228 + std::uint64_t(i), tally, true);
+    std::cout << "wet worlds: " << worlds << ";";
+    for (std::size_t i = 0; i < tally.words.size(); ++i)
+        std::cout << " " << Name(static_cast<WW::Word>(i)) << " " << tally.words[i];
+    std::cout << "; two dives " << tally.two << ", a room at one end " << tally.doors << ", held against the cheapest "
+              << tally.cheap << "; red " << tally.red << "\n";
+    Check(!tally.red, "wet/the random worlds: " + std::to_string(tally.red) + " red");
+    Check(worlds < 300 || (tally.two > 10 && tally.doors > 10 && tally.cheap > 100), "wet/the worlds hold every kind");
+}
+
 // Rule 12 by hand: the drops, which lead one way, and a pond.
 void CheckBackwardsCases()
 {
@@ -6784,6 +7355,7 @@ void CheckOneWay(Options const& options)
     CheckJumpLinkFloors();
     CheckBackwardsCases();
     CheckPricedCases();
+    CheckWetCases(options.wet < 0 ? options.meshes / 3 : options.wet);
     if (options.replay >= 0)
         return;
     constexpr int MESHES = 20000;  // small ones: seconds, whatever --meshes asks of the other sections
@@ -9574,6 +10146,8 @@ int main(int argc, char** argv)
             options.seed = std::strtoull(value, nullptr, 10);
         else if (value && key == "--meshes")
             options.meshes = std::atoi(value);
+        else if (value && key == "--wet")
+            options.wet = std::atoi(value);
         else if (value && key == "--mesh")
             options.replay = std::atoi(value);
         else if (value && key == "--sampled")
@@ -9589,8 +10163,8 @@ int main(int argc, char** argv)
             options.fieldOutward = std::atoi(value);
         else
         {
-            std::cout << "usage: corner-path-selftest [--seed N] [--meshes N] [--mesh K] [--sampled N] [--reds N] "
-                         "[--rule each|none|most|halving|goal] [--field-outward N]\n";
+            std::cout << "usage: corner-path-selftest [--seed N] [--meshes N] [--wet N] [--mesh K] [--sampled N] "
+                         "[--reds N] [--rule each|none|most|halving|goal] [--field-outward N]\n";
             return 2;
         }
     }

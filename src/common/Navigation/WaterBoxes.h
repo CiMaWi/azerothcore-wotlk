@@ -84,13 +84,25 @@ struct Way
     std::uint32_t Opened = 0;
 };
 
-// A place to breathe that a swimmer under water can reach
+// A door under water into a dry room: the water ends at a wall of air, and the floor goes on behind it
+struct RoomDoor
+{
+    // In the room, one cell beside the water
+    Point Room;
+    // The last place in the water before it, in Box
+    Point Wet;
+    std::uint32_t Box = NONE;
+};
+
+// Where a swimmer under water can leave it: up to a place to breathe, or through a door into a dry room
 struct Exit
 {
     Point Place;
     // Swum from the start: the length of a real way, close to the shortest
     double Yards = 0.0;
     std::uint32_t Box = NONE;
+    // Its number in Water::GetDoors, Place is that door's Wet; NONE for a place to breathe
+    std::uint32_t Door = NONE;
 };
 
 // One tile's file. Box numbers (Toward, Links) count inside the file; the links of box i are Links[First[i]] up to
@@ -111,6 +123,15 @@ struct TileFile
 // (overlaps, links against faces) is the builder's to check.
 std::optional<TileFile> Read(std::span<std::uint8_t const> bytes, std::string& refusal);
 
+// The folder's list of the doors into dry rooms, of all maps: a line of names, then a line for each door,
+//   map  tile (MMMXXYY)  x  y  z  cells
+// tab-separated: the middle of a dry cell that has water beside it (the hub's tools/nav/water-targets.js finds them).
+// A folder without the file has no doors.
+inline constexpr char const* DOOR_FILE = "doors.tsv";
+
+// A map's places from that list. A line that is none is named in refusals.
+std::vector<Point> ReadDoors(std::string const& text, std::uint32_t mapId, std::vector<std::string>& refusals);
+
 // The boxes of a map, joined over the tiles' borders. Never changed once made, and no query keeps anything in it: any
 // number of map threads may ask one object at once.
 class Water
@@ -122,14 +143,17 @@ public:
         std::vector<std::string>& refusals);
 
     // The same from files read already, all of one map. A tile that comes twice or has other cells than the first
-    // tile is left out.
-    static std::shared_ptr<Water const> Make(std::vector<TileFile> const& tiles, std::vector<std::string>& refusals);
+    // tile is left out. doors: the dry cells of ReadDoors; one with no box beside it is left out.
+    static std::shared_ptr<Water const> Make(std::vector<TileFile> const& tiles, std::vector<std::string>& refusals,
+        std::vector<Point> const& doors = {});
 
     std::span<Box const> GetBoxes() const { return _boxes; }
+    std::span<RoomDoor const> GetDoors() const { return _doors; }
     // What the boxes and their tables hold in memory
     std::size_t GetBytes() const
     {
         return _tiles.capacity() * sizeof(Tile) + _boxes.capacity() * sizeof(Box) +
+            _doors.capacity() * sizeof(RoomDoor) +
             (_tileAt.capacity() + _firstLink.capacity() + _links.capacity() + _firstInBucket.capacity() +
                 _inBucket.capacity()) * sizeof(std::uint32_t);
     }
@@ -159,9 +183,13 @@ public:
     // The way to the place to breathe that the boxes' stored air leads to. No limit: the caller compares its yards.
     Way ToAir(Point const& from) const;
 
-    // Where a swimmer can come up within limit yards, the nearest first: one place for each box with surface cells,
-    // above where the way enters it. Empty also for a place in no box.
+    // Where a swimmer can leave the water within limit yards, the nearest first: one place for each box with surface
+    // cells, above where the way enters it, and each door. Empty also for a place in no box.
     std::vector<Exit> Exits(Point const& from, double limit) const;
+
+    // The same places however far they are, in no order and without their yards: every box with surface cells that
+    // joins this one, and every door. It searches nothing.
+    std::vector<Exit> AllExits(std::uint32_t box) const;
 
 private:
     struct Search;
@@ -207,6 +235,7 @@ private:
     std::vector<Tile> _tiles;
     std::vector<std::uint32_t> _tileAt;  // by the tile's place in the map's grid
     std::vector<Box> _boxes;
+    std::vector<RoomDoor> _doors;  // by their box
     std::vector<std::uint32_t> _firstLink;
     std::vector<std::uint32_t> _links;
     // The boxes over each square of columns, BUCKETS x BUCKETS squares a tile
