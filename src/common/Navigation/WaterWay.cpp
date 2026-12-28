@@ -32,12 +32,13 @@ namespace CP = CornerPath;
 using WaterBoxes::Point;
 
 // Where the water is left: how far the floor may lie from the place, in yards. On the map the surface's own polygon is
-// straight under it; a door's floor starts where the mesh leaves room for a body. Never over it by more than a cell:
-// that is a bridge or the next floor.
+// straight under it; a door's floor starts where the mesh leaves room for a body. Never over it by more than this: that
+// is a bridge or the next floor. The place to breathe is the middle of the top cell, the water's level may lie a yard
+// over it, and the mesh rounds up from there.
 constexpr float SURFACE_ACROSS = 2.0f;
 constexpr float DOOR_ACROSS = 3.0f;
 constexpr float BELOW = 7.0f;
-constexpr float ABOVE = 1.0f;
+constexpr float ABOVE = 1.5f;
 // Of the places on one polygon the nearest in each square of so many yards is enough
 constexpr double SQUARE = 8.0;
 // How many ways a dive may lose its place to leave the water before the search gives the look up, and from how many

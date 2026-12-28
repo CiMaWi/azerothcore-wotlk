@@ -1397,19 +1397,20 @@ bool PathGenerator::BuildWaterPath(G3D::Vector3 const& startPos, G3D::Vector3 co
     namespace CP = Acore::CornerPath;
     namespace WW = Acore::WaterWay;
 
-    // not for an owner that only asks as a bot (SetBotRules)
+    // an owner that only asks as a bot (SetBotRules) has no breath of its own: it states its limits, or knows no dive
     Player const* player = _source->ToPlayer();
-    if (!player)
+    if (!player && !_swimLimits)
         return false;
 
     Map* map = _source->GetMap();
+    float const headHeight = player ? player->GetCollisionHeight() : DEFAULT_COLLISION_HEIGHT;
     auto const isUnder = [&](G3D::Vector3 const& point)
     {
-        return map->IsUnderWater(_source->GetPhaseMask(), point.x, point.y, point.z, _source->GetCollisionHeight());
+        return map->IsUnderWater(_source->GetPhaseMask(), point.x, point.y, point.z, headHeight);
     };
     // the bot's own state is known without a look at the map
-    bool const ownPlace = startPos == G3D::Vector3(player->GetPositionX(), player->GetPositionY(),
-                                                   player->GetPositionZ());
+    bool const ownPlace = player && startPos == G3D::Vector3(player->GetPositionX(), player->GetPositionY(),
+                                                             player->GetPositionZ());
     bool const startUnder = (!ownPlace || player->IsUnderWater()) && isUnder(startPos);
     bool const endUnder = isUnder(endPos);
     if (!startUnder && !endUnder)

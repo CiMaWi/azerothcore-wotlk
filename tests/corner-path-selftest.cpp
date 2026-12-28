@@ -6764,7 +6764,7 @@ struct WetWorld
 
     void Build(bool doors = true)
     {
-        MeshPlan plan("wet", 64, ORIGIN, LOWEST, ORIGIN);
+        MeshPlan plan("wet", 64, ORIGIN, LOWEST + MeshOver, ORIGIN);
         WB::TileFile file;
         file.TileX = file.TileY = 31;
         file.Cells = 1600;
@@ -6880,6 +6880,7 @@ struct WetWorld
     std::vector<Top> Tops;
     std::vector<Block> Blocks;
     std::vector<std::array<int, 2>> Drops;  // from the top of one column of row 0 to another's, one way
+    float MeshOver = 0.0f;  // how far the whole mesh lies over the blocks; the place to breathe is 0.5 below them
     std::vector<int> TopPolys;
     std::vector<int> RoomPolys;
     std::unique_ptr<BuiltMesh> Mesh;
@@ -6966,7 +6967,7 @@ std::string JudgeWet(WetWorld const& world, WW::Question const& q, WW::Answer co
             bool const joint = (k == stretch.from && i) || (k + 1 == stretch.to && i + 1 < got.Legs.size());
             auto const level = [&](WB::Point p)
             {
-                p.Z -= world.Water->BoxAt(p) == WB::NONE ? 0.5 : 0.0;
+                p.Z -= world.Water->BoxAt(p) == WB::NONE ? 0.5 + world.MeshOver : 0.0;
                 return p;
             };
             // lines that pass a corner of the rock: a few hundredths of a yard are no wall
@@ -7309,6 +7310,28 @@ void CheckWetCases(int worlds)
         from.Settings.startFilter = &steep;
         WW::Answer const way = WW::Find(from);
         Check(way.Is == WW::Word::Found && way.SwimYards > 60.0, "wet/from steep ground: " + Name(way.Is));
+    }
+
+    // The mesh has a lake's surface up to 1.5 yd over the place to breathe: the level lies a yard over the middle of the
+    // top cell and the mesh rounds up. Farther over it is a bridge.
+    for (float const over : {0.8f, 1.3f})
+    {
+        WetWorld pool(2, 1);
+        pool.TopOf(0, 0) = Top::LAND;
+        pool.TopOf(1, 0) = Top::LAKE;
+        pool.At(1, 0, 0) = pool.At(1, 0, 1) = Block::WATER;
+        pool.MeshOver = over;
+        pool.Build();
+        for (bool const up : {true, false})
+        {
+            WW::End const below = pool.Below(1, 0, 1), shore = pool.OnTop(0, 0);
+            WW::Question const ask = up ? pool.Ask(below, shore, 100.0) : pool.Ask(shore, below, 100.0);
+            WW::Answer const way = WW::Find(ask);
+            std::string const fault = JudgeWet(pool, ask, way);
+            Check(way.Is == (over < 1.0f ? WW::Word::Found : WW::Word::Blocked) && fault.empty(),
+                  "wet/a surface " + Num(over + 0.5) + " yd over the place to breathe, " + (up ? "up: " : "down: ") +
+                      Name(way.Is) + " " + fault);
+        }
     }
 
     WetTally tally;
