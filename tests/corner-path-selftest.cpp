@@ -6726,7 +6726,7 @@ struct WetWorld
     static constexpr float ORIGIN = 64.0f;
     static constexpr float LOWEST = -32.0f;
 
-    enum class Top { NONE, LAND, LAKE, STEEP };
+    enum class Top { NONE, LAND, LAKE, STEEP, LID };  // LID: floor over a place to breathe
     enum class Block { ROCK, WATER, ROOM };
 
     WetWorld(int columns, int rows)
@@ -6798,7 +6798,7 @@ struct WetWorld
                     WB::Box box;
                     box.Min = {first + r * side, first + c * side, -(d + 1) * BLOCK};
                     box.Max = {box.Min[0] + side, box.Min[1] + side, -d * BLOCK};
-                    if (!d && TopOf(c, r) == Top::LAKE)
+                    if (!d && (TopOf(c, r) == Top::LAKE || TopOf(c, r) == Top::LID))
                     {
                         box.Surface = std::uint16_t(side * side);
                         box.AirX = box.AirY = std::uint8_t(side / 2);
@@ -7312,8 +7312,8 @@ void CheckWetCases(int worlds)
         Check(way.Is == WW::Word::Found && way.SwimYards > 60.0, "wet/from steep ground: " + Name(way.Is));
     }
 
-    // The mesh has a lake's surface up to 1.5 yd over the place to breathe: the level lies a yard over the middle of the
-    // top cell and the mesh rounds up. Farther over it is a bridge.
+    // The mesh has a lake's surface up to 1.5 yd over the place to breathe: the level lies a yard over the middle of
+    // the top cell and the mesh rounds up. Farther over it is a bridge.
     for (float const over : {0.8f, 1.3f})
     {
         WetWorld pool(2, 1);
@@ -7331,6 +7331,27 @@ void CheckWetCases(int worlds)
             Check(way.Is == (over < 1.0f ? WW::Word::Found : WW::Word::Blocked) && fault.empty(),
                   "wet/a surface " + Num(over + 0.5) + " yd over the place to breathe, " + (up ? "up: " : "down: ") +
                       Name(way.Is) + " " + fault);
+        }
+    }
+
+    // That holds for the surface alone: a lid over the place to breathe and a door's floor lie at most 1 yd over it
+    for (auto const& [door, over, open] :
+         {std::tuple{false, 0.3f, true}, {false, 0.8f, false}, {true, 1.3f, true}, {true, 1.7f, false}})
+    {
+        WetWorld closed(3, 1);
+        closed.TopOf(0, 0) = Top::LAND;
+        closed.TopOf(1, 0) = Top::LID;
+        closed.At(1, 0, 0) = closed.At(1, 0, 1) = Block::WATER;
+        closed.At(2, 0, 1) = Block::ROOM;
+        closed.MeshOver = over;
+        closed.Build();
+        WW::End const below = closed.Below(1, 0, 1), dry = door ? closed.InRoom(2, 0, 1) : closed.OnTop(0, 0);
+        for (bool const up : {true, false})
+        {
+            WW::Answer const way = WW::Find(up ? closed.Ask(below, dry, 100.0) : closed.Ask(dry, below, 100.0));
+            Check(way.Is == (open ? WW::Word::Found : WW::Word::Blocked),
+                  std::string("wet/") + (door ? "a door's floor " : "a lid ") + Num(door ? over - 0.5 : over + 0.5) +
+                      " yd over the place, " + (up ? "up: " : "down: ") + Name(way.Is));
         }
     }
 
