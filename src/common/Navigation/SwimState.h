@@ -43,7 +43,11 @@ struct Place
 
 inline bool Swims(Place const& place, bool swimsNow)
 {
-    if (!place.water || place.flies || place.carried || place.walksOnWater)
+    if (!place.water || place.flies || place.carried)
+        return false;
+
+    // The spell holds a body on the surface; one whose head is under has nothing to walk on
+    if (place.walksOnWater && place.level - place.z <= place.collisionHeight)
         return false;
 
     if (place.z > place.level + SURFACE_MARGIN)

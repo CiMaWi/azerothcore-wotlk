@@ -127,6 +127,13 @@ std::vector<std::string> Broken(Rule const& rule, int& profiles)
             SW::Place middle = way[way.size() / 2];
             hold(!rule(middle, true), std::string("a swimmer that becomes ") + other.name + body);
         }
+
+        // a water walker swims only with its head under
+        SW::Place under = Crossing(height, 20.0f, 10.0f)[140];
+        under.walksOnWater = true;
+        hold(rule(under, false) && rule(under, true), "a water walker deep under" + body);
+        under.z = LEVEL - height * 0.9f;
+        hold(!rule(under, false) && !rule(under, true), "a water walker with its head out" + body);
     }
     return broken;
 }
@@ -159,6 +166,8 @@ int main()
                   place.walksOnWater = false;
                   return SW::Swims(place, now);
               }},
+             {"a water walker never swims",
+              [](SW::Place place, bool now) { return !place.walksOnWater && SW::Swims(place, now); }},
              {"the depth of the body, not of the water",
               [](SW::Place place, bool now)
               {
