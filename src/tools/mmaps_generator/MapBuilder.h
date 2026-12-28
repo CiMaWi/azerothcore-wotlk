@@ -49,7 +49,7 @@ namespace MMAP
         TerrainBuilder* m_terrainBuilder;
     };
 
-    // The generator writes the face files (--stage faces); the classes of the faces are MeshClasses.h's.
+    // The generator writes the face files (--stage faces); the classes of the faces are the hub tools'.
     class MapBuilder
     {
         friend class TileBuilder;
