@@ -1392,7 +1392,8 @@ static void SetBounds(Acore::CornerPath::Settings& settings, float lengthLimit, 
         settings.maxCost = ruleBound;
 }
 
-bool PathGenerator::BuildWaterPath(G3D::Vector3 const& startPos, G3D::Vector3 const& endPos)
+bool PathGenerator::BuildWaterPath(G3D::Vector3 const& startPos, G3D::Vector3 const& endPos, bool startAfloat,
+                                   bool endAfloat)
 {
     namespace CP = Acore::CornerPath;
     namespace WW = Acore::WaterWay;
@@ -1413,7 +1414,8 @@ bool PathGenerator::BuildWaterPath(G3D::Vector3 const& startPos, G3D::Vector3 co
                                                              player->GetPositionZ());
     bool const startUnder = (!ownPlace || player->IsUnderWater()) && isUnder(startPos);
     bool const endUnder = isUnder(endPos);
-    if (!startUnder && !endUnder)
+    bool const afloat = startAfloat || endAfloat;
+    if (afloat == (startUnder || endUnder))
         return false;
 
     // out of a liquid that hurts first (BuildCornerPath)
@@ -1457,6 +1459,9 @@ bool PathGenerator::BuildWaterPath(G3D::Vector3 const& startPos, G3D::Vector3 co
 
     if (!endUnder)
         CornerPlace(endPoint, floor, question.Goal.Floor.ref, question.Goal.Floor.pos);
+
+    question.Start.Afloat = startAfloat;
+    question.Goal.Afloat = endAfloat;
 
     if (_walls)
         question.Walls.wall = [this](float const* centre) { return _walls(centre[2], centre[0], centre[1]); };
@@ -1651,6 +1656,25 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
             AnswerNoCornerWay(haveStart, haveEnd, line);
             return;
         }
+    }
+
+    // Between a piece of surface and a floor that nothing joins to it the way is a dive. The mesh says what is surface:
+    // it lies up to a yard over the water, and the terrain knows no water at some of its places.
+    if (_cornerBot && !region && !lakeStart && !steepStart && !island.start.ref)
+    {
+        Player const* player = _source->ToPlayer();
+        auto const isSurface = [&](dtPolyRef ref)
+        {
+            uint16 flags = 0;
+            return dtStatusSucceed(_navMesh->getPolyFlags(ref, &flags)) && (flags & NAV_WATER);
+        };
+        bool const startAfloat = isSurface(start.ref);
+        bool const endAfloat = isSurface(goal.ref);
+        if ((startAfloat || endAfloat) && player &&
+            startPos == G3D::Vector3(player->GetPositionX(), player->GetPositionY(), player->GetPositionZ()) &&
+            _cornerTables->Floor(kinds).Apart(start.ref, goal.ref) &&
+            BuildWaterPath(startPos, endPos, startAfloat, endAfloat))
+            return;
     }
 
     CP::Settings settings;

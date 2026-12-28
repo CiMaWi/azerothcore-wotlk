@@ -36,8 +36,10 @@
 //     priced with its yards of swimming (Water::Exits, CornerPath::FindRegion). So the way comes up, or goes down,
 //     where the walk and the swim together are cheapest.
 //   - Both ends: through the boxes when the limits allow it, else up, over the floor, and down again.
-//   - No end under water: nothing, Word::NoDive. A way from floor to floor through a flooded tunnel is asked as two,
-//     by way of a place in the tunnel.
+//   - An end afloat on a piece of surface that no floor joins to the other end: over that surface to its water, through
+//     it and out where the other end's floor is joined; or the other way round.
+//   - Else, with no end under water: nothing, Word::NoDive. A way from floor to floor through a flooded tunnel is asked
+//     as two, by way of a place in the tunnel.
 // A dry room under water is floor: its door is a place to leave the water like any other.
 namespace Acore::WaterWay
 {
@@ -46,6 +48,8 @@ inline constexpr double SWIM_PRICE = 1.5;
 // How far from the nearest box a place under water may lie, in yards. The hub's builder keeps the water within as many
 // yards of every place it knows of (water-merge.js, REACH).
 inline constexpr double BOX_REACH = 5.0;
+// How far from an end on a closed surface its water is looked for: the boxes leave out the water that leads nowhere
+inline constexpr double SURFACE_REACH = 80.0;
 // Places to leave the water are looked for within so many yards first, then within all of the limit: in open water
 // their number grows with the square. A wider look follows when the one before found no way, or one that costs more
 // than CHEAP_ENOUGH times the least that a place farther off could cost.
@@ -60,6 +64,8 @@ struct End
     // Else its place on the floor. Without one (ref 0) it is taken to be in the water when a box is near: the open
     // sea has no mesh everywhere.
     CornerPath::Place Floor;
+    // Not under water, but at the surface of water to swim in, with its Floor
+    bool Afloat = false;
 };
 
 struct Question
@@ -85,7 +91,7 @@ struct Question
 // PathGenerator.h declares it without this header: 0 is a path that asked nothing here
 enum class Word : std::uint8_t
 {
-    NoDive,   // neither end is under water: not a question for this search
+    NoDive,   // neither end is under water, nor afloat apart from the other: not a question here
     Found,
     NoWater,  // an end is in water that has no boxes, or in neither water nor on floor
     Blocked,  // the boxes, and the floor where the water can be left, do not join the two

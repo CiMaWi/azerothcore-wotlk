@@ -6980,7 +6980,10 @@ std::string JudgeWet(WetWorld const& world, WW::Question const& q, WW::Answer co
                         return true;
                 return false;
             };
-            if (!(beside && !k) && !clear(level(points[k]), level(points[k + 1])) &&
+            // off a surface, from beside the boxes too
+            bool const off = ((q.Start.Afloat && k == stretch.from) || (q.Goal.Afloat && k + 1 == stretch.to)) &&
+                YardsOf(points[k], points[k + 1]) <= WW::BOX_REACH;
+            if (!(beside && !k) && !off && !clear(level(points[k]), level(points[k + 1])) &&
                 !(joint && YardsOf(points[k], points[k + 1]) < 3.0))
                 return "a dive that leaves the water from " + Text(points[k]) + " to " + Text(points[k + 1]);
         }
@@ -7211,6 +7214,20 @@ void CheckWetCases(int worlds)
     wants("the tunnel is no way from floor to floor", west, east, 400.0, WW::Word::NoDive);
     Check(FindPath(*world.Mesh->nav, world.Ask(west, east, 0.0).Settings, west.Floor, east.Floor).status ==
               Status::NO_CONNECTION, "wet/the mesh does not join the two lakes");
+    // a swimmer at the surface: the first lake is closed but for the tunnel
+    auto const afloat = [&](int c)
+    {
+        WW::End end = world.OnTop(c, 0);
+        end.Afloat = true;
+        return end;
+    };
+    wants("off a closed lake by the tunnel", afloat(1), east, 60.0, WW::Word::Found);
+    wants("onto a closed lake by the tunnel", east, afloat(1), 60.0, WW::Word::Found);
+    wants("onto a closed lake, out of breath", east, afloat(1), 20.0, WW::Word::Deep);
+    wants("from one lake to the other", afloat(5), afloat(1), 60.0, WW::Word::Found);
+    wants("off a closed lake, out of breath", afloat(1), east, 20.0, WW::Word::Deep);
+    wants("from a lake to its own shore", afloat(1), west, 60.0, WW::Word::NoDive);
+    wants("standing at the closed lake", world.OnTop(1, 0), east, 60.0, WW::Word::NoDive);
     wants("into the room", tunnel, room, 60.0, WW::Word::Found);
     wants("out of the room", room, deep, 60.0, WW::Word::Found);
     wants("into the room, out of breath", tunnel, room, 5.0, WW::Word::Deep);
@@ -7221,6 +7238,15 @@ void CheckWetCases(int worlds)
     wants("from water to water", world.Below(2, 0, 1), world.Below(4, 0, 1), 20.0, WW::Word::Found, 24.0);
     world.Build(false);
     wants("a room without a door", tunnel, world.InRoom(3, 0, 2), 400.0, WW::Word::Blocked);
+    wants("off a closed lake to a room without a door", afloat(1), world.InRoom(3, 0, 2), 400.0, WW::Word::Blocked);
+    // no boxes under the swimmer, those of the next column within reach
+    world.At(1, 0, 0) = world.At(1, 0, 1) = Block::ROCK;
+    world.Build();
+    wants("off a closed lake whose boxes begin beside the swimmer", afloat(1), world.OnTop(6, 0), 60.0,
+          WW::Word::Found);
+    wants("onto it", world.OnTop(6, 0), afloat(1), 60.0, WW::Word::Found);
+    world.At(1, 0, 0) = world.At(1, 0, 1) = Block::WATER;
+    world.Build(false);
     WW::Question dear = world.Ask(west, tunnel, 40.0);
     dear.Settings.maxCost = 30.0;
     Check(WW::Find(dear).Is == WW::Word::TooLong, "wet/a cost bound");

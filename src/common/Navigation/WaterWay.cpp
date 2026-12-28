@@ -97,7 +97,24 @@ public:
     {
         // Asked first and without a look at the boxes: most ways are dry
         if (!_ask.Start.Under && !_ask.Goal.Under && _ask.Start.Floor.ref && _ask.Goal.Floor.ref)
+        {
+            if ((_ask.Start.Afloat || _ask.Goal.Afloat) &&
+                _ask.Pieces->Apart(_ask.Start.Floor.ref, _ask.Goal.Floor.ref))
+            {
+                if (_ask.Start.Afloat)
+                    OverSurface(true);
+
+                Word const off = _answer.Is;
+                if (_ask.Goal.Afloat && off != Word::Found && off != Word::Cut)
+                {
+                    OverSurface(false);
+                    if (_answer.Is == Word::NoWater && off != Word::NoDive)
+                        _answer.Is = off;
+                }
+            }
+
             return std::move(_answer);
+        }
 
         std::optional<Point> const start = InBox(_ask.Start);
         std::optional<Point> const goal = InBox(_ask.Goal);
@@ -419,6 +436,112 @@ private:
         }
     }
 
+    // Between a surface and a floor that nothing joins to it. leaves: the start is afloat, down into its water and up
+    // where the goal is joined; else the goal is, and the way goes the other way round. Such a surface may lie under a
+    // rock with no place to breathe, so its water is not asked for its exits there; and more than one water may lie
+    // under it, not all with a way on. So places of the surface are looked at in squares round the swimmer, the
+    // nearest first.
+    void OverSurface(bool leaves)
+    {
+        _answer.Is = Word::NoWater;
+        if (!_ask.Water)
+            return;
+
+        CP::Place const& own = leaves ? _ask.Start.Floor : _ask.Goal.Floor;
+        Point const middle = FromMesh(own.pos);
+        std::vector<std::uint32_t> failed;
+        int const rings = static_cast<int>(SURFACE_REACH / SQUARE);
+        for (int ring = 0; ring <= rings; ++ring)
+            for (int x = -ring; x <= ring; ++x)
+                for (int y = -ring; y <= ring; y += std::abs(x) == ring ? 1 : 2 * ring)
+                {
+                    std::optional<CP::Place> const place = ring ? SurfaceAt({middle.X + x * SQUARE,
+                        middle.Y + y * SQUARE, middle.Z}, own, leaves) : own;
+                    if (!place)
+                        continue;
+
+                    Point const entry = FromMesh(place->pos);
+                    std::optional<Point> const wet =
+                        _ask.Water->BoxAt(entry) != WaterBoxes::NONE ? entry : _ask.Water->Near(entry, BOX_REACH);
+                    if (!wet)
+                        continue;
+
+                    std::uint32_t const piece = _ask.Water->GetBoxes()[_ask.Water->BoxAt(*wet)].Piece;
+                    if (std::find(failed.begin(), failed.end(), piece) != failed.end())
+                        continue;
+
+                    Word const word = OverSurfaceBy(*place, *wet, ring != 0, leaves);
+                    if (word == Word::Found || word == Word::Cut)
+                    {
+                        _answer.Is = word;
+                        return;
+                    }
+
+                    // Of the refusals the one that says most
+                    if (_answer.Is == Word::NoWater || _answer.Is == Word::Blocked)
+                        _answer.Is = word;
+
+                    failed.push_back(piece);
+                }
+    }
+
+    // The swimmer's own surface at a place of the map, or nothing
+    std::optional<CP::Place> SurfaceAt(Point const& at, CP::Place const& own, bool leaves) const
+    {
+        float const point[3] = {static_cast<float>(at.Y), static_cast<float>(at.Z), static_cast<float>(at.X)};
+        float const extents[3] = {SURFACE_ACROSS, SURFACE_ACROSS, SURFACE_ACROSS};
+        CP::Place place;
+        place.ref = CP::NearestPlace(*_ask.Query, point, extents, _water, place.pos);
+        if (!place.ref || Apart(own.ref, place.ref, !leaves))
+            return std::nullopt;
+
+        return place;
+    }
+
+    // By that place of the surface and the water beside it; the legs only when a way is found
+    Word OverSurfaceBy(CP::Place const& place, Point const& wet, bool walks, bool leaves)
+    {
+        CP::Place const& own = leaves ? _ask.Start.Floor : _ask.Goal.Floor;
+        CP::Place const& other = leaves ? _ask.Goal.Floor : _ask.Start.Floor;
+        // The cheapest question first: does the water join the other end at all?
+        if (!OutOf(wet, other.ref, leaves))
+            return Word::Blocked;
+
+        CP::Answer walk;
+        if (walks)
+        {
+            walk = CP::FindPath(*_ask.Mesh, _ask.Settings, _ask.Walls, leaves ? own : place, leaves ? place : own,
+                _ask.Pieces, _ask.Rims);
+            _answer.Nodes += walk.counters.nodesMade;
+            if (walk.status != CP::Status::FOUND)
+                return walk.status == CP::Status::LIMIT ? Word::Cut
+                    : walk.status == CP::Status::TOO_LONG ? Word::TooLong : Word::Blocked;
+        }
+
+        Point const entry = FromMesh(place.pos);
+        double const aside = YardsBetween(entry, wet);
+        Crossing const across = Cross(other, wet, (leaves ? _ask.StartLimit : _ask.GoalLimit) - aside, leaves);
+        if (across.Is != Word::Found)
+            return across.Is;
+
+        if (_ask.Settings.maxCost > 0.0 && walk.cost + SWIM_PRICE * aside + across.Cost > _ask.Settings.maxCost)
+            return Word::TooLong;
+
+        if (leaves && walks)
+            AddWalk(walk);
+
+        if (!leaves)
+            AddWalk(across.Walk);
+
+        AddDive(across.At, across.Dive, leaves, &entry);
+        if (leaves)
+            AddWalk(across.Walk);
+        else if (walks)
+            AddWalk(walk);
+
+        return Word::Found;
+    }
+
     // Whether one of them lies on the polygon's own piece of floor
     bool IsKnown(std::vector<dtPolyRef> const& floors, dtPolyRef ref) const
     {
@@ -459,8 +582,8 @@ private:
         _answer.Legs.push_back(std::move(leg));
     }
 
-    // The dive between its place in the water and the floor where the water is left; up: it is swum towards the floor,
-    // from the swimmer's own place
+    // The dive between its place in the water and the floor where the water is left; up: it is swum towards the floor.
+    // own: the swimmer's place beside that in the water, where the way starts (up) or ends
     void AddDive(Landing const& landing, WaterBoxes::Way const& dive, bool up, Point const* own)
     {
         std::vector<Point> places;

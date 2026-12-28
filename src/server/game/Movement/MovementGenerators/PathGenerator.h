@@ -320,9 +320,11 @@ class PathGenerator
         //   search bound, which counts a yard swum as SWIM_PRICE) and Cut (the node limit) as any search's. NoWater:
         //   an end is in water without boxes, and the answer is what it is without this rule. A refusal can cost
         //   milliseconds and does not change from one moment to the next: do not ask it again each tick.
-        //   A way with neither end under water costs the look whether they are, and nothing else; also one that could
-        //   only lead through a flooded tunnel. A start in a liquid that hurts, on the top of a floor that moved, over
-        //   the search bound's range, the ray and the regions are answered as if there were no water boxes.
+        //   A bot's way from its own place is answered the same way when one of its ends is afloat on a piece of
+        //   surface that no floor joins to the other: over that surface, one dive, and over the floor (WM17a).
+        //   Another way with neither end under water costs the look whether they are, and nothing else; also one that
+        //   could only lead through a flooded tunnel. A start in a liquid that hurts, on the top of a floor that
+        //   moved, over the search bound's range, the ray and the regions are answered as if there were no water boxes.
         // - the pieces of a way that are not walked on floor are named by GetStretches: the way out of such a liquid,
         //   each off-mesh connection, on a vessel's deck too, and each dive. A way on floor alone names none.
         // - water deeper than the bound: for a unit that is no bot, an end in liquid without a place stands on the
@@ -351,7 +353,7 @@ class PathGenerator
             // a region with listed points: the one the way ends on, as an index into PathRegion::points; its price is
             // in cost. None: no listed point was reached
             std::optional<std::size_t> listedPoint;
-            // What the search through the water said (WaterWay.h); 0, NoDive: neither end is under water. A found or
+            // What the search through the water said (WaterWay.h); 0, NoDive: no end asked for a dive. A found or
             // refused one is the whole answer: nodes, mapYards (the yards swum too) and cost are of all its searches
             Acore::WaterWay::Word water{};
             float swimYards = 0.0f;  // under water, of mapYards
@@ -597,7 +599,9 @@ class PathGenerator
                              PathRegion const* region = nullptr);
         // The way of a headless player with an end under water. False: not a question for it, nothing is changed but
         // CornerSearch::water, and the search over the floor answers
-        bool BuildWaterPath(G3D::Vector3 const& startPos, G3D::Vector3 const& endPos);
+        // startAfloat, endAfloat: no end is under water, that one is on a piece of surface no floor joins to the other
+        bool BuildWaterPath(G3D::Vector3 const& startPos, G3D::Vector3 const& endPos, bool startAfloat = false,
+                            bool endAfloat = false);
         // The rest of a found way: its first onMesh points put on the ground, the slope check, the end and the type.
         // lift: how far they lie over the mesh, rise of it the moving floor's. keepsStart, keepsEnd: that end is under
         // water and stays at its height
