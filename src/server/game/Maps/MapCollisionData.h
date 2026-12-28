@@ -26,6 +26,11 @@
 
 class Map;
 
+namespace Acore::WaterBoxes
+{
+    class Water;
+}
+
 namespace VMAP
 {
     enum class ModelIgnoreFlags : uint32;
@@ -107,10 +112,13 @@ public:
     StaticVMapCollisionData const& GetStaticTree() const { return _staticVMapData; }
     MMapData& GetMMapData() { return _mmapData; }
     MMapData const& GetMMapData() const { return _mmapData; }
+    // The map's water boxes; null where the data folder holds none for it. Never changed: any map thread may ask it.
+    Acore::WaterBoxes::Water const* GetWater() const { return _water.get(); }
 
     std::shared_ptr<VMAP::StaticMapTree> const GetStaticTreeSharedPtr() const { return _staticVMapData._staticTree; }
     std::shared_ptr<dtNavMesh> const GetMMapNavMeshSharedPtr() const { return _mmapData._navMesh; }
     std::shared_ptr<MMAP::MeshTables const> const GetMMapMeshTablesSharedPtr() const { return _mmapData._meshTables; }
+    std::shared_ptr<Acore::WaterBoxes::Water const> GetWaterSharedPtr() const { return _water; }
 
 private:
     Map const& _map;
@@ -118,6 +126,8 @@ private:
     DynamicVMapCollisionData _dynamicVMapData;
     StaticVMapCollisionData _staticVMapData;
     MMapData _mmapData;
+    // shared with the parent map like the mesh
+    std::shared_ptr<Acore::WaterBoxes::Water const> _water;
 };
 
 #endif

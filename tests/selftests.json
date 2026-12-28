@@ -285,6 +285,19 @@
         "/O2"
       ],
       "success": "near-move: \\d+ passed, 0 failed"
+    },
+    {
+      "file": "water-boxes-selftest.cpp",
+      "includes": [
+        "src/common/Navigation"
+      ],
+      "sources": [
+        "src/common/Navigation/WaterBoxes.cpp"
+      ],
+      "flags": [
+        "/O2"
+      ],
+      "success": "water-boxes: \\d+ passed, 0 failed"
     }
   ]
 }
