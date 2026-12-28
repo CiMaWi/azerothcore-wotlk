@@ -29,6 +29,7 @@
 #include "MapHeights.h"
 #include "Metric.h"
 #include "Player.h"
+#include "PricedEnds.h"
 #include "Random.h"
 #include "Transport.h"
 #include "VesselFrame.h"
@@ -410,6 +411,20 @@ static bool IslandPlace(dtNavMeshQuery const& query, Island const& island, float
     place.ref = moved.top;
     dtVcopy(place.pos, moved.onTop);
     return moved.top != 0;
+}
+
+std::size_t PathRegion::FitPoints()
+{
+    Acore::PricedEnds::Fit fit;
+    std::size_t const cut = std::erase_if(points, [&](Point const& point)
+    {
+        return !fit.Take(double(point.at.x) - centre.x, double(point.at.y) - centre.y, double(point.at.z) - centre.z);
+    });
+    least = 0.0f;
+    greatest = float(fit.Greatest());
+    below = float(fit.Below());
+    above = float(fit.Above());
+    return cut;
 }
 
 bool PathGenerator::CalculateRegionPath(float x, float y, float z, PathRegion const& region)
@@ -1459,11 +1474,14 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
     if (_walls)
         walls.wall = [this](float const* centre) { return _walls(centre[2], centre[0], centre[1]); };
 
+    CP::Region cornerRegion;
+    if (region)
+        cornerRegion = CornerRegionOf(*region, island.rise, _navMeshQuery, floor);
+
     // without walls each is the plain search
     CP::Answer const answer =
-        region ? CP::FindRegion(*_navMesh, settings, walls, start,
-                                CornerRegionOf(*region, island.rise, _navMeshQuery, floor),
-                                &_cornerTables->Floor(kinds), &_cornerTables->rims)
+        region ? CP::FindRegion(*_navMesh, settings, walls, start, cornerRegion, &_cornerTables->Floor(kinds),
+                                &_cornerTables->rims)
                : CP::FindPath(*_navMesh, settings, walls, start, goal, &_cornerTables->Floor(kinds),
                               &_cornerTables->rims);
 
@@ -1477,6 +1495,7 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
     _cornerSearch.mapYards = float(answer.mapLength);
     _cornerSearch.cost = float(answer.cost);
     _cornerSearch.ignoredWalls = answer.ignoredWalls;
+    _cornerSearch.listedPoint = Acore::PricedEnds::ChosenPoint(answer, cornerRegion);
     _cornerSearch.endFloor = answer.points.empty() ? 0.0f : answer.points.back().pos[1] + island.rise;
     if (timed)
     {
@@ -1894,7 +1913,7 @@ PathGenerator::WalkEnds PathGenerator::NearestByWalk(Map const* map, G3D::Vector
 }
 
 PathGenerator::RegionWay PathGenerator::FindRegionWay(Map const* map, G3D::Vector3 const& from,
-                                                      PathRegion const& region, bool steepStart)
+                                                      PathRegion const& region, bool steepStart, bool backwards)
 {
     namespace CP = Acore::CornerPath;
 
@@ -1927,7 +1946,7 @@ PathGenerator::RegionWay PathGenerator::FindRegionWay(Map const* map, G3D::Vecto
     bool steep = false;
     bool haveStart = start.ref != INVALID_POLYREF ||
                      CornerPlaceOf(query.get(), startPoint, floor, start.ref, start.pos);
-    if (!haveStart && steepStart)
+    if (!haveStart && steepStart && !backwards)
         haveStart = steep = CornerPlaceOf(query.get(), startPoint, steepFilter, start.ref, start.pos);
     if (!haveStart)
         return answer;
@@ -1939,9 +1958,10 @@ PathGenerator::RegionWay PathGenerator::FindRegionWay(Map const* map, G3D::Vecto
     settings.waterEntryPenalty = CORNER_PATH_WATER_ENTRY_YARDS;
     settings.waterRule = CP::WaterRule::FLAT;
     settings.maxNodes = CORNER_PATH_MAX_NODES;
+    settings.backwards = backwards;
+    CP::Region const cornerRegion = CornerRegionOf(region, island.rise, query.get(), floor);
     CP::Answer const way =
-        CP::FindRegion(*mesh, settings, start, CornerRegionOf(region, island.rise, query.get(), floor),
-                       &tables->Floor(island.kinds), &tables->rims);
+        CP::FindRegion(*mesh, settings, start, cornerRegion, &tables->Floor(island.kinds), &tables->rims);
     answer.nodes = way.counters.nodesMade;
     if ((way.status != CP::Status::FOUND && way.status != CP::Status::SHORT) || way.points.empty())
         return answer;
@@ -1950,7 +1970,9 @@ PathGenerator::RegionWay PathGenerator::FindRegionWay(Map const* map, G3D::Vecto
     answer.known = true;
     answer.shortOf = way.status == CP::Status::SHORT;
     answer.end = G3D::Vector3(end[2], end[0], end[1] + island.rise);
+    answer.listedPoint = Acore::PricedEnds::ChosenPoint(way, cornerRegion);
     answer.mapYards = float(way.mapLength);
+    answer.cost = float(way.cost);
     return answer;
 }
 

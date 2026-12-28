@@ -97,6 +97,12 @@ struct PathRegion
         float price = 0.0f;  // yards this end costs more than its way (Region::Point::price); never below 0
     };
     std::vector<Point> points;
+
+    // Makes the region hold the listed points, no wider than they need: least 0, greatest and the band from the centre.
+    // A point farther from the centre on the map than Acore::PricedEnds::FARTHEST (525 yd: no search takes a wider
+    // region) is taken off the list; how many were. The rest keep their order, and an answer's index counts in the list
+    // as it is afterwards. No point left: do not ask, an empty list means every floor point.
+    std::size_t FitPoints();
 };
 
 class PathGenerator
@@ -119,7 +125,8 @@ class PathGenerator
         //   occupants; an end outside the band: the target is not reachable from here);
         // - a start in the region: its own place, PATHFIND_NORMAL, two points (with points listed: a start that is
         //   one of them);
-        // - points listed: the way to the cheapest of those that lie in the region, never to another point;
+        // - points listed: the way to the cheapest of those that lie in the region, its way and its price together,
+        //   never to another point; CornerSearch::listedPoint says which;
         // - no forced end, no vessel's deck (aboard there is no world floor to search), no ray; a map without tables
         //   gives the line to the region's point nearest the start, as CalculatePath gives its line.
         bool CalculateRegionPath(float x, float y, float z, PathRegion const& region);
@@ -308,6 +315,9 @@ class PathGenerator
             bool refused = false;  // over the bound's range: no search ran (status 0), the answer is no way (PA158)
             bool answer = false;   // refused: the caller ends its chase on it (SetRefusalIsAnswer)
             bool ignoredWalls = false;  // SetWalls left no way: this one may cross the walls (nodes: of all asks)
+            // a region with listed points: the one the way ends on, as an index into PathRegion::points; its price is
+            // in cost. None: no listed point was reached
+            std::optional<std::size_t> listedPoint;
         };
         // A unit of the corner search: its world paths are corner searches. And whether the last CalculatePath's
         // answer is the world's: a vessel's deck answers by its own search, and a caller treats that answer as it
@@ -399,16 +409,23 @@ class PathGenerator
         // lives; neither hook is called. known false: no map, no tables, no place for `from`, or the search answered
         // neither a region point nor the nearest one (no way joins them, the node limit). end: the way's end on the
         // mesh's ground; shortOf: the region's nearest reachable point (PATHFIND_SHORT_OF_REGION).
+        // backwards: from which point of the region `from` is reached at the lowest cost (CornerPath.h, rule 12), each
+        // one-way link and each entry into water read as that walk meets it. `from` is then the place the walk ends at
+        // and must be floor: steepStart is not asked. end is where the walk begins, and there are no points to walk:
+        // the way itself is a search forwards from there. shortOf then says that no point of the region leads here.
         struct RegionWay
         {
             bool known = false;
             bool shortOf = false;
             G3D::Vector3 end;
+            // points listed: the one that is the end, as an index into PathRegion::points; none with shortOf
+            std::optional<std::size_t> listedPoint;
             float mapYards = 0.0f;
+            float cost = 0.0f;  // mapYards, the water entries' price and what the end itself costs
             uint64 nodes = 0;
         };
         [[nodiscard]] static RegionWay FindRegionWay(Map const* map, G3D::Vector3 const& from, PathRegion const& region,
-                                                     bool steepStart);
+                                                     bool steepStart, bool backwards = false);
         // The region's floor as points `step` yards apart for PathRegion::points (pathing PA.55, Acore::FloorGrid):
         // the bots' floor (MMAP::CORNER_FLOOR_*) in the region's annulus and band, one point per cell and storey, on
         // its polygon's ground. offsetX, offsetY: the lattice's shift from the centre in world x and y, each in

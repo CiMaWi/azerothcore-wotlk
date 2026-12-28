@@ -60,6 +60,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <queue>
 #include <span>
 #include <string>
@@ -76,6 +77,7 @@
 #include "DetourNavMeshQuery.h"
 #include "FloorGrid.h"
 #include "MapHeights.h"
+#include "PricedEnds.h"
 
 namespace
 {
@@ -4370,6 +4372,19 @@ struct BackwardsTally
     int rules[4] = {0, 0, 0, 0};  // pairs with several entries, by water rule
 };
 
+// The questions to a list of places with prices, both ways (AskPriced).
+struct PricedTally
+{
+    int asked = 0;
+    int red = 0;
+    int places = 0;
+    int none = 0;      // directions in which no place is reached
+    int aimed = 0;     // questions whose start lies outside the region: the estimate leads there
+    int turned = 0;    // directions in which the prices change the cheapest place
+    int leftOut = 0;   // with every price left out a dearer place is taken
+    int takenOff = 0;  // with the prices taken off instead of added a dearer place is taken
+};
+
 struct RandomTally
 {
     void Fault(std::string const& what)
@@ -4452,12 +4467,15 @@ struct RandomTally
     int wallNoWay = 0;
     BackwardsTally backwards;
     BackwardsTally movedBackwards;  // on the copies with a tile off its place
+    PricedTally priced;
 };
 
 constexpr int RANDOM_QUESTIONS = 8;  // per mesh; the last two outward
 constexpr int RANDOM_WALLS = 4;      // per mesh: questions round walls, every second one to a region
 constexpr int RANDOM_REGIONS = 2;    // per mesh: FindRegion's questions
 constexpr int BACKWARDS_QUESTIONS = 2;  // per mesh and moved copy: a goal and its starts, asked backwards
+constexpr int PRICED_QUESTIONS = 2;     // per mesh: a place and 1 to PRICED_PLACES places with prices, both ways
+constexpr int PRICED_PLACES = 20;
 
 // The mean of a polygon's vertices: what a wall is asked with (Walls::wall).
 std::array<float, 3> CentreOf(BuiltMesh const& mesh, dtPolyRef ref)
@@ -4791,6 +4809,117 @@ std::string AskBackwards(Rng& rng, BuiltMesh const& mesh, FilterKind kind, Piece
             double const price = HeightPrice(region, starts[i].pos[1]);
             if (got.status == Status::SHORT || got.cost > costs[i] + price + SAME)
                 return told + "start " + std::to_string(i) + " lies in it, forwards " + Num(costs[i] + price) + under;
+        }
+    }
+    return "";
+}
+
+// A caller's list of 1 to 20 places with prices (PricedEnds.h), as water movement asks it: forwards from a place to the
+// cheapest of them, and backwards, from which of them that place is reached at the lowest cost. Each answer is held
+// against one FindPath per place and its price: the same place (or one as cheap within SAME), the same cost. The same
+// list with its prices left out, and taken off instead of added, must choose wrongly somewhere (the tally). Empty:
+// green.
+std::string AskPriced(Rng& rng, BuiltMesh const& mesh, FilterKind kind, Pieces const& pieces,
+                      std::vector<dtPolyRef> const& grounds, PricedTally& tally)
+{
+    constexpr double SAME = 0.01;
+    constexpr double NONE_LEADS = std::numeric_limits<double>::infinity();
+    static constexpr double PENALTIES[3] = {40.0, 15.0, 0.0};
+    auto const place = [&]()
+    {
+        Place at = RandomPlace(rng, mesh, grounds[rng.Below(Size(grounds))]);
+        at.pos[1] = static_cast<float>(GroundAt(mesh, at.ref, mesh.MapOf(at.pos)));
+        return at;
+    };
+    Settings settings;
+    settings.filter = &FilterOf(kind);
+    settings.waterFlags = WATER;
+    settings.waterEntryPenalty = PENALTIES[rng.Below(3)];
+    ++tally.asked;
+
+    // The places lie all over the mesh, or round the centre and away from the start: the nearest of three drawn
+    Place const start = place();
+    Place const centre = place();
+    XZ const middle = mesh.MapOf(centre.pos);
+    bool const close = rng.Chance(60);
+    double const dearest = rng.Chance(30) ? 150.0 : 40.0;
+    Region region;
+    std::copy(centre.pos, centre.pos + 3, region.centre);
+    Acore::PricedEnds::Fit fit;
+    for (int i = 1 + rng.Below(PRICED_PLACES); i > 0; --i)
+    {
+        Place at = place();
+        for (int more = close ? 2 : 0; more > 0; --more)
+        {
+            Place const other = place();
+            if (Dist(mesh.MapOf(other.pos), middle) < Dist(mesh.MapOf(at.pos), middle))
+                at = other;
+        }
+        if (!fit.Take(double(at.pos[2]) - region.centre[2], double(at.pos[0]) - region.centre[0],
+                      double(at.pos[1]) - region.centre[1]))
+            return "a place of the mesh is cut off the list";
+        region.points.emplace_back(at, rng.Chance(20) ? 0.0 : dearest * rng.Unit());
+    }
+    region.greatest = fit.Greatest();
+    region.below = fit.Below();
+    region.above = fit.Above();
+    tally.places += Size(region.points);
+    tally.aimed += Dist(mesh.MapOf(start.pos), middle) > region.greatest ? 1 : 0;
+
+    for (bool backwards : {false, true})
+    {
+        std::vector<double> whole;
+        double cheapest = NONE_LEADS;
+        double shortest = NONE_LEADS;
+        double ofShortest = NONE_LEADS;
+        for (Region::Point const& point : region.points)
+        {
+            Answer const way = backwards ? FindPath(*mesh.nav, settings, point, start, &pieces)
+                                         : FindPath(*mesh.nav, settings, start, point, &pieces);
+            double const cost = way.status == Status::FOUND ? way.cost : NONE_LEADS;
+            whole.push_back(cost + point.price);
+            cheapest = std::min(cheapest, whole.back());
+            if (cost < shortest)
+            {
+                shortest = cost;
+                ofShortest = whole.back();
+            }
+        }
+        bool const leads = std::isfinite(cheapest);
+        tally.none += leads ? 0 : 1;
+        tally.turned += leads && ofShortest > cheapest + SAME ? 1 : 0;
+
+        Settings asked = settings;
+        asked.backwards = backwards;
+        Answer const got = FindRegion(*mesh.nav, asked, start, region, &pieces);
+        std::optional<std::size_t> const chosen = Acore::PricedEnds::ChosenPoint(got, region);
+        std::string const told = std::string(backwards ? "backwards" : "forwards") + ", " +
+                                 std::to_string(region.points.size()) + " places: " + Name(got.status) + " " +
+                                 Num(got.cost) + (chosen ? " by place " + std::to_string(*chosen) : ", no place");
+        if (got.status != (leads ? Status::FOUND : Status::SHORT) || chosen.has_value() != leads)
+            return told + "; one search per place " + Num(cheapest);
+        if (!leads)
+            continue;
+        if (std::fabs(got.cost - cheapest) > SAME || std::fabs(whole[*chosen] - cheapest) > SAME)
+            return told + " (its own search " + Num(whole[*chosen]) + "); one search per place " + Num(cheapest);
+        if (std::fabs(got.endPrice - region.points[*chosen].price) > 1e-9 ||
+            std::fabs(got.mapLength + settings.waterEntryPenalty * static_cast<double>(got.waterEntries.size()) +
+                      got.endPrice - got.cost) > 1e-6)
+            return told + ": the cost is not its way and its price";
+
+        // whether the wrong prices would have shown
+        for (bool off : {false, true})
+        {
+            Region wrong = region;
+            for (Region::Point& point : wrong.points)
+                point.price = off ? dearest - point.price : 0.0;
+            Answer const other = FindRegion(*mesh.nav, asked, start, wrong, &pieces);
+            std::optional<std::size_t> const taken = Acore::PricedEnds::ChosenPoint(other, wrong);
+            if (!taken)
+                return told + "; with other prices no place";
+            if (!off && std::fabs(other.cost - shortest) > SAME)
+                return told + "; without prices " + Num(other.cost) + ", one search per place " + Num(shortest);
+            (off ? tally.takenOff : tally.leftOut) += whole[*taken] > cheapest + SAME ? 1 : 0;
         }
     }
     return "";
@@ -5174,6 +5303,22 @@ void AskRandom(Options const& options, int index, RandomTally& tally)
                 tally.reds.push_back(label + (one == &mesh ? "" : ", moved") + ", backwards " + std::to_string(q) +
                                      ": " + why);
         }
+    // The questions to places with prices, from draws of their own
+    Rng prices(seed ^ 0x3c6ef372fe94f82bull);
+    for (int q = 0; q < PRICED_QUESTIONS; ++q)
+    {
+        int const k = prices.Chance(80) ? 0 : 1;
+        std::vector<dtPolyRef> grounds;
+        for (dtPolyRef ref : mesh.polys)
+            if (Passes(mesh, kinds[k], ref))
+                grounds.push_back(ref);
+        if (grounds.empty())
+            continue;
+        Pieces const pieces = BuildPieces(*mesh.nav, FilterOf(kinds[k]));
+        std::string const why = AskPriced(prices, mesh, kinds[k], pieces, grounds, tally.priced);
+        if (!why.empty() && ++tally.priced.red <= options.reds)
+            tally.reds.push_back(label + ", prices " + std::to_string(q) + ": " + why);
+    }
     for (int k = 0; k < 2; ++k)
         if (!references[k]->Faults().empty())
             tally.Fault(label + ": the reference: " + references[k]->Faults().front());
@@ -6473,6 +6618,68 @@ void CheckBackwardsTally(std::string const& name, BackwardsTally const& tally)
     Check(every, name + ": the questions backwards hold every kind");
 }
 
+// The questions to places with prices were of every kind, and wrong prices show in them.
+void CheckPricedTally(PricedTally const& tally)
+{
+    std::cout << "corner-path: places with prices: " << tally.asked << " lists of " << tally.places
+              << " places, both ways: " << tally.none << " reach none, " << tally.aimed
+              << " start outside the region; the prices turn the choice " << tally.turned
+              << " times; a dearer place with the prices left out " << tally.leftOut << " times, taken off "
+              << tally.takenOff << "; " << tally.red << " red\n";
+    Check(tally.none && tally.aimed && tally.turned && tally.leftOut && tally.takenOff,
+          "places with prices: the questions hold every kind");
+}
+
+// PricedEnds.h by hand: what a region holds, and the choice on the drops, which lead one way.
+void CheckPricedCases()
+{
+    using namespace Acore::PricedEnds;
+    Fit fit;
+    Check(fit.Take(3.0, 4.0, -10.0) && fit.Take(0.0, 1.0, 2.0) && fit.Greatest() == 5.0 + SLACK &&
+              fit.Below() == 10.0 + SLACK && fit.Above() == 2.0 + SLACK,
+          "prices/fit: the region reaches its farthest place");
+    double const nan = std::numeric_limits<double>::quiet_NaN();
+    Check(!fit.Take(FARTHEST, 1.0, 0.0) && !fit.Take(nan, 0.0, 0.0) && !fit.Take(0.0, 0.0, nan) &&
+              fit.Greatest() == 5.0 + SLACK && fit.Below() == 10.0 + SLACK,
+          "prices/fit: a place too far or not finite is refused and changes nothing");
+
+    DropsMesh const drops = MakeDrops();
+    BuiltMesh const& m = *drops.mesh;
+    Settings settings;
+    settings.filter = &FilterOf(FilterKind::BOTS);
+    Pieces const pieces = BuildPieces(*m.nav, *settings.filter);
+    Place const top = At(m, drops.top, 5, 5, 12);
+    Place const mid = At(m, drops.mid, 25, 5, 6);
+    Place const low = At(m, drops.low, 45, 5);
+    Place const isle = At(m, drops.isle, 65, 5);
+    auto const wants = [&](std::string const& name, bool backwards, Place const& from, std::vector<Region::Point> list,
+                           double cost, std::optional<std::size_t> end)
+    {
+        Settings asked = settings;
+        asked.backwards = backwards;
+        Region region;
+        std::copy(from.pos, from.pos + 3, region.centre);
+        // as wide as a list may be
+        Fit wide;
+        Check(wide.Take(FARTHEST, 0.0, 0.0), "prices/" + name + ": the farthest place is taken");
+        region.greatest = static_cast<float>(wide.Greatest());
+        region.below = region.above = 100.0;
+        region.points = std::move(list);
+        Answer const got = FindRegion(*m.nav, asked, from, region, &pieces);
+        std::optional<std::size_t> const chosen = ChosenPoint(got, region);
+        Check(got.status == (end ? Status::FOUND : Status::SHORT) && chosen == end &&
+                  (!end || std::fabs(got.cost - cost) <= 0.01),
+              "prices/" + name + ": " + Name(got.status) + " " + Num(got.cost) + ", place " +
+                  (chosen ? std::to_string(*chosen) : "none"));
+    };
+    wants("the way down, the nearer dear", true, low, {{top, 0.0}, {mid, 25.0}}, 40.0, 0);
+    wants("the way down, the nearer cheap enough", true, low, {{top, 0.0}, {mid, 15.0}}, 35.0, 1);
+    wants("two prices on one spot", true, low, {{mid, 9.0}, {mid, 3.0}, {top, 0.0}}, 23.0, 1);
+    wants("from the top", false, top, {{low, 5.0}, {mid, 30.0}}, 45.0, 0);
+    wants("nothing leads up", false, low, {{top, 0.0}, {mid, 0.0}}, 0.0, std::nullopt);
+    wants("no place leads here", true, top, {{isle, 0.0}, {low, 0.0}}, 0.0, std::nullopt);
+}
+
 // Rule 12 by hand: the drops, which lead one way, and a pond.
 void CheckBackwardsCases()
 {
@@ -6576,6 +6783,7 @@ void CheckOneWay(Options const& options)
     CheckMainFloor();
     CheckJumpLinkFloors();
     CheckBackwardsCases();
+    CheckPricedCases();
     if (options.replay >= 0)
         return;
     constexpr int MESHES = 20000;  // small ones: seconds, whatever --meshes asks of the other sections
@@ -9334,6 +9542,7 @@ int Run(Options const& options)
     {
         CheckBackwardsTally("random meshes", tally.backwards);
         CheckBackwardsTally("moved copies", tally.movedBackwards);
+        CheckPricedTally(tally.priced);
     }
     int const backwardsCeiling = options.replay >= 0 ? 0 : MOVED_BACKWARDS_PER_10K * tally.meshes / 10000;
     bool const backwardsOver = tally.movedBackwards.red > backwardsCeiling;
@@ -9343,6 +9552,8 @@ int Run(Options const& options)
               << ")\n";
     passed += tally.backwards.asked - tally.backwards.red + tally.movedBackwards.asked - tally.movedBackwards.red;
     failed += tally.backwards.red + (backwardsOver ? tally.movedBackwards.red : 0);
+    passed += tally.priced.asked - tally.priced.red;
+    failed += tally.priced.red;
     passed += green + tally.green + tally.nudgedGreen + tally.bentGreen + tally.regionGreen + tally.gridGreen +
               tally.listedGreen + tally.wallGreen;
     failed += red + tally.red + tally.bentRed + (movedOver ? tally.nudgedRed : 0) + tally.regionRed + tally.gridRed +
