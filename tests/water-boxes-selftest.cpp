@@ -69,6 +69,19 @@ void Check(bool ok, std::string const& what)
 int Roll(Rng& rng, int low, int high) { return std::uniform_int_distribution<int>(low, high)(rng); }
 double Roll(Rng& rng, double low, double high) { return std::uniform_real_distribution<double>(low, high)(rng); }
 
+// The middle, the 95th of 100 and the most
+std::string Spread(std::vector<double> values)
+{
+    if (values.empty())
+        return "none";
+
+    std::sort(values.begin(), values.end());
+    char text[80];
+    std::snprintf(text, sizeof(text), "%.3f / %.3f / %.3f", values[values.size() / 2], values[values.size() * 95 / 100],
+        values.back());
+    return text;
+}
+
 // ---- the files -----------------------------------------------------------------------------------------------------
 
 void Put(Bytes& out, std::uint32_t value, int count)
@@ -254,6 +267,12 @@ struct World
     {
         Scale const scale = GetScale();
         return {spot[0] * scale.Side, spot[1] * scale.Side, spot[2] * scale.Height};
+    }
+
+    Spot ToSpot(Point const& place) const
+    {
+        Scale const scale = GetScale();
+        return {place.X / scale.Side, place.Y / scale.Side, place.Z / scale.Height};
     }
 
     template <typename Visit>
@@ -457,11 +476,18 @@ enum Wrong : std::size_t
     ENDS_ONLY,        // a line is clear when its ends are
     SLIPS_THROUGH,    // a line passes where only cells beside it are open
     NEAR_IN_CELLS,    // the nearest counted in cells, not in yards
+    THROUGH_ROCK,     // a way is the straight line
+    ALWAYS_DEEP,      // boxes that do not join are called deep
+    NO_LIMIT,         // a way is found whatever its length
+    AIR_NOT_REACHED,  // the way to air stops one point early
+    EXIT_ANYWHERE,    // an exit in the middle of its box
+    EXIT_MISSED,      // the last exit left out
     WRONGS
 };
 
 constexpr std::array<char const*, WRONGS> NAMES{"right", "tiles apart", "edge joins", "air of the tile", "ends only",
-    "slips through", "near in cells"};
+    "slips through", "near in cells", "through rock", "always deep", "no limit", "air not reached", "exit anywhere",
+    "exit missed"};
 
 // The number of answers that differ from the cells
 struct Faults
@@ -473,8 +499,16 @@ struct Faults
     int Toward = 0;
     int Line = 0;
     int Near = 0;
+    int Word = 0;   // found, blocked or no water against the cells
+    int Leg = 0;    // a piece of a way outside open water
+    int Yards = 0;  // a length that is not the way's, or over the limit
+    int AirWay = 0;
+    int Exits = 0;
 
-    int Sum() const { return Boxes + Links + Pieces + Air + Toward + Line + Near; }
+    int Sum() const
+    {
+        return Boxes + Links + Pieces + Air + Toward + Line + Near + Word + Leg + Yards + AirWay + Exits;
+    }
 };
 
 struct Seen
@@ -489,6 +523,13 @@ struct Seen
     std::size_t Corners = 0;     // lines through edges and corners of cells
     std::size_t Found = 0;
     std::size_t Nothing = 0;
+    std::array<std::size_t, 4> Words{};  // by answer
+    std::size_t Bent = 0;                // ways that are no straight line
+    std::size_t DeepThoughFits = 0;      // refused for the limit though the cells know a way within it
+    std::size_t AirWays = 0;
+    std::size_t Exits = 0;
+    std::vector<double> Ratio;  // a bent way's length to the best one's over the cells
+    std::vector<double> ExitRatio;
 };
 
 std::vector<std::uint32_t> Flood(Links const& links)
@@ -611,6 +652,234 @@ Cell CellOf(Spot const& spot)
 {
     return {static_cast<std::int32_t>(std::floor(spot[0])), static_cast<std::int32_t>(std::floor(spot[1])),
         static_cast<std::int32_t>(std::floor(spot[2]))};
+}
+
+// All it takes of a line to swim it
+bool Swims(World const& world, Spot const& from, Spot const& to)
+{
+    Passes const passes = PassedBy(world, from, to);
+    return passes == Passes::Water ||
+        (passes == Passes::Corner && JoinInBlock(world, CellOf(from), CellOf(to)));
+}
+
+// The best way over the middles of the open cells, pulled straight where that shortens it; infinite when there is none
+double BestOverCells(World const& world, Spot const& from, Spot const& to)
+{
+    Scale const scale = world.GetScale();
+    auto const middle = [](Cell const& cell) { return Spot{cell[0] + 0.5, cell[1] + 0.5, cell[2] + 0.5}; };
+    std::vector<double> cost(world.Open.size(), std::numeric_limits<double>::infinity());
+    std::map<Cell, Cell> before;
+    std::set<std::pair<double, Cell>> open{{0.0, CellOf(from)}};
+    cost[world.At(CellOf(from))] = 0.0;
+    Cell const goal = CellOf(to);
+    while (!open.empty() && open.begin()->second != goal)
+    {
+        auto const [yards, at] = *open.begin();
+        open.erase(open.begin());
+        for (int i = 0; i < 27; ++i)
+        {
+            Cell const next{at[0] + i % 3 - 1, at[1] + i / 3 % 3 - 1, at[2] + i / 9 - 1};
+            if (!world.IsOpen(next) || !JoinInBlock(world, at, next))
+                continue;
+
+            double const more = yards + Yards(scale, middle(at), middle(next));
+            double& known = cost[world.At(next)];
+            if (more < known)
+            {
+                open.erase({known, next});
+                known = more;
+                before[next] = at;
+                open.insert({more, next});
+            }
+        }
+    }
+
+    if (open.empty())
+        return std::numeric_limits<double>::infinity();
+
+    std::vector<Spot> points{to, middle(goal)};
+    for (Cell at = goal; at != CellOf(from);)
+    {
+        at = before[at];
+        points.push_back(middle(at));
+    }
+
+    points.push_back(from);
+    std::vector<double> least(points.size(), std::numeric_limits<double>::infinity());
+    least[0] = 0.0;
+    for (std::size_t i = 1; i < points.size(); ++i)
+        for (std::size_t j = 0; j < i; ++j)
+            if (double const yards = least[j] + Yards(scale, points[i], points[j]);
+                yards < least[i] && Swims(world, points[i], points[j]))
+                least[i] = yards;
+
+    return least.back();
+}
+
+// The faults of a found way: its ends, its legs, its length
+void CheckWay(World const& world, WB::Way const& way, Point const& from, Faults& faults)
+{
+    if (way.Points.size() < 2 || std::memcmp(&way.Points.front(), &from, sizeof(Point)))
+    {
+        ++faults.Word;
+        return;
+    }
+
+    double yards = 0.0;
+    for (std::size_t i = 1; i < way.Points.size(); ++i)
+    {
+        Spot const a = world.ToSpot(way.Points[i - 1]), b = world.ToSpot(way.Points[i]);
+        faults.Leg += !world.IsOpen(CellOf(a)) || !world.IsOpen(CellOf(b)) || !Swims(world, a, b);
+        yards += Yards(world.GetScale(), a, b);
+    }
+
+    faults.Yards += std::abs(yards - way.Yards) > 1e-6;
+}
+
+void CompareWays(World const& world, WB::Water const& water, Rng& rng, Wrong wrong, Seen* seen, Faults& faults)
+{
+    constexpr double NO_END = std::numeric_limits<double>::infinity();
+    Scale const scale = world.GetScale();
+    std::vector<std::uint32_t> const pieces = Flood(world.All);
+    std::vector<float> const air = FindAir(scale, world.Boxes, world.All).first;
+    auto const spotIn = [&](Cell const& cell)
+    {
+        return Spot{cell[0] + Roll(rng, 0.01, 0.99), cell[1] + Roll(rng, 0.01, 0.99), cell[2] + Roll(rng, 0.01, 0.99)};
+    };
+    auto const boxOf = [&](Cell const& cell) { return world.IsOpen(cell) ? world.BoxOf[world.At(cell)] : NONE; };
+    auto const openCell = [&]
+    {
+        // Now and then rock
+        Cell cell = AnyCell(rng, world, 0);
+        for (int i = Roll(rng, 0, 20); i > 0 && !world.IsOpen(cell); --i)
+            cell = AnyCell(rng, world, 0);
+
+        return cell;
+    };
+
+    for (int i = 0; i < 8; ++i)
+    {
+        Cell const a = openCell();
+        Spot const start = spotIn(a);
+        Point const from = world.ToWorld(start);
+        std::uint32_t const boxA = boxOf(a);
+        for (int k = 0; k < 3; ++k)
+        {
+            Cell const b = openCell();
+            Spot const end = spotIn(b);
+            Point const to = world.ToWorld(end);
+            std::uint32_t const boxB = boxOf(b);
+            WB::Answer const expected = boxA == NONE || boxB == NONE ? WB::Answer::NoWater :
+                pieces[boxA] != pieces[boxB] ? WB::Answer::Blocked : WB::Answer::Found;
+
+            WB::Way way = water.Between(from, to, NO_END);
+            if (wrong == ALWAYS_DEEP && way.Is == WB::Answer::Blocked)
+                way.Is = WB::Answer::Deep;
+
+            if (wrong == THROUGH_ROCK && way.Is == WB::Answer::Found)
+                way.Points = {from, to};
+
+            faults.Word += way.Is != expected;
+            if (seen)
+                ++seen->Words[std::size_t(way.Is)];
+
+            if (way.Is != WB::Answer::Found)
+            {
+                faults.Word += !way.Points.empty();
+                continue;
+            }
+
+            CheckWay(world, way, from, faults);
+            faults.Word += std::memcmp(&way.Points.back(), &to, sizeof(Point)) != 0;
+
+            // The same under a limit around its length
+            double const limit = way.Yards * Roll(rng, 0.5, 1.5);
+            WB::Way const under = water.Between(from, to, wrong == NO_LIMIT ? NO_END : limit);
+            if (under.Is == WB::Answer::Found)
+            {
+                CheckWay(world, under, from, faults);
+                faults.Yards += under.Yards > limit;
+            }
+            else
+                faults.Word += under.Is != WB::Answer::Deep;
+
+            if (seen)
+            {
+                ++seen->Words[std::size_t(under.Is)];
+                seen->Bent += way.Points.size() > 2;
+                if (k == 0 && way.Points.size() > 2)
+                {
+                    double const best = BestOverCells(world, start, end);
+                    faults.Word += best == NO_END;
+                    seen->Ratio.push_back(way.Yards / best);
+                    seen->DeepThoughFits += under.Is == WB::Answer::Deep && best <= limit;
+                }
+            }
+        }
+
+        WB::Way up = water.ToAir(from);
+        WB::Answer const expected = boxA == NONE ? WB::Answer::NoWater : air[boxA] == INF ? WB::Answer::Blocked :
+            WB::Answer::Found;
+        faults.AirWay += up.Is != expected;
+        if (up.Is == WB::Answer::Found)
+        {
+            if (wrong == AIR_NOT_REACHED)
+                up.Points.back() = up.Points[up.Points.size() - 2];
+            else
+                CheckWay(world, up, from, faults);
+
+            Spot const top = world.ToSpot(up.Points.back());
+            int const at = world.At(CellOf(top));
+            faults.AirWay += at < 0 || !world.Surface[at] || std::abs(top[2] - std::floor(top[2]) - 0.5) > 1e-6;
+            if (seen)
+                ++seen->AirWays;
+        }
+
+        for (double const limit : {NO_END, Roll(rng, 0.5, 8.0) * scale.Side})
+        {
+            std::vector<WB::Exit> exits = water.Exits(from, limit);
+            if (wrong == EXIT_MISSED && !exits.empty())
+                exits.pop_back();
+
+            if (limit == NO_END)
+            {
+                std::size_t surfaces = 0;
+                for (std::uint32_t box = 0; boxA != NONE && box < world.Boxes.size(); ++box)
+                    surfaces += world.Boxes[box].Surface && pieces[box] == pieces[boxA];
+
+                faults.Exits += exits.size() != surfaces;
+            }
+
+            std::set<std::uint32_t> boxes;
+            double before = 0.0;
+            for (WB::Exit& exit : exits)
+            {
+                if (wrong == EXIT_ANYWHERE)
+                    exit.Place = world.ToWorld(Middle(world.Boxes[exit.Box]));
+
+                Spot const spot = world.ToSpot(exit.Place);
+                int const at = world.At(CellOf(spot));
+                double const straight = Yards(scale, start, spot);
+                faults.Exits += !boxes.insert(exit.Box).second || exit.Yards < before || exit.Yards > limit ||
+                    exit.Yards < straight - 1e-6 || at < 0 || !world.Surface[at] || world.BoxOf[at] != exit.Box ||
+                    std::abs(spot[2] - std::floor(spot[2]) - 0.5) > 1e-6;
+                before = exit.Yards;
+            }
+
+            if (seen && limit < NO_END)
+            {
+                seen->Exits += exits.size();
+                if (!exits.empty())
+                {
+                    WB::Exit const& exit = exits[Roll(rng, 0, int(exits.size()) - 1)];
+                    double const best = BestOverCells(world, start, world.ToSpot(exit.Place));
+                    faults.Exits += best == NO_END;
+                    if (exit.Yards > Yards(scale, start, world.ToSpot(exit.Place)) + 1e-6)
+                        seen->ExitRatio.push_back(exit.Yards / best);
+                }
+            }
+        }
+    }
 }
 
 Faults Compare(World const& world, WB::Water const& water, Rng& rng, Wrong wrong, Seen* seen)
@@ -771,6 +1040,7 @@ Faults Compare(World const& world, WB::Water const& water, Rng& rng, Wrong wrong
             ++(found ? seen->Found : seen->Nothing);
     }
 
+    CompareWays(world, water, rng, wrong, seen, faults);
     return faults;
 }
 
@@ -822,6 +1092,11 @@ void TestWorlds(int count)
         sum.Toward += faults.Toward;
         sum.Line += faults.Line;
         sum.Near += faults.Near;
+        sum.Word += faults.Word;
+        sum.Leg += faults.Leg;
+        sum.Yards += faults.Yards;
+        sum.AirWay += faults.AirWay;
+        sum.Exits += faults.Exits;
 
         // A wrong rule needs few worlds to show
         if (i < 100)
@@ -833,6 +1108,11 @@ void TestWorlds(int count)
         "%zu none; lines: %zu clear, %zu not, %zu through corners; near: %zu found, %zu not\n", count, seen.Boxes,
         seen.BorderJoins / 2, seen.AirGained, seen.AirNearer, seen.NoAir, seen.Clear, seen.Blocked, seen.Corners,
         seen.Found, seen.Nothing);
+    std::printf("ways: %zu found (%zu bent), %zu blocked, %zu deep (%zu though the cells fit one), %zu in no water; "
+        "%zu to air; %zu exits\n", seen.Words[0], seen.Bent, seen.Words[1], seen.Words[2], seen.DeepThoughFits,
+        seen.Words[3], seen.AirWays, seen.Exits);
+    std::printf("length against the best over the cells: ways %s; exits %s\n", Spread(seen.Ratio).c_str(),
+        Spread(seen.ExitRatio).c_str());
 
     Check(!refused, "every written file is read, " + std::to_string(refused) + " worlds refused");
     Check(!sum.Boxes, "a place is in the box of its cell, " + std::to_string(sum.Boxes) + " are not");
@@ -842,6 +1122,13 @@ void TestWorlds(int count)
     Check(!sum.Toward, "toward leads to that air, " + std::to_string(sum.Toward) + " do not");
     Check(!sum.Line, "a line is clear exactly in open water, " + std::to_string(sum.Line) + " are not");
     Check(!sum.Near, "near is the nearest cell in reach, " + std::to_string(sum.Near) + " are not");
+    Check(!sum.Word, "a way is found exactly when the cells join, " + std::to_string(sum.Word) + " answers differ");
+    Check(!sum.Leg, "every piece of every way is open water, " + std::to_string(sum.Leg) + " are not");
+    Check(!sum.Yards, "a way has its length and keeps the limit, " + std::to_string(sum.Yards) + " do not");
+    Check(!sum.AirWay, "the way to air ends at air, " + std::to_string(sum.AirWay) + " do not");
+    Check(!sum.Exits, "exits are the surfaces in reach, " + std::to_string(sum.Exits) + " are not");
+    Check(seen.Words[0] && seen.Words[1] && seen.Words[2] && seen.Words[3] && seen.Bent && seen.AirWays && seen.Exits,
+        "the worlds hold every kind of way");
     Check(seen.AirGained && seen.AirNearer && seen.NoAir && seen.Clear && seen.Blocked && seen.Corners && seen.Found &&
         seen.Nothing, "the worlds hold every kind of answer");
     for (std::size_t wrong = RIGHT + 1; wrong < WRONGS; ++wrong)
@@ -1036,6 +1323,96 @@ void TestFolder()
     fs::remove_all(folder, error);
 }
 
+// The three places the plan names; the prototype's yards beside them. Without an end: to air.
+struct RealWay
+{
+    std::uint32_t Map;
+    char const* Name;
+    Point From;
+    std::optional<Point> To;
+    double Prototype;
+};
+
+RealWay const REAL_WAYS[]{
+    {1, "wreck, first box", {7075.8, 437.3, -21.3}, {}, 76},
+    {1, "wreck, second box", {7134.3, 345.9, -42.0}, {}, 75},
+    {48, "the pool", {-746.744, -169.427, -50.62}, {}, 51},
+    {0, "stairs to hall, near", {-10406.0, -3834.0, -42.0}, Point{-10360.0, -3850.0, -50.0}, 50},
+    {0, "stairs to hall, far", {-10406.0, -3834.0, -42.0}, Point{-10340.0, -3830.0, -43.0}, 69}};
+
+void TestRealWays(std::uint32_t map, WB::Water const& water)
+{
+    using Clock = std::chrono::steady_clock;
+    auto const since = [](Clock::time_point start)
+        { return std::chrono::duration<double, std::milli>(Clock::now() - start).count(); };
+    for (RealWay const& real : REAL_WAYS)
+    {
+        std::optional<Point> const from = water.Near(real.From, 8.0);
+        std::optional<Point> to = real.To ? water.Near(*real.To, 8.0) : std::nullopt;
+        if (real.Map != map || !from)
+            continue;
+
+        WB::Way const air = water.ToAir(*from);
+        WB::Way const way = to ? water.Between(*from, *to, 1000.0) : air;
+        Check(way.Is == WB::Answer::Found, std::string(real.Name) + ": a way is found");
+        if (way.Is != WB::Answer::Found)
+            continue;
+
+        // Without an end the search goes to where the way to air ends
+        if (!to)
+            to = air.Points.back();
+
+        WB::Way const search = water.Between(*from, *to, 1000.0);
+        std::printf("%s: %.1f yd (prototype %.0f), search %.1f yd over %u boxes, %zu points; to air %.1f yd\n",
+            real.Name, way.Yards, real.Prototype, search.Yards, search.Opened, search.Points.size(), air.Yards);
+
+        // From anywhere in the box's piece around the place, to the same end
+        Rng rng(1);
+        std::uint32_t const piece = water.GetBoxes()[water.BoxAt(*from)].Piece;
+        for (double const limit : {1000.0, 150.0, 60.0})
+        {
+            std::vector<double> ms, opened, exitMs, exits, airMs;
+            int found = 0, straight = 0, bad = 0;
+            for (int i = 0; i < 200000 && ms.size() < 2000; ++i)
+            {
+                Point const start{from->X + Roll(rng, -100.0, 100.0), from->Y + Roll(rng, -100.0, 100.0),
+                    from->Z + Roll(rng, -60.0, 60.0)};
+                std::uint32_t const box = water.BoxAt(start);
+                if (box == NONE || water.GetBoxes()[box].Piece != piece)
+                    continue;
+
+                Clock::time_point clock = Clock::now();
+                WB::Way const one = water.Between(start, *to, limit);
+                ms.push_back(since(clock));
+                opened.push_back(one.Opened);
+                found += one.Is == WB::Answer::Found;
+                straight += one.Points.size() == 2;
+                for (std::size_t k = 1; k < one.Points.size(); ++k)
+                    bad += !water.IsClear(one.Points[k - 1], one.Points[k]);
+
+                bad += one.Yards > limit || (limit == 1000.0 && one.Is != WB::Answer::Found);
+                clock = Clock::now();
+                WB::Way const up = water.ToAir(start);
+                airMs.push_back(since(clock));
+                bad += up.Is != WB::Answer::Found;
+                if (limit < 1000.0 || ms.size() <= 200)
+                {
+                    clock = Clock::now();
+                    std::vector<WB::Exit> const reached = water.Exits(start, limit);
+                    exitMs.push_back(since(clock));
+                    exits.push_back(double(reached.size()));
+                    bad += up.Yards < limit * 0.5 && reached.empty();
+                }
+            }
+
+            std::printf("  limit %.0f: %zu starts, %d found (%d straight); search %s ms, boxes %s; to air %s ms; exits "
+                "%s ms, number %s\n", limit, ms.size(), found, straight, Spread(ms).c_str(), Spread(opened).c_str(),
+                Spread(airMs).c_str(), Spread(exitMs).c_str(), Spread(exits).c_str());
+            Check(!bad, std::string(real.Name) + ": the ways around it hold, " + std::to_string(bad) + " do not");
+        }
+    }
+}
+
 // The files of a real folder: the air inside each tile against the builder's, and over the borders worked out anew
 void TestReal(std::string const& folder)
 {
@@ -1109,6 +1486,7 @@ void TestReal(std::string const& folder)
         std::printf("map %u: %zu tiles, %zu boxes in %.1f ms, %zu joins over borders; air: %zu only over a border, "
             "%zu nearer over one, %zu none\n", map, tiles, boxes.size(), ms, joins / 2, gained, nearer, none);
         Check(!differ, "map " + std::to_string(map) + ": air worked out anew, " + std::to_string(differ) + " differ");
+        TestRealWays(map, *water);
     }
 }
 }

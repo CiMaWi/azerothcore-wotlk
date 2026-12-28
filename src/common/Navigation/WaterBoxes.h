@@ -65,6 +65,34 @@ struct Box
     std::uint8_t AirY = 0;
 };
 
+enum class Answer : std::uint8_t
+{
+    Found,
+    Blocked,  // the boxes do not join the two places, or lead to no air
+    Deep,     // they do, but no way was found within the limit
+    NoWater   // a place is in no box
+};
+
+// Points holds the places to swim to in turn, the start first; between two of them the line stays in the boxes
+// (Water::IsClear). Empty, and Yards 0, unless the answer is Found.
+struct Way
+{
+    Answer Is = Answer::NoWater;
+    std::vector<Point> Points;
+    double Yards = 0.0;
+    // The boxes the search went through; 0 when the straight line did
+    std::uint32_t Opened = 0;
+};
+
+// A place to breathe that a swimmer under water can reach
+struct Exit
+{
+    Point Place;
+    // Swum from the start: the length of a real way, close to the shortest
+    double Yards = 0.0;
+    std::uint32_t Box = NONE;
+};
+
 // One tile's file. Box numbers (Toward, Links) count inside the file; the links of box i are Links[First[i]] up to
 // Links[First[i + 1]].
 struct TileFile
@@ -115,7 +143,21 @@ public:
     // passes one of the two cells beside it, so a clear line never slips between two walls that touch there.
     bool IsClear(Point const& from, Point const& to) const;
 
+    // The way between two places, no longer than limit yards: the straight line where it is clear, else a search over
+    // the boxes. The way is close to the shortest, not always the shortest: one that fits the limit by a little may be
+    // answered with Deep. The limit bounds the search too, to the boxes a way of that length can touch.
+    Way Between(Point const& from, Point const& to, double limit) const;
+
+    // The way to the place to breathe that the boxes' stored air leads to. No limit: the caller compares its yards.
+    Way ToAir(Point const& from) const;
+
+    // Where a swimmer can come up within limit yards, the nearest first: one place for each box with surface cells,
+    // above where the way enters it. Empty also for a place in no box.
+    std::vector<Exit> Exits(Point const& from, double limit) const;
+
 private:
+    struct Search;
+
     // A place counted in cells
     using Place = std::array<double, 3>;
 
@@ -128,6 +170,7 @@ private:
     void CarryAir(std::vector<std::array<std::uint32_t, 2>> const& joins);
 
     std::optional<Place> ToCells(Point const& place) const;
+    Point ToWorld(Place const& place) const;
     std::uint32_t TileAt(std::int32_t x, std::int32_t y) const;
     std::uint32_t BoxOf(Cell const& cell) const;
 
@@ -135,6 +178,10 @@ private:
     double Yards(Place const& from, Place const& to) const;
     Place AirPoint(std::uint32_t box, Place const& from) const;
     double AirBy(std::uint32_t box, std::uint32_t by) const;
+
+    std::array<Point, 2> Door(std::uint32_t from, std::uint32_t to, Point const& place) const;
+    double YardsTo(std::uint32_t box, Point const& place) const;
+    Way Pull(std::vector<Point> const& points) const;
 
     struct Tile
     {

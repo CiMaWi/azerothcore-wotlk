@@ -25,6 +25,7 @@
 #include <functional>
 #include <queue>
 #include <system_error>
+#include <unordered_map>
 #include <utility>
 
 namespace Acore::WaterBoxes
@@ -540,6 +541,11 @@ std::optional<Water::Place> Water::ToCells(Point const& place) const
     return at;
 }
 
+Point Water::ToWorld(Place const& place) const
+{
+    return {place[0] * _side, place[1] * _side, place[2] * _height};
+}
+
 std::uint32_t Water::TileAt(std::int32_t x, std::int32_t y) const
 {
     std::int32_t const tileX = GRID / 2 - 1 - FloorDiv(x, _cells);
@@ -633,7 +639,7 @@ std::optional<Point> Water::Near(Point const& place, double reach) const
     if (!best)
         return std::nullopt;
 
-    return Point{(*best)[0] * _side, (*best)[1] * _side, (*best)[2] * _height};
+    return ToWorld(*best);
 }
 
 bool Water::IsClear(Point const& from, Point const& to) const
@@ -722,5 +728,307 @@ double Water::AirBy(std::uint32_t box, std::uint32_t by) const
 
     double const rest = over.Surface ? Yards(gate, AirPoint(by, gate)) : Yards(gate, next) + over.Air;
     return Yards(middle, gate) + rest;
+}
+
+namespace
+{
+double YardsBetween(Point const& from, Point const& to)
+{
+    double const x = from.X - to.X;
+    double const y = from.Y - to.Y;
+    double const z = from.Z - to.Z;
+    return std::sqrt(x * x + y * y + z * z);
+}
+}
+
+// Where a swimmer leaves a box into a linked one, nearest to a place: just before the shared face and just behind it,
+// half a cell off the face's rim. A line between the two, and one inside a box, is always clear.
+std::array<Point, 2> Water::Door(std::uint32_t from, std::uint32_t to, Point const& place) const
+{
+    constexpr double PAST = 0.01;
+    Box const& box = _boxes[from];
+    Box const& other = _boxes[to];
+    Place const at{place.X / _side, place.Y / _side, place.Z / _height};
+    Place before, behind;
+    for (std::size_t k = 0; k < 3; ++k)
+    {
+        std::int32_t const low = std::max(box.Min[k], other.Min[k]);
+        std::int32_t const high = std::min(box.Max[k], other.Max[k]);
+        if (low == high)
+        {
+            double const past = other.Min[k] == low ? PAST : -PAST;
+            before[k] = low - past;
+            behind[k] = low + past;
+        }
+        else
+            before[k] = behind[k] = std::clamp(at[k], low + 0.5, high - 0.5);
+    }
+
+    return {ToWorld(before), ToWorld(behind)};
+}
+
+// To the nearest point of a box
+double Water::YardsTo(std::uint32_t box, Point const& place) const
+{
+    Box const& to = _boxes[box];
+    return YardsBetween(place, {std::clamp(place.X, to.Min[0] * _side, to.Max[0] * _side),
+        std::clamp(place.Y, to.Min[1] * _side, to.Max[1] * _side),
+        std::clamp(place.Z, to.Min[2] * _height, to.Max[2] * _height)});
+}
+
+// A way without the points a straight line can pass by
+Way Water::Pull(std::vector<Point> const& points) const
+{
+    Way way;
+    way.Is = Answer::Found;
+    way.Points.push_back(points.front());
+    for (std::size_t i = 0; i + 1 < points.size();)
+    {
+        std::size_t next = points.size() - 1;
+        while (next > i + 1 && !IsClear(points[i], points[next]))
+            --next;
+
+        way.Yards += YardsBetween(points[i], points[next]);
+        way.Points.push_back(points[next]);
+        i = next;
+    }
+
+    return way;
+}
+
+// The nearest way from a place into each box, straight lines over as many boxes as they stay clear in. A box is first
+// taken to be in a straight line from the last bend, which costs one look at that line when the box's turn comes, not
+// one for each link; only where it is not clear does the way bend at the door.
+struct Water::Search
+{
+    struct Node
+    {
+        Point At;
+        double Yards = 0.0;
+        std::uint32_t Parent = NONE;
+    };
+
+    struct Label
+    {
+        std::uint32_t Node = NONE;
+        bool Proved = false;  // the line from the node's parent is known to be clear
+        bool Done = false;
+    };
+
+    struct Entry
+    {
+        double Yards = 0.0;
+        std::uint32_t Box = NONE;
+        std::uint32_t Node = NONE;
+
+        bool operator>(Entry const& other) const { return Yards > other.Yards; }
+    };
+
+    Search(Water const& water, std::uint32_t box, Point const& from, Point const* to, double limit)
+        : _water(water), _from(from), _to(to), _limit(limit)
+    {
+        _nodes.push_back({from});
+        _labels[box] = {0, true, false};
+        _open.push({0.0, box, 0});
+    }
+
+    // The next box, nearest to the start (and the end, when there is one) first; NONE when all in reach are done
+    std::uint32_t Next()
+    {
+        while (!_open.empty())
+        {
+            Entry const entry = _open.top();
+            _open.pop();
+            Label& label = _labels[entry.Box];
+            if (label.Done || label.Node != entry.Node)
+                continue;
+
+            if (!label.Proved && !_water.IsClear(_nodes[_nodes[label.Node].Parent].At, _nodes[label.Node].At))
+            {
+                Bend(entry.Box, label);
+                continue;
+            }
+
+            label.Proved = label.Done = true;
+            ++_done;
+            return entry.Box;
+        }
+
+        return NONE;
+    }
+
+    void Expand(std::uint32_t box)
+    {
+        std::uint32_t const at = _labels[box].Node;
+        std::uint32_t const bend = _nodes[at].Parent == NONE ? at : _nodes[at].Parent;
+        for (std::uint32_t const other : _water.GetLinks(box))
+        {
+            auto [it, fresh] = _labels.try_emplace(other);
+            Label& label = it->second;
+            if (label.Done || (fresh && !InReach(other)))
+            {
+                // Never looked at again
+                label.Done = true;
+                continue;
+            }
+
+            Point const door = _water.Door(box, other, _nodes[bend].At)[1];
+            double const yards = _nodes[bend].Yards + YardsBetween(_nodes[bend].At, door);
+            if (label.Node == NONE || yards < _nodes[label.Node].Yards)
+                Set(other, label, {door, yards, bend}, false);
+        }
+    }
+
+    Node const& NodeOf(std::uint32_t box) { return _nodes[_labels[box].Node]; }
+    Node const& ParentOf(Node const& node) const { return _nodes[node.Parent == NONE ? 0 : node.Parent]; }
+    std::uint32_t Done() const { return _done; }
+
+    std::vector<Point> PointsTo(std::uint32_t box)
+    {
+        std::vector<Point> points;
+        for (std::uint32_t i = _labels[box].Node; i != NONE; i = _nodes[i].Parent)
+            points.push_back(_nodes[i].At);
+
+        std::reverse(points.begin(), points.end());
+        return points;
+    }
+
+private:
+    // Can a way within the limit touch the box at all?
+    bool InReach(std::uint32_t box) const
+    {
+        return _water.YardsTo(box, _from) + (_to ? _water.YardsTo(box, *_to) : 0.0) <= _limit;
+    }
+
+    // By the door from the best of the boxes that are done
+    void Bend(std::uint32_t box, Label& label)
+    {
+        std::array<Point, 2> best{};
+        Node node{{}, std::numeric_limits<double>::infinity(), NONE};
+        for (std::uint32_t const other : _water.GetLinks(box))
+        {
+            auto const it = _labels.find(other);
+            if (it == _labels.end() || !it->second.Done || it->second.Node == NONE)
+                continue;
+
+            Node const& from = _nodes[it->second.Node];
+            std::array<Point, 2> const door = _water.Door(other, box, from.At);
+            double const yards = from.Yards + YardsBetween(from.At, door[0]);
+            if (yards < node.Yards)
+            {
+                best = door;
+                node = {door[0], yards, it->second.Node};
+            }
+        }
+
+        std::uint32_t const before = static_cast<std::uint32_t>(_nodes.size());
+        _nodes.push_back(node);
+        Set(box, label, {best[1], node.Yards + YardsBetween(best[0], best[1]), before}, true);
+    }
+
+    void Set(std::uint32_t box, Label& label, Node const& node, bool proved)
+    {
+        label.Node = static_cast<std::uint32_t>(_nodes.size());
+        label.Proved = proved;
+        _nodes.push_back(node);
+        _open.push({node.Yards + (_to ? YardsBetween(node.At, *_to) : 0.0), box, label.Node});
+    }
+
+    Water const& _water;
+    Point _from;
+    Point const* _to;
+    double _limit;
+    std::uint32_t _done = 0;
+    std::vector<Node> _nodes;
+    std::unordered_map<std::uint32_t, Label> _labels;
+    std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> _open;
+};
+
+Way Water::Between(Point const& from, Point const& to, double limit) const
+{
+    Way way;
+    std::uint32_t const start = BoxAt(from);
+    std::uint32_t const goal = BoxAt(to);
+    if (start == NONE || goal == NONE)
+        return way;
+
+    way.Is = Answer::Blocked;
+    if (_boxes[start].Piece != _boxes[goal].Piece)
+        return way;
+
+    way.Is = Answer::Deep;
+    if (!(YardsBetween(from, to) <= limit))
+        return way;
+
+    if (IsClear(from, to))
+        return Pull({from, to});
+
+    Search search(*this, start, from, &to, limit);
+    std::uint32_t box = search.Next();
+    for (; box != NONE && box != goal; box = search.Next())
+        search.Expand(box);
+
+    way.Opened = search.Done();
+    if (box == NONE)
+        return way;
+
+    std::vector<Point> points = search.PointsTo(goal);
+    points.push_back(to);
+    Way found = Pull(points);
+    found.Opened = way.Opened;
+    return found.Yards <= limit ? found : way;
+}
+
+Way Water::ToAir(Point const& from) const
+{
+    Way way;
+    std::uint32_t box = BoxAt(from);
+    if (box == NONE)
+        return way;
+
+    way.Is = Answer::Blocked;
+    if (_boxes[box].Air == NO_AIR)
+        return way;
+
+    std::vector<Point> points{from};
+    std::uint32_t opened = 1;
+    for (; _boxes[box].Toward != NONE; box = _boxes[box].Toward, ++opened)
+        for (Point const& point : Door(box, _boxes[box].Toward, points.back()))
+            points.push_back(point);
+
+    points.push_back(ToWorld(AirPoint(box, *ToCells(points.back()))));
+    way = Pull(points);
+    way.Opened = opened;
+    return way;
+}
+
+std::vector<Exit> Water::Exits(Point const& from, double limit) const
+{
+    std::vector<Exit> exits;
+    std::uint32_t const start = BoxAt(from);
+    if (start == NONE)
+        return exits;
+
+    Search search(*this, start, from, nullptr, limit);
+    for (std::uint32_t box = search.Next(); box != NONE; box = search.Next())
+    {
+        Search::Node const& node = search.NodeOf(box);
+        if (_boxes[box].Surface)
+        {
+            Point const place = ToWorld(AirPoint(box, *ToCells(node.At)));
+            Search::Node const& bend = search.ParentOf(node);
+            double const yards = IsClear(bend.At, place) ? bend.Yards + YardsBetween(bend.At, place)
+                                                         : node.Yards + YardsBetween(node.At, place);
+            if (yards <= limit)
+                exits.push_back({place, yards, box});
+        }
+
+        if (node.Yards <= limit)
+            search.Expand(box);
+    }
+
+    std::sort(exits.begin(), exits.end(), [](Exit const& a, Exit const& b)
+        { return a.Yards != b.Yards ? a.Yards < b.Yards : a.Box < b.Box; });
+    return exits;
 }
 }
