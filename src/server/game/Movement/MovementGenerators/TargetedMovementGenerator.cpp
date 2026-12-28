@@ -19,7 +19,10 @@
 #include "ChaseDestination.h"
 #include "Creature.h"
 #include "CreatureAI.h"
+#include "JumpProbe.h"
+#include "MoveSpline.h"
 #include "MoveSplineInit.h"
+#include "NearMoveProbe.h"
 #include "Pet.h"
 #include "Player.h"
 #include "Spell.h"
@@ -130,24 +133,50 @@ void ChaseMovementGenerator<T>::DistanceYourself(T* owner, float distance)
     }
 }
 
-// The path to the spline (pathing PA115d1): of a corner search's way the piece one move packet carries
-// (MoveSplineInit::PacketReach), and the rest is searched where the piece ends. Any other path whole, as before.
-static void OrderPath(Movement::MoveSplineInit& init, PathGenerator const& path)
-{
-    Movement::PointsArray const& points = path.GetPath();
-    std::size_t const reach = path.IsCornerSearch() ? Movement::MoveSplineInit::PacketReach(points) : points.size();
-    if (reach < points.size())
-        init.MovebyPath(Movement::PointsArray(points.begin(), points.begin() + reach));
-    else
-        init.MovebyPath(points);
-}
-
-// Whether the owner's finished spline was a way ordered in part (OrderPath) that ended short of its end: the rest is
-// searched from here, whether or not the target has moved
+// Whether the owner's finished spline was a way ordered in part (WayCrossing::Order) that ended short of its end: the
+// rest is searched from here, whether or not the target has moved
 static bool EndedShort(Unit const* owner, PathGenerator const* path)
 {
     return path && path->IsCornerSearch() && !(path->GetPathType() & PATHFIND_NOPATH) && !path->GetPath().empty() &&
         (owner->movespline->FinalDestination() - path->GetPath().back()).squaredLength() > 1.0f;
+}
+
+// No way leads to the target
+template<class T>
+void ChaseMovementGenerator<T>::GiveUpWay(T* owner, bool refused)
+{
+    if (!MarkUnreached(owner))
+        return;
+
+    Creature* cOwner = owner->ToCreature();
+    bool const controlled = cOwner->IsPet() || cOwner->IsControlledByPlayer();
+
+    // A victim over the range is not reached within the engine's 10 s: the evade comes at the creature's next update
+    // (this generator still runs here). In an instance the timer stands; a pet goes back by its AI
+    if (refused && !owner->GetMap()->Instanceable() && !controlled)
+        cOwner->GetCombatManager().ExpireEvadeTimer();
+
+    if (controlled)
+        cOwner->AttackStop();
+}
+
+// A piece of the way to the spline: i_path's first, or the rest of the last way over a connection in a line
+template<class T>
+void ChaseMovementGenerator<T>::LaunchWay(T* owner, bool line)
+{
+    Movement::MoveSplineInit init(owner);
+    if (line)
+        _crossing.OrderLine(*owner, init);
+    else
+        _crossing.Order(*owner, init, *i_path);
+
+    // Stands at a take-off too
+    owner->AddUnitState(UNIT_STATE_CHASE_MOVE);
+    if (_facesTarget)
+        init.SetFacing(GetTarget());
+
+    init.SetWalk(_walks);
+    init.Launch();
 }
 
 template<class T>
@@ -227,19 +256,7 @@ bool ChaseMovementGenerator<T>::DispatchSplineToPosition(T* owner, float x, floa
             if (refused)
                 _rangeRefusal.Refuse();
 
-            if (MarkUnreached(owner))
-            {
-                bool const controlled = cOwner->IsPet() || cOwner->IsControlledByPlayer();
-
-                // A victim over the range is not reached within the engine's 10 s: the evade comes at the creature's
-                // next update (this generator still runs here). In an instance the timer stands; a pet goes back by
-                // its AI
-                if (refused && !instance && !controlled)
-                    cOwner->GetCombatManager().ExpireEvadeTimer();
-
-                if (controlled)
-                    cOwner->AttackStop();
-            }
+            GiveUpWay(owner, refused);
         }
 
         owner->StopMoving();
@@ -257,16 +274,10 @@ bool ChaseMovementGenerator<T>::DispatchSplineToPosition(T* owner, float x, floa
         cOwner->SetCannotReachTarget();
     }
 
-    owner->AddUnitState(UNIT_STATE_CHASE_MOVE);
     i_recalculateTravel = true;
-
-    Movement::MoveSplineInit init(owner);
-    OrderPath(init, *i_path);
-    if (target)
-        init.SetFacing(GetTarget());
-    init.SetWalk(walk);
-    init.Launch();
-
+    _facesTarget = target;
+    _walks = walk;
+    LaunchWay(owner, false);
     return true;
 }
 
@@ -301,6 +312,9 @@ bool ChaseMovementGenerator<T>::DoUpdate(T* owner, uint32 time_diff)
 
         return true;
     }
+
+    if (_crossing.IsOnLine(*owner))
+        return true;
 
     bool forceDest =
         //(cOwner && (cOwner->isWorldBoss() || cOwner->IsDungeonBoss())) || // force for all bosses, even not in instances
@@ -364,8 +378,34 @@ bool ChaseMovementGenerator<T>::DoUpdate(T* owner, uint32 time_diff)
         }
     }
 
-    // if we're done moving, we want to clean up
+    // At a take-off the way goes on; the target is watched meanwhile
     if (owner->HasUnitState(UNIT_STATE_CHASE_MOVE) && owner->movespline->Finalized())
+    {
+        switch (_crossing.Cross(*owner, time_diff))
+        {
+            case WayCrossing::Step::Fly:
+                return true;
+            case WayCrossing::Step::Line:
+                LaunchWay(owner, true);
+                return true;
+            case WayCrossing::Step::End:
+                // Short of the target: no arrival
+                i_recalculateTravel = false;
+                i_path = nullptr;
+                owner->ClearUnitState(UNIT_STATE_CHASE_MOVE);
+                GiveUpWay(owner, false);
+                return true;
+            case WayCrossing::Step::Moved:
+                _lastTargetPosition.reset();
+                break;
+            case WayCrossing::Step::None:
+            case WayCrossing::Step::Wait:
+                break;
+        }
+    }
+
+    // if we're done moving, we want to clean up
+    if (owner->HasUnitState(UNIT_STATE_CHASE_MOVE) && owner->movespline->Finalized() && !_crossing.IsAtTakeoff())
     {
         if (EndedShort(owner, i_path.get()))
             _lastTargetPosition.reset();
@@ -516,6 +556,7 @@ void ChaseMovementGenerator<Player>::DoInitialize(Player* owner)
     _fallbackPositioning = false;
     _toldBound = false;
     _rangeRefusal.Clear();
+    _crossing.Reset();
     owner->StopMoving();
     owner->AddUnitState(UNIT_STATE_CHASE);
 }
@@ -529,6 +570,7 @@ void ChaseMovementGenerator<Creature>::DoInitialize(Creature* owner)
     _fallbackPositioning = false;
     _toldBound = false;
     _rangeRefusal.Clear();
+    _crossing.Reset();
     i_recheckDistance.Reset(0);
     i_leashExtensionTimer.Reset(owner->GetAttackTime(BASE_ATTACK));
     owner->AddUnitState(UNIT_STATE_CHASE);
@@ -547,6 +589,10 @@ void ChaseMovementGenerator<T>::DoFinalize(T* owner)
 template<class T>
 void ChaseMovementGenerator<T>::DoReset(T* owner)
 {
+    // A landing is no end of the chase's step: nothing is told, and the search from there follows
+    if (_crossing.Reset())
+        owner->ClearUnitState(UNIT_STATE_CHASE_MOVE);
+
     DoInitialize(owner);
 }
 
@@ -711,6 +757,97 @@ bool FollowMovementGenerator<T>::PositionOkay(Unit* target, bool isPlayerPet, bo
     return true;
 }
 
+// Teleport if stuck and too far away
+template<class T>
+void FollowMovementGenerator<T>::FetchFollower(T* owner)
+{
+    Unit* target = GetTarget();
+    if (owner->IsCreature() && target->IsPlayer())
+    {
+        float const distance = owner->GetDistance2d(target);
+        if (distance > 20.f)
+        {
+            float teleX;
+            float teleY;
+            float teleZ;
+
+            target->GetClosePoint(teleX, teleY, teleZ, owner->GetCombatReach());
+            teleZ = owner->GetMapHeight(teleX, teleY, teleZ);
+            owner->NearTeleportTo(teleX, teleY, teleZ, target->GetOrientation());
+            _lastTargetPosition.reset();
+            _lastPredictedPosition.reset();
+        }
+    }
+}
+
+// Whether a follower may jump after the target: not while it walks, jumps, falls or rides
+static bool StandsToJump(Unit const* target)
+{
+    return target->movespline->Finalized() && !target->isMoving() && !target->IsFalling() && !target->IsInFlight() &&
+        !target->GetTransport() && !target->GetVehicle();
+}
+
+// No way leads to the target: a bot's creature takes the near move after its standing owner that gets there, a jump or
+// a run-off. True: it is on its way to the take-off. This generator carries it, so the follow goes on from the landing.
+template<class T>
+bool FollowMovementGenerator<T>::JumpsAfter(T* owner)
+{
+    Unit* target = GetTarget();
+    if (!owner->IsCreature() || owner->GetCharmerOrOwnerGUID() != target->GetGUID() ||
+        !Acore::JumpArc::CrossesByArc(*owner) || owner->GetExactDist2d(target) > Acore::NearMove::LINE_LENGTH)
+        return false;
+
+    _jumpOwed = !StandsToJump(target);
+    if (_jumpOwed)
+        return false;
+
+    float const price = owner->IsInCombat() ? Acore::NearMove::PRICE_FIGHT : Acore::NearMove::PRICE_CALM;
+    Acore::NearMove::Answer const answer = Acore::NearMove::Ask(*owner,
+        {target->GetPositionX(), target->GetPositionY(), target->GetPositionZ()}, 0.0f, price);
+    if (!answer.reachesGoal)
+        return false;
+
+    std::optional<Acore::NearMove::JumpWay> way = Acore::NearMove::WayOver(*owner, answer);
+    if (!way)
+        return false;
+
+    G3D::Vector3 const landing = way->points.back();
+    Movement::MoveSplineInit init(owner);
+    _crossing.OrderJump(*owner, init, std::move(*way), answer.takeoff);
+    Launch(owner, init, landing);
+    return true;
+}
+
+// A piece of the way to the spline: i_path's first, or the rest of the last way over a connection in a line
+template<class T>
+void FollowMovementGenerator<T>::LaunchWay(T* owner, bool line)
+{
+    Movement::MoveSplineInit init(owner);
+    if (line)
+        _crossing.OrderLine(*owner, init);
+    else
+        _crossing.Order(*owner, init, *i_path);
+
+    Launch(owner, init, i_path->GetActualEndPosition());
+}
+
+// The piece just ordered, at the follow's pace; end: where its way leads
+template<class T>
+void FollowMovementGenerator<T>::Launch(T* owner, Movement::MoveSplineInit& init, G3D::Vector3 const& end)
+{
+    Unit* target = GetTarget();
+    // Stands at a take-off too
+    owner->AddUnitState(UNIT_STATE_FOLLOW_MOVE);
+    if (_inheritWalkState)
+        init.SetWalk(target->IsWalking());
+
+    if (_inheritSpeed)
+        if (Optional<float> velocity = GetVelocity(owner, target, end, owner->IsGuardian()))
+            init.SetVelocity(*velocity);
+
+    init.Launch();
+}
+
 template<class T>
 bool FollowMovementGenerator<T>::DoUpdate(T* owner, uint32 time_diff)
 {
@@ -732,6 +869,35 @@ bool FollowMovementGenerator<T>::DoUpdate(T* owner, uint32 time_diff)
         return true;
     }
 
+    if (_crossing.IsOnLine(*owner))
+        return true;
+
+    // At a take-off the way goes on; the target is watched meanwhile
+    if (owner->HasUnitState(UNIT_STATE_FOLLOW_MOVE) && owner->movespline->Finalized())
+    {
+        switch (_crossing.Cross(*owner, time_diff))
+        {
+            case WayCrossing::Step::Fly:
+                return true;
+            case WayCrossing::Step::Line:
+                LaunchWay(owner, true);
+                return true;
+            case WayCrossing::Step::End:
+                // Short of the target: no arrival
+                i_path = nullptr;
+                owner->ClearUnitState(UNIT_STATE_FOLLOW_MOVE);
+                FetchFollower(owner);
+                return true;
+            case WayCrossing::Step::Moved:
+                _lastTargetPosition.reset();
+                _lastPredictedPosition.reset();
+                break;
+            case WayCrossing::Step::None:
+            case WayCrossing::Step::Wait:
+                break;
+        }
+    }
+
     bool followingMaster = false;
     Pet* oPet = owner->ToPet();
     if (oPet)
@@ -747,11 +913,17 @@ bool FollowMovementGenerator<T>::DoUpdate(T* owner, uint32 time_diff)
 
     bool targetIsMoving = false;
     bool isPlayerPet = owner->IsGuardian() && target->IsPlayer();
-    bool isFollowingPlayer = target->IsPlayer();
+
+    if (_jumpOwed && StandsToJump(target))
+    {
+        _jumpOwed = false;
+        _lastTargetPosition.reset();
+        _lastPredictedPosition.reset();
+    }
 
     if (PositionOkay(target, isPlayerPet, targetIsMoving, time_diff))
     {
-        if (owner->HasUnitState(UNIT_STATE_FOLLOW_MOVE) && owner->movespline->Finalized())
+        if (owner->HasUnitState(UNIT_STATE_FOLLOW_MOVE) && owner->movespline->Finalized() && !_crossing.IsAtTakeoff())
         {
             if (EndedShort(owner, i_path.get()))
                 _lastTargetPosition.reset();
@@ -846,37 +1018,14 @@ bool FollowMovementGenerator<T>::DoUpdate(T* owner, uint32 time_diff)
             if (!owner->IsStopped())
                 owner->StopMoving();
 
-            // Teleport if stuck and too far away
-            if (cOwner && isFollowingPlayer)
-            {
-                float const distance = owner->GetDistance2d(target);
-                if (distance > 20.f)
-                {
-                    float teleX;
-                    float teleY;
-                    float teleZ;
+            if (!JumpsAfter(owner))
+                FetchFollower(owner);
 
-                    target->GetClosePoint(teleX, teleY, teleZ, owner->GetCombatReach());
-                    teleZ = owner->GetMapHeight(teleX, teleY, teleZ);
-                    owner->NearTeleportTo(teleX, teleY, teleZ, target->GetOrientation());
-                    _lastTargetPosition.reset();
-                    _lastPredictedPosition.reset();
-                }
-            }
             return true;
         }
 
-        owner->AddUnitState(UNIT_STATE_FOLLOW_MOVE);
-
-        Movement::MoveSplineInit init(owner);
-        OrderPath(init, *i_path);
-        if (_inheritWalkState)
-            init.SetWalk(target->IsWalking());
-
-        if (_inheritSpeed)
-            if (Optional<float> velocity = GetVelocity(owner, target, i_path->GetActualEndPosition(), owner->IsGuardian()))
-                init.SetVelocity(*velocity);
-        init.Launch();
+        _jumpOwed = false;
+        LaunchWay(owner, false);
     }
 
     return true;
@@ -888,6 +1037,10 @@ void FollowMovementGenerator<T>::DoInitialize(T* owner)
     SetFollower(owner);
     i_path = nullptr;
     _lastTargetPosition.reset();
+    // else a place predicted before an arc could end the search from the landing
+    _lastPredictedPosition.reset();
+    _crossing.Reset();
+    _jumpOwed = false;
     owner->AddUnitState(UNIT_STATE_FOLLOW);
 }
 

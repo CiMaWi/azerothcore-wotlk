@@ -12,6 +12,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <vector>
 
 #include "DetourNavMesh.h"
@@ -22,9 +23,12 @@
 // by the search and by the reference answer of its selftest alike (tests/corner-path-selftest.cpp), and each has a
 // case there.
 //
-// The pair includes Detour and the standard library only, and keeps nothing between calls: any thread may call it for
-// a mesh that nobody changes during the call. What a caller may build once per mesh and hand to every call (Pieces,
-// Rims) is only read by a call, so any number of threads may share one.
+// The pair includes Detour and the standard library only. Any thread may call it for a mesh that nobody changes during
+// the call. Between calls it keeps only each thread's working memory, up to about 50 MB, freed after a search of more
+// than 120,000 nodes: no answer depends on it (Counters::bytes tells of it). What a caller may build once per mesh and
+// hand to every call (Pieces, Rims) is only read by a call, so any number of threads may share one.
+//
+// This header is in the game's precompiled headers: a change here builds about 2,250 files again.
 //
 // Axes and lengths. Positions are Detour's: (x, y, z) = world (y, height, x). "On the map" means Detour (x, z). Every
 // length here is measured on the map, in yards; heights never count. Lengths are doubles: world coordinates reach
@@ -104,7 +108,8 @@
 //     edge and goes back, in a point both doorways hold. The answer lists it as PointKind::FOLD.
 //
 //  9. No connection. Status::NO_CONNECTION means that no way (rule 2) exists. It is answered from the pieces, before
-//     any search, when the caller hands them in and they hold both ends apart; else after the search has run dry.
+//     any search, when the caller hands them in and they hold the end apart from the start (Pieces::Apart, by the
+//     direction the links lead); else after the search has run dry.
 //     For a start that is no floor (rule 1) the floor polygons its links name stand for it in the pieces.
 //     There is no limit that answers "no connection": a search that gives up answers Status::LIMIT.
 //
@@ -128,6 +133,23 @@
 //     (rule 1), and a start on floor never gets a way through the liquid. FindPath and FindRegion know the rule; for
 //     the other questions such a start is no place.
 //
+// 12. Backwards. With Settings::backwards the questions to several ends (FindNearest, FindNearestEnds, FindRegion)
+//     answer the ways that lead to the start: from which of the ends it is reached at the lowest cost, and at what
+//     cost. The start is where such a way ends, and the end is where it begins. Every rule above holds in the direction
+//     of the walk, from the end to the start: a connection is walked the way it leads, an entry is a step from dry
+//     into water, and under GOAL_FREE the start's polygon says whether an entry is free. So each end's cost is the one
+//     FindPath answers from it to the start (and what the end itself adds, Answer::endPrice). A region's SHORT is the
+//     floor point nearest the centre that leads to the start.
+//     - The pieces are required: a floor polygon has no link to a connection that only arrives on it, and the pieces
+//       list those (Pieces::Arriving). Without pieces of the filter's flags the answer is BAD_INPUT, never one that
+//       leaves such ways out. A connection of a tile loaded since they were built is not known.
+//     - The start and the ends are floor. A way may begin on a place that Settings::startFilter or lakeFilter passes
+//       (rules 1 and 11), but no such end is looked for here: it is no good place, and neither is such a start.
+//     - The answer is written as it was searched, from the start to the end, against the walk: its points, its row and
+//       the order of its entries. A CONNECTION_START is where the walk steps off. An entry is told as it is walked:
+//       WaterEntry::from is the dry polygon.
+//     - FindPath and FindShore with it are BAD_INPUT: a way between two places is asked the way it is walked.
+//
 // What the rules lean on: two things about the mesh, which Detour's own searches need as well.
 //
 // Every polygon is convex on the map. The search takes the straight line between two points of a polygon's border for
@@ -149,6 +171,10 @@
 //
 // The game's tiles break each of the two in about one floor polygon of 100,000. Those are faults of the mesh and are
 // repaired there; the search does not look for them.
+//
+// Two floors that share an edge are linked both ways, as Detour links them; only a connection leads one way. The search
+// takes floor all round a vertex for open ground, so round an edge that is linked one way only it may miss a way. The
+// pieces lean on none of this: they take each link the way it leads.
 //
 // Two doorways on one edge of a polygon may share more than a point. Detour makes that at a tile border: it links an
 // edge to every polygon of the next tile that is near it in height at either end, so an edge may get a floor at its
@@ -229,6 +255,8 @@ struct Settings
     std::size_t maxNodes = 0;
     // 0: no bound. Else the search answers no way that costs more, and Status::TOO_LONG when there is none (rule 10).
     double maxCost = 0.0;
+    // The ways that lead to the start instead of those that lead from it (rule 12): not for FindPath and FindShore.
+    bool backwards = false;
 };
 
 enum class PointKind : std::uint8_t
@@ -266,13 +294,15 @@ struct WaterEntry
     dtPolyRef into = 0;
 };
 
+// All 0 when no search ran: no connection by the pieces (rule 9), or a way that is a straight line (FindPath).
 struct Counters
 {
-    // Search nodes made (each an interval on an edge with its root). 0 when no search ran.
+    // Search nodes made (each an interval on an edge with its root).
     std::uint64_t nodesMade = 0;
-    // Polygons whose edges the search looked at, counted each time. 0 when no search ran.
+    // Polygons whose edges the search looked at, counted each time.
     std::uint64_t polysTouched = 0;
-    // Bytes the search held in its own tables when it ended. 0 when no search ran.
+    // Bytes of the thread's working memory when the search ended. What the thread searched before is in it, so the same
+    // question may answer another number.
     std::uint64_t bytes = 0;
 };
 
@@ -285,14 +315,15 @@ struct Answer
     // piece from points[i] to points[i + 1] crosses polys[points[i].firstPoly] .. polys[points[i + 1].firstPoly]. A
     // polygon the way only passes in a vertex stands with either of the two pieces that meet there.
     std::vector<dtPolyRef> polys;
-    // One per step of the row from dry to water, in order (rule 6).
+    // One per step of the walk from dry to water, in the order of the row (rule 6).
     std::vector<WaterEntry> waterEntries;
     // Yards walked on the map, hops included.
     double mapLength = 0.0;
     // mapLength + WaterCost(settings, waterEntries.size(), whether the end's polygon is water) (rule 7); under the
     // flat rule mapLength + waterEntryPenalty * waterEntries.size(). FindRegion adds endPrice.
     double cost = 0.0;
-    // FindRegion: what the end adds to the cost, its height's price (Region::heightPrice); 0 for every other answer.
+    // FindRegion: what the end adds to the cost, its height's price (Region::heightPrice) and a listed point's own
+    // (Region::Point::price); 0 for every other answer.
     double endPrice = 0.0;
     // Which end was reached: its index in the caller's list (0 for FindPath and FindRegion). -1 unless FOUND or SHORT.
     int end = -1;
@@ -302,22 +333,47 @@ struct Answer
     Counters counters;
 };
 
-// Which polygons no way can join: the pieces of the floor under one filter, for the tiles the mesh held when they were
-// built. An explicit object of the caller, built once per mesh and filter (one table per polygon slot of the loaded
+// Which polygons no way can lead to from which others: the pieces of the floor under one filter, for the tiles the mesh
+// held when they were built. The polygons of a piece all reach each other. Nearly every link leads both ways; the few
+// that lead one way (down a ledge) join their pieces that way only, and a small table over the pieces such links touch
+// holds which of them leads to which. So every question is a look-up, and a polygon has one number whatever the links.
+// An explicit object of the caller, built once per mesh and filter (one table per polygon slot of the loaded
 // tiles, a few bytes each); nothing here is global. It stays true for the tiles it was built with: a tile loaded
 // since is not seen (its polygons are "not known apart"), but it may join two pieces that the table holds apart, so
 // the caller rebuilds the table when the mesh gains or loses a tile. It refers to the mesh and must not outlive it.
 class Pieces
 {
 public:
-    // True only when no way leads from one polygon to the other, in either direction: a link that leads one way only
-    // joins its two polygons. False means "not known to be apart", also for a polygon this object has not seen.
-    // Two floor polygons that no chain of links joins are apart.
+    // A link between two floor polygons without a link back.
+    struct OneWayLink
+    {
+        dtPolyRef from = 0;
+        dtPolyRef to = 0;
+    };
+
+    // True only when no way leads from the first polygon to the second; one may lead back. False means "not known to
+    // be apart", also for a polygon this object has not seen. Two floor polygons are apart when no chain of links
+    // leads from the first to the second.
     bool Apart(dtPolyRef from, dtPolyRef to) const;
 
-    // True only when both are floor polygons this object holds and a chain of links joins them, whatever way the
-    // links lead: they lie on one piece. Where this and Apart are both false, nothing is known of the two.
+    // True only when both are floor polygons this object holds and a chain of links leads from the first to the
+    // second; none need lead back. Where this and Apart are both false, nothing is known of the two.
+    bool Reaches(dtPolyRef from, dtPolyRef to) const;
+
+    // True only when each of the two reaches the other: they lie on one piece.
     bool Same(dtPolyRef from, dtPolyRef to) const;
+
+    // Every link that leads one way only, by its first polygon and then its second, each pair once; also those whose
+    // two polygons another way joins back.
+    std::vector<OneWayLink> const& OneWayLinks() const { return _oneWay; }
+
+    // Those of the one-way links that lead from a connection to this floor polygon: the connections that arrive on it
+    // and that it has no link to.
+    std::span<OneWayLink const> Arriving(dtPolyRef to) const;
+
+    // Whether a chain of links leads from the polygon to the map's main floor (MAIN_FLOOR_POLYGONS). False for a
+    // polygon this object does not hold.
+    bool ReachesMain(dtPolyRef from) const;
 
     // The floor polygons it holds.
     std::size_t PolygonCount() const { return _floor; }
@@ -330,22 +386,58 @@ public:
     std::size_t Bytes() const;
 
 private:
-    friend Pieces BuildPieces(dtNavMesh const& mesh, dtQueryFilter const& filter);
+    friend Pieces BuildPieces(dtNavMesh const& mesh, dtQueryFilter const& filter, std::size_t landPolygons);
+
+    // Where a piece that one-way links touch stands in _reach: its row (none: no such link leads out of it) and its
+    // column (none: none leads into it).
+    struct Crossing
+    {
+        std::uint32_t row;
+        std::uint32_t column;
+    };
 
     // The polygon's place in _piece; NO_SLOT for one of a tile that was not loaded, or not this one, at the build.
     std::size_t Slot(dtPolyRef ref) const;
+
+    // Both are floor polygons this object holds; then the pieces they lie on.
+    bool Hold(dtPolyRef from, dtPolyRef to, std::uint32_t& first, std::uint32_t& second) const;
+
+    // Whether the links lead from one piece to another, or the two are one.
+    bool Leads(std::uint32_t from, std::uint32_t to) const;
+
+    // After the links that lead both ways have made the pieces: sorts the one-way links, numbers the pieces they touch
+    // and fills _crossings and _reach.
+    void Direct();
+
+    // Then the pieces of the main floor.
+    void FindMain(std::size_t landPolygons);
 
     dtNavMesh const* _mesh = nullptr;
     unsigned short _include = 0;
     unsigned short _exclude = 0;
     std::vector<unsigned int> _salt;    // per tile slot of the mesh: the salt of the tile it held at the build
     std::vector<std::uint32_t> _first;  // per tile slot, and one more: where the slot's polygons start in _piece
-    std::vector<std::uint32_t> _piece;  // per polygon: its piece, or NO_PIECE when it is no floor
+    // per polygon: its piece, or NO_PIECE when it is no floor. A piece is the number of one of its polygons, or, when
+    // one-way links touch it, ONE_WAY and its index in _crossings
+    std::vector<std::uint32_t> _piece;
+    std::vector<OneWayLink> _oneWay;
+    std::vector<OneWayLink> _arriving;  // those of _oneWay that lead from a connection to a floor, by the floor
+    std::vector<Crossing> _crossings;
+    std::vector<std::uint64_t> _reach;  // a row of _words words: a bit per column, set where the row's piece leads
+    std::size_t _words = 0;
+    std::vector<std::uint32_t> _main;  // the main floor's pieces
     std::size_t _floor = 0;
 };
 
-// Floods the floor once through its links.
-Pieces BuildPieces(dtNavMesh const& mesh, dtQueryFilter const& filter);
+// A map's main floor: its piece with the most polygons, and every other of at least so many, a land of its own (an
+// isle no way leads to). Counted by polygons, not by area: the bare ground round and under an arena or a battleground,
+// where nobody gets to, is many times wider than the field but has fewer polygons. On the maps of 2026-12 the lands
+// have 37,000 polygons or more, the other wide pieces up to 36,000 are sea beds no unit lands on.
+inline constexpr std::size_t MAIN_FLOOR_POLYGONS = 30000;
+
+// Floods the floor once through its links. Every link is held against those of the polygon it leads to. landPolygons:
+// for a selftest's small meshes.
+Pieces BuildPieces(dtNavMesh const& mesh, dtQueryFilter const& filter, std::size_t landPolygons = MAIN_FLOOR_POLYGONS);
 
 // The pieces of every floor of one mesh, each built when it is first asked for (pathing PA115d1). It rests on one
 // property of the mesh: a polygon carries at most one flag bit, and that bit is one of `mask`, the polygon's kind.
@@ -379,6 +471,9 @@ public:
 
     // The floor's pieces if they are built, else null: it never builds.
     Pieces const* Built(unsigned short kinds) const;
+
+    // True when a polygon of the mesh carries one of these kinds. Walks every polygon when none does.
+    bool Holds(unsigned short kinds) const;
 
     // The polygons that carry several bits of the mask or a bit outside it. Walks every polygon of the mesh.
     std::size_t MixedPolygons() const;
@@ -424,7 +519,8 @@ private:
 Rims BuildRims(dtNavMesh const& mesh);
 
 // The way of the lowest cost from start to goal. The estimate is the straight distance on the map; when the goal lies
-// in water, a place in a dry polygon adds what the next entry would cost it (every way on from there makes one).
+// in water, a place in a dry polygon adds what the next entry would cost it (every way on from there makes one). A way
+// that is one straight line is mostly answered without a search, with every counter at 0.
 // pieces: optional; they must have been built for this mesh, and are used when settings.filter has their flags.
 // rims: optional; built for this mesh. Without them the search reads each tile it walks on itself.
 Answer FindPath(dtNavMesh const& mesh, Settings const& settings, Place const& start, Place const& goal,
@@ -443,6 +539,7 @@ Answer FindShore(dtNavMesh const& mesh, Settings const& settings, Place const& s
 // no good end can be reached. Several ends may lie in one polygon, also in the start's. Every water rule holds here
 // as in FindPath; under GOAL_FREE each end is priced by its own polygon (an end in water has one entry free, a dry
 // one none), and the ends may be of both kinds.
+// With Settings::backwards the end from which the start is cheapest to reach (rule 12).
 Answer FindNearest(dtNavMesh const& mesh, Settings const& settings, Place const& start, std::vector<Place> const& ends,
                    Pieces const* pieces = nullptr, Rims const* rims = nullptr);
 
@@ -509,6 +606,16 @@ struct Region
         double apart = 0.0;
     };
 
+    // A place that may end the way, and what it costs to end there.
+    struct Point : Place
+    {
+        Point() = default;
+        Point(Place const& place, double extra = 0.0) : Place(place), price(extra) {}
+
+        // Yards added to the cost of this end, never below 0; on the end only, as the height price.
+        double price = 0.0;
+    };
+
     float centre[3] = {0.0f, 0.0f, 0.0f};
     double least = 0.0;
     double greatest = 0.0;
@@ -524,12 +631,12 @@ struct Region
     // millionth of a yard; a point's height should be its polygon's ground there, as a grid's is. So an empty list
     // cannot say that no point serves: a list of which no point passes answers as a region no point of which is
     // reachable (SHORT), and a caller that has no point left decides that case itself.
-    std::vector<Place> points;
+    std::vector<Point> points;
 };
 
 // The way of the lowest cost from start to any floor point of the region (pathing PA.40). The cost is FindPath's
-// (rule 7) plus the end's height price (Answer::endPrice), and the way is a way by rules 1 to 8 to that
-// point:
+// (rule 7) plus what the end itself costs (Answer::endPrice: its height price and a listed point's own price), and the
+// way is a way by rules 1 to 8 to that point:
 //   - Any point, not a sampled set. In each polygon the search reaches, the end is the cheapest point of the region
 //     that the node's root sees there, worked out exactly: the polygon, cut to the root's wedge, to the band (on
 //     each triangle of its ground where the polygon is not wholly in it), meets the annulus
@@ -544,33 +651,34 @@ struct Region
 //     yards off it) wins over one on a floor within e yards of it only where its way is shorter by more than
 //     heightPrice * (d - e).
 //   - With Region::points set, the ends are those of the listed points that lie in the region (the annulus, the band
-//     on the point's height, the occupants), each priced at its own height: in each polygon the search reaches, the
-//     cheapest of its listed points that the node's root sees (a point search's end rule). The way is the cheapest
-//     to any of them, never to a point not listed; its cost is never below the region's without the list where no
-//     height is priced or the floor is level (else by up to the price times the part's rise, as above). The
-//     estimate, SHORT and the bounds below are the same, and the pieces' look-up takes the polygons of those points.
+//     on the point's height, the occupants), each priced at its own height and at its own Point::price: in each
+//     polygon the search reaches, the cheapest of its listed points that the node's root sees (a point search's end
+//     rule). The way is the cheapest to any of them, never to a point not listed; its cost is never below the
+//     region's without the list where no height is priced or the floor is level (else by up to the price times the
+//     part's rise, as above). The estimate, SHORT and the bounds below are the same, and the pieces' look-up takes
+//     the polygons of those points.
 //   - The estimate is the straight distance to the centre less `greatest` (never below 0); when occupants cut the
-//     region, the straight distance to its nearest point outside the occupants' discs (the band and the height price
-//     are not asked: both only take ends away or add to them, so the estimate stays below every end's cost), taken
+//     region, the straight distance to its nearest point outside the occupants' discs (the band and the ends' prices
+//     are not asked: they only take ends away or add to them, so the estimate stays below every end's cost), taken
 //     through the node's interval. So a crowd on the start's side does not open every place as near as the rim. The
-//     ends leave the list in the order of their cost, height prices included, and the first taken is the answer. A
-//     start inside the region answers the start, at no length, when no cheaper height lies nearer (with points set,
-//     only a start that is a listed point).
+//     ends leave the list in the order of their cost, their prices included, and the first taken is the answer. A
+//     start inside the region answers the start, at no length, when no other end's price is lower by more than the
+//     way to it (with points set, only a start that is a listed point).
 //   - A region no point of which is reachable answers Status::SHORT: the way to the reachable floor point nearest
-//     the centre on the map (whatever its height), with no height price. Without pieces the search finds it on its
+//     the centre on the map (whatever its height), at no price. Without pieces the search finds it on its
 //     way: it keeps the point of each polygon it opens that lies nearest the centre, and answers the nearest once it
 //     has run dry. With pieces, a region whose polygons that hold a point of it all lie apart from the start (or
-//     that holds none) is not searched: the polygon of the start's piece nearest the centre is looked up tile by tile,
-//     and the answer is FindPath's way to its nearest point. Which polygons hold a point is the search's own end test
-//     (the band's part of the triangles, the annulus, the occupants: one rule, so a region the search cannot end in
-//     is never flooded, pathing PA115e). When every such polygon on the start's piece lies in water, the estimate
+//     that holds none) is not searched: the polygon nearest the centre that the start reaches is looked up tile by
+//     tile, and the answer is FindPath's way to its nearest point. Which polygons hold a point is the search's own end
+//     test (the band's part of the triangles, the annulus, the occupants: one rule, so a region the search cannot end
+//     in is never flooded, pathing PA115e). When every such polygon the start reaches lies in water, the estimate
 //     counts the entry as FindPath's does for a wet end. A region whose every point an occupant takes is
 //     not searched either with pieces (the occupants' discs are held against each floor polygon of the region
 //     before the search); without pieces it is searched to the end of its piece like one that is not reachable.
 //     Settings::maxNodes and maxCost bound it as FindPath.
 //   - Limits as FindPath: LIMIT, TOO_LONG. BAD_INPUT for a bad start, a radius or band below 0, greatest below
-//     least, greatest above REGION_GREATEST_MOST, an occupant's apart or the height price below 0, or
-//     a value that is not finite (a listed point's position too).
+//     least, greatest above REGION_GREATEST_MOST, an occupant's apart or a price below 0, or
+//     a value that is not finite (a listed point's position and price too).
 // Spread (PA.40 item 3) needs no chance here: the caller draws a radius per walk and passes it as least == greatest
 // or as a narrow annulus, and the occupants keep the ends of several walks apart.
 Answer FindRegion(dtNavMesh const& mesh, Settings const& settings, Place const& start, Region const& region,

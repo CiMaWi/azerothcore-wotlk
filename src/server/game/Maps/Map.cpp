@@ -1856,7 +1856,8 @@ float Map::GetWaterOrGroundLevel(uint32 phasemask, float x, float y, float z, fl
         case LIQUID_MAP_NO_WATER:
             return ground_z;
         default:
-            return liquidData.Level;
+            // A liquid of a building over or under this ground gives a status and no level
+            return liquidData.Level > INVALID_HEIGHT ? liquidData.Level : ground_z;
     }
 
     return VMAP_INVALID_HEIGHT_VALUE;
