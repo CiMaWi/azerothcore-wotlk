@@ -45,6 +45,7 @@
 
 void (*PathGenerator::CalculatePathTimeHook)(PathGenerator::PathCall const& call) = nullptr;
 void (*PathGenerator::CornerSearchHook)(PathGenerator::CornerSearch const& search) = nullptr;
+PathGenerator::SwimLimits (*PathGenerator::SwimLimitsHook)(Player const& bot) = nullptr;
 
 // The floors CreateFilter gives, as tests/corner-path-selftest.cpp writes them (CheckJumpLinkFloors): the jump links
 // are in those of a bot and its pets, and in no other
@@ -1391,25 +1392,6 @@ static void SetBounds(Acore::CornerPath::Settings& settings, float lengthLimit, 
         settings.maxCost = ruleBound;
 }
 
-PathGenerator::SwimLimits PathGenerator::SwimLimitsByBreath() const
-{
-    Player const* player = _source->ToPlayer();
-    std::optional<uint32> const full = player->GetFullBreath();
-    // no place to come up is looked for farther off
-    constexpr float farthest = float(Acore::PricedEnds::FARTHEST);
-    if (!full)
-        return {farthest, farthest};
-
-    float const speed = player->GetSpeed(MOVE_SWIM);
-    auto const yards = [speed](uint32 breath)
-    {
-        return breath > DIVE_BREATH_MARGIN
-                   ? std::min(speed * float(breath - DIVE_BREATH_MARGIN) / float(IN_MILLISECONDS), farthest)
-                   : 0.0f;
-    };
-    return {yards(player->GetBreathLeft().value_or(*full)), yards(*full) / 2.0f};
-}
-
 bool PathGenerator::BuildWaterPath(G3D::Vector3 const& startPos, G3D::Vector3 const& endPos)
 {
     namespace CP = Acore::CornerPath;
@@ -1478,7 +1460,10 @@ bool PathGenerator::BuildWaterPath(G3D::Vector3 const& startPos, G3D::Vector3 co
     if (_walls)
         question.Walls.wall = [this](float const* centre) { return _walls(centre[2], centre[0], centre[1]); };
 
-    SwimLimits const limits = _swimLimits ? *_swimLimits : SwimLimitsByBreath();
+    // no place to come up is looked for farther off
+    constexpr float farthest = float(Acore::PricedEnds::FARTHEST);
+    SwimLimits const limits = _swimLimits ? *_swimLimits
+        : SwimLimitsHook ? SwimLimitsHook(*player) : SwimLimits{farthest, farthest};
     question.StartLimit = limits.fromStart;
     question.GoalLimit = limits.toEnd;
 
@@ -2549,7 +2534,9 @@ void PathGenerator::ShortenPathUntilDist(G3D::Vector3 const& target, float dist)
     // (@todo review this)
     _pathPoints[i] += (_pathPoints[i - 1] - _pathPoints[i]).direction() * (dist - (_pathPoints[i] - target).length());
     _pathPoints.resize(i + 1);
-    Acore::PathStretches::CutEnd(_stretches, uint32(i));  // point i moved
+    // point i moved: along its line in a dive, which ends there now
+    Acore::PathStretches::CutEnd(_stretches,
+                                 uint32(Acore::PathStretches::DivesFrom(_stretches, uint32(i - 1)) ? i + 1 : i));
 }
 
 bool PathGenerator::IsInvalidDestinationZ(Unit const* target) const

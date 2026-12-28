@@ -6,8 +6,9 @@
 // Offline selftest of the stretches of a way (src/common/Navigation/PathStretches.h; jump-movement JM8c). The rule held
 // here: random ways with 0 to 3 stretches go through random rows of cuts at the end, cuts at the front, inserted points
 // and rebases (the unit's place for the first points); after each step every stretch names the same two places as
-// before, none is lost whose places are both left, and none is left that lost one. The one exception is a rebase over a
-// stretch: it starts at the unit then. Every point of a way has a number of its own, so a place is told by its number
+// before, none is lost whose places are both left, and none is left that lost one. The exceptions are a rebase over a
+// stretch, which starts at the unit then, and a dive whose end is cut off: while a piece of it is left it ends at the
+// way's last point. Every point of a way has a number of its own, so a place is told by its number
 // and the expected list is kept in numbers, not in indices. Way number 0 to 3 of each row has as many stretches: a way
 // without one keeps an empty list. The points themselves are not the operations' to change.
 // Run by the hub's tools/selftests.js (tests/selftests.json). Arguments: --seed N, --ways N.
@@ -102,6 +103,14 @@ void RandomRow(std::mt19937& random, int w)
             {
                 std::uint32_t const count = 1 + below(size);
                 name += " end " + std::to_string(count);
+                for (Named& named : expected)
+                {
+                    auto const from = std::find(way.begin(), way.end(), named.from) - way.begin();
+                    auto const to = std::find(way.begin(), way.end(), named.to) - way.begin();
+                    if (named.kind == StretchKind::Dive && to >= std::ptrdiff_t(count) &&
+                        from <= std::ptrdiff_t(count) - 2)
+                        named.to = way[count - 1];
+                }
                 way.resize(count);
                 PS::CutEnd(stretches, count);
                 break;

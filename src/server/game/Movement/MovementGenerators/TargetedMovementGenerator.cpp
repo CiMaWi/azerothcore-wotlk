@@ -27,6 +27,7 @@
 #include "Player.h"
 #include "Spell.h"
 #include "Transport.h"
+#include "WaterWay.h"
 
 static bool IsMutualChase(Unit* owner, Unit* target)
 {
@@ -64,6 +65,11 @@ bool ChaseMovementGenerator<T>::PositionOkay(T* owner, Unit* target, Optional<fl
     if (!owner->IsWithinLOSInMap(target))
         return false;
     return true;
+}
+
+static Acore::WaterWay::RefusedWay::Place PlaceOf(Unit const* unit)
+{
+    return {unit->GetPositionX(), unit->GetPositionY(), unit->GetPositionZ()};
 }
 
 // Whether the owner can fight its target from where it stands: within the chase's range and in sight
@@ -107,6 +113,10 @@ void ChaseMovementGenerator<T>::SetOffsetAndAngle(std::optional<ChaseRange> dist
 template<class T>
 void ChaseMovementGenerator<T>::SetNewTarget(Unit* target)
 {
+    // the same target ordered again is the same question
+    if (target != GetTarget())
+        _waterRefusal.Clear();
+
     SetTarget(target);
     _fallbackPositioning = false;
     _toldBound = false;
@@ -209,8 +219,14 @@ bool ChaseMovementGenerator<T>::DispatchSplineToPosition(T* owner, float x, floa
     // ring covers the navmesh. Retry against the nearest point on the ring, ignoring the
     // chase angle, via GetNearPoint2D: GetNearPoint's LoS repositioning must be avoided
     // here, it can rotate the point to the far side of the target.
-    // A target over the bound's range is as far for every retry: no retry then.
-    if (pathFailed && !i_path->GetCornerSearch().refused && (!_range || _range->MaxRange <= CONTACT_DISTANCE)
+    // A target over the bound's range is as far for every retry, and one that the water keeps off lies in the same
+    // water: no retry then.
+    bool const waterRefused = pathFailed && Acore::WaterWay::IsRefusal(i_path->GetCornerSearch().water);
+    if (waterRefused)
+        _waterRefusal.Note(PlaceOf(owner), PlaceOf(GetTarget()), getMSTime());
+
+    if (pathFailed && !waterRefused && !i_path->GetCornerSearch().refused
+        && (!_range || _range->MaxRange <= CONTACT_DISTANCE)
         && !GetTarget()->IsCharmedOwnedByPlayerOrPlayer() && GetTarget()->GetCombatReach() > NOMINAL_MELEE_RANGE)
     {
         GetTarget()->GetNearPoint2D(owner, x, y, 0.0f, GetTarget()->GetAngle(owner));
@@ -439,9 +455,9 @@ bool ChaseMovementGenerator<T>::DoUpdate(T* owner, uint32 time_diff)
         _lastTargetPosition.reset();
     }
 
-    // a chase refused at the range asks again only after a pause
+    // a chase refused at the range asks again only after a pause, and so does one refused by the water
     _rangeRefusal.Update(time_diff);
-    if (!_rangeRefusal.MayAsk())
+    if (!_rangeRefusal.MayAsk() || _waterRefusal.Holds(PlaceOf(owner), PlaceOf(target), getMSTime()))
         return true;
 
     // if the target moved, we have to consider whether to adjust
@@ -919,6 +935,7 @@ bool FollowMovementGenerator<T>::DoUpdate(T* owner, uint32 time_diff)
         _jumpOwed = false;
         _lastTargetPosition.reset();
         _lastPredictedPosition.reset();
+        _waterRefusal.Clear();
     }
 
     if (PositionOkay(target, isPlayerPet, targetIsMoving, time_diff))
@@ -940,7 +957,7 @@ bool FollowMovementGenerator<T>::DoUpdate(T* owner, uint32 time_diff)
             owner->SetFacingTo(target->GetOrientation());
         }
     }
-    else
+    else if (!_waterRefusal.Holds(PlaceOf(owner), PlaceOf(target), getMSTime()))
     {
         Position targetPosition = target->GetPosition();
         _lastTargetPosition = targetPosition;
@@ -1015,6 +1032,9 @@ bool FollowMovementGenerator<T>::DoUpdate(T* owner, uint32 time_diff)
         }
         if (!success || (i_path->GetPathType() & PATHFIND_NOPATH && (!followingMaster || i_path->IsCornerSearch())))
         {
+            if (Acore::WaterWay::IsRefusal(i_path->GetCornerSearch().water))
+                _waterRefusal.Note(PlaceOf(owner), PlaceOf(target), getMSTime());
+
             if (!owner->IsStopped())
                 owner->StopMoving();
 

@@ -94,6 +94,12 @@ enum class Word : std::uint8_t
     Cut       // a corner search gave up at Settings::maxNodes: nothing is known
 };
 
+// Whether the search knew the water and gave no way: a question that is not asked again at once
+constexpr bool IsRefusal(Word word)
+{
+    return word == Word::Blocked || word == Word::Deep || word == Word::TooLong || word == Word::Cut;
+}
+
 // The refusals of this search alone, as the logs and the module's rows name them; empty for the other words, which a
 // corner search has too
 constexpr char const* RefusalOf(Word word)

@@ -171,6 +171,13 @@
       "success": "path-stretches: \\d+ passed, 0 failed"
     },
     {
+      "file": "water-refusal-selftest.cpp",
+      "includes": [
+        "src/common/Navigation"
+      ],
+      "success": "water-refusal: \\d+ passed, 0 failed"
+    },
+    {
       "file": "swim-state-selftest.cpp",
       "includes": [
         "src/common",

@@ -39,6 +39,7 @@ enum class Word : std::uint8_t;
 }
 
 class Map;
+class Player;
 class Unit;
 class WorldObject;
 
@@ -51,9 +52,6 @@ inline constexpr std::size_t CORNER_PATH_MAX_NODES = 100000;
 inline constexpr double CORNER_PATH_WATER_ENTRY_YARDS = 40.0;
 // How far from its polygon a corner search's start or end may lie (pathing PA107: today's bound)
 inline constexpr float CORNER_PATH_PLACE_YARDS = 7.0f;
-
-// Milliseconds of breath that a bot's dive leaves unused when its caller states no limit (SetSwimLimits)
-inline constexpr uint32 DIVE_BREATH_MARGIN = 5000;
 
 // The most yards between two points of a world path between its turns (PathGenerator::CornerSearch); callers count
 // on that step (chase's ShortenPathUntilDist, the flee's slope check)
@@ -159,11 +157,19 @@ class PathGenerator
         // pathing PA115e); a length limit stands before it
         void SetPathCostLimit(float cost) { _costLimit = cost; }
         // The yards a bot may swim under water in one breath: to come up from a start under water, and to reach an end
-        // under water after breathing (CornerSearch, below). Until stated: what the bot swims in the breath it has
-        // left, and in half of a full one, so that it can come back; each less DIVE_BREATH_MARGIN and at most
-        // Acore::PricedEnds::FARTHEST (525 yd), as for a bot that needs no breath. The caller of a bot that is out of
-        // breath states its own.
+        // under water after breathing (CornerSearch, below)
+        struct SwimLimits
+        {
+            float fromStart = 0.0f;
+            float toEnd = 0.0f;
+        };
+        // For one search. Until stated they are SwimLimitsHook's; the caller of a bot that is out of breath states its
+        // own.
         void SetSwimLimits(float fromStart, float toEnd) { _swimLimits = {fromStart, toEnd}; }
+        // What a bot's breath allows: the one rule of every search with an end under water, a chase's and a follow's
+        // too, so that whoever judges a way and whoever orders it state the same. Called on the searching thread, set
+        // once at startup; unset: Acore::PricedEnds::FARTHEST (525 yd)
+        static SwimLimits (*SwimLimitsHook)(Player const& bot);
         // Who asks (SearchBound.h): a chase, a follow, a bot's fight approach and its line of sight take the search
         // bound and the range, and the told rows and the count rows name the caller. told, when given, is the
         // caller's mark that its target was told at the bound already (a chase's or a fight's: once per target).
@@ -476,7 +482,7 @@ class PathGenerator
         [[nodiscard]] Movement::PointsArray const& GetPath() const { return _pathPoints; }
         // The pieces of GetPath that are not walked on floor, in order and not overlapping; none for nearly every way.
         // What changes the points here keeps the list right (Acore::PathStretches): a stretch whose end is cut off or
-        // moved (ShortenPathUntilDist, the slope check, a forced end) is gone.
+        // moved (ShortenPathUntilDist, the slope check, a forced end) is gone, but a dive cut short ends at the cut.
         [[nodiscard]] Acore::PathStretches::Stretches const& GetStretches() const { return _stretches; }
 
         [[nodiscard]] PathType GetPathType() const { return _type; }
@@ -559,12 +565,7 @@ class PathGenerator
         Acore::CornerPath::Caller _caller = Acore::CornerPath::Caller::Other;  // SetCaller's
         bool* _toldBound = nullptr;  // SetCaller's told mark; none: told every time (within the minute's budget)
         bool _refusalIsAnswer = false;  // SetRefusalIsAnswer's
-        struct SwimLimits
-        {
-            float fromStart = 0.0f;
-            float toEnd = 0.0f;
-        };
-        std::optional<SwimLimits> _swimLimits;  // SetSwimLimits'; none: by the bot's breath
+        std::optional<SwimLimits> _swimLimits;  // SetSwimLimits'; none: SwimLimitsHook's
         float _ruleBound = 0.0f;     // the search bound's cost for this CalculatePath (SearchBound.h); 0: none
 
         dtQueryFilterExt _filter;  // use single filter for all movements, update it when needed
@@ -597,7 +598,6 @@ class PathGenerator
         // The way of a headless player with an end under water. False: not a question for it, nothing is changed but
         // CornerSearch::water, and the search over the floor answers
         bool BuildWaterPath(G3D::Vector3 const& startPos, G3D::Vector3 const& endPos);
-        [[nodiscard]] SwimLimits SwimLimitsByBreath() const;
         // The rest of a found way: its first onMesh points put on the ground, the slope check, the end and the type.
         // lift: how far they lie over the mesh, rise of it the moving floor's. keepsStart, keepsEnd: that end is under
         // water and stays at its height
