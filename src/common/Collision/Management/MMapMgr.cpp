@@ -332,6 +332,14 @@ namespace MMAP
         // built here, where the map's creation waits anyway: the first search on them finds them made
         (void)tables->Floor(WALKER_FLOOR);
         (void)tables->Floor(WALKER_SWIMMER_FLOOR);
+        (void)tables->Floor(BOT_PET_FLOOR);
+        (void)tables->Floor(BOT_PET_SWIMMER_FLOOR);
+        // the floors of a search while moving floors are away (PathGenerator: the unit's kinds without theirs)
+        if (tables->floors.Holds(NAV_MOVING_FLOORS))
+            for (uint16 const kinds : {CORNER_FLOOR_INCLUDE, BOT_PET_FLOOR, BOT_PET_SWIMMER_FLOOR})
+                for (uint16 const away : {uint16(NAV_MOVING_FLOOR_1), uint16(NAV_MOVING_FLOOR_2), NAV_MOVING_FLOORS})
+                    (void)tables->Floor(uint16(kinds & ~away));
+
         if (std::size_t const mixed = tables->floors.MixedPolygons())
             LOG_ERROR("maps",
                       "MMAP: map {:03} has {} polygons of several kinds or of a kind that is not NavTerrain's: on "

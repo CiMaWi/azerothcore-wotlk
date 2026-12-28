@@ -2199,6 +2199,8 @@ public:
     [[nodiscard]] bool IsBeingTeleported() const { return mSemaphoreTeleport_Near != 0 || mSemaphoreTeleport_Far != 0; }
     [[nodiscard]] bool IsBeingTeleportedNear() const { return mSemaphoreTeleport_Near != 0; }
     [[nodiscard]] bool IsBeingTeleportedFar() const { return mSemaphoreTeleport_Far != 0; }
+    // Ordered during the player's update, which it waits for
+    [[nodiscard]] bool HasDelayedTeleport() const { return m_bHasDelayedTeleport; }
     void SetSemaphoreTeleportNear(time_t tm) { mSemaphoreTeleport_Near = tm; }
     void SetSemaphoreTeleportFar(time_t tm) { mSemaphoreTeleport_Far = tm; }
     [[nodiscard]] time_t GetSemaphoreTeleportNear() const { return mSemaphoreTeleport_Near; }
@@ -2462,6 +2464,8 @@ public:
         m_lastFallFromClient = false;
     }
     void HandleFall(MovementInfo const& movementInfo);
+    // For a player below the map's lowest point: its battleground puts it back, or it dies there
+    void HandleFallToVoid();
 
     [[nodiscard]] bool canFlyInZone(uint32 mapid, uint32 zone, SpellInfo const* bySpell);
 
@@ -2804,6 +2808,7 @@ public:
 
 protected:
     Unit* SelectCharmedAIGroupTarget(float distance) const;
+    void SetMustDelayTeleport(bool setting) { m_bMustDelayTeleport = setting; }
 
     // Gamemaster whisper whitelist
     WhisperListContainer WhisperList;
@@ -3123,8 +3128,6 @@ private:
     void AdjustQuestReqItemCount(Quest const* quest, QuestStatusData& questStatusData);
 
     [[nodiscard]] bool MustDelayTeleport() const { return m_bMustDelayTeleport; } // pussywizard: must delay teleports during player update to the very end
-    void SetMustDelayTeleport(bool setting) { m_bMustDelayTeleport = setting; }
-    [[nodiscard]] bool HasDelayedTeleport() const { return m_bHasDelayedTeleport; }
     void SetHasDelayedTeleport(bool setting) { m_bHasDelayedTeleport = setting; }
 
     uint8 GetLearnSpellSpecMask(uint32 spellId) const;

@@ -38,15 +38,18 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <utility>
 #include <vector>
 
 void (*PathGenerator::CalculatePathTimeHook)(PathGenerator::PathCall const& call) = nullptr;
 void (*PathGenerator::CornerSearchHook)(PathGenerator::CornerSearch const& search) = nullptr;
 
-// The map's pieces table is built for the floor that CreateFilter gives a bot
-static_assert(MMAP::CORNER_FLOOR_INCLUDE == (NAV_GROUND | NAV_WATER | MMAP::NAV_MOVING_FLOORS) &&
-              MMAP::CORNER_FLOOR_EXCLUDE == (NAV_MAGMA | NAV_SLIME | NAV_GROUND_STEEP),
-              "MMAP::CORNER_FLOOR_* must be the headless player's filter of PathGenerator::CreateFilter");
+// The floors CreateFilter gives, as tests/corner-path-selftest.cpp writes them (CheckJumpLinkFloors): the jump links
+// are in those of a bot and its pets, and in no other
+static_assert(NAV_JUMP == 0x80 && MMAP::NAV_KINDS == 0xff && MMAP::CORNER_FLOOR_INCLUDE == 0xe9 &&
+              MMAP::CORNER_FLOOR_EXCLUDE == 0x16 && MMAP::BOT_PET_FLOOR == 0xf1 &&
+              MMAP::BOT_PET_SWIMMER_FLOOR == 0xfb && MMAP::WALKER_FLOOR == 0x71 && MMAP::WALKER_SWIMMER_FLOOR == 0x7b,
+              "the floors of MMapMgr.h and of the selftest's CheckJumpLinkFloors must be the same");
 
 // The polygons one ray records (BuildRayPath, BuildVesselPath): the last one gives the height where the ray stops
 static constexpr int RAY_MAX_POLYS = 256;
@@ -248,6 +251,7 @@ bool PathGenerator::CalculatePath(float x, float y, float z, float destX, float 
     _forceDestination = forceDest;
     _searchStatus = 0;
     _cornerSearch = CornerSearch();
+    _stretches.clear();
     _vesselAnswer = false;
     // map-chunks MC32: a query taken from the map is taken again at each calculation, as a movement generator keeps
     // its path object over passes that may run on other threads (MMapData::GetNavMeshQuery: a phase's thread has its
@@ -425,6 +429,7 @@ bool PathGenerator::CalculateRegionPath(float x, float y, float z, PathRegion co
     _forceDestination = false;
     _searchStatus = 0;
     _cornerSearch = CornerSearch();
+    _stretches.clear();
     _vesselAnswer = false;
     _ruleBound = 0.0f;
     // map-chunks MC32: as CalculatePath, the mesh, its tables and the query from the unit's map
@@ -560,7 +565,8 @@ bool PathGenerator::CalculateVesselPath(G3D::Vector3 const& start, G3D::Vector3 
     }
 
     Movement::PointsArray points;
-    PathType const type = FindVesselPath(navMesh.get(), navMeshQuery, deckFilter, startOffset, endOffset, points, _lengthLimit, _useStraightPath, _useRaycast);
+    PathType const type = FindVesselPath(navMesh.get(), navMeshQuery, deckFilter, startOffset, endOffset, points, _lengthLimit, _useStraightPath, _useRaycast,
+                                         &_stretches);
 
     if ((type & PATHFIND_NOPATH) || points.size() < 2)
     {
@@ -588,9 +594,13 @@ bool PathGenerator::CalculateVesselPath(G3D::Vector3 const& start, G3D::Vector3 
 }
 
 PathType PathGenerator::FindVesselPath(dtNavMesh const* navMesh, dtNavMeshQuery const* navMeshQuery, dtQueryFilterExt const& filter,
-    G3D::Vector3 const& start, G3D::Vector3 const& end, Movement::PointsArray& points, float lengthLimit, bool useStraightPath, bool useRaycast)
+    G3D::Vector3 const& start, G3D::Vector3 const& end, Movement::PointsArray& points, float lengthLimit, bool useStraightPath, bool useRaycast,
+    Acore::PathStretches::Stretches* stretches)
 {
     points.clear();
+    if (stretches)
+        stretches->clear();
+
     if (!navMesh || !navMeshQuery)
         return PATHFIND_NOPATH;
 
@@ -600,7 +610,11 @@ PathType PathGenerator::FindVesselPath(dtNavMesh const* navMesh, dtNavMeshQuery 
     search._lengthLimit = lengthLimit;
     search._useStraightPath = useStraightPath;
     search._useRaycast = useRaycast;
-    return search.BuildVesselPath(start, end, points);
+    PathType const type = search.BuildVesselPath(start, end, points);
+    if (stretches)
+        *stretches = std::move(search._stretches);
+
+    return type;
 }
 
 namespace
@@ -1106,7 +1120,8 @@ static Acore::CornerPath::Region CornerRegionOf(PathRegion const& region, float 
     out.points.reserve(region.points.size());
     for (PathRegion::Point const& point : region.points)
     {
-        Acore::CornerPath::Place& added = out.points.emplace_back();
+        Acore::CornerPath::Region::Point& added = out.points.emplace_back();
+        added.price = point.price;
         added.ref = point.ref;
         added.pos[0] = point.at.y;
         added.pos[1] = point.at.z - rise;
@@ -1120,6 +1135,13 @@ static Acore::CornerPath::Region CornerRegionOf(PathRegion const& region, float 
     }
 
     return out;
+}
+
+// Whether a connection's far end is this point: between it and the point before there is no floor to end a way on
+static bool EndsConnection(Acore::PathStretches::Stretches const& stretches, uint32 point)
+{
+    return std::any_of(stretches.begin(), stretches.end(), [point](Acore::PathStretches::Stretch const& stretch)
+                       { return stretch.kind == Acore::PathStretches::StretchKind::Connection && stretch.to == point; });
 }
 
 // The place of a point in liquid that has none within the bound (BuildCornerPath): the liquid polygon of the floor
@@ -1142,13 +1164,14 @@ static constexpr uint16 HURTING_LIQUIDS = NAV_MAGMA | NAV_SLIME;
 // The points of a corner search's answer after its first, in game order: the way's turns and its end, and with
 // stepped between two of them a point every SMOOTH_PATH_STEP_SIZE on the map (callers count on that step: chase's
 // ShortenPathUntilDist, the flee's slope check). Heights are the mesh's along each straight piece, lift above it.
-// Returns the index in points of the shore where the way leaves a liquid that hurts, 0 without one.
-static uint32 AppendCornerPoints(dtNavMesh const& mesh, Acore::CornerPath::Answer const& answer, bool stepped,
-                                 float lift, Movement::PointsArray& points)
+// stretches gets the way's pieces off the floor: its connections, and the way out of a liquid that hurts up to the shore.
+static void AppendCornerPoints(dtNavMesh const& mesh, Acore::CornerPath::Answer const& answer, bool stepped,
+                               float lift, Movement::PointsArray& points,
+                               Acore::PathStretches::Stretches& stretches)
 {
     namespace CP = Acore::CornerPath;
+    using Acore::PathStretches::StretchKind;
 
-    uint32 shore = 0;
     for (std::size_t i = 0; i + 1 < answer.points.size(); ++i)
     {
         CP::PathPoint const& from = answer.points[i];
@@ -1171,16 +1194,40 @@ static uint32 AppendCornerPoints(dtNavMesh const& mesh, Acore::CornerPath::Answe
         }
 
         points.emplace_back(to.pos[2], to.pos[0], to.pos[1] + lift);
-        if (to.kind == CP::PointKind::SHORE)
-            shore = uint32(points.size() - 1);
+        uint32 const last = uint32(points.size() - 1);
+        if (hop)
+        {
+            unsigned short flags = 0;
+            mesh.getPolyFlags(to.vertexPoly, &flags);
+            stretches.push_back({last - 1, last, StretchKind::Connection, (flags & NAV_JUMP) != 0});
+        }
+        else if (to.kind == CP::PointKind::SHORE)
+            stretches.assign(1, {0, last, StretchKind::Lake});  // all of the way so far
     }
-
-    return shore;
 }
 
 bool PathGenerator::CornerPlace(float const* point, dtQueryFilter const& filter, dtPolyRef& ref, float* onPoly) const
 {
     return CornerPlaceOf(_navMeshQuery, point, filter, ref, onPoly);
+}
+
+dtPolyRef PathGenerator::FloorPolygon(dtNavMeshQuery const& query, dtQueryFilter const& filter, G3D::Vector3 const& at)
+{
+    float const point[VERTEX_SIZE] = { at.y, at.z, at.x };
+    float onPoly[VERTEX_SIZE];
+    dtPolyRef ref = INVALID_POLYREF;
+    return CornerPlaceOf(&query, point, filter, ref, onPoly) ? ref : INVALID_POLYREF;
+}
+
+std::optional<uint16> PathGenerator::KindsAround(Map const& map, dtNavMeshQuery const& query, uint16 kinds,
+                                                 G3D::Vector3 const& at)
+{
+    float const point[VERTEX_SIZE] = { at.y, at.z, at.x };
+    Island const island = IslandOf(&map, query, point, kinds);
+    if (island.start.ref != INVALID_POLYREF)
+        return std::nullopt;
+
+    return island.kinds;
 }
 
 // The search on a vessel's mesh, in offsets: the corner search (pathing PA115d2), as in the world but without tables
@@ -1298,7 +1345,7 @@ PathType PathGenerator::BuildVesselPath(G3D::Vector3 const& start, G3D::Vector3 
     if (dtVdist2DSqr(first, startPoint) > 0.01f)
         points.emplace_back(first[2], first[0], first[1]);
 
-    AppendCornerPoints(*_navMesh, answer, !_useStraightPath, 0.0f, points);
+    AppendCornerPoints(*_navMesh, answer, !_useStraightPath, 0.0f, points, _stretches);
     points.back() = G3D::Vector3(endPoint[2], endPoint[0], endPoint[1]);
     return PATHFIND_NORMAL;
 }
@@ -1529,17 +1576,17 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
     // path, on a mesh with a detail mesh and on one without; the start is the unit's own place and keeps the lookup's.
     // On a top that moved the mesh's height is the top's live height (IslandOf).
     float const lift = 0.5f + island.rise;
-    _pathPoints.clear();
+    Clear();
     _pathPoints.push_back(startPos);
     float const* first = answer.points.front().pos;
     if (dtVdist2DSqr(first, startPoint) > 0.01f)
         _pathPoints.emplace_back(first[2], first[0], first[1] + lift);
 
-    uint32 const shore = AppendCornerPoints(*_navMesh, answer, !_useStraightPath, lift, _pathPoints);
+    AppendCornerPoints(*_navMesh, answer, !_useStraightPath, lift, _pathPoints, _stretches);
     std::size_t const onMesh = _pathPoints.size();
     // a way that ends on the shore names no other place there (rule 11)
-    if (lakeStart)
-        _cornerSearch.shore = shore ? shore : uint32(onMesh - 1);
+    if (lakeStart && onMesh > 1 && !Acore::PathStretches::LakeEnd(_stretches))
+        _stretches.assign(1, {0, uint32(onMesh - 1), Acore::PathStretches::StretchKind::Lake});
 
     if (_pathPoints.size() < 2)
         _pathPoints.push_back(_pathPoints.back());
@@ -1555,6 +1602,9 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
     uint32 kept = 0;
     for (std::size_t i = 1; i < onMesh; ++i)
     {
+        if (Acore::PathStretches::InsideDive(_stretches, uint32(i)))
+            continue;
+
         G3D::Vector3& point = _pathPoints[i];
         float drop = meshHeights[i] - point.z;
         if (drop > CORNER_GROUND_DROP_YARDS && _source->GetMap()->IsInWater(_source->GetPhaseMask(), point.x, point.y,
@@ -1600,6 +1650,7 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
             }
 
             _pathPoints.resize(i + 1);
+            Acore::PathStretches::CutEnd(_stretches, uint32(i + 1));
             cut = true;
         }
     }
@@ -1611,7 +1662,15 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
     if (!cut && _forceDestination && !InRange(GetEndPosition(), GetActualEndPosition(), 1.0f, 1.0f))
     {
         SetActualEndPosition(GetEndPosition());
-        _pathPoints.back() = GetEndPosition();
+        // the far end of a connection stays: from its start no line leads to the place
+        if (EndsConnection(_stretches, uint32(_pathPoints.size() - 1)))
+            _pathPoints.push_back(GetEndPosition());
+        else
+        {
+            _pathPoints.back() = GetEndPosition();
+            Acore::PathStretches::CutEnd(_stretches, uint32(_pathPoints.size() - 1));
+        }
+
         _type = PathType(PATHFIND_NORMAL | PATHFIND_NOT_USING_PATH);
     }
 }
@@ -1686,7 +1745,7 @@ PathGenerator::Piece PathGenerator::SamePiece(WorldObject const* unit, G3D::Vect
     if (pieces.Apart(one.ref, other.ref))
         return Piece::APART;
 
-    return pieces.Same(one.ref, other.ref) ? Piece::SAME : Piece::UNKNOWN;
+    return pieces.Reaches(one.ref, other.ref) ? Piece::SAME : Piece::UNKNOWN;
 }
 
 PathGenerator::StraightLine PathGenerator::StraightStep(WorldObject const* unit, G3D::Vector3 const& from, float angle,
@@ -1734,7 +1793,7 @@ PathGenerator::StraightLine PathGenerator::StraightStep(WorldObject const* unit,
 
 PathGenerator::WalkEnds PathGenerator::NearestByWalk(Map const* map, G3D::Vector3 const& from,
                                                      std::vector<G3D::Vector3> const& ends, std::size_t most,
-                                                     float reachYards, bool steepStart)
+                                                     float reachYards, bool steepStart, bool backwards)
 {
     namespace CP = Acore::CornerPath;
 
@@ -1768,7 +1827,7 @@ PathGenerator::WalkEnds PathGenerator::NearestByWalk(Map const* map, G3D::Vector
     bool steep = false;
     bool haveStart = start.ref != INVALID_POLYREF ||
                      CornerPlaceOf(query.get(), startPoint, floor, start.ref, start.pos);
-    if (!haveStart && steepStart)
+    if (!haveStart && steepStart && !backwards)
         haveStart = steep = CornerPlaceOf(query.get(), startPoint, steepFilter, start.ref, start.pos);
     if (!haveStart)
         return answer;
@@ -1798,6 +1857,7 @@ PathGenerator::WalkEnds PathGenerator::NearestByWalk(Map const* map, G3D::Vector
     settings.waterEntryPenalty = CORNER_PATH_WATER_ENTRY_YARDS;
     settings.waterRule = CP::WaterRule::FLAT;
     settings.maxNodes = CORNER_PATH_MAX_NODES;
+    settings.backwards = backwards;
     CP::NearestEnds const nearest = CP::FindNearestEnds(*mesh, settings, start, places, most, reachYards,
                                                         &tables->Floor(island.kinds), &tables->rims);
     answer.nodes = nearest.counters.nodesMade;
@@ -1817,8 +1877,9 @@ PathGenerator::WalkEnds PathGenerator::NearestByWalk(Map const* map, G3D::Vector
             endPlaces += Acore::StringFormat(" +{} more", places.size() - NAMED_ENDS);
         LOG_ERROR("movement",
                   "PathGenerator::NearestByWalk: corner search for {} ends cut at {} nodes on map {} from ({}, {}, {}) "
-                  "to {} (the caller's unit is not known here); {} cut searches untold before",
-                  places.size(), nearest.counters.nodesMade, map->GetId(), from.x, from.y, from.z, endPlaces, untold);
+                  "to {} (the caller's unit is not known here{}); {} cut searches untold before",
+                  places.size(), nearest.counters.nodesMade, map->GetId(), from.x, from.y, from.z, endPlaces,
+                  backwards ? "; asked backwards, the walks lead to the first place" : "", untold);
     }
     if (nearest.status != CP::Status::FOUND && nearest.status != CP::Status::NO_CONNECTION)
     {
@@ -1955,8 +2016,12 @@ std::vector<PathRegion::Point> PathGenerator::FloorPoints(Map const* map, PathRe
 void PathGenerator::NormalizePath()
 {
     bool const snapBladeEdgeArenaRopes = _source->GetMapId() == MAP_BLADES_EDGE_ARENA;
-    for (G3D::Vector3& point : _pathPoints)
+    for (std::size_t i = 0; i < _pathPoints.size(); ++i)
     {
+        if (Acore::PathStretches::InsideDive(_stretches, uint32(i)))
+            continue;
+
+        G3D::Vector3& point = _pathPoints[i];
         if (snapBladeEdgeArenaRopes && TrySnapToBladeEdgeArenaRope(point))
             continue;
 
@@ -1980,6 +2045,19 @@ void PathGenerator::BuildShortcut()
     _type = PATHFIND_SHORTCUT;
 }
 
+static bool IsBot(Player const* player)
+{
+    return player && player->GetSession() && player->GetSession()->IsHeadless();
+}
+
+bool PathGenerator::IsBotOrItsCreature(Unit const* unit)
+{
+    if (Creature const* creature = unit->ToCreature())
+        return creature->CanWalk() && IsBot(creature->GetCharmerOrOwnerPlayerOrPlayerItself());
+
+    return IsBot(unit->ToPlayer());
+}
+
 void PathGenerator::CreateFilter()
 {
     uint16 includeFlags = 0;
@@ -1990,7 +2068,14 @@ void PathGenerator::CreateFilter()
     {
         Creature* creature = (Creature*)_source;
         if (creature->CanWalk())
-            includeFlags |= (NAV_GROUND | NAV_GROUND_STEEP | MMAP::NAV_MOVING_FLOORS);
+        {
+            includeFlags |= MMAP::WALKER_FLOOR;
+
+            // a creature that a bot owns or charms follows it over the jump links; a generator keeps the answer of
+            // its making when the charm ends
+            if (IsBotOrItsCreature(creature))
+                includeFlags |= NAV_JUMP;
+        }
 
         // creatures don't take environmental damage
         if (creature->CanEnterWater())
@@ -2000,13 +2085,12 @@ void PathGenerator::CreateFilter()
     {
         // Bots navigate with a stricter filter: include ground + water but exclude lava/slime and
         // NAV_GROUND_STEEP (the 50-60deg slopes the extractor tags via modAlmostUnwalkableTriangles), so
-        // they keep off steep mountainsides and follow gentle ground/roads. Real players are unchanged and
-        // may still path across steep terrain.
-        Player const* player = _source->ToPlayer();
-        if (player && player->GetSession() && player->GetSession()->IsHeadless())
+        // they keep off steep mountainsides and follow gentle ground/roads. They also take the jump links.
+        // Real players may path across steep terrain, and a charge or a fear never leads them over a jump link.
+        if (IsBot(_source->ToPlayer()))
         {
-            includeFlags |= (NAV_GROUND | NAV_WATER | MMAP::NAV_MOVING_FLOORS);
-            excludeFlags |= (NAV_MAGMA | NAV_SLIME | NAV_GROUND_STEEP);
+            includeFlags |= MMAP::CORNER_FLOOR_INCLUDE;
+            excludeFlags |= MMAP::CORNER_FLOOR_EXCLUDE;
             isHeadless = true;
         }
         else
@@ -2186,6 +2270,7 @@ void PathGenerator::ShortenPathUntilDist(G3D::Vector3 const& target, float dist)
         {
             // whenver we find a point that is not valid anymore, simply use last valid path
             _pathPoints.resize(i + 1);
+            Acore::PathStretches::CutEnd(_stretches, uint32(i + 1));
             return;
         }
 
@@ -2194,8 +2279,17 @@ void PathGenerator::ShortenPathUntilDist(G3D::Vector3 const& target, float dist)
             // no point found that fulfills the condition
             _pathPoints[0] = _pathPoints[1];
             _pathPoints.resize(2);
+            _stretches.clear();
             return;
         }
+    }
+
+    // over a connection there is no floor between the two: the way ends at its far end, a little nearer than asked
+    if (EndsConnection(_stretches, uint32(i)))
+    {
+        _pathPoints.resize(i + 1);
+        Acore::PathStretches::CutEnd(_stretches, uint32(i + 1));
+        return;
     }
 
     // ok, _pathPoints[i] is too close, _pathPoints[i-1] is not, so our target point is somewhere between the two...
@@ -2203,6 +2297,7 @@ void PathGenerator::ShortenPathUntilDist(G3D::Vector3 const& target, float dist)
     // (@todo review this)
     _pathPoints[i] += (_pathPoints[i - 1] - _pathPoints[i]).direction() * (dist - (_pathPoints[i] - target).length());
     _pathPoints.resize(i + 1);
+    Acore::PathStretches::CutEnd(_stretches, uint32(i));  // point i moved
 }
 
 bool PathGenerator::IsInvalidDestinationZ(Unit const* target) const

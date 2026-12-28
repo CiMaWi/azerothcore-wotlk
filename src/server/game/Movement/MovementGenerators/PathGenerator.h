@@ -23,12 +23,14 @@
 #include "MMapMgr.h"
 #include "MapDefines.h"
 #include "MoveSplineInitArgs.h"
+#include "PathStretches.h"
 #include "SearchBound.h"
 #include "SharedDefines.h"
 #include "StraightStep.h"
 #include <G3D/Vector3.h>
 #include <chrono>
 #include <functional>
+#include <optional>
 #include <vector>
 
 class Map;
@@ -92,6 +94,7 @@ struct PathRegion
     {
         G3D::Vector3 at;
         dtPolyRef ref = 0;
+        float price = 0.0f;  // yards this end costs more than its way (Region::Point::price); never below 0
     };
     std::vector<Point> points;
 };
@@ -157,9 +160,13 @@ class PathGenerator
         // implicitly convert through uint16).
         void SetExcludeFlags(uint16 flags) { _filter.setExcludeFlags(flags); }
         // The bots' rules of the start and the end (the steep start; no line and no liquid place off the floor) for an
-        // owner that is no player: a check that asks as a bot does. The filter stays the caller's, and a start in a
-        // liquid that hurts stays none.
-        void SetBotRules() { _cornerBot = true; }
+        // owner that is no player: a check that asks as a bot does. It takes the jump links too, as a bot does
+        // (CreateFilter); the rest of the filter stays the caller's, and a start in a liquid that hurts stays none.
+        void SetBotRules()
+        {
+            _cornerBot = true;
+            _filter.setIncludeFlags(static_cast<uint16>(_filter.getIncludeFlags() | NAV_JUMP));
+        }
         // Ground the way goes round where another way leads (pathing-instances PI4): isWall is asked with a polygon's
         // centre (the mean of its vertices, in the world's coordinates at the mesh's height) and says whether that
         // polygon is a wall. Where that leaves no way, also because the start or the end lies in a wall, the search is
@@ -184,10 +191,12 @@ class PathGenerator
         // end and points are passenger offsets. It is the corner search on the deck's mesh (pathing PA115d2), which
         // has no tables and needs none; what it answers where the world's search would look at the world or leave
         // the mesh is said at BuildVesselPath. lengthLimit is the longest way wanted in yards (SetPathLengthLimit),
-        // 0 for none. No path leaves points empty. The query is not thread safe: one per caller's thread.
+        // 0 for none. No path leaves points empty. stretches, when given, gets the way's stretches (GetStretches). The
+        // query is not thread safe: one per caller's thread.
         static PathType FindVesselPath(dtNavMesh const* navMesh, dtNavMeshQuery const* navMeshQuery, dtQueryFilterExt const& filter,
                                        G3D::Vector3 const& start, G3D::Vector3 const& end, Movement::PointsArray& points,
-                                       float lengthLimit = 0.0f, bool useStraightPath = false, bool useRaycast = false);
+                                       float lengthLimit = 0.0f, bool useStraightPath = false, bool useRaycast = false,
+                                       Acore::PathStretches::Stretches* stretches = nullptr);
 
         // Deck places on a vessel's mesh, in offsets, with the caller's query: the nearest deck point to an offset,
         // found by the search's two boxes (3 x 5 x 3 yd, then 3 x 50 x 3 yd); and a random deck point within a
@@ -274,6 +283,8 @@ class PathGenerator
         //   PB57c): the way leads over the liquid to the nearest shore from which the end can be reached, wherever the
         //   end lies, and from there on as any way; it never leads back in. A region's too: one round the bot itself is
         //   the way out alone. A limit or a bound of the caller's counts from the shore.
+        // - the pieces of a way that are not walked on floor are named by GetStretches: the way out of such a liquid and
+        //   each off-mesh connection, on a vessel's deck too. A way on floor alone names none.
         // - water deeper than the bound: for a unit that is no bot, an end in liquid without a place stands on the
         //   liquid polygon of its floor under it. The way then leads along the bed to under the point, and from the
         //   water the line above goes on (before: the partial way to that polygon).
@@ -296,8 +307,6 @@ class PathGenerator
             Acore::CornerPath::Caller caller = Acore::CornerPath::Caller::Other;  // SetCaller's
             bool refused = false;  // over the bound's range: no search ran (status 0), the answer is no way (PA158)
             bool answer = false;   // refused: the caller ends its chase on it (SetRefusalIsAnswer)
-            uint32 shore = 0;  // out of a liquid that hurts: GetPath's point on the shore, those between it and the
-                               // start lie in the liquid; 0 for any other way (Acore::CornerPath, rule 11)
             bool ignoredWalls = false;  // SetWalls left no way: this one may cross the walls (nodes: of all asks)
         };
         // A unit of the corner search: its world paths are corner searches. And whether the last CalculatePath's
@@ -311,11 +320,12 @@ class PathGenerator
         // once at load, before the map threads run). Unset, no clock is read.
         static void (*CornerSearchHook)(CornerSearch const& search);
 
-        // Whether two points on the unit's map lie on one piece of its floor, by the search's own places (the
-        // polygon within CORNER_PATH_PLACE_YARDS, the unit's filter) and the map's pieces table: SAME, a chain of
-        // links joins them; APART, no way joins them; UNKNOWN for a unit that is not of the corner search, a point
-        // without a place on the floor (also one on a steep polygon) or a filter the table was not built for. Only on
-        // the unit's map thread: the places are found with the map's query, which is not shared across threads.
+        // Whether the floor leads from the first of two points on the unit's map to the second, by the search's own
+        // places (the polygon within CORNER_PATH_PLACE_YARDS, the unit's filter) and the map's pieces table: SAME, a
+        // chain of links leads there; APART, no way does. Neither tells of the way back, which a drop has not. UNKNOWN
+        // for a unit that is not of the corner search, a point without a place on the floor (also one on a steep
+        // polygon) or a filter the table was not built for. Only on the unit's map thread: the places are found with
+        // the map's query, which is not shared across threads.
         enum class Piece : uint8
         {
             UNKNOWN,
@@ -341,13 +351,28 @@ class PathGenerator
         [[nodiscard]] static StraightLine StraightStep(WorldObject const* unit, G3D::Vector3 const& from, float angle,
                                                        float yards);
 
+        // The polygon of the filter's floor at a world point by CalculatePath's place rule (CornerPlace), or
+        // INVALID_POLYREF. Of the mesh alone: a moving floor's polygon lies where the floor rests. On the query's thread.
+        [[nodiscard]] static dtPolyRef FloorPolygon(dtNavMeshQuery const& query, dtQueryFilter const& filter,
+                                                    G3D::Vector3 const& at);
+        // Of these kinds of floor those a search from the point walks: less the map's moving floors that are away from
+        // their rest. Nothing for a point on a top that moved: its polygons lie where it rests. On the map's thread.
+        [[nodiscard]] static std::optional<uint16> KindsAround(Map const& map, dtNavMeshQuery const& query,
+                                                               uint16 kinds, G3D::Vector3 const& at);
+        // A bot, or a walking creature that a bot owns or charms: the units that jump links and arcs are for
+        [[nodiscard]] static bool IsBotOrItsCreature(Unit const* unit);
+        // The kinds of floor the unit walks
+        [[nodiscard]] dtQueryFilter const& GetFilter() const { return _filter; }
+
         // The ends a bot's walk from one point reaches first (pathing PA115b; PA.23 item 4: a route's end node is
         // picked by walked distance): one Acore::CornerPath::FindNearestEnds outward from `from` over the bots' floor
         // (MMAP::CORNER_FLOOR_*) of the map's whole mesh, to at most `most` of `ends`, the nearest first by the
         // search's cost: the nearest at any cost, the others only within `reachYards` of `from`. The places are
         // CalculatePath's (a polygon of the floor within CORNER_PATH_PLACE_YARDS; with steepStart also the steep
-        // polygon under `from`); an end without one is left out. The search leaves `from`: of the walk from an end
-        // back to `from` it reads a one-way link the wrong way round, and that walk's own search judges it.
+        // polygon under `from`); an end without one is left out.
+        // backwards: the walks from the ends to `from` instead (a route's goal end): from which ends it is reached
+        // first, each one-way link and each entry into water read as that walk meets it (CornerPath.h, rule 12).
+        // `from` is then the place the walks end at and must be floor: steepStart is not asked.
         // known false: nothing is known (no map, no tables, no place for `from`, the node limit before any end).
         // known true without ends: none of them can be walked to. It asks no unit and finds the places with a query
         // of its own, so any thread may call it while the map lives (the mesh and its tables never change); neither
@@ -366,7 +391,7 @@ class PathGenerator
         };
         [[nodiscard]] static WalkEnds NearestByWalk(Map const* map, G3D::Vector3 const& from,
                                                     std::vector<G3D::Vector3> const& ends, std::size_t most,
-                                                    float reachYards, bool steepStart);
+                                                    float reachYards, bool steepStart, bool backwards = false);
 
         // A bot's region search from `from` (CalculateRegionPath's, pathing PA.40) with no unit: the bots' floor
         // (MMAP::CORNER_FLOOR_*), the places by CalculatePath's rule (with steepStart also the steep polygon under
@@ -401,6 +426,10 @@ class PathGenerator
         [[nodiscard]] G3D::Vector3 const& GetActualEndPosition() const { return _actualEndPosition; }
 
         [[nodiscard]] Movement::PointsArray const& GetPath() const { return _pathPoints; }
+        // The pieces of GetPath that are not walked on floor, in order and not overlapping; none for nearly every way.
+        // What changes the points here keeps the list right (Acore::PathStretches): a stretch whose end is cut off or
+        // moved (ShortenPathUntilDist, the slope check, a forced end) is gone.
+        [[nodiscard]] Acore::PathStretches::Stretches const& GetStretches() const { return _stretches; }
 
         [[nodiscard]] PathType GetPathType() const { return _type; }
         // The status of the last CalculatePath's corner search in Detour's words (CornerSearch, above), 0 when it ran
@@ -441,6 +470,7 @@ class PathGenerator
         void Clear()
         {
             _pathPoints.clear();
+            _stretches.clear();
         }
 
     private:
@@ -449,6 +479,7 @@ class PathGenerator
         [[nodiscard]] bool IsVesselSearch() const { return !_source; }
 
         Movement::PointsArray _pathPoints;  // our actual (x,y,z) path to the target
+        Acore::PathStretches::Stretches _stretches;  // the pieces of it that are not walked on floor
         PathType _type;                     // tells what kind of path this is
 
         bool _useStraightPath;  // type of path will be generated (do not use it for movement paths)

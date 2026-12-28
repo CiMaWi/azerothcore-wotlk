@@ -18,11 +18,15 @@
 #ifndef ACORE_MOVEPIECES_H
 #define ACORE_MOVEPIECES_H
 
+#include "PathStretches.h"
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
+#include <cstdint>
 
-// The pieces of a way that one move packet each carries (pathing PA115a, G505). Written for any list of points with
-// x, y and z, so that its selftest (tests/move-pieces-selftest.cpp) needs no game types.
+// The pieces of a way that are ordered one after the other: one move packet carries each (pathing PA115a, G505), and
+// each ends where an arc has to go on (jump-movement JM8a). Written for any list of points with x, y and z, so that
+// its selftest (tests/move-pieces-selftest.cpp) needs no game types.
 namespace Movement
 {
 // A linear move packet packs its points as offsets from the middle between its ends, in 11, 11 and 10 bits of
@@ -82,6 +86,64 @@ bool CutFirstPiece(Points& path, Points& rest)
     rest.assign(path.begin() + (reach - 1), path.end());
     path.resize(reach);
     return true;
+}
+
+// The index past the last point of the way's first piece for a unit that flies arcs: what one packet carries, or less,
+// up to the take-off of the first connection that is not walked. 1: the way starts at that take-off, and the arc is
+// next. walked(stretch) is asked only for the connections the packet would cross.
+template <class Points, class Walked>
+std::size_t PieceReachOf(Points const& path, Acore::PathStretches::Stretches const& stretches, Walked&& walked)
+{
+    std::size_t const reach = PacketReachOf(path);
+    for (Acore::PathStretches::Stretch const& stretch : stretches)
+        if (stretch.kind == Acore::PathStretches::StretchKind::Connection && stretch.from + 1 < reach &&
+            !walked(stretch))
+            return stretch.from + 1;
+
+    return reach;
+}
+
+// The way from its point first on: what is left where a piece ends
+template <class Points>
+void CutPassedPoints(Points& path, Acore::PathStretches::Stretches& stretches, std::size_t first)
+{
+    path.erase(path.begin(), path.begin() + first);
+    Acore::PathStretches::CutFront(stretches, std::uint32_t(first));
+}
+
+// The rest of a way (not empty) from the unit's place, which a spline must begin with: it takes the place of the first
+// passed points. The way's last point always stays.
+template <class Points>
+void ReplaceFirstPoints(Points& path, Acore::PathStretches::Stretches& stretches,
+                        typename Points::value_type const& place, std::size_t passed)
+{
+    passed = std::min(passed, path.size() - 1);
+    path.erase(path.begin(), path.begin() + passed);
+    path.insert(path.begin(), place);
+    Acore::PathStretches::ReplaceFront(stretches, std::uint32_t(passed));
+}
+
+enum class AfterArc : std::uint8_t
+{
+    Arrived,   // the connection's far end is the way's
+    GoOn,      // the way's points up to the far end are passed
+    Elsewhere  // the rest of the way does not start here
+};
+
+// How a way that starts with a connection goes on after the arc over it: place is where the unit is, landing where the
+// arc was to end, which was found near enough to the far end before the take-off.
+template <class Points, class Place, class Landing>
+AfterArc AfterArcOf(Points const& path, Acore::PathStretches::Stretches const& stretches, Place const& place,
+                    Landing const& landing)
+{
+    constexpr float NEAR_ACROSS = 0.5f;
+    constexpr float NEAR_HIGH = 1.07f;
+    if (!Acore::PathStretches::StartsWithConnection(stretches) ||
+        std::hypot(place.x - landing.x, place.y - landing.y) > NEAR_ACROSS ||
+        std::fabs(place.z - landing.z) > NEAR_HIGH)
+        return AfterArc::Elsewhere;
+
+    return stretches.front().to + 1 < path.size() ? AfterArc::GoOn : AfterArc::Arrived;
 }
 }  // namespace Movement
 

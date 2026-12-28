@@ -59,6 +59,7 @@
 #include "InstanceSaveMgr.h"
 #include "InstanceScript.h"
 #include "ItemRecovery.h"
+#include "JumpArc.h"
 #include "LFGMgr.h"
 #include "Log.h"
 #include "LootItemStorage.h"
@@ -1553,6 +1554,8 @@ bool Player::TeleportTo(uint32 mapid, float x, float y, float z, float orientati
         // this will be used instead of the current location in SaveToDB
         teleportStore_dest = WorldLocation(mapid, x, y, z, orientation);
         SetFallInformation(GameTime::GetGameTime().count(), z);
+        // Not before: a teleport refused or put off above leaves the unit in the air, where its arc falls on
+        GetMotionMaster()->EndArc();
 
         // code for finish transfer called in WorldSession::HandleMovementOpcodes()
         // at client packet MSG_MOVE_TELEPORT_ACK
@@ -14358,10 +14361,6 @@ InventoryResult Player::CanEquipUniqueItem(ItemTemplate const* itemProto, uint8 
     return EQUIP_ERR_OK;
 }
 
-static constexpr float   FALL_DMG_EQU_SLOPE         = 0.018f;
-static constexpr float   FALL_DMG_EQU_INTERCEPT     = -0.2426f;
-static constexpr float   MIN_FALL_DMG_DIST          = 13.48f;       // Minimum fall distance that deals damage
-// 13.48 can be calculated by resolving damageperc to 0 in the fall damage equation below, and assuming safe_fall reduction = 0
 static constexpr float   FALL_TIME_TOLERANCE        = 0.1f;         // seconds, client frame granularity
 static constexpr float   FALL_DIST_TOLERANCE        = 5.0f;         // yards, start height comes from the last packet before the fall
 
@@ -14396,14 +14395,15 @@ void Player::HandleFall(MovementInfo const& movementInfo)
     }
 
     //Players with low fall distance, Feather Fall or physical immunity (charges used) are ignored
-    if (z_diff >= MIN_FALL_DMG_DIST && !isDead() && !IsGameMaster() && !GetCommandStatus(CHEAT_GOD) &&
+    if (z_diff >= Acore::JumpArc::MIN_FALL_DMG_DIST && !isDead() && !IsGameMaster() && !GetCommandStatus(CHEAT_GOD) &&
             !HasHoverAura() && !HasFeatherFallAura() &&
             !HasFlyAura())
     {
         //Safe fall, fall height reduction
         int32 safe_fall = GetTotalAuraModifier(SPELL_AURA_SAFE_FALL);
 
-        float damageperc = FALL_DMG_EQU_SLOPE * (z_diff - safe_fall) + FALL_DMG_EQU_INTERCEPT;
+        float damageperc = Acore::JumpArc::FALL_DMG_EQU_SLOPE * (z_diff - safe_fall) +
+                Acore::JumpArc::FALL_DMG_EQU_INTERCEPT;
         uint32 original_health = GetHealth(), final_damage = 0;
 
         if (damageperc > 0 && !IsImmunedToDamageOrSchool(SPELL_SCHOOL_MASK_NORMAL))
@@ -14433,6 +14433,29 @@ void Player::HandleFall(MovementInfo const& movementInfo)
         if (IsAlive() && final_damage < original_health)
             UpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_FALL_WITHOUT_DYING, uint32(z_diff * 100));
     }
+}
+
+void Player::HandleFallToVoid()
+{
+    if (Battleground* bg = GetBattleground(); bg && bg->HandlePlayerUnderMap(this))
+        return;
+
+    if (IsAlive())
+    {
+        // The Oculus under map case is handled by areatrigger (5001) and should not kill the player
+        if (GetMapId() == MAP_THE_OCULUS)
+            return;
+
+        SetPlayerFlag(PLAYER_FLAGS_IS_OUT_OF_BOUNDS);
+        EnvironmentalDamage(DAMAGE_FALL_TO_VOID, GetMaxHealth());
+        // player can be alive if GM
+        if (IsAlive())
+            KillPlayer();
+    }
+    // Rescue only released ghosts: teleporting an unreleased body would move the corpse
+    // out of instances (e.g. Eye of Eternity platform destruction, issue #25757).
+    else if (HasPlayerFlag(PLAYER_FLAGS_GHOST) && !HasPlayerFlag(PLAYER_FLAGS_IS_OUT_OF_BOUNDS))
+        RepopAtGraveyard();
 }
 
 void Player::CheckAllAchievementCriteria()

@@ -25,9 +25,12 @@
 #include "GameTime.h"
 #include "HomeMovementGenerator.h"
 #include "IdleMovementGenerator.h"
+#include "JumpMovementGenerator.h"
+#include "JumpProbe.h"
 #include "Log.h"
 #include "MoveSpline.h"
 #include "MoveSplineInit.h"
+#include "NearMoveProbe.h"
 #include "Player.h"
 #include "PointMovementGenerator.h"
 #include "RandomMovementGenerator.h"
@@ -35,6 +38,8 @@
 #include "WaypointMgr.h"
 #include "WaypointMovementGenerator.h"
 #include "SmartScriptMgr.h"
+#include <cmath>
+#include <utility>
 
 inline MovementGenerator* GetIdleMovementGenerator()
 {
@@ -102,6 +107,8 @@ MotionMaster::~MotionMaster()
         if (curr && !isStatic(curr))
             delete curr;    // Skip finalizing on delete, it might launch new movement
     }
+
+    delete _controlHeld;
 }
 
 void MotionMaster::UpdateMotion(uint32 diff)
@@ -144,6 +151,13 @@ void MotionMaster::UpdateMotion(uint32 diff)
     }
 
     _cleanFlag &= ~MMCF_INUSE;
+
+    // Held back in the air (HoldRoot, which holds it again if the unit still is there)
+    if (_rootHeld && _owner->movespline->Finalized())
+        _owner->SendMoveRoot(true);
+
+    if (_controlHeld)
+        StartHeldControl();
 }
 
 void MotionMaster::DirectClean(bool reset)
@@ -232,6 +246,26 @@ void MotionMaster::DirectExpireSlot(MovementSlot slot, bool reset)
         top()->Reset(_owner);
 }
 
+void MotionMaster::ExpireBelowArc()
+{
+    MovementGenerator* const curr = Impl[MOTION_SLOT_ACTIVE];
+    if (!curr)
+        return;
+
+    Impl[MOTION_SLOT_ACTIVE] = nullptr;
+    if (_cleanFlag & MMCF_UPDATE)
+        DelayedDelete(curr);
+    else
+        DirectDelete(curr);
+}
+
+void MotionMaster::CleanBelowArc()
+{
+    // A Finalize may give the slot a new order, which goes too, as in DirectClean
+    while (Impl[MOTION_SLOT_ACTIVE])
+        ExpireBelowArc();
+}
+
 void MotionMaster::MoveIdle()
 {
     //! Should be preceded by MovementExpired or Clear if there's an overlying movementgenerator active
@@ -301,12 +335,12 @@ void MotionMaster::MoveConfused()
     if (_owner->IsPlayer())
     {
         LOG_DEBUG("movement.motionmaster", "Player ({}) move confused", _owner->GetGUID().ToString());
-        Mutate(new ConfusedMovementGenerator<Player>(), MOTION_SLOT_CONTROLLED);
+        MoveUncontrolled(new ConfusedMovementGenerator<Player>());
     }
     else
     {
         LOG_DEBUG("movement.motionmaster", "Creature ({}) move confused", _owner->GetGUID().ToString());
-        Mutate(new ConfusedMovementGenerator<Creature>(), MOTION_SLOT_CONTROLLED);
+        MoveUncontrolled(new ConfusedMovementGenerator<Creature>());
     }
 }
 
@@ -504,7 +538,8 @@ void MotionMaster::MovePoint(uint32 id, float x, float y, float z, ForcedMovemen
 /**
  * @brief The unit will walk a way of the corner search to its end. Doesn't work with UNIT_FLAG_DISABLE_MOVE
  */
-void MotionMaster::MoveCornerWay(uint32 id, Movement::PointsArray const& way, ForcedMovement forcedMovement)
+void MotionMaster::MoveCornerWay(uint32 id, Movement::PointsArray const& way,
+    Acore::PathStretches::Stretches const& stretches, ForcedMovement forcedMovement)
 {
     if (_owner->HasUnitFlag(UNIT_FLAG_DISABLE_MOVE) || way.size() < 2)
         return;
@@ -512,10 +547,36 @@ void MotionMaster::MoveCornerWay(uint32 id, Movement::PointsArray const& way, Fo
     G3D::Vector3 const& end = way.back();
     if (_owner->IsPlayer())
         Mutate(new PointMovementGenerator<Player>(id, end.x, end.y, end.z, forcedMovement, 0.0f, 0.0f, &way, true,
-            false, std::nullopt, ObjectGuid::Empty, false, true), MOTION_SLOT_ACTIVE);
+            false, std::nullopt, ObjectGuid::Empty, false, &stretches), MOTION_SLOT_ACTIVE);
     else
         Mutate(new PointMovementGenerator<Creature>(id, end.x, end.y, end.z, forcedMovement, 0.0f, 0.0f, &way, true,
-            false, std::nullopt, ObjectGuid::Empty, false, true), MOTION_SLOT_ACTIVE);
+            false, std::nullopt, ObjectGuid::Empty, false, &stretches), MOTION_SLOT_ACTIVE);
+}
+
+bool MotionMaster::MoveNear(uint32 id, Acore::NearMove::Answer const& answer)
+{
+    if (!Acore::JumpArc::CrossesByArc(*_owner) || _owner->HasUnitFlag(UNIT_FLAG_DISABLE_MOVE) ||
+        _owner->HasUnitState(UNIT_STATE_NOT_MOVE) || _owner->IsRooted() || _owner->IsMovementPreventedByCasting())
+        return false;
+
+    std::optional<Acore::NearMove::JumpWay> const way = Acore::NearMove::WayOver(*_owner, answer);
+    if (!way)
+        return false;
+
+    Acore::JumpArc::Point const& landing = answer.arc.arc.landing;
+    auto const order = [&](auto* generator)
+    {
+        generator->SetTakeoff(answer.takeoff);
+        Mutate(generator, MOTION_SLOT_ACTIVE);
+    };
+    if (_owner->IsPlayer())
+        order(new PointMovementGenerator<Player>(id, landing.x, landing.y, landing.z, FORCED_MOVEMENT_NONE, 0.0f, 0.0f,
+            &way->points, true, false, std::nullopt, ObjectGuid::Empty, false, &way->stretches));
+    else
+        order(new PointMovementGenerator<Creature>(id, landing.x, landing.y, landing.z, FORCED_MOVEMENT_NONE, 0.0f,
+            0.0f, &way->points, true, false, std::nullopt, ObjectGuid::Empty, false, &way->stretches));
+
+    return true;
 }
 
 void MotionMaster::MoveSplinePath(Movement::PointsArray* path, ForcedMovement forcedMovement)
@@ -644,6 +705,18 @@ void MotionMaster::MoveKnockbackFrom(float srcX, float srcY, float speedXY, floa
     if (speedXY <= 0.1f)
         return;
 
+    // Swept from the unit's place in the air, so that it ends on floor; one that leads nowhere leaves the arc as it is
+    if (IsArcInFlight())
+    {
+        float const angle = _owner->GetAngle(srcX, srcY) + float(M_PI);
+        Acore::JumpArc::Trajectory const knock =
+            Acore::JumpArc::FallFrom(*_owner, {std::cos(angle) * speedXY, std::sin(angle) * speedXY, speedZ});
+        if (Acore::JumpArc::Flight::CanFly(knock))
+            Mutate(new JumpMovementGenerator(knock, Acore::JumpArc::FlightKind::Fall), MOTION_SLOT_CONTROLLED, true);
+
+        return;
+    }
+
      Position dest = _owner->GetPosition();
     float moveTimeHalf = speedZ / Movement::gravity;
     float dist = 2 * moveTimeHalf * speedXY;
@@ -707,7 +780,88 @@ void MotionMaster::MoveJump(float x, float y, float z, float speedXY, float spee
     if (target)
         init.SetFacing(target);
 
+    // The same jump, and a fall from its end if that is not on floor; one that leads nowhere leaves the arc as it is
+    if (IsArcInFlight())
+    {
+        Acore::JumpArc::Point const from{_owner->GetPositionX(), _owner->GetPositionY(), _owner->GetPositionZ()};
+        Acore::JumpArc::Point const to{x, y, z};
+        Acore::JumpArc::Trajectory const arc =
+            Acore::JumpArc::CarryThenFall(from, to, Acore::JumpArc::FallFrom(*_owner, to, {}));
+        if (Acore::JumpArc::Flight::CanFly(arc))
+            Mutate(new JumpMovementGenerator(arc, init, id), MOTION_SLOT_CONTROLLED, true);
+
+        return;
+    }
+
     Mutate(new EffectMovementGenerator(init, id), MOTION_SLOT_CONTROLLED);
+}
+
+bool MotionMaster::MoveArc(Acore::JumpArc::Trajectory const& arc)
+{
+    if (!Acore::JumpArc::Flight::CanFly(arc) || _owner->IsImmobilizedState() || _owner->IsRooted())
+        return false;
+
+    if (IsControlledSlotTaken())
+        return false;
+
+    Mutate(new JumpMovementGenerator(arc, Acore::JumpArc::ChosenKind(arc)), MOTION_SLOT_CONTROLLED, true);
+    return true;
+}
+
+bool MotionMaster::IsArcInFlight() const
+{
+    return _arcOrderNumber && _arcOrderNumber == GetOrderNumber(MOTION_SLOT_CONTROLLED);
+}
+
+void MotionMaster::EndArcOnFoot()
+{
+    if (!IsArcInFlight() || !static_cast<JumpMovementGenerator*>(Impl[MOTION_SLOT_CONTROLLED])->IsOnFoot(_owner))
+        return;
+
+    EndArc();
+    _owner->StopMoving();
+}
+
+bool MotionMaster::IsControlledSlotTaken() const
+{
+    MovementGenerator* const curr = Impl[MOTION_SLOT_CONTROLLED];
+    return curr && curr->GetMovementGeneratorType() != DISTRACT_MOTION_TYPE;
+}
+
+void MotionMaster::MoveUncontrolled(MovementGenerator* m)
+{
+    delete _controlHeld;
+    _controlHeld = nullptr;
+
+    if (IsArcInFlight())
+        _controlHeld = m;
+    else
+        Mutate(m, MOTION_SLOT_CONTROLLED);
+}
+
+void MotionMaster::StartHeldControl()
+{
+    // What took the arc's place moves the unit to its end first; a lower slot's order gives way at once
+    if (IsArcInFlight() || (Impl[MOTION_SLOT_CONTROLLED] && !_owner->movespline->Finalized()))
+        return;
+
+    MovementGenerator* const held = std::exchange(_controlHeld, nullptr);
+    uint32 const state =
+        held->GetMovementGeneratorType() == CONFUSED_MOTION_TYPE ? UNIT_STATE_CONFUSED : UNIT_STATE_FLEEING;
+    if (_owner->IsAlive() && _owner->HasUnitState(state))
+        Mutate(held, MOTION_SLOT_CONTROLLED);
+    else
+        delete held;
+}
+
+bool MotionMaster::HoldRoot(bool apply)
+{
+    if (apply)
+        EndArcOnFoot();
+
+    bool const inFlight = IsArcInFlight();
+    _rootHeld = inFlight && apply;
+    return inFlight;
 }
 
 /**
@@ -809,6 +963,10 @@ void MotionMaster::MoveFall(uint32 id /*=0*/, bool addFlagForNPC)
     if (_owner->HasUnitFlag(UNIT_FLAG_DISABLE_MOVE))
         return;
 
+    // It falls already, and to a known end; a creature's death orders this for a body above the floor
+    if (IsArcInFlight())
+        return;
+
     // use larger distance for vmap height search than in most other cases
     float tz = _owner->GetMapHeight(_owner->GetPositionX(), _owner->GetPositionY(), _owner->GetPositionZ(), true, MAX_FALL_DISTANCE);
     if (tz <= INVALID_HEIGHT)
@@ -852,7 +1010,7 @@ void MotionMaster::MoveCharge(float x, float y, float z, float speed, uint32 id,
     if (_owner->HasUnitFlag(UNIT_FLAG_DISABLE_MOVE))
         return;
 
-    if (Impl[MOTION_SLOT_CONTROLLED] && Impl[MOTION_SLOT_CONTROLLED]->GetMovementGeneratorType() != DISTRACT_MOTION_TYPE)
+    if (IsControlledSlotTaken())
         return;
 
     if (_owner->IsPlayer())
@@ -872,6 +1030,10 @@ void MotionMaster::MoveCharge(float x, float y, float z, float speed, uint32 id,
  */
 void MotionMaster::MoveCharge(PathGenerator const& path, float speed /*= SPEED_CHARGE*/, ObjectGuid targetGUID /*= ObjectGuid::Empty*/)
 {
+    // Refused as a whole: the spline below would move the unit although the order is not taken
+    if (_owner->HasUnitFlag(UNIT_FLAG_DISABLE_MOVE) || IsControlledSlotTaken())
+        return;
+
     G3D::Vector3 dest = path.GetActualEndPosition();
 
     MoveCharge(dest.x, dest.y, dest.z, speed, EVENT_CHARGE_PREPATH, nullptr, false, 0.0f, targetGUID);
@@ -879,6 +1041,7 @@ void MotionMaster::MoveCharge(PathGenerator const& path, float speed /*= SPEED_C
     // Charge movement is not started when using EVENT_CHARGE_PREPATH
     Movement::MoveSplineInit init(_owner);
     init.MovebyPath(path.GetPath());
+    Acore::JumpArc::NoteGlides(*_owner, path.GetPath(), path.GetStretches(), path.GetPath().size(), "charge");
     init.SetVelocity(speed);
     init.Launch();
 }
@@ -935,16 +1098,16 @@ void MotionMaster::MoveFleeing(Unit* enemy, uint32 time)
     {
         LOG_DEBUG("movement.motionmaster", "Player ({}) flee from {} ({})",
             _owner->GetGUID().ToString(), enemy->IsPlayer() ? "player" : "creature", enemy->GetGUID().ToString());
-        Mutate(new FleeingMovementGenerator<Player>(enemy->GetGUID()), MOTION_SLOT_CONTROLLED);
+        MoveUncontrolled(new FleeingMovementGenerator<Player>(enemy->GetGUID()));
     }
     else
     {
         LOG_DEBUG("movement.motionmaster", "Creature ({}) flee from {} ({}) {}",
             _owner->GetGUID().ToString(), enemy->IsPlayer() ? "player" : "creature", enemy->GetGUID().ToString(), time ? " for a limited time" : "");
         if (time)
-            Mutate(new TimedFleeingMovementGenerator(enemy->GetGUID(), time), MOTION_SLOT_CONTROLLED);
+            MoveUncontrolled(new TimedFleeingMovementGenerator(enemy->GetGUID(), time));
         else
-            Mutate(new FleeingMovementGenerator<Creature>(enemy->GetGUID()), MOTION_SLOT_CONTROLLED);
+            MoveUncontrolled(new FleeingMovementGenerator<Creature>(enemy->GetGUID()));
     }
 }
 
@@ -1006,7 +1169,7 @@ void MotionMaster::MoveDistract(uint32 timer)
     Mutate(mgen, MOTION_SLOT_CONTROLLED);
 }
 
-void MotionMaster::Mutate(MovementGenerator* m, MovementSlot slot)
+void MotionMaster::Mutate(MovementGenerator* m, MovementSlot slot, bool arc)
 {
     bool const delayed = (_cleanFlag & MMCF_UPDATE);
 
@@ -1033,6 +1196,10 @@ void MotionMaster::Mutate(MovementGenerator* m, MovementSlot slot)
         ++_lastOrderNumber;
 
     _orderNumber[slot] = _lastOrderNumber;
+
+    // Before its launch, which has to meet an arc in flight
+    if (arc)
+        _arcOrderNumber = _lastOrderNumber;
 
     if (_top > slot)
         _needInit[slot] = true;
