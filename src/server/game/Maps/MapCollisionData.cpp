@@ -58,6 +58,9 @@ MapCollisionData::MapCollisionData(Map const& map, Map const* parentMap) :
         _water = Acore::WaterBoxes::Water::Load(sWorld->GetDataPath() + "water", map.GetId(), refusals);
         for (std::string const& refusal : refusals)
             LOG_ERROR("maps", "Water boxes of map {} left out: {}", map.GetId(), refusal);
+        if (_water)
+            LOG_INFO("server.loading", "Water boxes of map {}: {} boxes, {:.1f} MB", map.GetId(),
+                _water->GetBoxes().size(), double(_water->GetBytes()) / (1024.0 * 1024.0));
     }
 }
 

@@ -126,6 +126,13 @@ public:
     static std::shared_ptr<Water const> Make(std::vector<TileFile> const& tiles, std::vector<std::string>& refusals);
 
     std::span<Box const> GetBoxes() const { return _boxes; }
+    // What the boxes and their tables hold in memory
+    std::size_t GetBytes() const
+    {
+        return _tiles.capacity() * sizeof(Tile) + _boxes.capacity() * sizeof(Box) +
+            (_tileAt.capacity() + _firstLink.capacity() + _links.capacity() + _firstInBucket.capacity() +
+                _inBucket.capacity()) * sizeof(std::uint32_t);
+    }
     // The boxes that share a piece of a face with this one, in rising order
     std::span<std::uint32_t const> GetLinks(std::uint32_t box) const
     {
