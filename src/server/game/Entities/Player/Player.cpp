@@ -878,6 +878,8 @@ uint32 Player::EnvironmentalDamage(EnviromentalDamage type, uint32 damage)
         UpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_DEATHS_FROM, 1, type);
     }
 
+    sScriptMgr->OnPlayerEnvironmentalDamage(this, type, final_damage);
+
     return final_damage;
 }
 
@@ -904,6 +906,25 @@ int32 Player::getMaxTimer(MirrorTimerType timer)
         default:
             return 0;
     }
+}
+
+std::optional<uint32> Player::GetBreathLeft()
+{
+    if (m_MirrorTimer[BREATH_TIMER] == DISABLED_MIRROR_TIMER || getMaxTimer(BREATH_TIMER) == DISABLED_MIRROR_TIMER)
+        return std::nullopt;
+
+    return uint32(std::max<int32>(m_MirrorTimer[BREATH_TIMER], 0));
+}
+
+bool Player::SetBreathLeft(uint32 milliseconds)
+{
+    int32 const maxBreath = getMaxTimer(BREATH_TIMER);
+    if (maxBreath == DISABLED_MIRROR_TIMER)
+        return false;
+
+    m_MirrorTimer[BREATH_TIMER] = int32(std::min<uint32>(milliseconds, uint32(maxBreath)));
+    SendMirrorTimer(BREATH_TIMER, maxBreath, m_MirrorTimer[BREATH_TIMER], -1);
+    return true;
 }
 
 void Player::HandleDrowning(uint32 time_diff)

@@ -306,6 +306,7 @@ public: /* AchievementCriteriaScript */
 
 public: /* PlayerScript */
     void OnPlayerJustDied(Player* player);
+    void OnPlayerEnvironmentalDamage(Player* player, uint32 type, uint32 damage);
     void OnPlayerCalculateTalentsPoints(Player const* player, uint32& talentPointsForLevel);
     void OnPlayerReleasedGhost(Player* player);
     void OnPlayerSendInitialPacketsBeforeAddToMap(Player* player, WorldPacket& data);

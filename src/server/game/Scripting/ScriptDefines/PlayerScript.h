@@ -241,6 +241,7 @@ enum PlayerHook
     PLAYERHOOK_ON_AFTER_WORLDPORT,
     PLAYERHOOK_ON_BEFORE_SWAP_ITEM,
     PLAYERHOOK_ON_GET_QUEST_MIN_LEVEL,
+    PLAYERHOOK_ON_ENVIRONMENTAL_DAMAGE,
     PLAYERHOOK_END
 };
 
@@ -252,6 +253,9 @@ protected:
 public:
     // Called when a player dies
     virtual void OnPlayerJustDied(Player* /*player*/) { }
+
+    // Called after environmental damage (type: EnviromentalDamage) was dealt; a player it killed is dead by now
+    virtual void OnPlayerEnvironmentalDamage(Player* /*player*/, uint32 /*type*/, uint32 /*damage*/) { }
 
     // Called player talent points are calculated
     virtual void OnPlayerCalculateTalentsPoints(Player const* /*player*/, uint32& /*talentPointsForLevel*/) { }

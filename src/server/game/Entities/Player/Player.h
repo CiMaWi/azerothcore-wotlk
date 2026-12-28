@@ -42,6 +42,7 @@
 #include "Unit.h"
 #include "WorldSession.h"
 #include <set>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -2166,6 +2167,11 @@ public:
         StopMirrorTimer(FIRE_TIMER);
     }
     bool IsMirrorTimerActive(MirrorTimerType type) { return m_MirrorTimer[type] == getMaxTimer(type); }
+    // Milliseconds of breath left while the breath timer is below full; none while it is off (full again) or the
+    // player needs no breath now (dead, water breathing)
+    std::optional<uint32> GetBreathLeft();
+    // Sets the breath left, at most the full breath; false while the player needs no breath
+    bool SetBreathLeft(uint32 milliseconds);
 
     bool CanJoinConstantChannelInZone(ChatChannelsEntry const* channel, AreaTableEntry const* zone);
 
