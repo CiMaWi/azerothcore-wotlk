@@ -33,7 +33,13 @@
 #include <optional>
 #include <vector>
 
+namespace Acore::WaterWay
+{
+enum class Word : std::uint8_t;
+}
+
 class Map;
+class Player;
 class Unit;
 class WorldObject;
 
@@ -97,6 +103,12 @@ struct PathRegion
         float price = 0.0f;  // yards this end costs more than its way (Region::Point::price); never below 0
     };
     std::vector<Point> points;
+
+    // Makes the region hold the listed points, no wider than they need: least 0, greatest and the band from the centre.
+    // A point farther from the centre on the map than Acore::PricedEnds::FARTHEST (525 yd: no search takes a wider
+    // region) is taken off the list; how many were. The rest keep their order, and an answer's index counts in the list
+    // as it is afterwards. No point left: do not ask, an empty list means every floor point.
+    std::size_t FitPoints();
 };
 
 class PathGenerator
@@ -119,7 +131,8 @@ class PathGenerator
         //   occupants; an end outside the band: the target is not reachable from here);
         // - a start in the region: its own place, PATHFIND_NORMAL, two points (with points listed: a start that is
         //   one of them);
-        // - points listed: the way to the cheapest of those that lie in the region, never to another point;
+        // - points listed: the way to the cheapest of those that lie in the region, its way and its price together,
+        //   never to another point; CornerSearch::listedPoint says which;
         // - no forced end, no vessel's deck (aboard there is no world floor to search), no ray; a map without tables
         //   gives the line to the region's point nearest the start, as CalculatePath gives its line.
         bool CalculateRegionPath(float x, float y, float z, PathRegion const& region);
@@ -143,6 +156,20 @@ class PathGenerator
         // The dearest way the caller wants in the search's cost, the water's entry price kept (an approach's bound,
         // pathing PA115e); a length limit stands before it
         void SetPathCostLimit(float cost) { _costLimit = cost; }
+        // The yards a bot may swim under water in one breath: to come up from a start under water, and to reach an end
+        // under water after breathing (CornerSearch, below)
+        struct SwimLimits
+        {
+            float fromStart = 0.0f;
+            float toEnd = 0.0f;
+        };
+        // For one search. Until stated they are SwimLimitsHook's; the caller of a bot that is out of breath states its
+        // own.
+        void SetSwimLimits(float fromStart, float toEnd) { _swimLimits = {fromStart, toEnd}; }
+        // What a bot's breath allows: the one rule of every search with an end under water, a chase's and a follow's
+        // too, so that whoever judges a way and whoever orders it state the same. Called on the searching thread, set
+        // once at startup; unset: Acore::PricedEnds::FARTHEST (525 yd)
+        static SwimLimits (*SwimLimitsHook)(Player const& bot);
         // Who asks (SearchBound.h): a chase, a follow, a bot's fight approach and its line of sight take the search
         // bound and the range, and the told rows and the count rows name the caller. told, when given, is the
         // caller's mark that its target was told at the bound already (a chase's or a fight's: once per target).
@@ -283,8 +310,23 @@ class PathGenerator
         //   PB57c): the way leads over the liquid to the nearest shore from which the end can be reached, wherever the
         //   end lies, and from there on as any way; it never leads back in. A region's too: one round the bot itself is
         //   the way out alone. A limit or a bound of the caller's counts from the shore.
-        // - the pieces of a way that are not walked on floor are named by GetStretches: the way out of such a liquid and
-        //   each off-mesh connection, on a vessel's deck too. A way on floor alone names none.
+        // - a headless player with an end under water (Map::IsUnderWater: the head, in water or ocean) gets one list of
+        //   points through the map's water boxes and over the floor (Acore::WaterWay, water-movement WM7b): the dive
+        //   comes up, or goes down, where swim and walk together are cheapest; between two ends under water it stays
+        //   there when the swim limits allow, else it leads over the surface. PATHFIND_NORMAL; the start and an end
+        //   under water keep their own height, a forced end stays the dive's. CornerSearch::water tells the word.
+        //   Refused with PATHFIND_NOPATH: Blocked (nothing joins the two) and Deep (they may be joined, but no way was
+        //   found within the swim limits: near them that is no proof), DT_PARTIAL_RESULT; TooLong (a length, cost or
+        //   search bound, which counts a yard swum as SWIM_PRICE) and Cut (the node limit) as any search's. NoWater:
+        //   an end is in water without boxes, and the answer is what it is without this rule. A refusal can cost
+        //   milliseconds and does not change from one moment to the next: do not ask it again each tick.
+        //   A bot's way from its own place is answered the same way when one of its ends is afloat on a piece of
+        //   surface that no floor joins to the other: over that surface, one dive, and over the floor (WM17a).
+        //   Another way with neither end under water costs the look whether they are, and nothing else; also one that
+        //   could only lead through a flooded tunnel. A start in a liquid that hurts, on the top of a floor that
+        //   moved, over the search bound's range, the ray and the regions are answered as if there were no water boxes.
+        // - the pieces of a way that are not walked on floor are named by GetStretches: the way out of such a liquid,
+        //   each off-mesh connection, on a vessel's deck too, and each dive. A way on floor alone names none.
         // - water deeper than the bound: for a unit that is no bot, an end in liquid without a place stands on the
         //   liquid polygon of its floor under it. The way then leads along the bed to under the point, and from the
         //   water the line above goes on (before: the partial way to that polygon).
@@ -308,6 +350,13 @@ class PathGenerator
             bool refused = false;  // over the bound's range: no search ran (status 0), the answer is no way (PA158)
             bool answer = false;   // refused: the caller ends its chase on it (SetRefusalIsAnswer)
             bool ignoredWalls = false;  // SetWalls left no way: this one may cross the walls (nodes: of all asks)
+            // a region with listed points: the one the way ends on, as an index into PathRegion::points; its price is
+            // in cost. None: no listed point was reached
+            std::optional<std::size_t> listedPoint;
+            // What the search through the water said (WaterWay.h); 0, NoDive: no end asked for a dive. A found or
+            // refused one is the whole answer: nodes, mapYards (the yards swum too) and cost are of all its searches
+            Acore::WaterWay::Word water{};
+            float swimYards = 0.0f;  // under water, of mapYards
         };
         // A unit of the corner search: its world paths are corner searches. And whether the last CalculatePath's
         // answer is the world's: a vessel's deck answers by its own search, and a caller treats that answer as it
@@ -399,16 +448,23 @@ class PathGenerator
         // lives; neither hook is called. known false: no map, no tables, no place for `from`, or the search answered
         // neither a region point nor the nearest one (no way joins them, the node limit). end: the way's end on the
         // mesh's ground; shortOf: the region's nearest reachable point (PATHFIND_SHORT_OF_REGION).
+        // backwards: from which point of the region `from` is reached at the lowest cost (CornerPath.h, rule 12), each
+        // one-way link and each entry into water read as that walk meets it. `from` is then the place the walk ends at
+        // and must be floor: steepStart is not asked. end is where the walk begins, and there are no points to walk:
+        // the way itself is a search forwards from there. shortOf then says that no point of the region leads here.
         struct RegionWay
         {
             bool known = false;
             bool shortOf = false;
             G3D::Vector3 end;
+            // points listed: the one that is the end, as an index into PathRegion::points; none with shortOf
+            std::optional<std::size_t> listedPoint;
             float mapYards = 0.0f;
+            float cost = 0.0f;  // mapYards, the water entries' price and what the end itself costs
             uint64 nodes = 0;
         };
         [[nodiscard]] static RegionWay FindRegionWay(Map const* map, G3D::Vector3 const& from, PathRegion const& region,
-                                                     bool steepStart);
+                                                     bool steepStart, bool backwards = false);
         // The region's floor as points `step` yards apart for PathRegion::points (pathing PA.55, Acore::FloorGrid):
         // the bots' floor (MMAP::CORNER_FLOOR_*) in the region's annulus and band, one point per cell and storey, on
         // its polygon's ground. offsetX, offsetY: the lattice's shift from the centre in world x and y, each in
@@ -428,7 +484,7 @@ class PathGenerator
         [[nodiscard]] Movement::PointsArray const& GetPath() const { return _pathPoints; }
         // The pieces of GetPath that are not walked on floor, in order and not overlapping; none for nearly every way.
         // What changes the points here keeps the list right (Acore::PathStretches): a stretch whose end is cut off or
-        // moved (ShortenPathUntilDist, the slope check, a forced end) is gone.
+        // moved (ShortenPathUntilDist, the slope check, a forced end) is gone, but a dive cut short ends at the cut.
         [[nodiscard]] Acore::PathStretches::Stretches const& GetStretches() const { return _stretches; }
 
         [[nodiscard]] PathType GetPathType() const { return _type; }
@@ -511,6 +567,7 @@ class PathGenerator
         Acore::CornerPath::Caller _caller = Acore::CornerPath::Caller::Other;  // SetCaller's
         bool* _toldBound = nullptr;  // SetCaller's told mark; none: told every time (within the minute's budget)
         bool _refusalIsAnswer = false;  // SetRefusalIsAnswer's
+        std::optional<SwimLimits> _swimLimits;  // SetSwimLimits'; none: SwimLimitsHook's
         float _ruleBound = 0.0f;     // the search bound's cost for this CalculatePath (SearchBound.h); 0: none
 
         dtQueryFilterExt _filter;  // use single filter for all movements, update it when needed
@@ -540,6 +597,15 @@ class PathGenerator
         // region: CalculateRegionPath's goal, endPos then its centre
         void BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 const& endPos,
                              PathRegion const* region = nullptr);
+        // The way of a headless player with an end under water. False: not a question for it, nothing is changed but
+        // CornerSearch::water, and the search over the floor answers
+        // startAfloat, endAfloat: no end is under water, that one is on a piece of surface no floor joins to the other
+        bool BuildWaterPath(G3D::Vector3 const& startPos, G3D::Vector3 const& endPos, bool startAfloat = false,
+                            bool endAfloat = false);
+        // The rest of a found way: its first onMesh points put on the ground, the slope check, the end and the type.
+        // lift: how far they lie over the mesh, rise of it the moving floor's. keepsStart, keepsEnd: that end is under
+        // water and stays at its height
+        void FinishCornerPath(std::size_t onMesh, float lift, float rise, bool shortOf, bool keepsStart, bool keepsEnd);
         // A search the bound ended (SearchBound.h): told once per target of a caller it tells (TellsAtBound), within
         // the minute's budget. what: "refused at range" or "ended at cost bound"; bound: that range or cost in yards
         void TellBoundHit(char const* what, float bound, G3D::Vector3 const& startPos, G3D::Vector3 const& endPos);

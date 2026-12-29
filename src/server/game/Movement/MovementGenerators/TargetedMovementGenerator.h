@@ -24,6 +24,7 @@
 #include "PathGenerator.h"
 #include "Timer.h"
 #include "Unit.h"
+#include "WaterRefusal.h"
 #include "WayCrossing.h"
 
 enum ChaseMovementMode
@@ -82,6 +83,7 @@ private:
     bool _fallbackPositioning = false;
     bool _toldBound = false;  // the search bound's row was told for this target (PathGenerator::SetCaller)
     Acore::CornerPath::RangeRefusal _rangeRefusal;  // a creature's chase refused at the search bound's range
+    Acore::WaterWay::RefusedWay _waterRefusal;  // a bot's: no way through the water led to the target
 
     WayCrossing _crossing;
     bool _walks = false;       // how the way at hand was ordered (DispatchSplineToPosition), for its next piece
@@ -134,6 +136,7 @@ private:
     ChaseAngle _angle;
     bool _inheritWalkState;
     bool _inheritSpeed;
+    Acore::WaterWay::RefusedWay _waterRefusal;  // a bot's: no way through the water led to the target
     bool _jumpOwed = false;  // no way was found while the target was on the move: asked for a jump once it stands
 };
 

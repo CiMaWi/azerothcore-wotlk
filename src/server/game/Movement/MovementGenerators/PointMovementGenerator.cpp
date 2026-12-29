@@ -19,6 +19,7 @@
 #include "Creature.h"
 #include "CreatureAI.h"
 #include "JumpProbe.h"
+#include "Map.h"
 #include "MovePieces.h"
 #include "MoveSpline.h"
 #include "MoveSplineInit.h"
@@ -32,11 +33,24 @@
 #include <utility>
 
 // Whether an order without a path of its own is still searched on the ground. Not for a flying player: its point is in
-// the air, where the corner search finds no way, and a bot without a way gets no order at all and hovers in place.
+// the air, where the corner search finds no way, and a bot without a way gets no order at all and hovers in place. Nor
+// for a swimming player with its head or its point under water, for the same reason. One that floats still searches:
+// the way over the water leads it up the bank.
 template<class T>
-static bool SearchesGround(T const* unit)
+static bool SearchesGround(T const* unit, float x, float y, float z)
 {
-    return !unit->IsPlayer() || !unit->IsFlying();
+    if (!unit->IsPlayer())
+        return true;
+
+    if (unit->IsFlying())
+        return false;
+
+    // Not in lava or slime
+    if (!unit->IsInWater() || !(unit->GetLiquidData().Flags & (MAP_LIQUID_TYPE_WATER | MAP_LIQUID_TYPE_OCEAN)))
+        return true;
+
+    return !unit->IsUnderWater() &&
+           !unit->GetMap()->IsUnderWater(unit->GetPhaseMask(), x, y, z, unit->GetCollisionHeight());
 }
 
 //----- Point Movement Generator
@@ -134,7 +148,7 @@ void PointMovementGenerator<T>::DoInitialize(T* unit)
         }
 
         // The caller states the place: without a way a creature goes there in a line (a player as before)
-        init.MoveTo(i_x, i_y, i_z, SearchesGround(unit), !unit->IsPlayer());
+        init.MoveTo(i_x, i_y, i_z, SearchesGround(unit, i_x, i_y, i_z), !unit->IsPlayer());
     }
 
     // The way starts at a take-off: the next update flies
@@ -258,7 +272,7 @@ void PointMovementGenerator<T>::OrderToPoint(T* unit, Movement::MoveSplineInit& 
 {
     if (!_cornerPath && !_generatePath)
     {
-        init.MoveTo(i_x, i_y, i_z, SearchesGround(unit), !unit->IsPlayer());
+        init.MoveTo(i_x, i_y, i_z, SearchesGround(unit, i_x, i_y, i_z), !unit->IsPlayer());
         return;
     }
 

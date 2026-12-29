@@ -38,6 +38,7 @@
 #include "SpellAuraEffects.h"
 #include "SpellHistory.h"
 #include "SpellMgr.h"
+#include "SwimState.h"
 #include "UpdateFieldFlags.h"
 #include "Vehicle.h"
 #include "Weather.h"
@@ -2383,6 +2384,56 @@ void Player::SendUpdateWorldState(uint32 variable, uint32 value) const
     SendDirectMessage(worldstate.Write());
 }
 
+// The swimming state a client would report, for a player without one
+static void UpdateHeadlessSwimState(Player& player, LiquidData const& liquid, float floorZ)
+{
+    bool const swimsNow = player.IsInWater();
+    bool swims = false;
+
+    // The aura and the collision height are looked up only near water
+    if (liquid.Status != LIQUID_MAP_NO_WATER)
+    {
+        Acore::SwimState::Place place;
+        place.z = player.GetPositionZ();
+        place.level = liquid.Level;
+        // A body just under the ground has no floor, but its water still names the bed
+        place.bed = std::max(floorZ, liquid.DepthLevel);
+        place.collisionHeight = player.GetCollisionHeight();
+        place.water = (liquid.Flags & (MAP_LIQUID_TYPE_WATER | MAP_LIQUID_TYPE_OCEAN)) != 0 &&
+                      (liquid.Flags & (MAP_LIQUID_TYPE_MAGMA | MAP_LIQUID_TYPE_SLIME)) == 0;
+        place.flies = player.IsFlying();
+        place.carried = player.IsInFlight() || player.GetTransport() || player.GetVehicle();
+        place.walksOnWater = player.HasWaterWalkAura();
+        swims = Acore::SwimState::Swims(place, swimsNow);
+    }
+
+    // Both flags are asked too: a teleport takes the movement flag from a swimmer and leaves the unit field
+    if (swims == swimsNow && swims == player.HasUnitMovementFlag(MOVEMENTFLAG_SWIMMING) &&
+        swims == player.HasUnitFlag(UNIT_FLAG_SWIMMING))
+        return;
+
+    if (player.SetSwim(swims))
+    {
+        if (player.IsInWorld())
+        {
+            WorldPacket data(swims ? SMSG_SPLINE_MOVE_START_SWIM : SMSG_SPLINE_MOVE_STOP_SWIM, 8);
+            data << player.GetPackGUID();
+            player.SendMessageToSet(&data, false);
+        }
+
+        // The running move takes the speed of its new state
+        player.propagateSpeedChange();
+    }
+
+    // SetSwim leaves the unit field alone when the movement flag already agrees
+    if (swims)
+        player.SetUnitFlag(UNIT_FLAG_SWIMMING);
+    else
+        player.RemoveUnitFlag(UNIT_FLAG_SWIMMING);
+
+    player.SetInWater(swims);
+}
+
 void Player::ProcessTerrainStatusUpdate()
 {
     // process liquid auras using generic unit code
@@ -2436,6 +2487,9 @@ void Player::ProcessTerrainStatusUpdate()
     }
     else
         m_MirrorTimerFlags &= ~(UNDERWATER_INWATER | UNDERWATER_INLAVA | UNDERWATER_INSLIME | UNDERWATER_INDARKWATER);
+
+    if (GetSession()->IsHeadless())
+        UpdateHeadlessSwimState(*this, liquidData, _floorZ);
 }
 
 uint32 Player::GetSpellQueueWindow() const
