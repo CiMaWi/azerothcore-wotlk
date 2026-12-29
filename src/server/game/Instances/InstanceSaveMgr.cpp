@@ -908,7 +908,12 @@ InstancePlayerBind* InstanceSaveMgr::PlayerBindToInstance(ObjectGuid guid, Insta
 
 void InstanceSaveMgr::PlayerUnbindInstance(ObjectGuid guid, uint32 mapid, Difficulty difficulty, bool deleteFromDB, Player* player /*= nullptr*/)
 {
-    BoundInstancesMapWrapper* w = playerBindStorage[guid];
+    // a character that never logged in has no entry
+    PlayerBindStorage::const_iterator storage = playerBindStorage.find(guid);
+    if (storage == playerBindStorage.end())
+        return;
+
+    BoundInstancesMapWrapper* w = storage->second;
     BoundInstancesMap::iterator itr = w->m[difficulty].find(mapid);
     if (itr != w->m[difficulty].end())
     {
@@ -931,7 +936,12 @@ void InstanceSaveMgr::PlayerUnbindInstance(ObjectGuid guid, uint32 mapid, Diffic
 
 void InstanceSaveMgr::PlayerUnbindInstanceNotExtended(ObjectGuid guid, uint32 mapid, Difficulty difficulty, Player* player /*= nullptr*/)
 {
-    BoundInstancesMapWrapper* w = playerBindStorage[guid];
+    // a character that never logged in has no entry
+    PlayerBindStorage::const_iterator storage = playerBindStorage.find(guid);
+    if (storage == playerBindStorage.end())
+        return;
+
+    BoundInstancesMapWrapper* w = storage->second;
     BoundInstancesMap::iterator itr = w->m[difficulty].find(mapid);
     if (itr != w->m[difficulty].end())
     {
