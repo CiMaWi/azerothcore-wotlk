@@ -29,9 +29,11 @@
 #include "MapHeights.h"
 #include "Metric.h"
 #include "Player.h"
+#include "PricedEnds.h"
 #include "Random.h"
 #include "Transport.h"
 #include "VesselFrame.h"
+#include "WaterWay.h"
 #include "WorldSession.h"
 #include <algorithm>
 #include <array>
@@ -43,6 +45,7 @@
 
 void (*PathGenerator::CalculatePathTimeHook)(PathGenerator::PathCall const& call) = nullptr;
 void (*PathGenerator::CornerSearchHook)(PathGenerator::CornerSearch const& search) = nullptr;
+PathGenerator::SwimLimits (*PathGenerator::SwimLimitsHook)(Player const& bot) = nullptr;
 
 // The floors CreateFilter gives, as tests/corner-path-selftest.cpp writes them (CheckJumpLinkFloors): the jump links
 // are in those of a bot and its pets, and in no other
@@ -293,6 +296,11 @@ bool PathGenerator::CalculatePath(float x, float y, float z, float destX, float 
         _type = PathType(PATHFIND_NORMAL | PATHFIND_NOT_USING_PATH);
         return true;
     }
+
+    // An end under water, before the tiles: the open sea has none everywhere. The bound's range holds there too.
+    if (_cornerBot && !_useRaycast && !rule.refused && BuildWaterPath(start, dest))
+        return true;
+
     bool const startTile = HaveTile(start);
     bool const destTile = HaveTile(dest);
     if (!startTile || !destTile)
@@ -410,6 +418,20 @@ static bool IslandPlace(dtNavMeshQuery const& query, Island const& island, float
     place.ref = moved.top;
     dtVcopy(place.pos, moved.onTop);
     return moved.top != 0;
+}
+
+std::size_t PathRegion::FitPoints()
+{
+    Acore::PricedEnds::Fit fit;
+    std::size_t const cut = std::erase_if(points, [&](Point const& point)
+    {
+        return !fit.Take(double(point.at.x) - centre.x, double(point.at.y) - centre.y, double(point.at.z) - centre.z);
+    });
+    least = 0.0f;
+    greatest = float(fit.Greatest());
+    below = float(fit.Below());
+    above = float(fit.Above());
+    return cut;
 }
 
 bool PathGenerator::CalculateRegionPath(float x, float y, float z, PathRegion const& region)
@@ -1350,6 +1372,213 @@ PathType PathGenerator::BuildVesselPath(G3D::Vector3 const& start, G3D::Vector3 
     return PATHFIND_NORMAL;
 }
 
+// The nodes, the water's price and the bound of a world search. A caller's length limit (flee, charge, a random walk)
+// is the search's cost bound (pathing PA115d2): no way of more yards is wanted, so the search looks no further. Water
+// costs nothing then: the bound is the way's length.
+static void SetBounds(Acore::CornerPath::Settings& settings, float lengthLimit, float costLimit, float ruleBound)
+{
+    settings.waterFlags = NAV_WATER;
+    settings.waterEntryPenalty = CORNER_PATH_WATER_ENTRY_YARDS;
+    settings.waterRule = Acore::CornerPath::WaterRule::FLAT;
+    settings.maxNodes = CORNER_PATH_MAX_NODES;
+    if (lengthLimit > 0.0f)
+    {
+        settings.maxCost = lengthLimit;
+        settings.waterEntryPenalty = 0.0;
+    }
+    else if (costLimit > 0.0f)
+        settings.maxCost = costLimit;
+    else if (ruleBound > 0.0f)
+        settings.maxCost = ruleBound;
+}
+
+bool PathGenerator::BuildWaterPath(G3D::Vector3 const& startPos, G3D::Vector3 const& endPos, bool startAfloat,
+                                   bool endAfloat)
+{
+    namespace CP = Acore::CornerPath;
+    namespace WW = Acore::WaterWay;
+
+    // an owner that only asks as a bot (SetBotRules) has no breath of its own: it states its limits, or knows no dive
+    Player const* player = _source->ToPlayer();
+    if (!player && !_swimLimits)
+        return false;
+
+    Map* map = _source->GetMap();
+    float const headHeight = player ? player->GetCollisionHeight() : DEFAULT_COLLISION_HEIGHT;
+    auto const isUnder = [&](G3D::Vector3 const& point)
+    {
+        return map->IsUnderWater(_source->GetPhaseMask(), point.x, point.y, point.z, headHeight);
+    };
+    // the bot's own state is known without a look at the map
+    bool const ownPlace = player && startPos == G3D::Vector3(player->GetPositionX(), player->GetPositionY(),
+                                                             player->GetPositionZ());
+    bool const startUnder = (!ownPlace || player->IsUnderWater()) && isUnder(startPos);
+    bool const endUnder = isUnder(endPos);
+    bool const afloat = startAfloat || endAfloat;
+    if (afloat == (startUnder || endUnder))
+        return false;
+
+    // out of a liquid that hurts first (BuildCornerPath)
+    if (!startUnder && InLiquid(startPos) && GetNavTerrain(startPos.x, startPos.y, startPos.z) == NAV_MAGMA)
+        return false;
+
+    UpdateFilter();
+    float const startPoint[VERTEX_SIZE] = { startPos.y, startPos.z, startPos.x };
+    float const endPoint[VERTEX_SIZE] = { endPos.y, endPos.z, endPos.x };
+    CP::Floors const& floors = _cornerTables->floors;
+    Island const island = IslandOf(map, *_navMeshQuery, startPoint, floors.KindsOf(_filter));
+    if (island.start.ref != INVALID_POLYREF)
+        return false;
+
+    dtQueryFilter floor = _filter;
+    floors.SetFlags(island.kinds, floor);
+    dtQueryFilter steepFilter = floor;
+    steepFilter.setIncludeFlags(uint16(floor.getIncludeFlags() | NAV_GROUND_STEEP));
+    steepFilter.setExcludeFlags(uint16(floor.getExcludeFlags() & ~NAV_GROUND_STEEP));
+
+    WW::Question question;
+    question.Mesh = _navMesh;
+    question.Query = _navMeshQuery;
+    question.Settings.filter = &floor;
+    SetBounds(question.Settings, _lengthLimit, _costLimit, _ruleBound);
+    question.Pieces = &_cornerTables->Floor(island.kinds);
+    question.Rims = &_cornerTables->rims;
+    question.Water = map->GetMapCollisionData().GetWater();
+    question.Start.At = {startPos.x, startPos.y, startPos.z};
+    question.Start.Under = startUnder;
+    question.Goal.At = {endPos.x, endPos.y, endPos.z};
+    question.Goal.Under = endUnder;
+    // the places of a dry end by BuildCornerPath's rule; without one the boxes are asked for it
+    if (!startUnder)
+    {
+        CP::Place& place = question.Start.Floor;
+        if (!CornerPlace(startPoint, floor, place.ref, place.pos) &&
+            CornerPlace(startPoint, steepFilter, place.ref, place.pos))
+            question.Settings.startFilter = &steepFilter;
+    }
+
+    if (!endUnder)
+        CornerPlace(endPoint, floor, question.Goal.Floor.ref, question.Goal.Floor.pos);
+
+    question.Start.Afloat = startAfloat;
+    question.Goal.Afloat = endAfloat;
+
+    if (_walls)
+        question.Walls.wall = [this](float const* centre) { return _walls(centre[2], centre[0], centre[1]); };
+
+    // no place to come up is looked for farther off
+    constexpr float farthest = float(Acore::PricedEnds::FARTHEST);
+    SwimLimits const limits = _swimLimits ? *_swimLimits
+        : SwimLimitsHook ? SwimLimitsHook(*player) : SwimLimits{farthest, farthest};
+    question.StartLimit = limits.fromStart;
+    question.GoalLimit = limits.toEnd;
+
+    void (*const hook)(CornerSearch const&) = CornerSearchHook;
+    bool const timed = hook || CalculatePathTimeHook;
+    std::chrono::steady_clock::time_point began;
+    if (timed)
+        began = std::chrono::steady_clock::now();
+
+    WW::Answer answer = WW::Find(question);
+    _cornerSearch.water = answer.Is;
+    if (answer.Is == WW::Word::NoDive || answer.Is == WW::Word::NoWater)
+        return false;
+
+    ReachCounter::Shared(ReachCounter::SharedPathSearch);
+    bool const found = answer.Is == WW::Word::Found;
+    CP::Status const status = found ? CP::Status::FOUND
+        : answer.Is == WW::Word::TooLong ? CP::Status::TOO_LONG
+        : answer.Is == WW::Word::Cut ? CP::Status::LIMIT : CP::Status::NO_CONNECTION;
+    _cornerSearch.source = _source;
+    _cornerSearch.bot = true;
+    _cornerSearch.caller = _caller;
+    _cornerSearch.status = uint8(status);
+    _cornerSearch.nodes = answer.Nodes;
+    _cornerSearch.mapYards = float(answer.SwimYards + answer.WalkYards);
+    _cornerSearch.swimYards = float(answer.SwimYards);
+    _cornerSearch.cost = float(answer.Cost);
+    for (WW::Leg const& leg : answer.Legs)
+    {
+        _cornerSearch.waterEntries += uint32(leg.Walk.waterEntries.size());
+        _cornerSearch.ignoredWalls = _cornerSearch.ignoredWalls || leg.Walk.ignoredWalls;
+        _call.corners += uint32(leg.IsDive() ? leg.Swim.size() : leg.Walk.points.size());
+    }
+
+    if (found)
+        _cornerSearch.endFloor = answer.Legs.back().IsDive() ? float(answer.Legs.back().Swim.back().Z)
+                                                             : answer.Legs.back().Walk.points.back().pos[1];
+
+    if (timed)
+    {
+        auto const elapsed = std::chrono::steady_clock::now() - began;
+        _cornerSearch.microseconds = uint32(std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count());
+        _cornerSearch.nanoseconds = CalculatePathTimer::Nanoseconds(elapsed);
+        _call.placesNs = CalculatePathTimer::Nanoseconds(began - _callBegan);
+        if (hook)
+            hook(_cornerSearch);
+
+        _heightsBegan = std::chrono::steady_clock::now();
+    }
+
+    if (!found)
+    {
+        AnswerNoCornerWay(true, true, false);
+        uint32 untold = 0;
+        if (status == CP::Status::TOO_LONG)
+        {
+            _searchStatus = DT_FAILURE | DT_BUFFER_TOO_SMALL;
+            _type = PathType(_type | PATHFIND_SHORT);
+            if (_ruleBound > 0.0f)
+                TellBoundHit("ended at cost bound", _ruleBound, startPos, endPos);
+        }
+        else if (status == CP::Status::LIMIT)
+        {
+            _searchStatus = DT_FAILURE | DT_OUT_OF_NODES;
+            if (TellCutSearch(untold))
+                LOG_ERROR("movement",
+                          "PathGenerator::BuildWaterPath: {} (caller {}) corner search cut at its limit, {} nodes in "
+                          "all, on map {} from ({}, {}, {}) (under water {}) to ({}, {}, {}) (under water {}); {} cut "
+                          "searches untold before",
+                          _source->GetGUID().ToString(), CP::CallerWord(_caller), answer.Nodes, _source->GetMapId(),
+                          startPos.x, startPos.y, startPos.z, startUnder, endPos.x, endPos.y, endPos.z, endUnder,
+                          untold);
+        }
+        else
+            _searchStatus = DT_FAILURE | DT_PARTIAL_RESULT;
+
+        return true;
+    }
+
+    _searchStatus = DT_SUCCESS;
+    // the points as BuildCornerPath gives them; those of a dive lie on its line, as near to each other
+    constexpr float lift = 0.5f;
+    if (!_useStraightPath)
+        WW::Step(answer, SMOOTH_PATH_STEP_SIZE);
+
+    Clear();
+    if (!answer.Legs.front().IsDive())
+    {
+        _pathPoints.push_back(startPos);
+        float const* first = answer.Legs.front().Walk.points.front().pos;
+        if (dtVdist2DSqr(first, startPoint) > 0.01f)
+            _pathPoints.emplace_back(first[2], first[0], first[1] + lift);
+    }
+
+    WW::Lay(answer, _pathPoints, _stretches,
+            [](Acore::WaterBoxes::Point const& place)
+            { return G3D::Vector3(float(place.X), float(place.Y), float(place.Z)); },
+            [&](CP::Answer const& walk, Movement::PointsArray& points, Acore::PathStretches::Stretches& stretches)
+            { AppendCornerPoints(*_navMesh, walk, !_useStraightPath, lift, points, stretches); });
+    // where a dive ends on the floor its point is lifted as the walk's are; where it starts there, the walk has done it
+    for (Acore::PathStretches::Stretch const& stretch : _stretches)
+        if (stretch.kind == Acore::PathStretches::StretchKind::Dive &&
+            (stretch.to + 1 < _pathPoints.size() || !endUnder))
+            _pathPoints[stretch.to].z += lift;
+
+    FinishCornerPath(_pathPoints.size(), lift, 0.0f, false, startUnder, endUnder);
+    return true;
+}
+
 void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 const& endPos, PathRegion const* region)
 {
     namespace CP = Acore::CornerPath;
@@ -1429,25 +1658,30 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
         }
     }
 
+    // Between a piece of surface and a floor that nothing joins to it the way is a dive. The mesh says what is surface:
+    // it lies up to a yard over the water, and the terrain knows no water at some of its places.
+    if (_cornerBot && !region && !lakeStart && !steepStart && !island.start.ref)
+    {
+        Player const* player = _source->ToPlayer();
+        auto const isSurface = [&](dtPolyRef ref)
+        {
+            uint16 flags = 0;
+            return dtStatusSucceed(_navMesh->getPolyFlags(ref, &flags)) && (flags & NAV_WATER);
+        };
+        bool const startAfloat = isSurface(start.ref);
+        bool const endAfloat = isSurface(goal.ref);
+        if ((startAfloat || endAfloat) && player &&
+            startPos == G3D::Vector3(player->GetPositionX(), player->GetPositionY(), player->GetPositionZ()) &&
+            _cornerTables->Floor(kinds).Apart(start.ref, goal.ref) &&
+            BuildWaterPath(startPos, endPos, startAfloat, endAfloat))
+            return;
+    }
+
     CP::Settings settings;
     settings.filter = &floor;
     settings.startFilter = steepStart ? &steepFilter : nullptr;
     settings.lakeFilter = &lake;
-    settings.waterFlags = NAV_WATER;
-    settings.waterEntryPenalty = CORNER_PATH_WATER_ENTRY_YARDS;
-    settings.waterRule = CP::WaterRule::FLAT;
-    settings.maxNodes = CORNER_PATH_MAX_NODES;
-    // A caller's length limit (flee, charge, a random walk) is the search's cost bound (pathing PA115d2): no way of
-    // more yards is wanted, so the search looks no further. Water costs nothing then: the bound is the way's length.
-    if (_lengthLimit > 0.0f)
-    {
-        settings.maxCost = _lengthLimit;
-        settings.waterEntryPenalty = 0.0;
-    }
-    else if (_costLimit > 0.0f)
-        settings.maxCost = _costLimit;
-    else if (_ruleBound > 0.0f)
-        settings.maxCost = _ruleBound;
+    SetBounds(settings, _lengthLimit, _costLimit, _ruleBound);
 
     void (*const hook)(CornerSearch const&) = CornerSearchHook;
     bool const timed = hook || CalculatePathTimeHook;
@@ -1459,11 +1693,14 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
     if (_walls)
         walls.wall = [this](float const* centre) { return _walls(centre[2], centre[0], centre[1]); };
 
+    CP::Region cornerRegion;
+    if (region)
+        cornerRegion = CornerRegionOf(*region, island.rise, _navMeshQuery, floor);
+
     // without walls each is the plain search
     CP::Answer const answer =
-        region ? CP::FindRegion(*_navMesh, settings, walls, start,
-                                CornerRegionOf(*region, island.rise, _navMeshQuery, floor),
-                                &_cornerTables->Floor(kinds), &_cornerTables->rims)
+        region ? CP::FindRegion(*_navMesh, settings, walls, start, cornerRegion, &_cornerTables->Floor(kinds),
+                                &_cornerTables->rims)
                : CP::FindPath(*_navMesh, settings, walls, start, goal, &_cornerTables->Floor(kinds),
                               &_cornerTables->rims);
 
@@ -1477,6 +1714,7 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
     _cornerSearch.mapYards = float(answer.mapLength);
     _cornerSearch.cost = float(answer.cost);
     _cornerSearch.ignoredWalls = answer.ignoredWalls;
+    _cornerSearch.listedPoint = Acore::PricedEnds::ChosenPoint(answer, cornerRegion);
     _cornerSearch.endFloor = answer.points.empty() ? 0.0f : answer.points.back().pos[1] + island.rise;
     if (timed)
     {
@@ -1591,18 +1829,30 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
     if (_pathPoints.size() < 2)
         _pathPoints.push_back(_pathPoints.back());
 
+    FinishCornerPath(onMesh, lift, island.rise, shortOf, false, false);
+}
+
+void PathGenerator::FinishCornerPath(std::size_t onMesh, float lift, float rise, bool shortOf, bool keepsStart,
+                                     bool keepsEnd)
+{
+    G3D::Vector3 const givenStart = _pathPoints.front();
+    G3D::Vector3 const givenEnd = _pathPoints.back();
     std::vector<float> meshHeights;
     meshHeights.reserve(onMesh);
     for (std::size_t i = 0; i < onMesh; ++i)
-        meshHeights.push_back(_pathPoints[i].z - lift + island.rise);
+        meshHeights.push_back(_pathPoints[i].z - lift + rise);
 
     NormalizePath();
+    if (keepsStart)
+        _pathPoints.front() = givenStart;
+    if (keepsEnd)
+        _pathPoints.back() = givenEnd;
 
     float largestDrop = 0.0f;
     uint32 kept = 0;
     for (std::size_t i = 1; i < onMesh; ++i)
     {
-        if (Acore::PathStretches::InsideDive(_stretches, uint32(i)))
+        if (Acore::PathStretches::InsideDive(_stretches, uint32(i)) || (keepsEnd && i + 1 == _pathPoints.size()))
             continue;
 
         G3D::Vector3& point = _pathPoints[i];
@@ -1637,7 +1887,8 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
         {
             G3D::Vector3 const& from = _pathPoints[i];
             G3D::Vector3 const& to = _pathPoints[i + 1];
-            if (IsSwimmableSegment(from.x, from.y, from.z, to.x, to.y, to.z) ||
+            if (Acore::PathStretches::DivesFrom(_stretches, uint32(i)) ||
+                IsSwimmableSegment(from.x, from.y, from.z, to.x, to.y, to.z) ||
                 IsWalkableClimb(from.x, from.y, from.z, to.x, to.y, to.z))
                 continue;
 
@@ -1665,6 +1916,8 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
         // the far end of a connection stays: from its start no line leads to the place
         if (EndsConnection(_stretches, uint32(_pathPoints.size() - 1)))
             _pathPoints.push_back(GetEndPosition());
+        else if (keepsEnd)
+            _pathPoints.back() = GetEndPosition();  // beside the boxes, in the same water: still the dive's end
         else
         {
             _pathPoints.back() = GetEndPosition();
@@ -1894,7 +2147,7 @@ PathGenerator::WalkEnds PathGenerator::NearestByWalk(Map const* map, G3D::Vector
 }
 
 PathGenerator::RegionWay PathGenerator::FindRegionWay(Map const* map, G3D::Vector3 const& from,
-                                                      PathRegion const& region, bool steepStart)
+                                                      PathRegion const& region, bool steepStart, bool backwards)
 {
     namespace CP = Acore::CornerPath;
 
@@ -1927,7 +2180,7 @@ PathGenerator::RegionWay PathGenerator::FindRegionWay(Map const* map, G3D::Vecto
     bool steep = false;
     bool haveStart = start.ref != INVALID_POLYREF ||
                      CornerPlaceOf(query.get(), startPoint, floor, start.ref, start.pos);
-    if (!haveStart && steepStart)
+    if (!haveStart && steepStart && !backwards)
         haveStart = steep = CornerPlaceOf(query.get(), startPoint, steepFilter, start.ref, start.pos);
     if (!haveStart)
         return answer;
@@ -1939,9 +2192,10 @@ PathGenerator::RegionWay PathGenerator::FindRegionWay(Map const* map, G3D::Vecto
     settings.waterEntryPenalty = CORNER_PATH_WATER_ENTRY_YARDS;
     settings.waterRule = CP::WaterRule::FLAT;
     settings.maxNodes = CORNER_PATH_MAX_NODES;
+    settings.backwards = backwards;
+    CP::Region const cornerRegion = CornerRegionOf(region, island.rise, query.get(), floor);
     CP::Answer const way =
-        CP::FindRegion(*mesh, settings, start, CornerRegionOf(region, island.rise, query.get(), floor),
-                       &tables->Floor(island.kinds), &tables->rims);
+        CP::FindRegion(*mesh, settings, start, cornerRegion, &tables->Floor(island.kinds), &tables->rims);
     answer.nodes = way.counters.nodesMade;
     if ((way.status != CP::Status::FOUND && way.status != CP::Status::SHORT) || way.points.empty())
         return answer;
@@ -1950,7 +2204,9 @@ PathGenerator::RegionWay PathGenerator::FindRegionWay(Map const* map, G3D::Vecto
     answer.known = true;
     answer.shortOf = way.status == CP::Status::SHORT;
     answer.end = G3D::Vector3(end[2], end[0], end[1] + island.rise);
+    answer.listedPoint = Acore::PricedEnds::ChosenPoint(way, cornerRegion);
     answer.mapYards = float(way.mapLength);
+    answer.cost = float(way.cost);
     return answer;
 }
 
@@ -2112,6 +2368,12 @@ void PathGenerator::CreateFilter()
 
     UpdateFilter();
 }
+
+// A swimming bot gets no floor here that a walking one lacks: the pieces of its floor are those of the bots' floor
+static_assert(MMAP::CORNER_FLOOR_INCLUDE & NAV_WATER, "the bots' floor must hold the water UpdateFilter adds");
+// Nor with its head under lava: UpdateFilter includes the lava, but what a filter excludes stands before that
+static_assert((MMAP::CORNER_FLOOR_EXCLUDE & (NAV_MAGMA | NAV_SLIME)) == (NAV_MAGMA | NAV_SLIME),
+              "lava and slime must be no floor of a bot, whatever UpdateFilter adds");
 
 void PathGenerator::UpdateFilter()
 {
@@ -2297,7 +2559,9 @@ void PathGenerator::ShortenPathUntilDist(G3D::Vector3 const& target, float dist)
     // (@todo review this)
     _pathPoints[i] += (_pathPoints[i - 1] - _pathPoints[i]).direction() * (dist - (_pathPoints[i] - target).length());
     _pathPoints.resize(i + 1);
-    Acore::PathStretches::CutEnd(_stretches, uint32(i));  // point i moved
+    // point i moved: along its line in a dive, which ends there now
+    Acore::PathStretches::CutEnd(_stretches,
+                                 uint32(Acore::PathStretches::DivesFrom(_stretches, uint32(i - 1)) ? i + 1 : i));
 }
 
 bool PathGenerator::IsInvalidDestinationZ(Unit const* target) const

@@ -24,7 +24,8 @@
 
 // The stretches of a way: its pieces that are not walked on floor (PathGenerator::GetStretches). A stretch names two
 // points of the way by index, so whoever cuts or changes the points tells the list with one of the operations below:
-// each stretch then still names the same two places, or it is gone. Nearly every way has none. Standard library only:
+// each stretch then still names the same two places, or it is gone; only a dive cut short stays, up to the cut, for its
+// points are under water still. Nearly every way has none. Standard library only:
 // the core's and the module's selftests compile it (tests/path-stretches-selftest.cpp).
 namespace Acore::PathStretches
 {
@@ -48,9 +49,13 @@ struct Stretch
 // In the way's order; two of them share an end at most
 using Stretches = std::vector<Stretch>;
 
-// The way keeps its first count points. A stretch that loses its end is gone.
+// The way keeps its first count points. A dive that loses its end ends at the last of them, any other stretch is gone.
 inline void CutEnd(Stretches& stretches, std::uint32_t count)
 {
+    for (Stretch& stretch : stretches)
+        if (stretch.kind == StretchKind::Dive && stretch.to >= count && stretch.from + 1 < count)
+            stretch.to = count - 1;
+
     std::erase_if(stretches, [count](Stretch const& stretch) { return stretch.to >= count; });
 }
 
@@ -121,6 +126,13 @@ inline void InsertPoints(Stretches& stretches, std::uint32_t at, std::uint32_t c
 {
     return std::any_of(stretches.begin(), stretches.end(), [point](Stretch const& stretch)
                        { return stretch.kind == StretchKind::Dive && stretch.from < point && point < stretch.to; });
+}
+
+// Whether the way goes on under water from the point to the next one
+[[nodiscard]] inline bool DivesFrom(Stretches const& stretches, std::uint32_t point)
+{
+    return std::any_of(stretches.begin(), stretches.end(), [point](Stretch const& stretch)
+                       { return stretch.kind == StretchKind::Dive && stretch.from <= point && point < stretch.to; });
 }
 }  // namespace Acore::PathStretches
 

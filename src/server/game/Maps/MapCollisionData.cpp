@@ -19,12 +19,14 @@
 #include "DBCStores.h"
 #include "DetourNavMeshQuery.h"
 #include "DisableMgr.h"
+#include "Log.h"
 #include "MapCollisionData.h"
 #include "MapTree.h"
 #include "ModelInstance.h"
 #include "ReachCounter.h"
 #include "VMapFactory.h"
 #include "VMapMgr2.h"
+#include "WaterBoxes.h"
 #include "World.h"
 #include "WorldModel.h"
 
@@ -39,6 +41,7 @@ MapCollisionData::MapCollisionData(Map const& map, Map const* parentMap) :
         _staticVMapData._staticTree = parentMap->GetMapCollisionData().GetStaticTreeSharedPtr();
         _mmapData._navMesh = parentMap->GetMapCollisionData().GetMMapNavMeshSharedPtr();
         _mmapData._meshTables = parentMap->GetMapCollisionData().GetMMapMeshTablesSharedPtr();
+        _water = parentMap->GetMapCollisionData().GetWaterSharedPtr();
     }
     else
     {
@@ -50,6 +53,14 @@ MapCollisionData::MapCollisionData(Map const& map, Map const* parentMap) :
 
         _mmapData._navMesh = MMAP::MMapMgr::LoadNavMesh(map.GetId());
         LoadMesh();
+
+        std::vector<std::string> refusals;
+        _water = Acore::WaterBoxes::Water::Load(sWorld->GetDataPath() + "water", map.GetId(), refusals);
+        for (std::string const& refusal : refusals)
+            LOG_ERROR("maps", "Water boxes of map {} left out: {}", map.GetId(), refusal);
+        if (_water)
+            LOG_INFO("server.loading", "Water boxes of map {}: {} boxes, {} doors, {:.1f} MB", map.GetId(),
+                _water->GetBoxes().size(), _water->GetDoors().size(), double(_water->GetBytes()) / (1024.0 * 1024.0));
     }
 }
 

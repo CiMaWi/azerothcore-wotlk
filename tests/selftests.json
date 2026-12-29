@@ -9,6 +9,8 @@
       "sources": [
         "src/common/Navigation/CornerPath.cpp",
         "src/common/Navigation/FloorGrid.cpp",
+        "src/common/Navigation/WaterBoxes.cpp",
+        "src/common/Navigation/WaterWay.cpp",
         "deps/recastnavigation/Detour/Source/DetourAlloc.cpp",
         "deps/recastnavigation/Detour/Source/DetourAssert.cpp",
         "deps/recastnavigation/Detour/Source/DetourCommon.cpp",
@@ -169,6 +171,21 @@
       "success": "path-stretches: \\d+ passed, 0 failed"
     },
     {
+      "file": "water-refusal-selftest.cpp",
+      "includes": [
+        "src/common/Navigation"
+      ],
+      "success": "water-refusal: \\d+ passed, 0 failed"
+    },
+    {
+      "file": "swim-state-selftest.cpp",
+      "includes": [
+        "src/common",
+        "src/common/Navigation"
+      ],
+      "success": "swim-state: \\d+ passed, 0 failed"
+    },
+    {
       "file": "mesh-faces-selftest.cpp",
       "includes": [
         "src/tools/mmaps_generator",
@@ -254,6 +271,19 @@
         "/O2"
       ],
       "success": "near-move: \\d+ passed, 0 failed"
+    },
+    {
+      "file": "water-boxes-selftest.cpp",
+      "includes": [
+        "src/common/Navigation"
+      ],
+      "sources": [
+        "src/common/Navigation/WaterBoxes.cpp"
+      ],
+      "flags": [
+        "/O2"
+      ],
+      "success": "water-boxes: \\d+ passed, 0 failed"
     }
   ]
 }
