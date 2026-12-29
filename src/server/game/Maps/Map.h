@@ -758,7 +758,8 @@ private:
     void UpdatePlayerSubject(Player* player, uint32 const s_diff, bool const sample, ReachCounter::LinkTally* census,
                              MapSectionClock& clock);
     void UpdateObjectSubject(WorldObject* obj, uint32 const diff, uint32 const unseenInterval,
-                             ReachCounter::LinkTally* census, bool const recheck, LightweightPerf::ObjectSample* sample);
+                             ReachCounter::LinkTally* census, bool const recheck,
+                             LightweightPerf::ObjectSample* sample);
     // What ChunkPass reads of an object that opens it to Map only: the cell it is linked in, its
     // MapObjectCellMoveState, its UpdatableMapObject::UpdateState
     static Cell const& CurrentCellOf(MovableMapObject const& obj);

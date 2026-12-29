@@ -1055,7 +1055,8 @@ bool Map::TakeUpdateDiff(WorldObject* obj, uint32 diff, uint32 unseenInterval, u
 // flushes the time a creature that leaves the list has gathered and times the update by kind; the others open the
 // scope around the update only
 void Map::UpdateObjectSubject(WorldObject* obj, uint32 const diff, uint32 const unseenInterval,
-                              ReachCounter::LinkTally* census, bool const recheck, LightweightPerf::ObjectSample* sample)
+                              ReachCounter::LinkTally* census, bool const recheck,
+                              LightweightPerf::ObjectSample* sample)
 {
     if (census)
         if (Unit* unit = obj->ToUnit())
