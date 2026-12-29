@@ -50,11 +50,11 @@
       ],
       "args": [
         "--mmaps",
-        "C:/Games/AzerothCore/Data/v22-2026-12-26-whe16-vessels/mmaps"
+        "{navmesh}/mmaps"
       ],
       "needs": [
-        "C:/Games/AzerothCore/Data/v22-2026-12-26-whe16-vessels/mmaps/000.mmap",
-        "C:/Games/AzerothCore/Data/v22-2026-12-26-whe16-vessels/mmaps/001.mmap"
+        "{navmesh}/mmaps/000.mmap",
+        "{navmesh}/mmaps/001.mmap"
       ],
       "success": "floor-grid: \\d+ passed, 0 failed"
     },
