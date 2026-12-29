@@ -1893,13 +1893,15 @@ void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
     auto const updateObjects = [&](std::vector<WorldObject*> const& objects, ReachCounter::LinkTally* tally)
     {
         LightweightPerf::ObjectSample* const taken = sample ? &objectSamples[GetChunkSlot()] : nullptr;
-        WallClock::time_point const start = taken ? WallClock::now() : WallClock::time_point();
+        if (taken)
+            taken->Begin();
+
         for (WorldObject* obj : objects)
             if (obj->IsInWorld())
-                UpdateObjectSubject(obj, t_diff, unseenInterval, tally, recheck, taken ? taken->kinds.data() : nullptr);
+                UpdateObjectSubject(obj, t_diff, unseenInterval, tally, recheck, taken);
 
         if (taken)
-            taken->loopNs += NsOf(WallClock::now() - start);
+            taken->End();
     };
     auto const onMap = [this](Player const* player) { return player->IsInWorld() && player->FindMap() == this; };
     // With threads the task runs on several at once: what it captures is read only, and each task laps a clock of its

@@ -128,6 +128,12 @@ public:
 
     void UpdateOwner(uint32 diff, WorldObject* owner);
     void Update(uint32 diff, Unit* caster);
+    // The update does nothing but look for targets every 500 ms: the aura never ends, no effect of it is on a clock,
+    // it costs nothing to hold, is no area aura, and its owner cast it on itself
+    bool IsQuiet() const;
+    // A quiet aura whose next look for targets is not due counts diff down, which is all its update would do; else
+    // false, and the aura needs UpdateOwner
+    bool CountDownQuiet(uint32 diff);
 
     time_t GetApplyTime() const { return m_applyTime; }
     bool HasCasterDiedSinceApply(Unit const* caster) const;
@@ -281,6 +287,7 @@ protected:
     bool m_isRemoved: 1;
     bool m_isSingleTarget: 1;                       // true if it's a single target spell and registered at caster - can change at spell steal for example
     bool m_isUsingCharges: 1;
+    bool m_canBeQuiet: 1;                           // the part of IsQuiet that is fixed when the effects are made
 
     TimePoint m_procCooldown;
 

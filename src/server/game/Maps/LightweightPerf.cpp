@@ -227,6 +227,8 @@ constexpr char const* MapNames[] = {"sessions",
                                     "visibility_checked_player",
                                     "visibility_checked_creature",
                                     "object_loop_sampled",
+                                    "objects_skipped",
+                                    "objects_sample_cost",
                                     "place_circles_0",
                                     "place_circles_1",
                                     "place_circles_5",
@@ -408,11 +410,34 @@ std::uint64_t TaskElapsedNs()
     return scope ? Now() - scope->_start : 0;
 }
 
+void ObjectSample::Begin()
+{
+    _begun = Now();
+    _last = _begun;
+}
+
+void ObjectSample::Object(bool updated, ObjectKind kind, std::uint64_t updateNs)
+{
+    std::uint64_t const now = Now();
+    if (updated)
+    {
+        kinds[kind].Add(updateNs);
+        sampleCost.Add(now - _last - updateNs);
+    }
+    else
+        skipped.Add(now - _last);
+    _last = now;
+}
+
+void ObjectSample::End() { loopNs += Now() - _begun; }
+
 void ObjectSample::Merge(ObjectSample const& other)
 {
     for (std::size_t i = 0; i < ObjectKindCount; ++i)
         kinds[i].Merge(other.kinds[i]);
 
+    skipped.Merge(other.skipped);
+    sampleCost.Merge(other.sampleCost);
     loopNs += other.loopNs;
 }
 
@@ -428,6 +453,8 @@ void RecordObjectKinds(ObjectSample const& sample)
         total += sample.kinds[i].total;
     }
     activeMap->Add(ObjectsSampled, total);
+    activeMap->Merge(ObjectsSkipped, sample.skipped);
+    activeMap->Merge(ObjectsSampleCost, sample.sampleCost);
     activeMap->Add(ObjectLoopSampled, sample.loopNs);
 }
 

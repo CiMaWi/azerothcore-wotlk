@@ -82,14 +82,28 @@ enum ObjectKind : std::size_t
     ObjectKindCount
 };
 
-// One sampled pass over a map's update list: per ObjectKind the objects and their update time (ns), and the time of
-// the loops over the list that made them. A chunked pass fills one per chunk slot and merges them
+// One sampled pass over a map's update list, in ns. The loops' time is split without a gap (Begin, then Object after
+// each object): per ObjectKind the objects and their update time, the objects the pass skipped, and for the updated
+// ones what is not the update (the sample's own work and the walk). A chunked pass fills one per chunk slot and merges
+// them
 struct ObjectSample
 {
     std::array<Row, ObjectKindCount> kinds{};
+    Row skipped;
+    Row sampleCost;
     std::uint64_t loopNs = 0;
 
+    // A loop over listed objects starts
+    void Begin();
+    // Files the time since Begin or the last object: updated, updateNs of it is the kind's; else skipped
+    void Object(bool updated, ObjectKind kind, std::uint64_t updateNs);
+    // The loop ends
+    void End();
     void Merge(ObjectSample const& other);
+
+private:
+    std::uint64_t _begun = 0;
+    std::uint64_t _last = 0;
 };
 
 // Where a unit's update spends its time, in the order Unit::Update and its callers run it. A sample, taken with the
@@ -256,9 +270,12 @@ enum MapRow : std::size_t
     VisibilityCreature,
     VisibilityCheckedPlayer,
     VisibilityCheckedCreature,
-    // The loops over the update list on the same passes, one call a pass: the kinds' time and what lies between the
-    // updates (the skipped creatures, the sample's own work)
+    // The loops over the update list on the same passes, one call a pass: the kinds' time and the next two rows'
     ObjectLoopSampled,
+    // The objects those passes did not update, and the time they took
+    ObjectsSkipped,
+    // The updated objects' time outside their update: the sample's own work and the walk to them
+    ObjectsSampleCost,
     // The region place searches a map task ran (RecordPlaceSearch), by the circles the end keeps clear of
     PlaceSearches,
     // From here on the rows count (WriteRow): their totals are no times
@@ -271,7 +288,7 @@ enum MapRow : std::size_t
     WorkMaskUpdates,
     LiveAiChecks,
     // The auras of the units the sampled pass updates: calls = units, total = auras, maximum = the most on one unit.
-    // Quiet: an owned aura whose update does nothing but look for targets (IsQuietAura, Map.cpp)
+    // Quiet: an owned aura whose update does nothing but look for targets (Aura::IsQuiet)
     AurasOwnedPlayer,
     AurasQuietPlayer,
     AurasOwnedCreature,
