@@ -82,6 +82,16 @@ enum ObjectKind : std::size_t
     ObjectKindCount
 };
 
+// One sampled pass over a map's update list: per ObjectKind the objects and their update time (ns), and the time of
+// the loops over the list that made them. A chunked pass fills one per chunk slot and merges them
+struct ObjectSample
+{
+    std::array<Row, ObjectKindCount> kinds{};
+    std::uint64_t loopNs = 0;
+
+    void Merge(ObjectSample const& other);
+};
+
 // Where a unit's update spends its time, in the order Unit::Update and its callers run it. A sample, taken with the
 // object kinds: a phase row counts the units and their time in that phase
 enum UnitPhase : std::size_t
@@ -108,6 +118,10 @@ enum UnitGroup : std::size_t
     CreatureIdle,
     UnitGroupCount
 };
+
+// The bins of the place search rows, by the least circles of each
+inline constexpr std::size_t PlaceCircleFloors[] = {0, 1, 5, 17, 65};
+constexpr std::size_t PlaceCircleBins = std::size(PlaceCircleFloors);
 
 // The chunked pass's rows (map-chunks), one entry per row: id, row name, expected value. Every Zero and Readout row
 // gets one call per chunked pass (ChunkPass::EndPass), so "0" is told apart from "no chunked pass"; total = the count
@@ -242,7 +256,13 @@ enum MapRow : std::size_t
     VisibilityCreature,
     VisibilityCheckedPlayer,
     VisibilityCheckedCreature,
-    Players,
+    // The loops over the update list on the same passes, one call a pass: the kinds' time and what lies between the
+    // updates (the skipped creatures, the sample's own work)
+    ObjectLoopSampled,
+    // The region place searches a map task ran (RecordPlaceSearch), by the circles the end keeps clear of
+    PlaceSearches,
+    // From here on the rows count (WriteRow): their totals are no times
+    Players = PlaceSearches + PlaceCircleBins,
     PlayerUpdates,
     CpuValid,
     CpuInvalid,
@@ -250,6 +270,12 @@ enum MapRow : std::size_t
     // Pair counters (calls = all, total = hits): updates with a non-zero work mask, AI checks with live
     WorkMaskUpdates,
     LiveAiChecks,
+    // The auras of the units the sampled pass updates: calls = units, total = auras, maximum = the most on one unit.
+    // Quiet: an owned aura whose update does nothing but look for targets (IsQuietAura, Map.cpp)
+    AurasOwnedPlayer,
+    AurasQuietPlayer,
+    AurasOwnedCreature,
+    AurasQuietCreature,
     // The chunked pass's rows (LIGHTWEIGHT_CHUNK_ROWS)
     LIGHTWEIGHT_CHUNK_ROWS(LIGHTWEIGHT_CHUNK_ID)
     // Pair counters per ReachCounter::Site (calls = lookups made while a subject updates, total = far ones)
@@ -284,8 +310,12 @@ void RecordMapSections(std::uint64_t const* sections, std::uint32_t players, std
 bool MapTimed();
 // Nanoseconds since this thread's timed map task began; none: 0
 std::uint64_t TaskElapsedNs();
-// One sampled pass over a map's update list: per ObjectKind the objects and their update time (ns)
-void RecordObjectKinds(std::array<Row, ObjectKindCount> const& kinds);
+// One sampled pass; a chunked one is recorded once, after its tasks
+void RecordObjectKinds(ObjectSample const& sample);
+// The auras one unit of a sampled pass owns, and the quiet ones among them
+void RecordAuras(bool player, std::uint32_t owned, std::uint32_t quiet);
+// One region place search of the thread's map task: the circles its end keeps clear of and its time
+void RecordPlaceSearch(std::size_t circles, std::uint64_t nanoseconds);
 // Files the time since the previous lap of the current UnitScope under the phase; no scope: returns
 void UnitLap(UnitPhase phase);
 // Adds visited objects to the current VisibilityScope; none: returns

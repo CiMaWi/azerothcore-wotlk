@@ -23,6 +23,7 @@
 #include "FloorGrid.h"
 #include "GameTime.h"
 #include "Geometry.h"
+#include "LightweightPerf.h"
 #include "Log.h"
 #include "MMapMgr.h"
 #include "Map.h"
@@ -1159,6 +1160,24 @@ static Acore::CornerPath::Region CornerRegionOf(PathRegion const& region, float 
     return out;
 }
 
+// A region search, counted and timed for the perf rows on a timed map task (LightweightPerf::RecordPlaceSearch). Its
+// circles are the occupants that keep the end off: one without a distance makes none in the search
+template <class Search>
+static Acore::CornerPath::Answer CountedRegionSearch(Acore::CornerPath::Region const& region, Search const& search)
+{
+    if (!LightweightPerf::MapTimed())
+        return search();
+
+    auto const start = std::chrono::steady_clock::now();
+    Acore::CornerPath::Answer answer = search();
+    auto const elapsed = std::chrono::steady_clock::now() - start;
+    auto const circles = std::count_if(region.occupants.begin(), region.occupants.end(),
+                                       [](auto const& occupant) { return occupant.apart > 0.0; });
+    LightweightPerf::RecordPlaceSearch(
+        circles, std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
+    return answer;
+}
+
 // Whether a connection's far end is this point: between it and the point before there is no floor to end a way on
 static bool EndsConnection(Acore::PathStretches::Stretches const& stretches, uint32 point)
 {
@@ -1699,8 +1718,12 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
 
     // without walls each is the plain search
     CP::Answer const answer =
-        region ? CP::FindRegion(*_navMesh, settings, walls, start, cornerRegion, &_cornerTables->Floor(kinds),
-                                &_cornerTables->rims)
+        region ? CountedRegionSearch(cornerRegion,
+                                     [&]
+                                     {
+                                         return CP::FindRegion(*_navMesh, settings, walls, start, cornerRegion,
+                                                               &_cornerTables->Floor(kinds), &_cornerTables->rims);
+                                     })
                : CP::FindPath(*_navMesh, settings, walls, start, goal, &_cornerTables->Floor(kinds),
                               &_cornerTables->rims);
 
@@ -2194,8 +2217,12 @@ PathGenerator::RegionWay PathGenerator::FindRegionWay(Map const* map, G3D::Vecto
     settings.maxNodes = CORNER_PATH_MAX_NODES;
     settings.backwards = backwards;
     CP::Region const cornerRegion = CornerRegionOf(region, island.rise, query.get(), floor);
-    CP::Answer const way =
-        CP::FindRegion(*mesh, settings, start, cornerRegion, &tables->Floor(island.kinds), &tables->rims);
+    CP::Answer const way = CountedRegionSearch(
+        cornerRegion,
+        [&]
+        {
+            return CP::FindRegion(*mesh, settings, start, cornerRegion, &tables->Floor(island.kinds), &tables->rims);
+        });
     answer.nodes = way.counters.nodesMade;
     if ((way.status != CP::Status::FOUND && way.status != CP::Status::SHORT) || way.points.empty())
         return answer;

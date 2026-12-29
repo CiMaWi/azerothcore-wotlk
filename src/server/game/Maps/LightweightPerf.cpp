@@ -226,6 +226,12 @@ constexpr char const* MapNames[] = {"sessions",
                                     "visibility_creature",
                                     "visibility_checked_player",
                                     "visibility_checked_creature",
+                                    "object_loop_sampled",
+                                    "place_circles_0",
+                                    "place_circles_1",
+                                    "place_circles_5",
+                                    "place_circles_17",
+                                    "place_circles_65",
                                     "count_players",
                                     "count_player_updates",
                                     "count_cpu_valid",
@@ -233,6 +239,10 @@ constexpr char const* MapNames[] = {"sessions",
                                     "count_overflow_tasks",
                                     "count_work_mask_updates",
                                     "count_live_ai_checks",
+                                    "count_aura_owned_player",
+                                    "count_aura_quiet_player",
+                                    "count_aura_owned_creature",
+                                    "count_aura_quiet_creature",
                                     LIGHTWEIGHT_CHUNK_ROWS(LIGHTWEIGHT_CHUNK_NAME)};
 static_assert(std::size(WorldNames) == WorldPhaseCount);
 static_assert(std::size(MapNames) == ReachRows);
@@ -398,7 +408,15 @@ std::uint64_t TaskElapsedNs()
     return scope ? Now() - scope->_start : 0;
 }
 
-void RecordObjectKinds(std::array<Row, ObjectKindCount> const& kinds)
+void ObjectSample::Merge(ObjectSample const& other)
+{
+    for (std::size_t i = 0; i < ObjectKindCount; ++i)
+        kinds[i].Merge(other.kinds[i]);
+
+    loopNs += other.loopNs;
+}
+
+void RecordObjectKinds(ObjectSample const& sample)
 {
     if (!activeMap)
         return;
@@ -406,10 +424,32 @@ void RecordObjectKinds(std::array<Row, ObjectKindCount> const& kinds)
     std::uint64_t total = 0;
     for (std::size_t i = 0; i < ObjectKindCount; ++i)
     {
-        activeMap->Merge(ObjectKinds + i, kinds[i]);
-        total += kinds[i].total;
+        activeMap->Merge(ObjectKinds + i, sample.kinds[i]);
+        total += sample.kinds[i].total;
     }
     activeMap->Add(ObjectsSampled, total);
+    activeMap->Add(ObjectLoopSampled, sample.loopNs);
+}
+
+void RecordAuras(bool player, std::uint32_t owned, std::uint32_t quiet)
+{
+    if (!activeMap)
+        return;
+
+    activeMap->Add(player ? AurasOwnedPlayer : AurasOwnedCreature, owned);
+    activeMap->Add(player ? AurasQuietPlayer : AurasQuietCreature, quiet);
+}
+
+void RecordPlaceSearch(std::size_t circles, std::uint64_t nanoseconds)
+{
+    if (!activeMap)
+        return;
+
+    std::size_t bin = PlaceCircleBins - 1;
+    while (circles < PlaceCircleFloors[bin])
+        --bin;
+
+    activeMap->Add(PlaceSearches + bin, nanoseconds);
 }
 
 void UnitLap(UnitPhase phase)
