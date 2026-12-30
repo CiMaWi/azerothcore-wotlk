@@ -46,6 +46,7 @@
 #include "Pet.h"
 #include "PoolMgr.h"
 #include "ScriptMgr.h"
+#include "SpellAuras.h"
 #include "TC9Sidecar.h"
 #include "Transport.h"
 #include "VMapFactory.h"
@@ -932,9 +933,26 @@ void ChunkPass::ClosePass(Map& map, uint32 t_diff, uint32 players, bool chunked,
     SendMapSectionStats(map.GetId(), players, chunked);
 }
 
+namespace
+{
+// The perf sample's count of the auras Unit::_UpdateSpells is about to walk; made outside the timed update
+void SampleAuras(Unit const& unit)
+{
+    uint32 quiet = 0;
+    for (auto const& [id, aura] : unit.GetOwnedAuras())
+        if (aura->IsQuiet())
+            ++quiet;
+
+    LightweightPerf::RecordAuras(unit.IsPlayer(), static_cast<uint32>(unit.GetOwnedAuras().size()), quiet);
+}
+}  // namespace
+
 void Map::UpdatePlayerSubject(Player* player, uint32 const s_diff, bool const sample, ReachCounter::LinkTally* census,
                               MapSectionClock& clock)
 {
+    if (sample)
+        SampleAuras(*player);
+
     {
         LightweightPerf::UnitScope scope(
             sample, player->IsInCombat() ? LightweightPerf::PlayerFight : LightweightPerf::PlayerIdle);
@@ -1037,7 +1055,8 @@ bool Map::TakeUpdateDiff(WorldObject* obj, uint32 diff, uint32 unseenInterval, u
 // flushes the time a creature that leaves the list has gathered and times the update by kind; the others open the
 // scope around the update only
 void Map::UpdateObjectSubject(WorldObject* obj, uint32 const diff, uint32 const unseenInterval,
-                              ReachCounter::LinkTally* census, bool const recheck, LightweightPerf::Row* kinds)
+                              ReachCounter::LinkTally* census, bool const recheck,
+                              LightweightPerf::ObjectSample* sample)
 {
     if (census)
         if (Unit* unit = obj->ToUnit())
@@ -1060,8 +1079,7 @@ void Map::UpdateObjectSubject(WorldObject* obj, uint32 const diff, uint32 const 
     if (!updated && !obj->IsUpdateNeeded())
         updated = TakeUpdateDiff(obj, 0, 0, updateDiff);
 
-    // The sample times updated objects only, so it shows what the skipped ones no longer cost
-    if (updated && kinds)
+    if (updated && sample)
     {
         // An object's current cell is open to Map only
         auto const cellMarked = [this](WorldObject* listed)
@@ -1073,6 +1091,9 @@ void Map::UpdateObjectSubject(WorldObject* obj, uint32 const diff, uint32 const 
             return false;
         };
         LightweightPerf::ObjectKind const kind = ObjectKindOf(obj, cellMarked(obj));
+        if (Creature const* creature = obj->ToCreature())
+            SampleAuras(*creature);
+
         auto const start = std::chrono::steady_clock::now();
         if (kind == LightweightPerf::CreatureSeen)
         {
@@ -1082,11 +1103,14 @@ void Map::UpdateObjectSubject(WorldObject* obj, uint32 const diff, uint32 const 
         }
         else
             obj->Update(updateDiff);
-        kinds[kind].Add(
+        sample->Object(
+            true, kind,
             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
     }
     else if (updated)
         obj->Update(updateDiff);
+    else if (sample)
+        sample->Object(false, LightweightPerf::ObjectKindCount, 0);
 }
 
 void Map::UpdateNonPlayerObjects(uint32 const diff)
@@ -1100,7 +1124,10 @@ void Map::UpdateNonPlayerObjects(uint32 const diff)
         // The recheck pass is also the perf sample: only here are the cells near players marked, and one pass in
         // 30 s costs nothing
         bool const sampled = LightweightPerf::MapTimed();
-        std::array<LightweightPerf::Row, LightweightPerf::ObjectKindCount> kinds{};
+        LightweightPerf::ObjectSample sample;
+        if (sampled)
+            sample.Begin();
+
         for (uint32 i = 0; i < _updatableObjectList.size();)
         {
             WorldObject* obj = _updatableObjectList[i];
@@ -1110,7 +1137,7 @@ void Map::UpdateNonPlayerObjects(uint32 const diff)
                 continue;
             }
 
-            UpdateObjectSubject(obj, diff, unseenInterval, nullptr, true, sampled ? kinds.data() : nullptr);
+            UpdateObjectSubject(obj, diff, unseenInterval, nullptr, true, sampled ? &sample : nullptr);
 
             if (!obj->IsUpdateNeeded())
             {
@@ -1122,7 +1149,10 @@ void Map::UpdateNonPlayerObjects(uint32 const diff)
                 ++i;
         }
         if (sampled)
-            LightweightPerf::RecordObjectKinds(kinds);
+        {
+            sample.End();
+            LightweightPerf::RecordObjectKinds(sample);
+        }
         _updatableObjectListRecheckTimer.Reset();
     }
     else

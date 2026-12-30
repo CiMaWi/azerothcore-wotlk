@@ -1887,9 +1887,22 @@ void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
     // flush rule runs, the removal waits for L6). Inside a task this map's grid object loads, RunSerial calls and
     // immediate script starts wait for the tail (L2, L4)
     uint32 const unseenInterval = sWorld->getIntConfig(CONFIG_MAP_UPDATE_UNSEEN_CREATURE_INTERVAL);
-    // The object-kind sample is one array on this thread: with threads it is not taken (MC15a)
-    std::array<LightweightPerf::Row, LightweightPerf::ObjectKindCount> kinds{};
-    LightweightPerf::Row* const sampledKinds = sample && !threaded ? kinds.data() : nullptr;
+    // The object-kind sample, one per chunk slot: a slot runs one task at a time, and the last phase's barrier comes
+    // before the merge, so no lock. Slot 0 is this thread's, the serial slice's too
+    std::array<LightweightPerf::ObjectSample, MaxChunkSlots + 1> objectSamples{};
+    auto const updateObjects = [&](std::vector<WorldObject*> const& objects, ReachCounter::LinkTally* tally)
+    {
+        LightweightPerf::ObjectSample* const taken = sample ? &objectSamples[GetChunkSlot()] : nullptr;
+        if (taken)
+            taken->Begin();
+
+        for (WorldObject* obj : objects)
+            if (obj->IsInWorld())
+                UpdateObjectSubject(obj, t_diff, unseenInterval, tally, recheck, taken);
+
+        if (taken)
+            taken->End();
+    };
     auto const onMap = [this](Player const* player) { return player->IsInWorld() && player->FindMap() == this; };
     // With threads the task runs on several at once: what it captures is read only, and each task laps a clock of its
     // own (the pass's is this thread's); on one thread the pass's clock runs on through the tasks
@@ -1916,10 +1929,7 @@ void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
             if (onMap(player))
                 UpdatePlayerSubject(player, s_diff, sample, taskCensus, lap);
 
-        for (WorldObject* obj : slice.objects)
-            if (obj->IsInWorld())
-                UpdateObjectSubject(obj, t_diff, unseenInterval, taskCensus, recheck, sampledKinds);
-
+        updateObjects(slice.objects, taskCensus);
         lap.Lap(MAP_SECTION_NON_PLAYER_OBJECTS);
         // MC17a: the units of this task that entered another cell cut their far links, before the relinks
         pass.DrainCuts(*this);
@@ -1952,14 +1962,16 @@ void Map::UpdateChunked(uint32 const t_diff, uint32 const s_diff)
     uint32 const phaseRebuilds = BIHRebuildCount - rebuildsBefore;
 
     // L1: the serial slice, transports after their passengers (MC.8)
-    for (WorldObject* obj : pass.SerialSlice())
-        if (obj->IsInWorld())
-            UpdateObjectSubject(obj, t_diff, unseenInterval, census, recheck, sampledKinds);
-
+    updateObjects(pass.SerialSlice(), census);
     clock.Lap(MAP_SECTION_NON_PLAYER_OBJECTS);
     pass.CountRebuilds(phaseRebuilds, BIHRebuildCount - rebuildsBefore - phaseRebuilds);
     if (sample)
-        LightweightPerf::RecordObjectKinds(kinds);
+    {
+        for (std::size_t slot = 1; slot < objectSamples.size(); ++slot)
+            objectSamples[0].Merge(objectSamples[slot]);
+
+        LightweightPerf::RecordObjectKinds(objectSamples[0]);
+    }
 
     // L2: what the tasks queued, the grid loads first (timed with the moves, whose relinks asked for most of them)
     pass.ApplySerial(*this);

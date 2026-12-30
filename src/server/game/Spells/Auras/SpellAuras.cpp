@@ -363,7 +363,8 @@ Aura::Aura(SpellInfo const* spellproto, WorldObject* owner, Unit* caster, Item* 
     m_castItemGuid(itemGUID ? itemGUID : castItem ? castItem->GetGUID() : ObjectGuid::Empty), m_castItemEntry(castItem ? castItem->GetEntry() : 0), m_applyTime(GameTime::GetGameTime().count()),
     m_refreshTime(GameTime::GetGameTimeMS()), m_owner(owner), m_timeCla(0), m_updateTargetMapInterval(0),
     m_casterLevel(caster ? caster->GetLevel() : m_spellInfo->SpellLevel), m_procCharges(0), m_stackAmount(1),
-    m_isRemoved(false), m_isSingleTarget(false), m_isUsingCharges(false), m_triggeredByAuraSpellInfo(nullptr)
+    m_isRemoved(false), m_isSingleTarget(false), m_isUsingCharges(false), m_canBeQuiet(false),
+    m_triggeredByAuraSpellInfo(nullptr)
 {
     if ((m_spellInfo->ManaPerSecond || m_spellInfo->ManaPerSecondPerLevel) && !m_spellInfo->HasAttribute(SPELL_ATTR2_NO_TARGET_PER_SECOND_COST))
         m_timeCla = 1 * IN_MILLISECONDS;
@@ -394,6 +395,9 @@ void Aura::_InitEffects(uint8 effMask, Unit* caster, int32* baseAmount)
         else
             m_effects[i] = nullptr;
     }
+
+    // No effect joins an aura later; m_timeCla is set for an aura that costs power to hold
+    m_canBeQuiet = m_casterGuid == m_owner->GetGUID() && !m_timeCla && !IsArea();
 }
 
 Aura::~Aura()
@@ -821,6 +825,28 @@ void Aura::UpdateOwner(uint32 diff, WorldObject* owner)
         modOwner->SetSpellModTakingSpell(modSpell, false);
 
     _DeleteRemovedApplications();
+}
+
+bool Aura::IsQuiet() const
+{
+    if (!m_canBeQuiet || !IsPermanent() || m_duration >= 0)
+        return false;
+
+    for (AuraEffect const* effect : m_effects)
+        if (effect && effect->IsPeriodic())
+            return false;
+
+    return true;
+}
+
+bool Aura::CountDownQuiet(uint32 diff)
+{
+    if (m_updateTargetMapInterval <= int32(diff) || !IsQuiet())
+        return false;
+
+    m_updateTargetMapInterval -= diff;
+    _DeleteRemovedApplications();
+    return true;
 }
 
 void Aura::Update(uint32 diff, Unit* caster)

@@ -3861,7 +3861,7 @@ void Unit::_UpdateSpells(uint32 time)
         m_auraUpdateSnapshot.push_back(aura);
 
     for (Aura* aura : m_auraUpdateSnapshot)
-        if (!aura->IsRemoved())
+        if (!aura->IsRemoved() && !aura->CountDownQuiet(time))
             aura->UpdateOwner(time, this);
 
     // remove expired auras - do that after updates(used in scripts?)
