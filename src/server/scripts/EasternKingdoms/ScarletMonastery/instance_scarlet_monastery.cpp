@@ -183,6 +183,9 @@ public:
                     }
                     if (data == FAIL)
                     {
+                        // Both may leave the map here and come back as new creatures: their next fight starts afresh
+                        ResetRaise();
+
                         Creature* whitemane = instance->GetCreature(_whitemaneGUID);
                         if (!whitemane)
                             return;
