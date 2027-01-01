@@ -17,6 +17,7 @@
 
 #include "PathGenerator.h"
 #include "Battleground.h"
+#include "CornerGround.h"
 #include "CornerPath.h"
 #include "Creature.h"
 #include "DetourCommon.h"
@@ -985,15 +986,8 @@ namespace
         return budget.Tell(CUT_TOLD_PER_MINUTE, untold);
     }
 
-    // The ground lookup against the mesh on a corner path (pathing PA152). A point's height is the mesh's (the detail
-    // mesh's, MapHeights.h), and the lookup (NormalizePath: the server's collision searched down from 0.5 above the
-    // point) moves it onto the floor. Where a mesh polygon reaches past the collision's floor (a pier's or a tower's
-    // edge: the mesh follows the faces exactly, without erosion), the lookup misses the floor and finds the next one
-    // below, the seabed or the ground 30 yd down. A point whose lookup lies more than this below the mesh keeps the
-    // mesh's height; ordinary corrections (a detail mesh's error, a step down at a polygon's border) stay below it.
-    // Measured on lab6 (pathing PA152, v22 world-9, 109,795 corner paths in 5 minutes, by their largest drop): under
-    // 1.5 yd 109,599, 1.5-2 yd 90, 2-3 yd 4, 3-5 yd none, 5-10 yd 79, over 10 yd 23. The bound lies in the empty band.
-    constexpr float CORNER_GROUND_DROP_YARDS = 4.0f;
+    // How far a corner path's points lie over the mesh before the ground lookup
+    constexpr float MESH_LIFT_YARDS = 0.5f;
 
     // Points that keep the mesh's height, told per minute at most (logger movement.heights, info)
     constexpr uint32 KEPT_TOLD_PER_MINUTE = 10;
@@ -1006,7 +1000,8 @@ namespace
 
     // Per corner path, the largest drop of a point's lookup below the mesh (yards), counted between these bounds (the
     // last count holds the rest) and told with the points kept once per DROP_TOLD_SECONDS of game time (logger
-    // movement.heights, info): the evidence for CORNER_GROUND_DROP_YARDS, and the nights' count of kept points
+    // movement.heights, info): the evidence for Acore::CornerGround::DROP_YARDS, and the nights' count of
+    // kept points
     constexpr std::array<float, 8> DROP_BOUNDS = {0.25f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 5.0f, 10.0f};
     constexpr int64 DROP_TOLD_SECONDS = 300;
 
@@ -1034,9 +1029,11 @@ namespace
         LOG_INFO("movement.heights",
                  "PathGenerator::BuildCornerPath: corner paths by their largest drop of the ground lookup below the "
                  "mesh since the last line: under 0.25 yd {}, 0.25-0.5 {}, 0.5-1 {}, 1-1.5 {}, 1.5-2 {}, 2-3 {}, "
-                 "3-5 {}, 5-10 {}, 10 and more {}; {} points kept the mesh's height (over {} yd)",
+                 "3-5 {}, 5-10 {}, 10 and more {}; {} points kept the mesh's height (the lookup "
+                 "over {} yd below it or {} above)",
                  counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], counts[6], counts[7], counts[8],
-                 keptPoints.exchange(0, std::memory_order_relaxed), CORNER_GROUND_DROP_YARDS);
+                 keptPoints.exchange(0, std::memory_order_relaxed), Acore::CornerGround::DROP_YARDS,
+                 Acore::CornerGround::RISE_YARDS);
     }
 
     // The ground's height at t (0 .. 1) of a straight piece from its cut points (Acore::NavHeights::Piece), for
@@ -1570,7 +1567,7 @@ bool PathGenerator::BuildWaterPath(G3D::Vector3 const& startPos, G3D::Vector3 co
 
     _searchStatus = DT_SUCCESS;
     // the points as BuildCornerPath gives them; those of a dive lie on its line, as near to each other
-    constexpr float lift = 0.5f;
+    constexpr float lift = MESH_LIFT_YARDS;
     if (!_useStraightPath)
         WW::Step(answer, SMOOTH_PATH_STEP_SIZE);
 
@@ -1829,14 +1826,15 @@ void PathGenerator::BuildCornerPath(G3D::Vector3 const& startPos, G3D::Vector3 c
     // The points: the unit's place, the way's turns and its end, and between two of them a point every
     // SMOOTH_PATH_STEP_SIZE on the map (callers count on that step). Heights are the mesh's along each straight piece
     // (its detail mesh's where it has one), 0.5 above it, and NormalizePath then puts every point on the ground, except
-    // where the ground it finds lies more than CORNER_GROUND_DROP_YARDS below the mesh: such a point keeps the mesh's
-    // height (pathing PA152). The lookup searches the server's collision down from the point, so where the mesh reaches
-    // past the collision's floor (a pier's or a tower's edge) it finds the next floor below, the seabed or the ground
-    // far down, and a path's end there would put the unit in the water under the pier. In water the drop is measured
+    // where the ground it finds is not the mesh's floor (Acore::CornerGround::KeepsMesh): such a point keeps the mesh's
+    // height. The lookup searches the server's collision down from the point, so where the mesh reaches past the
+    // collision's floor (a pier's or a tower's edge) it finds the next floor below, the seabed or the ground far down,
+    // and a path's end there would put the unit in the water under the pier. Where something hangs close over the mesh
+    // it finds that thing's top, and a path's end there would put the unit up on it. In water the drop is measured
     // from the surface: a swimmer's point lies its depth in water below it. The rule holds for every unit on a corner
     // path, on a mesh with a detail mesh and on one without; the start is the unit's own place and keeps the lookup's.
     // On a top that moved the mesh's height is the top's live height (IslandOf).
-    float const lift = 0.5f + island.rise;
+    float const lift = MESH_LIFT_YARDS + island.rise;
     Clear();
     _pathPoints.push_back(startPos);
     float const* first = answer.points.front().pos;
@@ -1871,6 +1869,8 @@ void PathGenerator::FinishCornerPath(std::size_t onMesh, float lift, float rise,
     if (keepsEnd)
         _pathPoints.back() = givenEnd;
 
+    Unit const* const unit = _source->ToUnit();
+    float const hover = unit ? unit->GetHoverHeight() : 0.0f;
     float largestDrop = 0.0f;
     uint32 kept = 0;
     for (std::size_t i = 1; i < onMesh; ++i)
@@ -1880,22 +1880,32 @@ void PathGenerator::FinishCornerPath(std::size_t onMesh, float lift, float rise,
 
         G3D::Vector3& point = _pathPoints[i];
         float drop = meshHeights[i] - point.z;
-        if (drop > CORNER_GROUND_DROP_YARDS && _source->GetMap()->IsInWater(_source->GetPhaseMask(), point.x, point.y,
-                                                                            point.z, _source->GetCollisionHeight()))
+        if (drop > Acore::CornerGround::DROP_YARDS &&
+            _source->GetMap()->IsInWater(_source->GetPhaseMask(), point.x, point.y, point.z,
+                                         _source->GetCollisionHeight()))
             drop -= _source->GetMinHeightInWater();
 
         largestDrop = std::max(largestDrop, drop);
-        if (drop <= CORNER_GROUND_DROP_YARDS)
+        // the floor under what hangs over the mesh: searched from as far over the mesh as the points are lifted
+        float const meshHeight = meshHeights[i];
+        auto const floorUnder = [&]
+        {
+            return _source->GetMap()->GetHeight(_source->GetPhaseMask(), point.x, point.y,
+                                                meshHeight + MESH_LIFT_YARDS) > INVALID_HEIGHT;
+        };
+        // a unit that hovers is set that far over the ground it finds
+        float const above = drop < 0.0f ? -drop - hover : -drop;
+        if (!Acore::CornerGround::KeepsMesh(above, floorUnder))
             continue;
 
         uint32 untold = 0;
         if (TellKeptHeight(untold))
             LOG_INFO("movement.heights",
                      "PathGenerator::BuildCornerPath: {} keeps the mesh's height {} at ({}, {}) on map {}, point {} of "
-                     "{}: the ground lookup gave {} ({} yd below); {} kept points untold before",
-                     _source->GetGUID().ToString(), meshHeights[i], point.x, point.y, _source->GetMapId(), i, onMesh,
+                     "{}: the ground lookup gave {} ({} yd below it); {} kept points untold before",
+                     _source->GetGUID().ToString(), meshHeight, point.x, point.y, _source->GetMapId(), i, onMesh,
                      point.z, drop, untold);
-        point.z = meshHeights[i];
+        point.z = drop < 0.0f ? meshHeight + hover : meshHeight;
         ++kept;
     }
     CountDrop(largestDrop, kept);
