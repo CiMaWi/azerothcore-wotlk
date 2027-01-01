@@ -25,6 +25,7 @@
 #include "NearMoveProbe.h"
 #include "Pet.h"
 #include "Player.h"
+#include "RefusedMove.h"
 #include "Spell.h"
 #include "Transport.h"
 #include "WaterWay.h"
@@ -316,8 +317,9 @@ bool ChaseMovementGenerator<T>::DoUpdate(T* owner, uint32 time_diff)
     Creature* cOwner = owner->ToCreature();
     bool isStoppedBecauseOfCasting = cOwner && cOwner->IsMovementPreventedByCasting();
 
-    // the owner might be unable to move (rooted or casting), or we have lost the target, pause movement
-    if (owner->HasUnitState(UNIT_STATE_NOT_MOVE) || HasLostTarget(owner) || isStoppedBecauseOfCasting)
+    // the owner might be unable to move (rooted, without speed or casting), or we have lost the target, pause movement
+    if (owner->HasUnitState(UNIT_STATE_NOT_MOVE) || RefusedMove::HasNoSpeed(*owner) || HasLostTarget(owner) ||
+        isStoppedBecauseOfCasting)
     {
         // Every time a caster mob stops to cast a spell, the leash timer ticks down. Once the timer expires, the mob evades and walks home.
         owner->StopMoving();
@@ -667,6 +669,9 @@ static Optional<float> GetVelocity(Unit* owner, Unit* target, G3D::Vector3 const
     if (isPetLike || (owner->IsCreature() && target->IsCreature()))
     {
         speed = GetTargetSpeedInMotion(target);
+        // A target that cannot move sets no pace: the follower comes at its own
+        if (*speed <= 0.01f)
+            return {};
 
         if (playerPet)
         {
@@ -876,8 +881,9 @@ bool FollowMovementGenerator<T>::DoUpdate(T* owner, uint32 time_diff)
     Creature* cOwner = owner->ToCreature();
     Unit* target = GetTarget();
 
-    // the owner might be unable to move (rooted or casting), or we have lost the target, pause movement
-    if (owner->HasUnitState(UNIT_STATE_NOT_MOVE) || (cOwner && owner->ToCreature()->IsMovementPreventedByCasting()))
+    // the owner might be unable to move (rooted, without speed or casting), or we have lost the target, pause movement
+    if (owner->HasUnitState(UNIT_STATE_NOT_MOVE) || RefusedMove::HasNoSpeed(*owner) ||
+        (cOwner && owner->ToCreature()->IsMovementPreventedByCasting()))
     {
         i_path = nullptr;
         owner->StopMoving();

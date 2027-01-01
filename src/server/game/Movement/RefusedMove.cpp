@@ -58,6 +58,11 @@ namespace
     }
 }
 
+bool RefusedMove::HasNoSpeed(Unit const& unit)
+{
+    return unit.GetSpeed(MOVE_RUN) <= 0.01f && unit.GetSpeed(MOVE_WALK) <= 0.01f;
+}
+
 void RefusedMove::Note(Kind kind, Unit& unit, std::string_view to, std::string_view what)
 {
     uint32 const spell = CurrentSpellId(unit, CURRENT_GENERIC_SPELL);

@@ -33,6 +33,10 @@ namespace RefusedMove
         Floor   // a teleport to a height that says there is no ground
     };
 
+    // A slow of 100 % or more (the creature spell Slow, 246) takes the speed and sets no root: the unit stands as if
+    // rooted, and who orders moves asks this beside the root
+    bool HasNoSpeed(Unit const& unit);
+
     // Called for every refusal, on the refusing thread; mod-playerbots counts them in the world log
     extern void (*Hook)(Kind kind, Unit& unit, uint32 spellId);
 

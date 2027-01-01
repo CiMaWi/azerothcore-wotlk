@@ -27,6 +27,7 @@
 #include "ObjectAccessor.h"
 #include "PathGenerator.h"
 #include "Player.h"
+#include "RefusedMove.h"
 #include "World.h"
 #include <cmath>
 #include <limits>
@@ -65,7 +66,9 @@ void PointMovementGenerator<T>::DoInitialize(T* unit)
     // A handed way is walked now or never: a unit that starts later may stand elsewhere, and searches then
     bool const handed = std::exchange(_handedWay, false) && !m_precomputedPath.empty();
 
-    if (unit->HasUnitState(UNIT_STATE_NOT_MOVE) || unit->IsMovementPreventedByCasting())
+    // An order with a speed of its own (a charge) needs none of the unit's
+    if (unit->HasUnitState(UNIT_STATE_NOT_MOVE) || unit->IsMovementPreventedByCasting() ||
+        (speed <= 0.0f && RefusedMove::HasNoSpeed(*unit)))
     {
         if (handed)
             DropWay();
@@ -357,7 +360,7 @@ bool PointMovementGenerator<T>::DoUpdate(T* unit, uint32 diff)
         return true;
     }
 
-    if (unit->HasUnitState(UNIT_STATE_NOT_MOVE))
+    if (unit->HasUnitState(UNIT_STATE_NOT_MOVE) || (speed <= 0.0f && RefusedMove::HasNoSpeed(*unit)))
     {
         if (!unit->HasUnitState(UNIT_STATE_CHARGING))
             unit->StopMoving();
