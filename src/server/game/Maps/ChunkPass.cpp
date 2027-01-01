@@ -36,6 +36,7 @@
 #include "ObjectDefines.h"
 #include "Pet.h"
 #include "Player.h"
+#include "RefusedMove.h"
 #include "ReachAllowed.h"
 #include "ReachCounter.h"
 #include "StringFormat.h"
@@ -426,6 +427,10 @@ void ChunkPass::NoteRelocation(WorldObject const& object, float x, float y)
 
     ++TaskOn(*object.FindMap())->pass._counts[LightweightPerf::ChunkFarRelocation];
     outsideTotals[2].fetch_add(1, std::memory_order_relaxed);
+    if (Unit const* const unit = object.ToUnit())
+        RefusedMove::Note(RefusedMove::Kind::Far, *const_cast<Unit*>(unit), Acore::StringFormat("({:.1f} {:.1f})", x, y),
+            Acore::StringFormat("transport {} vehicle {}", unit->GetTransport() != nullptr,
+                unit->GetVehicle() != nullptr));
 }
 
 void ChunkPass::NoteEventSerial(Map const& map)

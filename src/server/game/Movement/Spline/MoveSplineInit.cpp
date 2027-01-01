@@ -18,6 +18,7 @@
 #include "MoveSplineInit.h"
 #include "JumpProbe.h"
 #include "MoveSpline.h"
+#include "RefusedMove.h"
 #include "MovePieces.h"
 #include "MovementPacketBuilder.h"
 #include "Opcodes.h"
@@ -122,7 +123,17 @@ namespace Movement
         args.velocity = std::min(args.velocity, args.flags.catmullrom || args.flags.flying ? 50.0f : std::max(28.0f, unit->GetSpeed(MOVE_RUN) * 4.0f));
 
         if (!args.Validate(unit))
+        {
+            if (args.path.size() > 1 && args.velocity <= 0.01f)
+                RefusedMove::Note(RefusedMove::Kind::Speed, *unit,
+                    Acore::StringFormat("({:.1f} {:.1f} {:.1f})", args.path.back().x, args.path.back().y,
+                        args.path.back().z),
+                    Acore::StringFormat("velocity {} given {} walk {} run speed {} walk speed {} rooted {} stunned {} "
+                        "points {}", args.velocity, args.HasVelocity, args.walk, unit->GetSpeed(MOVE_RUN),
+                        unit->GetSpeed(MOVE_WALK), unit->HasUnitState(UNIT_STATE_ROOT),
+                        unit->HasUnitState(UNIT_STATE_STUNNED), args.path.size()));
             return 0;
+        }
 
         unit->m_movementInfo.SetMovementFlags(moveFlags);
         move_spline.Initialize(args);

@@ -641,9 +641,11 @@ public:
     // calling NearTeleportTo to the point (a far point moves it in the pass's serial step). The event keeps the outside
     // totals before its call (ChunkPass::OutsideTotals) and whether it ran in a task and the creature moved there; a
     // second event at the creature's next update keeps its distance to the point then. The reach counter is switched
-    // on for the outside counts. Reply "REACH creaturetele <name>: ok, <guid low>, <yd> yd"
+    // on for the outside counts. With "relocate" the event moves it by Map::CreatureRelocation in its task, which no
+    // caller should: the check of the far relocation's line (pathing PF10a). Reply
+    // "REACH creaturetele <name>: ok, <guid low>, <yd> yd"
     static bool HandleDebugReachCreatureTeleCommand(ChatHandler* handler, PlayerIdentifier id, float x, float y,
-                                                    float z)
+                                                    float z, Optional<EXACT_SEQUENCE("relocate")> relocate)
     {
         Player* player = id.GetConnectedPlayer();
         if (!player || !player->IsInWorld())
@@ -682,11 +684,14 @@ public:
 
         // The event belongs to the creature and goes with it, so it may hold the creature
         creature->m_Events.AddEventAtOffset(
-            [creature, creatureGuid, raw, x, y, z]()
+            [creature, creatureGuid, raw, x, y, z, direct = relocate.has_value()]()
             {
                 std::array<uint32, 3> const before = ChunkPass::OutsideTotals();
                 bool const inTask = ChunkPass::TaskOn(*creature->GetMap()) != nullptr;
-                creature->NearTeleportTo(x, y, z, creature->GetOrientation());
+                if (direct)
+                    creature->GetMap()->CreatureRelocation(creature, x, y, z, creature->GetOrientation());
+                else
+                    creature->NearTeleportTo(x, y, z, creature->GetOrientation());
                 bool const moved = creature->GetExactDist2d(x, y) < 1.0f;
                 {
                     std::lock_guard<std::mutex> const guard(creatureTeleLock);

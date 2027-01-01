@@ -73,6 +73,7 @@
 #include "Pet.h"
 #include "PetitionMgr.h"
 #include "QuestDef.h"
+#include "RefusedMove.h"
 #include "RBAC.h"
 #include "Realm.h"
 #include "ReputationMgr.h"
@@ -1449,6 +1450,9 @@ bool Player::TeleportTo(uint32 mapid, float x, float y, float z, float orientati
     {
         LOG_ERROR("entities.player", "TeleportTo: invalid map ({}) or invalid coordinates (X: {}, Y: {}, Z: {}, O: {}) given when teleporting player ({}, name: {}, map: {}, X: {}, Y: {}, Z: {}, O: {}).",
                        mapid, x, y, z, orientation, GetGUID().ToString(), GetName(), GetMapId(), GetPositionX(), GetPositionY(), GetPositionZ(), GetOrientation());
+        if (z <= INVALID_HEIGHT)
+            RefusedMove::Note(RefusedMove::Kind::Floor, *this, Acore::StringFormat("map {} ({:.1f} {:.1f})", mapid, x, y),
+                Acore::StringFormat("options {}", options));
         return false;
     }
 
