@@ -15,9 +15,15 @@
  * with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "CombatManager.h"
 #include "InstanceMapScript.h"
+#include "Log.h"
+#include "MotionMaster.h"
+#include "Player.h"
 #include "scarletmonastery.h"
 #include "ScriptedCreature.h"
+#include "SmartAI.h"
+#include "SpellMgr.h"
 #include "SpellScript.h"
 #include "SpellScriptLoader.h"
 
@@ -74,6 +80,13 @@ enum DataTypes
     DATA_DOOR_CHAPEL              = 9,
 
     GAMEOBJECT_PUMPKIN_SHRINE     = 10
+};
+
+enum MograineAndWhitemane
+{
+    SPELL_SCARLET_RESURRECTION    = 9232,
+
+    POINT_MOGRAINE_AT_WHITEMANE   = 1   // the point id of Mograine's walk in his smart_scripts list 397601
 };
 
 float constexpr CATHEDRAL_PULL_RANGE = 80.0f; // Distance from the Cathedral doors to where Mograine is standing
@@ -170,6 +183,9 @@ public:
                     }
                     if (data == FAIL)
                     {
+                        // Both may leave the map here and come back as new creatures: their next fight starts afresh
+                        ResetRaise();
+
                         Creature* whitemane = instance->GetCreature(_whitemaneGUID);
                         if (!whitemane)
                             return;
@@ -239,6 +255,26 @@ public:
             }
         }
 
+        // The smart_scripts of the two hand the fight over in timed lists with their evades disabled. The lists stop
+        // where a cast is broken off or the combat ends, so what they should have brought about is made up for here.
+        void Update(uint32 diff) override
+        {
+            InstanceScript::Update(diff);
+
+            // Every update only until the raise is over: a cast can be broken off within a second
+            _pairTimer += diff;
+            if (_pairTimer < 1000 && (!_raiseStarted || _raiseOver))
+                return;
+
+            uint32 const elapsed = _pairTimer;
+            _pairTimer = 0;
+
+            Creature* mograine = instance->GetCreature(_mograineGUID);
+            Creature* whitemane = instance->GetCreature(_whitemaneGUID);
+            if (mograine && whitemane)
+                UpdatePair(mograine, whitemane, elapsed);
+        }
+
         ObjectGuid GetGuidData(uint32 type) const override
         {
             switch (type)
@@ -276,12 +312,150 @@ public:
             }
         }
     private:
+        void UpdatePair(Creature* mograine, Creature* whitemane, uint32 elapsed)
+        {
+            // Not selectable from his fall until he has walked to her; the dead stand state ends when he is raised
+            bool const down = mograine->IsAlive() && mograine->HasUnitFlag(UNIT_FLAG_NOT_SELECTABLE);
+            bool const lies = down && mograine->getStandState() == UNIT_STAND_STATE_DEAD;
+
+            if (!whitemane->IsAlive())
+            {
+                ResetRaise();
+                if (lies)
+                {
+                    LogPair("she died while he lay, he dies too", mograine, whitemane);
+                    mograine->RemoveUnitFlag(UNIT_FLAG_NOT_SELECTABLE);
+                    Unit* killer = mograine->GetLootRecipient();
+                    Unit::Kill(killer ? killer : mograine, mograine);
+                    return;
+                }
+            }
+            else if (whitemane->HealthBelowPct(51)) // her raise starts at 50, in whole percents
+                _raiseStarted = true;
+
+            bool const fought = mograine->GetCombatManager().HasPvECombatWithPlayers() ||
+                whitemane->GetCombatManager().HasPvECombatWithPlayers();
+            _unfoughtTimer = (down || _raiseStarted) && !fought ? _unfoughtTimer + elapsed : 0;
+            if (_unfoughtTimer >= 3000)
+            {
+                LogPair("nobody fights them, reset", mograine, whitemane);
+                ResetPair(mograine, whitemane);
+                return;
+            }
+
+            _riseTimer = down && !lies ? _riseTimer + elapsed : 0;
+            if (_riseTimer >= 15000)
+            {
+                LogPair("he stands but never reached her, his walk ends", mograine, whitemane);
+                _riseTimer = 0;
+                mograine->AI()->MovementInform(POINT_MOTION_TYPE, POINT_MOGRAINE_AT_WHITEMANE);
+            }
+
+            if (_raiseStarted)
+                UpdateRaise(mograine, whitemane, lies, elapsed);
+        }
+
+        void UpdateRaise(Creature* mograine, Creature* whitemane, bool lies, uint32 elapsed)
+        {
+            _raiseTimer += elapsed;
+            if (!_raiseOver)
+            {
+                if (whitemane->FindCurrentSpellBySpellId(SPELL_SCARLET_RESURRECTION))
+                {
+                    _raiseCastSeen = true;
+                    return;
+                }
+
+                // Her list casts about 5 seconds after its start
+                if (!_raiseCastSeen && _raiseTimer < 15000)
+                    return;
+
+                _raiseOver = true;
+                _raiseTimer = 0;
+            }
+
+            // Raised by her spell he stands up after 1.5 seconds
+            _lieTimer = lies ? _lieTimer + elapsed : 0;
+            if (_lieTimer >= 3000)
+            {
+                LogPair("her raise is over and he lies, he rises", mograine, whitemane);
+                _lieTimer = 0;
+                mograine->SetFullHealth();
+                mograine->AI()->SpellHit(whitemane, sSpellMgr->AssertSpellInfo(SPELL_SCARLET_RESURRECTION));
+            }
+
+            // Her own list ends her locks about 3 seconds after the cast
+            if (_locksOff || _raiseTimer < 6000)
+                return;
+
+            _locksOff = true;
+            if (SmartAI* ai = CAST_AI(SmartAI, whitemane->AI()))
+            {
+                ai->SetInvincibilityHpLevel(0);
+                ai->SetEvadeDisabled(false);
+            }
+
+            if (_raiseCastSeen && !whitemane->HasReactState(REACT_PASSIVE))
+                return;
+
+            LogPair("her raise is over and she is still locked, she fights", mograine, whitemane);
+            whitemane->SetReactState(REACT_AGGRESSIVE);
+            if (Unit* target = whitemane->GetThreatMgr().GetAnyTarget())
+                whitemane->AI()->AttackStart(target);
+        }
+
+        void ResetPair(Creature* mograine, Creature* whitemane)
+        {
+            ResetRaise();
+            _unfoughtTimer = 0;
+            if (!mograine->IsAlive() || !whitemane->IsAlive())
+            {
+                SetData(TYPE_MOGRAINE_AND_WHITE_EVENT, FAIL);
+                return;
+            }
+
+            // FAIL leaves her standing when she is not engaged, and here her evade may be disabled
+            whitemane->DespawnOnEvade(20s);
+            mograine->DespawnOnEvade(20s);
+            _encounter = NOT_STARTED;
+        }
+
+        void ResetRaise()
+        {
+            _raiseTimer = 0;
+            _lieTimer = 0;
+            _raiseStarted = false;
+            _raiseCastSeen = false;
+            _raiseOver = false;
+            _locksOff = false;
+        }
+
+        void LogPair(char const* act, Creature* mograine, Creature* whitemane) const
+        {
+            LOG_INFO("scripts.scarletmonastery", "[sm-pair] instance {}: {} (he: alive {}, health {:.0f}%, stand "
+                "state {}, fought {}; she: alive {}, health {:.0f}%, engaged {}, react state {}, fought {}; raise: started {}, "
+                "cast seen {}, over {})", instance->GetInstanceId(), act, mograine->IsAlive(), mograine->GetHealthPct(),
+                mograine->getStandState(), mograine->GetCombatManager().HasPvECombatWithPlayers(),
+                whitemane->IsAlive(), whitemane->GetHealthPct(), whitemane->IsEngaged(),
+                static_cast<uint32>(whitemane->GetReactState()),
+                whitemane->GetCombatManager().HasPvECombatWithPlayers(), _raiseStarted, _raiseCastSeen, _raiseOver);
+        }
+
         ObjectGuid _doorHighInquisitorGUID;
         ObjectGuid _doorChapelGUID;
         ObjectGuid _mograineGUID;
         ObjectGuid _whitemaneGUID;
         uint32 _encounter{};
         uint32 _ashencounter{};
+        uint32 _pairTimer{};
+        uint32 _unfoughtTimer{};
+        uint32 _riseTimer{};
+        uint32 _raiseTimer{};
+        uint32 _lieTimer{};
+        bool _raiseStarted{};
+        bool _raiseCastSeen{};
+        bool _raiseOver{};
+        bool _locksOff{};
         GuidSet _ashbringerNpcGUID;
     };
 };
