@@ -25,6 +25,7 @@
 #include "GridTerrainData.h"
 #include "IntegrationTestFixture.h"
 #include "JumpArc.h"
+#include "JumpAsk.h"
 #include "JumpFlight.h"
 #include "MotionMaster.h"
 #include "MoveSpline.h"
@@ -60,6 +61,37 @@ namespace
         arc.segments.push_back({{0.0f, 0.0f, 30.0f}, arc.takeoff, 286, 0.0f, SegmentKind::Linear});
         arc.segments.push_back({arc.takeoff, arc.landing, 1764, 0.0f, SegmentKind::Parabolic});
         return arc;
+    }
+
+    // Level floor at height 0 up to `edge`, and beyond it a pool at that height, or nothing down to the void
+    struct LedgeProbe : CollisionProbe
+    {
+        explicit LedgeProbe(float edge, bool pool = false) : Edge(edge), Pool(pool) { }
+
+        bool RayHit(Point const&, Point const&, Point&) const override { return false; }
+        float TerrainZ(float, float) const override { return NO_HEIGHT; }
+        float FloorZ(float x, float, float zFrom, float maxSearch) const override
+        {
+            float const floor = x <= Edge ? 0.0f : -20.0f;
+            bool const found = (x <= Edge || Pool) && zFrom >= floor && zFrom - floor <= maxSearch;
+            return found ? floor : NO_HEIGHT;
+        }
+        float LiquidZ(float x, float, float z) const override
+        {
+            return Pool && x > Edge && z <= 0.0f ? 0.0f : NO_HEIGHT;
+        }
+        float MinZ(float, float) const override { return -50.0f; }
+
+        float Edge;
+        bool Pool;
+    };
+
+    // 8 yards per second up and 10 forward: 8.3 yards on level floor
+    Launch KnockForward()
+    {
+        Launch launch;
+        launch.velocity = {10.0f, 0.0f, 8.0f};
+        return launch;
     }
 
     struct ToldLanding
@@ -1189,11 +1221,128 @@ namespace
         EXPECT_EQ(Motion().GetMotionSlotType(MOTION_SLOT_CONTROLLED), NULL_MOTION_TYPE);
     }
 
-    TEST_F(MotionMasterArcTest, WithoutAnArcAKnockIsNoArc)
+    TEST_F(MotionMasterArcTest, AKnockFromTheGroundIsAnArcToTheFloor)
     {
+        GiveFloor();
+        // Held all the way, or let go in the air
+        for (bool letGo : {false, true})
+            for (bool rooted : {false, true})
+            {
+                _player->Relocate(0.0f, 0.0f, 0.0f, 1.0f);
+                _player->SetControlled(rooted, UNIT_STATE_ROOT);
+                Motion().MoveKnockbackFrom(-1.0f, 0.0f, 10.0f, 8.0f, true);
+                EXPECT_TRUE(Motion().IsArcInFlight());
+                Fly(400);
+                EXPECT_GT(_player->GetPositionZ(), 1.0f);
+                ExpectNoRootYet();
+                if (letGo)
+                    _player->SetControlled(false, UNIT_STATE_ROOT);
+
+                for (int update = 0; update < 50 && Motion().IsArcInFlight(); ++update)
+                    Fly(100);
+
+                EXPECT_EQ(Motion().GetMotionSlotType(MOTION_SLOT_CONTROLLED), NULL_MOTION_TYPE);
+                EXPECT_NEAR(_player->GetPositionX(), 2.0f * 8.0f / GRAVITY * 10.0f, 0.3f);
+                EXPECT_NEAR(_player->GetPositionZ(), 0.0f, 0.1f);
+                EXPECT_EQ(_player->IsRooted(), rooted && !letGo);
+                _player->SetControlled(false, UNIT_STATE_ROOT);
+            }
+
+        ASSERT_EQ(toldLandings.size(), 4u);
+        EXPECT_EQ(toldLandings[0].landing.kind, FlightKind::Fall);
+    }
+
+    // The floor of the test's map ends at 533 yards
+    TEST_F(MotionMasterArcTest, AKnockPastTheLastFloorGoesUpInPlace)
+    {
+        GiveFloor();
+        _player->Relocate(530.0f, 0.0f, 0.0f, 1.0f);
+        Motion().MoveKnockbackFrom(529.0f, 0.0f, 10.0f, 8.0f, true);
+        ASSERT_TRUE(Motion().IsArcInFlight());
+        Fly(400);
+        EXPECT_GT(_player->GetPositionZ(), 1.0f);
+        for (int update = 0; update < 50 && Motion().IsArcInFlight(); ++update)
+            Fly(100);
+
+        EXPECT_FALSE(Motion().IsArcInFlight());
+        EXPECT_NEAR(_player->GetPositionX(), 530.0f, 0.01f);
+        EXPECT_NEAR(_player->GetPositionZ(), 0.0f, 0.1f);
+        EXPECT_TRUE(_player->IsAlive());
+    }
+
+    TEST_F(MotionMasterArcTest, AKnockThatDoesNotLiftMovesNobody)
+    {
+        GiveFloor();
+        _player->Relocate(0.0f, 0.0f, 0.0f, 1.0f);
+        _player->SetControlled(true, UNIT_STATE_ROOT);
+        Motion().MoveKnockbackFrom(-1.0f, 0.0f, 10.0f, 0.0f, true);
+        EXPECT_FALSE(Motion().IsArcInFlight());
+        EXPECT_TRUE(_player->movespline->Finalized());
+        EXPECT_TRUE(_player->IsRooted());
+    }
+
+    // An arc would drop the flier, and take the slot of the fleeing unit's own movement, which goes on after the knock
+    TEST_F(MotionMasterArcTest, AFlyingOrFleeingUnitIsKnockedWithoutAnArc)
+    {
+        GiveFloor();
+        _player->AddUnitMovementFlag(MOVEMENTFLAG_DISABLE_GRAVITY);
         Motion().MoveKnockbackFrom(-1.0f, 0.0f, 10.0f, 8.0f, true);
         EXPECT_EQ(Motion().GetMotionSlotType(MOTION_SLOT_CONTROLLED), EFFECT_MOTION_TYPE);
         EXPECT_FALSE(Motion().IsArcInFlight());
+
+        _player->RemoveUnitMovementFlag(MOVEMENTFLAG_DISABLE_GRAVITY);
+        Motion().Initialize();
+        _player->Relocate(0.0f, 0.0f, 0.0f, 1.0f);
+        _player->SetControlled(true, UNIT_STATE_FLEEING, _player);
+        ASSERT_EQ(Motion().GetMotionSlotType(MOTION_SLOT_CONTROLLED), FLEEING_MOTION_TYPE);
+        uint32 const order = Motion().GetOrderNumber(MOTION_SLOT_CONTROLLED);
+        Motion().MoveKnockbackFrom(-1.0f, 0.0f, 10.0f, 8.0f, true);
+        EXPECT_EQ(Motion().GetOrderNumber(MOTION_SLOT_CONTROLLED), order);
+        EXPECT_FALSE(Motion().IsArcInFlight());
+    }
+
+    TEST(JumpArcKnockTest, GoesUpInPlaceWhereItCannotLeaveTheLanding)
+    {
+        for (bool leaves : {false, true})
+        {
+            int asked = 0;
+            Knock const knock = ThrowOff(KnockForward(), LedgeProbe(100.0f), [&](Point const& landing)
+            {
+                ++asked;
+                EXPECT_NEAR(landing.x, 8.3f, 0.3f);
+                return leaves;
+            });
+            EXPECT_EQ(asked, 1);
+            EXPECT_EQ(knock.inPlace, !leaves);
+            EXPECT_EQ(knock.arc.outcome, Outcome::Landed);
+            EXPECT_NEAR(knock.arc.landing.x, leaves ? 8.3f : 0.0f, 0.3f);
+            EXPECT_NEAR(knock.arc.landing.z, 0.0f, 0.1f);
+            EXPECT_NEAR(HighestPoint(knock.arc), 8.0f * 8.0f / (2.0f * GRAVITY), 0.1f);
+        }
+    }
+
+    TEST(JumpArcKnockTest, AsksNothingOfAVoidOrALiquid)
+    {
+        auto const unasked = [](Point const&)
+        {
+            ADD_FAILURE();
+            return true;
+        };
+        Knock const intoVoid = ThrowOff(KnockForward(), LedgeProbe(3.0f), unasked);
+        EXPECT_TRUE(intoVoid.inPlace);
+        EXPECT_EQ(intoVoid.arc.outcome, Outcome::Landed);
+        EXPECT_NEAR(intoVoid.arc.landing.x, 0.0f, 0.01f);
+
+        Knock const intoPool = ThrowOff(KnockForward(), LedgeProbe(3.0f, true), unasked);
+        EXPECT_FALSE(intoPool.inPlace);
+        EXPECT_EQ(intoPool.arc.outcome, Outcome::Liquid);
+        EXPECT_GT(intoPool.arc.landing.x, 8.0f);
+    }
+
+    TEST(JumpArcKnockTest, LeavesAUnitAloneThatHasNoFloorInPlaceEither)
+    {
+        Knock const knock = ThrowOff(KnockForward(), LedgeProbe(-1.0f), [](Point const&) { return true; });
+        EXPECT_TRUE(knock.arc.segments.empty());
     }
 
     TEST_F(MotionMasterArcTest, AChargeIsRefusedBeforeItLaunches)

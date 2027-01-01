@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <utility>
 
 namespace Acore::JumpArc
 {
@@ -150,5 +151,17 @@ Answer Ask(Question const& question, CollisionProbe const& probe, FloorPlaces co
     }
 
     return answer;
+}
+
+Knock ThrowOff(Launch launch, CollisionProbe const& probe, std::function<bool(Point const&)> const& leaves)
+{
+    Trajectory thrown = Sweep(launch, probe);
+    if (thrown.outcome == Outcome::Liquid || (thrown.outcome == Outcome::Landed && leaves(thrown.landing)))
+        return {std::move(thrown), false};
+
+    launch.velocity.x = 0.0f;
+    launch.velocity.y = 0.0f;
+    Trajectory up = Sweep(launch, probe);
+    return {up.Landed() ? std::move(up) : Trajectory(), true};
 }
 }  // namespace Acore::JumpArc

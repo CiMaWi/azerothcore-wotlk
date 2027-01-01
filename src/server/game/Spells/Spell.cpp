@@ -1719,6 +1719,15 @@ void Spell::SelectImplicitCasterDestTargets(SpellEffIndex effIndex, SpellImplici
                                 destz = prevZ;
                             //LOG_ERROR("spells", "(collision) destZ rewrited in prevZ");
 
+                            // No ground below the step's reach (a rise steeper than it climbs): the leap ends where
+                            // the step before it stood, for no teleport goes to INVALID_HEIGHT
+                            if (destz <= INVALID_HEIGHT)
+                            {
+                                destx = prevX;
+                                desty = prevY;
+                                destz = prevZ;
+                            }
+
                             // Don't make the player move backward from the xy adjustments by collisions.
                             if ((DELTA_X > 0 && startx > destx) || (DELTA_X < 0 && startx < destx) ||
                                 (DELTA_Y > 0 && starty > desty) || (DELTA_Y < 0 && starty < desty))

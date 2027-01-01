@@ -290,7 +290,9 @@ public:
     // Both charges are refused, before anything launches, while another move holds the controlled slot.
     void MoveCharge(float x, float y, float z, float speed = SPEED_CHARGE, uint32 id = EVENT_CHARGE, Movement::PointsArray const* path = nullptr, bool generatePath = false, float orientation = 0.0f, ObjectGuid targetGUID = ObjectGuid::Empty);
     void MoveCharge(PathGenerator const& path, float speed = SPEED_CHARGE, ObjectGuid targetGUID = ObjectGuid::Empty);
-    // In the air (IsArcInFlight) the knock takes the arc's place and is an arc itself, down to where it lands.
+    // For a unit no client moves the knock is a swept arc. In the air (IsArcInFlight) it takes the arc's place and goes
+    // down to where it lands. From the ground (JumpArc::IsKnockedOntoArc) it lands where the unit can leave, or goes up
+    // and comes down in place (JumpArc::KnockFrom). Any other knock is a parabola to the first obstacle.
     void MoveKnockbackFrom(float srcX, float srcY, float speedXY, float speedZ, bool allowClientControlled = false);
     // So does a jump: to its point as ever, and down to floor from there. Its id is told once it has landed.
     void MoveJumpTo(float angle, float speedXY, float speedZ);

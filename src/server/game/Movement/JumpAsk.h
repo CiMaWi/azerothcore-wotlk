@@ -19,6 +19,7 @@
 #define ACORE_JUMPASK_H
 
 #include "JumpArc.h"
+#include <functional>
 #include <limits>
 
 // One question about one arc: from this place, in this direction, at this speed, by a jump or a run off an edge: where
@@ -99,6 +100,17 @@ struct Answer
 // The question's body where it leaves the ground, for the sweep; cut below any landing within the damage limit.
 Launch LaunchOf(Question const& question);
 Answer Ask(Question const& question, CollisionProbe const& probe, FloorPlaces const& places);
+
+// The flight of a unit that a knock throws off the ground with the launch's velocity. Where the throw ends on no floor,
+// or on floor that `leaves` refuses, the unit goes up and comes down in place instead. A landing in liquid is not asked
+// about: a unit swims to the shore. No segments when it stays where it is: a knock that does not lift it, or no floor
+// in place either.
+struct Knock
+{
+    Trajectory arc;
+    bool inPlace = false;
+};
+Knock ThrowOff(Launch launch, CollisionProbe const& probe, std::function<bool(Point const&)> const& leaves);
 }  // namespace Acore::JumpArc
 
 #endif

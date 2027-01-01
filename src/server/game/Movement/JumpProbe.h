@@ -117,6 +117,15 @@ Trajectory FallFrom(Unit const& unit, Point const& velocity);
 // The same from another place, where something is about to take the unit
 Trajectory FallFrom(Unit const& unit, Point const& from, Point const& velocity);
 
+// Whether a knock sends the unit from the ground onto an arc. Not a unit aboard, which the sweep does not know; not one
+// that flies, which would drop; not a fleeing or confused one, whose own movement holds the slot an arc takes.
+bool IsKnockedOntoArc(Unit const& unit);
+// The flight of a unit that is knocked off the ground at this speed (z up positive). It leaves the floor for a landing
+// it can walk away from: near a polygon of its own floor, and, for a unit of the corner search, one from which a way
+// leads back to where it stood or to the map's main floor. Else up and down in place. On a map without a mesh any floor
+// will do. On the unit's map thread, and only where IsKnockedOntoArc.
+Knock KnockFrom(Unit const& unit, Point const& velocity);
+
 // Whether the unit's ways are cut at their connections and arcs lead over them: a bot, or a creature of a bot, that
 // goes on foot by an order below the controlled slot, which an arc takes. Every other move crosses in a line.
 bool CrossesByArc(Unit const& unit);
