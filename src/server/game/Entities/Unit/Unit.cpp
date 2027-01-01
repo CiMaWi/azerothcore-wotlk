@@ -4258,7 +4258,8 @@ bool Unit::isInAccessiblePlaceFor(Creature const* c) const
             return false;
         if (BattlegroundMap* bgMap = c->GetMap()->ToBattlegroundMap())
             if (Battleground* bg = bgMap->GetBG())
-                if (bg->GetStartTime() < 80133) // 60000ms preparation time + 20133ms elevator rise time
+                // the preparation (Arena.PrepTime) and the 20133ms rise of the elevator
+                if (bg->GetStartTime() < sWorld->getIntConfig(CONFIG_ARENA_PREP_TIME) * IN_MILLISECONDS + 20133)
                     return false;
     }
     else if (c->GetMapId() == MAP_ICECROWN_CITADEL)
