@@ -449,14 +449,8 @@ bool PointMovementGenerator<T>::DoUpdate(T* unit, uint32 diff)
             // A turn on the spot at a take-off or after a landing is a spline too, and none of the way
             if (!pieceWalked && !unit->movespline->Finalized())
             {
-                // The index is that of the point behind the unit, which stays on the way. Not a take-off: on the
-                // line over a connection the unit would turn back to it through the air.
-                std::size_t passed = unit->movespline->_currentSplineIdx();
-                if (_onConnection && Acore::PathStretches::StartsWithConnection(_stretches) &&
-                    passed < _stretches.front().to)
-                    ++passed;
-
-                RebaseWay(unit, passed);
+                // The unit goes on to the point ahead of it: the one behind it is passed too, or it would turn back
+                RebaseWay(unit, unit->movespline->currentPathIdx() + 1);
                 // no piece leads over a take-off, so it walks what it is on
                 _onConnection = Acore::PathStretches::StartsWithConnection(_stretches);
 

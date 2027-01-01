@@ -81,6 +81,11 @@ public:
     MovementGeneratorType GetMovementGeneratorType() override { return POINT_MOTION_TYPE; }
 
     bool GetDestination(float& x, float& y, float& z) const { x = i_x; y = i_y; z = i_z; return true; }
+
+    // The way the generator keeps, also where the spline holds only a piece of it. It begins where the unit stood at the
+    // last order and is cut only at the next one, so its first points may lie behind the unit. Empty: the order has no
+    // way of its own, and only the spline knows how it goes.
+    [[nodiscard]] Movement::PointsArray const& GetWay() const { return m_precomputedPath; }
 private:
     uint32 id;
     float i_x, i_y, i_z;
