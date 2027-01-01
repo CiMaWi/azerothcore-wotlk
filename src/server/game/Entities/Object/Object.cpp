@@ -1675,7 +1675,11 @@ void WorldObject::UpdateAllowedPositionZ(float x, float y, float& z, float* grou
 
             if (max_z > INVALID_HEIGHT)
             {
-                if (canSwim && unit->GetMap()->IsInWater(unit->GetPhaseMask(), x, y, max_z - Z_OFFSET_FIND_HEIGHT, unit->GetCollisionHeight()))
+                // a water walker stands on the surface, unless it is under water already
+                bool const walksOnWater = unit->HasWaterWalkAura() && !unit->IsUnderWater();
+                if (canSwim && !walksOnWater &&
+                    unit->GetMap()->IsInWater(unit->GetPhaseMask(), x, y, max_z - Z_OFFSET_FIND_HEIGHT,
+                                              unit->GetCollisionHeight()))
                 {
                     // do not allow creatures to walk on
                     // water level while swimming
