@@ -698,26 +698,37 @@ void MotionMaster::MoveTakeoff(uint32 id, float x, float y, float z, float speed
 void MotionMaster::MoveKnockbackFrom(float srcX, float srcY, float speedXY, float speedZ,
     bool allowClientControlled /*= false*/)
 {
-    //this function may make players fall below map
     if (!allowClientControlled && _owner->IsPlayer() && _owner->IsClientControlled())
         return;
 
     if (speedXY <= 0.1f)
         return;
 
-    // Swept from the unit's place in the air, so that it ends on floor; one that leads nowhere leaves the arc as it is
-    if (IsArcInFlight())
+    // Swept from the unit's place, so that it ends on floor. In the air one that leads nowhere leaves the arc as it is;
+    // from the ground the landing is one the unit can leave, or the place it was thrown from (KnockFrom).
+    bool const inAir = IsArcInFlight();
+    if (inAir || Acore::JumpArc::IsKnockedOntoArc(*_owner))
     {
         float const angle = _owner->GetAngle(srcX, srcY) + float(M_PI);
-        Acore::JumpArc::Trajectory const knock =
-            Acore::JumpArc::FallFrom(*_owner, {std::cos(angle) * speedXY, std::sin(angle) * speedXY, speedZ});
-        if (Acore::JumpArc::Flight::CanFly(knock))
-            Mutate(new JumpMovementGenerator(knock, Acore::JumpArc::FlightKind::Fall), MOTION_SLOT_CONTROLLED, true);
+        Acore::JumpArc::Point const velocity{std::cos(angle) * speedXY, std::sin(angle) * speedXY, speedZ};
+        Acore::JumpArc::Trajectory const knock = inAir ? Acore::JumpArc::FallFrom(*_owner, velocity)
+                                                       : Acore::JumpArc::KnockFrom(*_owner, velocity).arc;
+        if (!Acore::JumpArc::Flight::CanFly(knock))
+            return;
+
+        // Nobody is rooted in the air: a root from before the knock is held until the landing, as one on the way is
+        bool const rooted = !inAir && _owner->IsRooted();
+        if (rooted)
+            _owner->SendMoveRoot(false);
+
+        Mutate(new JumpMovementGenerator(knock, Acore::JumpArc::FlightKind::Fall), MOTION_SLOT_CONTROLLED, true);
+        if (rooted)
+            HoldRoot(true);
 
         return;
     }
 
-     Position dest = _owner->GetPosition();
+    Position dest = _owner->GetPosition();
     float moveTimeHalf = speedZ / Movement::gravity;
     float dist = 2 * moveTimeHalf * speedXY;
     float max_height = -Movement::computeFallElevation(moveTimeHalf, false, -speedZ);

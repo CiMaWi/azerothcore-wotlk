@@ -17,6 +17,7 @@
 
 #include "JumpProbe.h"
 #include "Map.h"
+#include "MapFloor.h"
 #include "MotionMaster.h"
 #include "PathGenerator.h"
 #include "ScriptMgr.h"
@@ -61,6 +62,15 @@ Connection ConnectionOf(Unit const& unit, Point const& from, Point const& to)
     connection.fromWater = IsWater(probe, from);
     connection.intoWater = IsWater(probe, to);
     return connection;
+}
+
+// The unit's body thrown at this speed, whatever the landing costs
+Launch ThrowOf(Unit const& unit, Point const& from, Point const& velocity)
+{
+    float const anyDamage = std::numeric_limits<float>::infinity();
+    Launch launch = LaunchOf(QuestionOf(unit, from, 0.0f, 0.0f, Takeoff::Jump, anyDamage));
+    launch.velocity = velocity;
+    return launch;
 }
 
 bool IsBotSideOnFoot(Unit const& unit)
@@ -189,10 +199,45 @@ Trajectory FallFrom(Unit const& unit, Point const& velocity)
 
 Trajectory FallFrom(Unit const& unit, Point const& from, Point const& velocity)
 {
-    float const anyDamage = std::numeric_limits<float>::infinity();
-    Launch launch = LaunchOf(QuestionOf(unit, from, 0.0f, 0.0f, Takeoff::Jump, anyDamage));
-    launch.velocity = velocity;
+    Launch const launch = ThrowOf(unit, from, velocity);
     return Sweep(launch, MapProbe(*unit.GetMap(), unit.GetPhaseMask(), launch.collisionHeight));
+}
+
+bool IsKnockedOntoArc(Unit const& unit)
+{
+    MovementGeneratorType const held = unit.GetMotionMaster()->GetMotionSlotType(MOTION_SLOT_CONTROLLED);
+    return !unit.GetTransport() && !unit.GetVehicle() && !unit.IsFlying() && held != FLEEING_MOTION_TYPE &&
+           held != CONFUSED_MOTION_TYPE;
+}
+
+Knock KnockFrom(Unit const& unit, Point const& velocity)
+{
+    Map& map = *unit.GetMap();
+    Point const from{unit.GetPositionX(), unit.GetPositionY(), unit.GetPositionZ()};
+    Launch const launch = ThrowOf(unit, from, velocity);
+    MapProbe const probe(map, unit.GetPhaseMask(), launch.collisionHeight);
+    dtNavMeshQuery const* const query = map.GetMapCollisionData().GetMMapData().GetNavMeshQuery();
+    return ThrowOff(launch, probe, [&](Point const& landing)
+    {
+        if (!query)
+            return true;
+
+        PathGenerator const path(&unit);
+        if (path.IsCornerUnit())
+        {
+            NearMove::Question back;
+            back.body.from = from;
+            back.goal = from;
+            NearMove::MapFloor floor(map, *query, path.GetFilter(), back);
+            if (floor.Known())
+            {
+                uint64 const polygon = MeshPlaces(probe, query, floor.Filter()).PolygonAt(landing);
+                return polygon && (floor.Get().ReachesGoal(polygon) || floor.Get().ReachesMainFloor(polygon));
+            }
+        }
+
+        return MeshPlaces(probe, query, path.GetFilter()).PolygonAt(landing) != 0;
+    });
 }
 
 bool CrossesByArc(Unit const& unit)
